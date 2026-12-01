@@ -2,6 +2,7 @@
 
 pub mod components;
 pub mod detail;
+pub mod lightbox;
 pub mod overlays;
 pub mod rail;
 pub mod topic_list;

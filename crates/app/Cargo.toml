@@ -15,6 +15,7 @@ gpui-kit.workspace = true
 linuxdo-auth-webview = { path = "../auth-webview" }
 linuxdo-core = { path = "../core" }
 linuxdo-discourse = { path = "../discourse" }
+linuxdo-media = { path = "../media" }
 linuxdo-richtext = { path = "../richtext" }
 tokio.workspace = true
 tracing.workspace = true

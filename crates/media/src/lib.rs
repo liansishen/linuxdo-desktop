@@ -1,7 +1,20 @@
-//! 异步图片加载与内存/磁盘缓存抽象层（Stage 2 落地）。
+//! 异步图片加载与内存/磁盘双层 LRU 缓存管理器。
 
-use anyhow::Result;
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::SystemTime;
+
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+
+/// 默认内存缓存上限：64 MB。
+pub const DEFAULT_MEM_CACHE_BYTES: usize = 64 * 1024 * 1024;
+/// 默认磁盘缓存上限：300 MB。
+pub const DEFAULT_DISK_CACHE_BYTES: u64 = 300 * 1024 * 1024;
+/// 单条媒体允许缓存的最大字节数：16 MB。
+pub const MAX_CACHEABLE_MEDIA_BYTES: usize = 16 * 1024 * 1024;
 
 /// 缓存命中的媒体数据描述。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,21 +30,392 @@ pub trait MediaCache: Send + Sync {
     fn get_cached(&self, url: &str) -> Result<Option<CachedMedia>>;
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// 缓存容量与条目统计（供设置页展示与清理参考）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaCacheStats {
+    pub mem_entries: usize,
+    pub mem_bytes: usize,
+    pub disk_entries: usize,
+    pub disk_bytes: u64,
+}
 
-    struct NullCache;
+#[derive(Debug, Clone)]
+struct MemEntry {
+    mime_type: String,
+    bytes: Vec<u8>,
+}
 
-    impl MediaCache for NullCache {
-        fn get_cached(&self, _url: &str) -> Result<Option<CachedMedia>> {
-            Ok(None)
+struct MemoryLru {
+    entries: HashMap<String, MemEntry>,
+    order: VecDeque<String>,
+    total_bytes: usize,
+    max_bytes: usize,
+}
+
+impl MemoryLru {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            total_bytes: 0,
+            max_bytes,
         }
     }
 
+    fn touch(&mut self, key: &str) {
+        self.order.retain(|k| k != key);
+        self.order.push_back(key.to_string());
+    }
+
+    fn get(&mut self, key: &str) -> Option<(String, Vec<u8>)> {
+        let entry = self.entries.get(key).cloned()?;
+        self.touch(key);
+        Some((entry.mime_type, entry.bytes))
+    }
+
+    fn put(&mut self, key: &str, mime_type: &str, bytes: &[u8]) {
+        if self.max_bytes == 0 || bytes.is_empty() || bytes.len() > self.max_bytes {
+            return;
+        }
+        if let Some(old) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes.len());
+            self.order.retain(|k| k != key);
+        }
+        while self.total_bytes + bytes.len() > self.max_bytes {
+            let Some(evict_key) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&evict_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
+            }
+        }
+        self.total_bytes += bytes.len();
+        self.entries.insert(
+            key.to_string(),
+            MemEntry {
+                mime_type: mime_type.to_string(),
+                bytes: bytes.to_vec(),
+            },
+        );
+        self.order.push_back(key.to_string());
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.total_bytes = 0;
+    }
+
+    fn stats(&self) -> (usize, usize) {
+        (self.entries.len(), self.total_bytes)
+    }
+}
+
+/// 线程安全的「内存 LRU + 磁盘目录 LRU」双层媒体缓存。
+pub struct DiskMediaCache {
+    cache_dir: PathBuf,
+    max_disk_bytes: u64,
+    memory: Mutex<MemoryLru>,
+    disk_lock: Mutex<()>,
+}
+
+impl DiskMediaCache {
+    /// 使用指定缓存目录与容量上限创建双层缓存。
+    pub fn new(cache_dir: PathBuf, max_mem_bytes: usize, max_disk_bytes: u64) -> Self {
+        if let Err(err) = fs::create_dir_all(&cache_dir) {
+            tracing::warn!("创建媒体缓存目录失败 ({}): {err}", cache_dir.display());
+        }
+        Self {
+            cache_dir,
+            max_disk_bytes,
+            memory: Mutex::new(MemoryLru::new(max_mem_bytes)),
+            disk_lock: Mutex::new(()),
+        }
+    }
+
+    /// 使用桌面端默认限制（64 MB 内存 + 300 MB 磁盘）创建缓存实例。
+    pub fn default_limits(cache_dir: PathBuf) -> Self {
+        Self::new(cache_dir, DEFAULT_MEM_CACHE_BYTES, DEFAULT_DISK_CACHE_BYTES)
+    }
+
+    /// 返回当前缓存目录路径。
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache_dir
+    }
+
+    /// 按 URL 读取缓存，先查内存 LRU，再查磁盘并自动回填内存与刷新访问时间。
+    pub fn get(&self, url: &str) -> Option<(String, Vec<u8>)> {
+        let key = hash_url_key(url);
+        if let Ok(mut mem) = self.memory.lock()
+            && let Some(hit) = mem.get(&key)
+        {
+            return Some(hit);
+        }
+
+        let (bin_path, meta_path) = self.entry_paths(&key);
+        let (stored_url, mime_type) = read_meta(&meta_path)?;
+        if stored_url != url {
+            return None;
+        }
+        let bytes = fs::read(&bin_path).ok()?;
+        if let Ok(file) = fs::OpenOptions::new().write(true).open(&bin_path) {
+            let _ = file.set_modified(SystemTime::now());
+        }
+        if let Ok(mut mem) = self.memory.lock() {
+            mem.put(&key, &mime_type, &bytes);
+        }
+        Some((mime_type, bytes))
+    }
+
+    /// 写入一条媒体数据至内存与磁盘，并在磁盘超限时按 LRU 淘汰最老文件。
+    pub fn put(&self, url: &str, content_type: &str, bytes: &[u8]) {
+        if bytes.is_empty() || bytes.len() > MAX_CACHEABLE_MEDIA_BYTES {
+            return;
+        }
+
+        let key = hash_url_key(url);
+        let mime = if content_type.trim().is_empty() {
+            "application/octet-stream"
+        } else {
+            content_type.trim()
+        };
+
+        if let Ok(mut mem) = self.memory.lock() {
+            mem.put(&key, mime, bytes);
+        }
+
+        if self.max_disk_bytes == 0 {
+            return;
+        }
+
+        let _guard = match self.disk_lock.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if fs::create_dir_all(&self.cache_dir).is_err() {
+            return;
+        }
+
+        let (bin_path, meta_path) = self.entry_paths(&key);
+        let bin_tmp = self.cache_dir.join(format!("{key}.bin.tmp"));
+        let meta_tmp = self.cache_dir.join(format!("{key}.meta.tmp"));
+        let meta_body = format!("{url}\n{mime}\n");
+
+        if fs::write(&bin_tmp, bytes).is_ok()
+            && fs::write(&meta_tmp, meta_body.as_bytes()).is_ok()
+        {
+            let _ = fs::rename(&bin_tmp, &bin_path);
+            let _ = fs::rename(&meta_tmp, &meta_path);
+            self.evict_disk_if_needed();
+        } else {
+            let _ = fs::remove_file(&bin_tmp);
+            let _ = fs::remove_file(&meta_tmp);
+        }
+    }
+
+    /// 统计当前内存与磁盘缓存占有情况。
+    pub fn stats(&self) -> MediaCacheStats {
+        let (mem_entries, mem_bytes) = self
+            .memory
+            .lock()
+            .map(|m| m.stats())
+            .unwrap_or((0, 0));
+
+        let mut disk_entries = 0usize;
+        let mut disk_bytes = 0u64;
+        if let Ok(read_dir) = fs::read_dir(&self.cache_dir) {
+            for entry in read_dir.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("bin")
+                    && let Ok(meta) = entry.metadata()
+                {
+                    disk_entries += 1;
+                    disk_bytes += meta.len();
+                }
+            }
+        }
+
+        MediaCacheStats {
+            mem_entries,
+            mem_bytes,
+            disk_entries,
+            disk_bytes,
+        }
+    }
+
+    /// 清空全部内存与磁盘缓存条目。
+    pub fn clear_all(&self) -> Result<()> {
+        if let Ok(mut mem) = self.memory.lock() {
+            mem.clear();
+        }
+        let _guard = self.disk_lock.lock().ok();
+        if self.cache_dir.exists() {
+            for entry in fs::read_dir(&self.cache_dir).with_context(|| {
+                format!("读取媒体缓存目录失败: {}", self.cache_dir.display())
+            })? {
+                let entry = entry?;
+                let path = entry.path();
+                if path.is_file() {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn entry_paths(&self, key: &str) -> (PathBuf, PathBuf) {
+        (
+            self.cache_dir.join(format!("{key}.bin")),
+            self.cache_dir.join(format!("{key}.meta")),
+        )
+    }
+
+    fn evict_disk_if_needed(&self) {
+        let Ok(read_dir) = fs::read_dir(&self.cache_dir) else {
+            return;
+        };
+
+        let mut records: Vec<(String, u64, SystemTime)> = Vec::new();
+        let mut total_bytes = 0u64;
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("bin") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let size = meta.len();
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            total_bytes += size;
+            records.push((stem.to_string(), size, modified));
+        }
+
+        if total_bytes <= self.max_disk_bytes {
+            return;
+        }
+
+        let target_bytes = (self.max_disk_bytes.saturating_mul(9)) / 10;
+        records.sort_by_key(|r| r.2);
+        for (stem, size, _) in records {
+            if total_bytes <= target_bytes {
+                break;
+            }
+            let (bin_path, meta_path) = self.entry_paths(&stem);
+            let _ = fs::remove_file(&bin_path);
+            let _ = fs::remove_file(&meta_path);
+            total_bytes = total_bytes.saturating_sub(size);
+        }
+    }
+}
+
+impl MediaCache for DiskMediaCache {
+    fn get_cached(&self, url: &str) -> Result<Option<CachedMedia>> {
+        let key = hash_url_key(url);
+        let (bin_path, meta_path) = self.entry_paths(&key);
+        if !bin_path.exists() {
+            return Ok(None);
+        }
+        let Some((stored_url, mime_type)) = read_meta(&meta_path) else {
+            return Ok(None);
+        };
+        if stored_url != url {
+            return Ok(None);
+        }
+        Ok(Some(CachedMedia {
+            url: stored_url,
+            mime_type,
+            local_path: bin_path.to_string_lossy().into_owned(),
+        }))
+    }
+}
+
+fn read_meta(meta_path: &Path) -> Option<(String, String)> {
+    let text = fs::read_to_string(meta_path).ok()?;
+    let mut lines = text.lines();
+    let url = lines.next()?.to_string();
+    let mime = lines.next().unwrap_or("application/octet-stream").to_string();
+    Some((url, mime))
+}
+
+/// 生成双 64 位 FNV-1a 拼接 32 位十六进制文件名键，避免跨平台路径字符与碰撞问题。
+fn hash_url_key(url: &str) -> String {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0xaf63_bd4c_8601_b7df;
+    for &b in url.as_bytes() {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = h2.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 ^= u64::from(b.wrapping_add(0x5a));
+    }
+    format!("{h1:016x}{h2:016x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+    use std::time::Duration;
+
+    fn temp_cache_dir(suffix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "linuxdo_media_test_{}_{}",
+            std::process::id(),
+            suffix
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
     #[test]
-    fn null_cache_returns_none() {
-        let cache = NullCache;
-        assert!(cache.get_cached("https://linux.do/logo.png").unwrap().is_none());
+    fn memory_and_disk_roundtrip_persists_across_instances() {
+        let dir = temp_cache_dir("roundtrip");
+        let url = "https://linux.do/uploads/default/original/1X/demo.png";
+        let payload = b"fake-png-payload-12345".to_vec();
+
+        {
+            let cache = DiskMediaCache::new(dir.clone(), 1024 * 1024, 1024 * 1024);
+            assert!(cache.get(url).is_none());
+            cache.put(url, "image/png", &payload);
+            assert_eq!(cache.get(url), Some(("image/png".to_string(), payload.clone())));
+            assert!(cache.get_cached(url).unwrap().is_some());
+        }
+
+        // 重建实例（空内存），仍能从磁盘冷命中并回填内存
+        let cold_cache = DiskMediaCache::new(dir.clone(), 1024 * 1024, 1024 * 1024);
+        assert_eq!(
+            cold_cache.get(url),
+            Some(("image/png".to_string(), payload))
+        );
+        let stats = cold_cache.stats();
+        assert_eq!(stats.mem_entries, 1);
+        assert_eq!(stats.disk_entries, 1);
+
+        cold_cache.clear_all().unwrap();
+        assert_eq!(cold_cache.stats().disk_entries, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn evicts_oldest_disk_entries_when_exceeding_limit() {
+        let dir = temp_cache_dir("evict");
+        let cache = DiskMediaCache::new(dir.clone(), 128, 30);
+
+        cache.put("https://linux.do/a.png", "image/png", &[1u8; 15]);
+        thread::sleep(Duration::from_millis(20));
+        cache.put("https://linux.do/b.png", "image/png", &[2u8; 15]);
+        thread::sleep(Duration::from_millis(20));
+        // 第三个写入后总容量 45 > 30，应淘汰最老的 a.png
+        cache.put("https://linux.do/c.png", "image/png", &[3u8; 15]);
+
+        let stats = cache.stats();
+        assert!(stats.disk_bytes <= 30, "磁盘用量未回收: {}", stats.disk_bytes);
+        assert!(cache.get_cached("https://linux.do/a.png").unwrap().is_none());
+        assert!(cache.get_cached("https://linux.do/c.png").unwrap().is_some());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

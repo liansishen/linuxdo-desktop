@@ -14,6 +14,11 @@ pub fn webview2_user_data_dir() -> PathBuf {
     app_data_dir().join("webview2")
 }
 
+/// 返回媒体与图片磁盘缓存目录。
+pub fn media_cache_dir() -> PathBuf {
+    app_data_dir().join("media_cache")
+}
+
 /// 返回「霞鹜文楷 屏幕阅读版」字体文件路径探测列表（按优先级顺序）。
 pub fn wenkai_screen_font_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::with_capacity(4);
@@ -50,8 +55,11 @@ mod tests {
     fn webview2_dir_is_nested_under_app_data_dir() {
         let root = app_data_dir();
         let wv = webview2_user_data_dir();
+        let mc = media_cache_dir();
         assert!(wv.starts_with(&root));
         assert!(wv.ends_with("webview2"));
+        assert!(mc.starts_with(&root));
+        assert!(mc.ends_with("media_cache"));
     }
 
     #[test]

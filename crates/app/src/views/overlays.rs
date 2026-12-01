@@ -38,6 +38,14 @@ impl WorkspaceView {
             layers.push(self.render_account_panel_overlay(&palette, cx));
         }
 
+        if let Some(quoted) = self.render_quoted_post_preview_overlay(&palette, cx) {
+            layers.push(quoted);
+        }
+
+        if let Some(lightbox) = self.render_lightbox_overlay(&palette, cx) {
+            layers.push(lightbox);
+        }
+
         if let Some(toast) = self.render_floating_toast(&palette, cx) {
             layers.push(toast);
         }

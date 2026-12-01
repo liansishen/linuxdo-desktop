@@ -4,7 +4,10 @@ pub mod html;
 
 use serde::{Deserialize, Serialize};
 
-pub use html::{extract_internal_topic_id, preprocess_discourse_html};
+pub use html::{
+    PostImage, extract_html_toc, extract_internal_topic_id, extract_post_images,
+    preprocess_discourse_html,
+};
 
 /// 文档大纲目录条目。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

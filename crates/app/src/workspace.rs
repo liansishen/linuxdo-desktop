@@ -30,7 +30,10 @@ use linuxdo_discourse::{
     CurrentUser, DiscourseClient, DiscourseError, SiteCategory, SiteInfo, TopicDetailData,
     TopicFeedFilter, TopicListItem, TopicListPage, TopicPost,
 };
-use linuxdo_richtext::preprocess_discourse_html;
+use linuxdo_media::DiskMediaCache;
+use linuxdo_richtext::{
+    PostImage, TocEntry, extract_html_toc, extract_post_images, preprocess_discourse_html,
+};
 use tokio::{runtime::Runtime, sync::oneshot};
 use tracing::{debug, info, warn};
 
@@ -53,8 +56,25 @@ const POSTS_LOAD_BATCH: usize = 20;
 const MAX_RAIL_QUICK_CATEGORIES: usize = 6;
 const MAX_VISIBLE_TOP_TAGS: usize = 18;
 
-/// 预清洗后的单楼层展示模型，避免重绘时重复执行 HTML 清洗。
+/// 预清洗后的单楼层展示模型，避免重绘时重复执行 HTML 清洗、目录与图片抽取。
 pub(crate) struct RenderedPost {
+    pub post: TopicPost,
+    pub clean_html: SharedString,
+    pub toc_entries: Vec<TocEntry>,
+    pub images: Vec<PostImage>,
+}
+
+/// 原生图片灯箱浏览状态（支持多图切换与 50%~300% 缩放）。
+pub(crate) struct LightboxState {
+    pub images: Vec<PostImage>,
+    pub current_index: usize,
+    pub zoom_percent: u16,
+}
+
+/// 被回复目标楼层的轻量预览弹窗状态。
+pub(crate) struct QuotedPostPreview {
+    #[allow(dead_code)]
+    pub topic_id: u64,
     pub post: TopicPost,
     pub clean_html: SharedString,
 }
@@ -78,6 +98,8 @@ impl ActiveTopicDetail {
                 RenderedPost {
                     post: p.clone(),
                     clean_html: preprocess_discourse_html(&p.cooked, SITE_ORIGIN).into(),
+                    toc_entries: extract_html_toc(&p.cooked),
+                    images: extract_post_images(&p.cooked, SITE_ORIGIN),
                 }
             })
             .collect();
@@ -94,9 +116,13 @@ impl ActiveTopicDetail {
             if self.loaded_post_ids.insert(post.id) {
                 let clean_html: SharedString =
                     preprocess_discourse_html(&post.cooked, SITE_ORIGIN).into();
+                let toc_entries = extract_html_toc(&post.cooked);
+                let images = extract_post_images(&post.cooked, SITE_ORIGIN);
                 self.rendered_posts.push(RenderedPost {
                     post: post.clone(),
                     clean_html,
+                    toc_entries,
+                    images,
                 });
                 self.data.posts.push(post);
                 added = true;
@@ -292,6 +318,8 @@ fn merge_cookies_by_name(
 pub struct WorkspaceView {
     tokio_rt: Arc<Runtime>,
     client: DiscourseClient,
+    #[allow(dead_code)]
+    pub(crate) media_cache: Arc<DiskMediaCache>,
     pub(crate) dark_mode: bool,
 
     // 布局与浮层开关
@@ -301,6 +329,8 @@ pub struct WorkspaceView {
     pub(crate) search_expanded: bool,
     pub(crate) account_panel_open: bool,
     pub(crate) reading_rail_visible: bool,
+    pub(crate) lightbox: Option<LightboxState>,
+    pub(crate) quoted_post_preview: Option<QuotedPostPreview>,
 
     // 会话、OAuth 与安全校验状态
     pub(crate) current_user: Option<CurrentUser>,
@@ -348,6 +378,11 @@ pub struct WorkspaceView {
     pub(crate) posts_auto_load_queued: bool,
     detail_req_gen: u64,
     pub(crate) detail_scroll_handle: ScrollHandle,
+    pub(crate) only_op_filter: bool,
+    pub(crate) rail_toc_tab: bool,
+    pub(crate) jump_floor_input: Entity<InputState>,
+    pub(crate) pending_scroll_post: Option<u32>,
+    pub(crate) post_scroll_queued: bool,
     topic_opened_at: Option<(u64, Instant, Vec<u32>)>,
 
     _subscriptions: Vec<Subscription>,
@@ -358,6 +393,7 @@ impl WorkspaceView {
     pub fn new(
         tokio_rt: Arc<Runtime>,
         client: DiscourseClient,
+        media_cache: Arc<DiskMediaCache>,
         deeplink_rx: Option<mpsc::UnboundedReceiver<String>>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -365,16 +401,18 @@ impl WorkspaceView {
         let search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("过滤已加载话题（支持中文、标题、作者、标签）...")
         });
+        let jump_floor_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入 #楼层"));
 
-        let subscriptions = vec![cx.subscribe_in(
-            &search_input,
-            window,
-            Self::on_search_input_event,
-        )];
+        let subscriptions = vec![
+            cx.subscribe_in(&search_input, window, Self::on_search_input_event),
+            cx.subscribe_in(&jump_floor_input, window, Self::on_jump_floor_input_event),
+        ];
 
         let mut view = Self {
             tokio_rt,
             client,
+            media_cache,
             dark_mode: false,
 
             rail_expanded: false,
@@ -383,6 +421,8 @@ impl WorkspaceView {
             search_expanded: false,
             account_panel_open: false,
             reading_rail_visible: true,
+            lightbox: None,
+            quoted_post_preview: None,
 
             current_user: None,
             auth_in_flight: false,
@@ -426,6 +466,11 @@ impl WorkspaceView {
             posts_auto_load_queued: false,
             detail_req_gen: 0,
             detail_scroll_handle: ScrollHandle::new(),
+            only_op_filter: false,
+            rail_toc_tab: false,
+            jump_floor_input,
+            pending_scroll_post: None,
+            post_scroll_queued: false,
             topic_opened_at: None,
 
             _subscriptions: subscriptions,
@@ -462,6 +507,8 @@ impl WorkspaceView {
         self.drawer_open = false;
         self.feed_menu_open = false;
         self.account_panel_open = false;
+        self.lightbox = None;
+        self.quoted_post_preview = None;
         cx.notify();
     }
 
@@ -482,6 +529,321 @@ impl WorkspaceView {
     pub(crate) fn scroll_detail_to_top(&mut self, cx: &mut Context<Self>) {
         self.detail_scroll_handle.set_offset(point(px(0.), px(0.)));
         cx.notify();
+    }
+
+    pub(crate) fn toggle_only_op(&mut self, cx: &mut Context<Self>) {
+        self.only_op_filter = !self.only_op_filter;
+        self.detail_scroll_handle.set_offset(point(px(0.), px(0.)));
+        if self.only_op_filter {
+            self.show_notice("已开启「只看楼主」筛选", cx);
+        } else {
+            self.show_notice("已恢复显示全部楼层", cx);
+        }
+    }
+
+    pub(crate) fn set_rail_toc_mode(&mut self, toc_mode: bool, cx: &mut Context<Self>) {
+        if self.rail_toc_tab != toc_mode {
+            self.rail_toc_tab = toc_mode;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_lightbox(
+        &mut self,
+        images: Vec<PostImage>,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if images.is_empty() {
+            return;
+        }
+        let clamped = index.min(images.len().saturating_sub(1));
+        self.close_all_overlays(cx);
+        self.lightbox = Some(LightboxState {
+            images,
+            current_index: clamped,
+            zoom_percent: 100,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_lightbox(&mut self, cx: &mut Context<Self>) {
+        if self.lightbox.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn lightbox_step(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(lb) = self.lightbox.as_mut() else {
+            return;
+        };
+        let len = lb.images.len();
+        if len <= 1 {
+            return;
+        }
+        let next = ((lb.current_index as isize) + delta).rem_euclid(len as isize) as usize;
+        lb.current_index = next;
+        lb.zoom_percent = 100;
+        cx.notify();
+    }
+
+    pub(crate) fn lightbox_zoom(&mut self, delta: i16, reset: bool, cx: &mut Context<Self>) {
+        let Some(lb) = self.lightbox.as_mut() else {
+            return;
+        };
+        lb.zoom_percent = if reset {
+            100
+        } else {
+            (lb.zoom_percent as i16 + delta).clamp(50, 300) as u16
+        };
+        cx.notify();
+    }
+
+    pub(crate) fn copy_lightbox_url(&mut self, cx: &mut Context<Self>) {
+        let Some(url) = self
+            .lightbox
+            .as_ref()
+            .and_then(|lb| lb.images.get(lb.current_index))
+            .map(|im| im.full_url.clone())
+        else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(url));
+        self.show_notice("已复制原图链接到剪贴板", cx);
+    }
+
+    pub(crate) fn close_quoted_post_preview(&mut self, cx: &mut Context<Self>) {
+        if self.quoted_post_preview.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// 打开被回复目标楼层的轻量预览；若本地尚未加载则异步拉取目标楼层上下文。
+    pub(crate) fn open_quoted_post_preview(
+        &mut self,
+        target_post_number: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active) = &self.detail else {
+            return;
+        };
+        let topic_id = active.data.id;
+        if let Some(found) = active
+            .rendered_posts
+            .iter()
+            .find(|rp| rp.post.post_number == target_post_number)
+        {
+            self.quoted_post_preview = Some(QuotedPostPreview {
+                topic_id,
+                post: found.post.clone(),
+                clean_html: found.clean_html.clone(),
+            });
+            cx.notify();
+            return;
+        }
+
+        let req_gen = self.detail_req_gen;
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        self.show_persistent_notice(format!("正在加载 #{target_post_number} 楼原文..."), cx);
+
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move {
+                client
+                    .fetch_topic_detail(topic_id, Some(target_post_number))
+                    .await
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| {
+                if view.detail_req_gen != req_gen {
+                    return;
+                }
+                match res {
+                    Ok(data) => {
+                        view.status_notice = None;
+                        let target_post = data
+                            .posts
+                            .iter()
+                            .find(|p| p.post_number == target_post_number)
+                            .or_else(|| data.posts.first())
+                            .cloned();
+                        if let Some(post) = target_post {
+                            let clean_html: SharedString =
+                                preprocess_discourse_html(&post.cooked, SITE_ORIGIN).into();
+                            view.quoted_post_preview = Some(QuotedPostPreview {
+                                topic_id,
+                                post,
+                                clean_html,
+                            });
+                        } else {
+                            view.show_notice(format!("未找到 #{target_post_number} 楼原文"), cx);
+                        }
+                    }
+                    Err(err) => {
+                        view.status_notice = None;
+                        view.handle_discourse_error(&err, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn on_jump_floor_input_event(
+        &mut self,
+        _state: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, InputEvent::PressEnter { .. }) {
+            self.submit_jump_floor_input(window, cx);
+        }
+    }
+
+    pub(crate) fn submit_jump_floor_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = self.jump_floor_input.read(cx).value().trim().to_string();
+        let trimmed = raw.trim_start_matches('#');
+        match trimmed.parse::<u32>() {
+            Ok(num) if num >= 1 => {
+                self.jump_floor_input
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                self.jump_to_post_number(num, cx);
+            }
+            _ => {
+                self.show_notice("请输入有效正整数楼层号（如 15）", cx);
+            }
+        }
+    }
+
+    /// 定位到当前话题指定楼层（若未加载则自动拉取该楼层附近段落后再对齐滚动）。
+    pub(crate) fn jump_to_post_number(&mut self, target_no: u32, cx: &mut Context<Self>) {
+        let Some(active) = &self.detail else {
+            return;
+        };
+        let topic_id = active.data.id;
+        let op_username = active
+            .rendered_posts
+            .first()
+            .map(|rp| rp.post.username.clone())
+            .unwrap_or_default();
+
+        if let Some(found) = active
+            .rendered_posts
+            .iter()
+            .find(|rp| rp.post.post_number == target_no)
+        {
+            if self.only_op_filter && found.post.username != op_username {
+                self.only_op_filter = false;
+                self.show_notice(format!("已恢复全部楼层并定位至 #{target_no} 楼"), cx);
+            } else {
+                self.show_notice(format!("已定位至 #{target_no} 楼"), cx);
+            }
+            self.pending_scroll_post = Some(target_no);
+            let max_y = f32::from(self.detail_scroll_handle.max_offset().y);
+            if max_y > 1.0 {
+                self.apply_pending_post_scroll(max_y);
+            }
+            cx.notify();
+            return;
+        }
+
+        let req_gen = self.detail_req_gen;
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        self.show_persistent_notice(format!("正在加载并跳转至 #{target_no} 楼..."), cx);
+
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move {
+                client.fetch_topic_detail(topic_id, Some(target_no)).await
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| {
+                if view.detail_req_gen != req_gen {
+                    return;
+                }
+                match res {
+                    Ok(data) => {
+                        view.status_notice = None;
+                        if let Some(active) = view.detail.as_mut()
+                            && active.data.id == topic_id
+                        {
+                            let posts = data.posts;
+                            active.append_posts(posts);
+                            let op_user = active
+                                .rendered_posts
+                                .first()
+                                .map(|rp| rp.post.username.clone())
+                                .unwrap_or_default();
+                            if let Some(found) = active
+                                .rendered_posts
+                                .iter()
+                                .find(|rp| rp.post.post_number == target_no)
+                            {
+                                if view.only_op_filter && found.post.username != op_user {
+                                    view.only_op_filter = false;
+                                }
+                                view.pending_scroll_post = Some(target_no);
+                                view.show_notice(format!("已定位至 #{target_no} 楼"), cx);
+                            } else {
+                                view.show_notice(format!("未找到 #{target_no} 楼，可能已被删除"), cx);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        view.status_notice = None;
+                        view.handle_discourse_error(&err, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 按当前渲染楼层集合估算并应用等待中的楼层滚动位置。
+    pub(crate) fn apply_pending_post_scroll(&mut self, max_offset_y: f32) -> bool {
+        let Some(target_no) = self.pending_scroll_post.take() else {
+            return false;
+        };
+        let Some(active) = &self.detail else {
+            return false;
+        };
+        let op_username = active
+            .rendered_posts
+            .first()
+            .map(|rp| rp.post.username.as_str())
+            .unwrap_or("");
+        let visible_posts: Vec<&RenderedPost> = active
+            .rendered_posts
+            .iter()
+            .filter(|rp| !self.only_op_filter || rp.post.username == op_username)
+            .collect();
+        let total = visible_posts.len();
+        if total == 0 || max_offset_y <= 1.0 {
+            return false;
+        }
+        let idx = visible_posts
+            .iter()
+            .position(|rp| rp.post.post_number >= target_no)
+            .unwrap_or(total - 1);
+        let ratio = if total <= 1 {
+            0.0
+        } else {
+            (idx as f32 / (total - 1) as f32).clamp(0.0, 1.0)
+        };
+        let y = (max_offset_y * ratio).clamp(0.0, max_offset_y);
+        self.detail_scroll_handle.set_offset(point(px(0.), px(-y)));
+        true
     }
 
     pub(crate) fn copy_current_topic_url(&mut self, cx: &mut Context<Self>) {
@@ -1019,6 +1381,11 @@ impl WorkspaceView {
         self.loading_more_posts = false;
         self.posts_load_more_failed = false;
         self.posts_auto_load_queued = false;
+        self.only_op_filter = false;
+        self.lightbox = None;
+        self.quoted_post_preview = None;
+        self.pending_scroll_post = post_number;
+        self.post_scroll_queued = false;
         self.error_banner = None;
         self.detail_scroll_handle.set_offset(point(px(0.), px(0.)));
 

@@ -1,11 +1,25 @@
-//! Discourse `cooked` HTML 清洗预处理与站内链接识别。
+//! Discourse `cooked` HTML 清洗预处理、图片抽取、目录提取与站内链接识别。
 
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::TocEntry;
+
+/// 帖子正文中的有效图片元数据（缩略图地址、灯箱高清原图地址与替代文本）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostImage {
+    pub src: String,
+    pub full_url: String,
+    pub alt: String,
+}
+
 /// 清洗并规范化 Discourse 服务端下发的 `cooked` HTML，以适配原生 `TextView::html` 渲染：
-/// 1. 剔除 Lightbox 冗余 `<div class="meta">...</div>`、`<svg ...>...</svg>` 与 `<span class="badge-notification...">...</span>` 装饰节点；
-/// 2. 将 `<aside class="quote">...</aside>` 规整为清晰的引用结构；
-/// 3. 将站内相对路径 `/...` 与协议相对路径 `//...` 补全为绝对 URL。
+/// 1. 将 `<details>`、`<div class="spoiler">` / `<span class="spoiled">`、`<aside class="onebox">` 与 `<div class="poll">` 规整为清晰易读的原生区块；
+/// 2. 剔除 Lightbox 冗余 `<div class="meta">...</div>`、`<svg ...>...</svg>` 与 `<span class="badge-notification...">...</span>` 装饰节点；
+/// 3. 将 `<aside class="quote">...</aside>` 规整为清晰的引用结构；
+/// 4. 将站内相对路径 `/...` 与协议相对路径 `//...` 补全为绝对 URL。
 pub fn preprocess_discourse_html(cooked: &str, base_url: &str) -> String {
     let base = base_url.trim_end_matches('/');
     let scheme = Url::parse(base)
@@ -21,10 +35,132 @@ pub fn preprocess_discourse_html(cooked: &str, base_url: &str) -> String {
     html = strip_tag_block_with_predicate(&html, "span", |attrs| {
         attrs_has_class(attrs, "badge-notification") || attrs_has_class(attrs, "informations")
     });
+    html = normalize_details_blocks(&html);
+    html = normalize_spoiler_blocks(&html);
+    html = normalize_onebox_asides(&html);
+    html = normalize_poll_blocks(&html);
     html = normalize_quote_asides(&html);
     html = absolutize_attr(&html, "src", base, &scheme);
     html = absolutize_attr(&html, "href", base, &scheme);
     html
+}
+
+/// 提取帖子正文中的图片列表（自动过滤头像、表情与站点 favicon，优先使用 lightbox 原图链接）。
+pub fn extract_post_images(cooked: &str, base_url: &str) -> Vec<PostImage> {
+    let base = base_url.trim_end_matches('/');
+    let scheme = Url::parse(base)
+        .ok()
+        .map(|u| u.scheme().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "https".to_string());
+
+    let lower = cooked.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    let mut seen = HashSet::new();
+    let mut images = Vec::new();
+
+    while cursor < cooked.len() {
+        let next_a = find_tag_start(&lower, cursor, "a");
+        let next_img = find_tag_start(&lower, cursor, "img");
+
+        match (next_a, next_img) {
+            (Some(a_pos), Some(img_pos)) if a_pos < img_pos => {
+                cursor = consume_anchor_for_images(
+                    cooked,
+                    &lower,
+                    a_pos,
+                    base,
+                    &scheme,
+                    &mut seen,
+                    &mut images,
+                );
+            }
+            (Some(a_pos), None) => {
+                cursor = consume_anchor_for_images(
+                    cooked,
+                    &lower,
+                    a_pos,
+                    base,
+                    &scheme,
+                    &mut seen,
+                    &mut images,
+                );
+            }
+            (_, Some(img_pos)) => {
+                if let Some((attrs, end_pos)) = read_open_tag(cooked, img_pos, "img") {
+                    if let Some(src_raw) = extract_attr(attrs, "src")
+                        && !is_decorative_image(attrs, &src_raw)
+                    {
+                        let src = resolve_url(&src_raw, base, &scheme);
+                        if !src.is_empty() && seen.insert(src.clone()) {
+                            let alt = extract_attr(attrs, "alt").unwrap_or_default();
+                            images.push(PostImage {
+                                full_url: src.clone(),
+                                src,
+                                alt,
+                            });
+                        }
+                    }
+                    cursor = end_pos;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+
+    images
+}
+
+/// 从 Discourse `cooked` HTML 提取标题大纲（跳过 `<aside class="quote">` 引用他人回复中的标题）。
+pub fn extract_html_toc(cooked: &str) -> Vec<TocEntry> {
+    let without_quotes =
+        strip_tag_block_with_predicate(cooked, "aside", |attrs| attrs_has_class(attrs, "quote"));
+    let lower = without_quotes.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    let mut entries = Vec::new();
+
+    while cursor < without_quotes.len() {
+        let Some(rel) = lower[cursor..].find("<h") else {
+            break;
+        };
+        let pos = cursor + rel;
+        let bytes = lower.as_bytes();
+        let Some(&level_byte) = bytes.get(pos + 2) else {
+            break;
+        };
+        if !matches!(level_byte, b'1'..=b'6') {
+            cursor = pos + 2;
+            continue;
+        }
+        let next_byte = bytes.get(pos + 3).copied();
+        if !matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
+            cursor = pos + 3;
+            continue;
+        }
+        let Some(rel_end) = without_quotes[pos + 3..].find('>') else {
+            break;
+        };
+        let open_end = pos + 3 + rel_end + 1;
+        let close_tag = format!("</h{}>", level_byte as char);
+        let Some(rel_close) = lower[open_end..].find(&close_tag) else {
+            cursor = open_end;
+            continue;
+        };
+        let close_pos = open_end + rel_close;
+        let inner = &without_quotes[open_end..close_pos];
+        let title = collapse_whitespace(&decode_basic_entities(&strip_all_tags(inner)));
+        if !title.is_empty() {
+            entries.push(TocEntry {
+                level: level_byte - b'0',
+                title,
+            });
+        }
+        cursor = close_pos + close_tag.len();
+    }
+
+    entries
 }
 
 /// 识别论坛站内话题链接（`/t/{slug}/{id}`、`/t/{slug}/{id}/{post_number}`、`/t/{id}` 等），
@@ -104,13 +240,220 @@ fn attrs_has_class(attrs: &str, class_name: &str) -> bool {
     false
 }
 
+/// 从标签属性串中读取 `attr="..."` 或 `attr='...'` 值（解码常见实体）。
+fn extract_attr(attrs: &str, attr_name: &str) -> Option<String> {
+    let lower_attrs = attrs.to_ascii_lowercase();
+    let needle = attr_name.to_ascii_lowercase();
+    for quote in ['"', '\''] {
+        let key = format!("{needle}={quote}");
+        let mut search_start = 0usize;
+        while let Some(rel) = lower_attrs[search_start..].find(&key) {
+            let pos = search_start + rel;
+            let valid_boundary = pos == 0
+                || lower_attrs
+                    .as_bytes()
+                    .get(pos - 1)
+                    .is_some_and(|b| b.is_ascii_whitespace());
+            let val_start = pos + key.len();
+            if valid_boundary
+                && let Some(rel_end) = lower_attrs[val_start..].find(quote)
+            {
+                let raw = attrs[val_start..val_start + rel_end].trim();
+                if !raw.is_empty() {
+                    return Some(decode_basic_entities(raw));
+                }
+            }
+            search_start = val_start;
+        }
+    }
+    None
+}
+
+fn find_tag_start(lower: &str, from: usize, tag: &str) -> Option<usize> {
+    let prefix = format!("<{tag}");
+    let mut scan = from;
+    while let Some(rel) = lower[scan..].find(&prefix) {
+        let pos = scan + rel;
+        let next = lower.as_bytes().get(pos + prefix.len()).copied();
+        if matches!(next, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
+            return Some(pos);
+        }
+        scan = pos + prefix.len();
+    }
+    None
+}
+
+fn read_open_tag<'a>(input: &'a str, tag_pos: usize, tag: &str) -> Option<(&'a str, usize)> {
+    let after_name = tag_pos + 1 + tag.len();
+    let rel_end = input[after_name..].find('>')?;
+    let tag_end = after_name + rel_end;
+    Some((&input[after_name..tag_end], tag_end + 1))
+}
+
+fn find_matching_close_end(input: &str, lower: &str, open_end: usize, tag: &str) -> (usize, usize) {
+    let open_prefix = format!("<{tag}");
+    let close_tag = format!("</{tag}>");
+    let mut scan = open_end;
+    let mut depth = 1usize;
+
+    while scan < input.len() && depth > 0 {
+        let next_open = find_tag_start(lower, scan, tag);
+        let next_close = lower[scan..].find(&close_tag).map(|idx| scan + idx);
+        match (next_open, next_close) {
+            (Some(op), Some(cl)) if op < cl => {
+                let op_after = op + open_prefix.len();
+                if let Some(rel_end) = input[op_after..].find('>') {
+                    let op_end = op_after + rel_end;
+                    if !input[op_after..op_end].trim_end().ends_with('/') {
+                        depth += 1;
+                    }
+                    scan = op_end + 1;
+                } else {
+                    scan = op_after;
+                }
+            }
+            (_, Some(cl)) => {
+                depth -= 1;
+                if depth == 0 {
+                    return (cl, cl + close_tag.len());
+                }
+                scan = cl + close_tag.len();
+            }
+            _ => return (input.len(), input.len()),
+        }
+    }
+
+    (input.len(), input.len())
+}
+
+fn consume_anchor_for_images(
+    cooked: &str,
+    lower: &str,
+    a_pos: usize,
+    base: &str,
+    scheme: &str,
+    seen: &mut HashSet<String>,
+    images: &mut Vec<PostImage>,
+) -> usize {
+    let Some((a_attrs, open_end)) = read_open_tag(cooked, a_pos, "a") else {
+        return cooked.len();
+    };
+    if !attrs_has_class(a_attrs, "lightbox") {
+        return open_end;
+    }
+
+    let (close_pos, after_close) = find_matching_close_end(cooked, lower, open_end, "a");
+    let inner = &cooked[open_end..close_pos];
+    let inner_lower = &lower[open_end..close_pos];
+    let href = extract_attr(a_attrs, "href").map(|u| resolve_url(&u, base, scheme));
+
+    let mut img_src: Option<String> = None;
+    let mut img_alt = String::new();
+    let mut decorative = false;
+    if let Some(img_pos) = find_tag_start(inner_lower, 0, "img")
+        && let Some((img_attrs, _)) = read_open_tag(inner, img_pos, "img")
+        && let Some(raw_src) = extract_attr(img_attrs, "src")
+    {
+        decorative = is_decorative_image(img_attrs, &raw_src);
+        img_src = Some(resolve_url(&raw_src, base, scheme));
+        img_alt = extract_attr(img_attrs, "alt").unwrap_or_default();
+    }
+
+    if !decorative {
+        let full_url = href.clone().or_else(|| img_src.clone()).unwrap_or_default();
+        let thumb = img_src.unwrap_or_else(|| full_url.clone());
+        if !full_url.is_empty() && seen.insert(full_url.clone()) {
+            images.push(PostImage {
+                src: thumb,
+                full_url,
+                alt: img_alt,
+            });
+        }
+    }
+
+    after_close
+}
+
+fn is_decorative_image(attrs: &str, src: &str) -> bool {
+    if attrs_has_class(attrs, "emoji")
+        || attrs_has_class(attrs, "avatar")
+        || attrs_has_class(attrs, "favicon")
+        || attrs_has_class(attrs, "site-icon")
+        || attrs_has_class(attrs, "onebox-avatar")
+        || attrs_has_class(attrs, "thumbnail")
+    {
+        return true;
+    }
+    let lower_src = src.to_ascii_lowercase();
+    lower_src.contains("/images/emoji/")
+        || lower_src.contains("/user_avatar/")
+        || lower_src.contains("/letter_avatar")
+        || lower_src.ends_with("transparent.png")
+}
+
+fn resolve_url(raw: &str, base: &str, scheme: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("//") {
+        format!("{scheme}:{trimmed}")
+    } else if trimmed.starts_with('/') {
+        format!("{base}{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn strip_all_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn decode_basic_entities(input: &str) -> String {
+    input
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+}
+
+fn collapse_whitespace(input: &str) -> String {
+    input.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// 按嵌套层级移除满足 `predicate` 的 `<tag ...>...</tag>` 块，避免破坏其余 HTML。
 fn strip_tag_block_with_predicate<F>(input: &str, tag: &str, predicate: F) -> String
 where
     F: Fn(&str) -> bool,
 {
+    transform_tag_block_with_predicate(input, tag, predicate, |_, _| String::new())
+}
+
+/// 按嵌套层级查找满足 `predicate` 的 `<tag ...>...</tag>` 块并用 `transformer(attrs, inner)` 替换。
+fn transform_tag_block_with_predicate<P, F>(
+    input: &str,
+    tag: &str,
+    predicate: P,
+    transformer: F,
+) -> String
+where
+    P: Fn(&str) -> bool,
+    F: Fn(&str, &str) -> String,
+{
     let open_prefix = format!("<{tag}");
-    let close_tag = format!("</{tag}>");
     let lower = input.to_ascii_lowercase();
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0;
@@ -149,52 +492,163 @@ where
             "img" | "br" | "hr" | "input" | "meta" | "link"
         );
         if self_closing || is_void_tag {
+            out.push_str(&transformer(attrs, ""));
             cursor = tag_end + 1;
             continue;
         }
 
-        let mut scan = tag_end + 1;
-        let mut depth = 1usize;
-        while scan < input.len() && depth > 0 {
-            let next_open = lower[scan..]
-                .find(&open_prefix)
-                .map(|idx| scan + idx);
-            let next_close = lower[scan..]
-                .find(&close_tag)
-                .map(|idx| scan + idx);
-
-            match (next_open, next_close) {
-                (Some(op), Some(cl)) if op < cl => {
-                    let op_after = op + open_prefix.len();
-                    let op_next = input.as_bytes().get(op_after).copied();
-                    if matches!(op_next, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
-                        if let Some(rel_end) = input[op_after..].find('>') {
-                            let op_end = op_after + rel_end;
-                            if !input[op_after..op_end].trim_end().ends_with('/') {
-                                depth += 1;
-                            }
-                            scan = op_end + 1;
-                        } else {
-                            scan = op_after;
-                        }
-                    } else {
-                        scan = op_after;
-                    }
-                }
-                (_, Some(cl)) => {
-                    depth -= 1;
-                    scan = cl + close_tag.len();
-                }
-                _ => {
-                    scan = input.len();
-                    break;
-                }
-            }
-        }
-        cursor = scan;
+        let (close_start, after_close) = find_matching_close_end(input, &lower, tag_end + 1, tag);
+        let inner = &input[tag_end + 1..close_start];
+        out.push_str(&transformer(attrs, inner));
+        cursor = after_close;
     }
 
     out
+}
+
+/// 将 `<details><summary>标题</summary>正文</details>` 转为清晰的折叠引述块。
+fn normalize_details_blocks(input: &str) -> String {
+    transform_tag_block_with_predicate(
+        input,
+        "details",
+        |_| true,
+        |_, inner| {
+            let lower = inner.to_ascii_lowercase();
+            let (summary_text, body_html) = if let Some(s_pos) = find_tag_start(&lower, 0, "summary")
+                && let Some((_, s_open_end)) = read_open_tag(inner, s_pos, "summary")
+            {
+                let (s_close, s_after) =
+                    find_matching_close_end(inner, &lower, s_open_end, "summary");
+                let title = collapse_whitespace(&strip_all_tags(&inner[s_open_end..s_close]));
+                let mut rest = String::with_capacity(inner.len());
+                rest.push_str(&inner[..s_pos]);
+                rest.push_str(&inner[s_after..]);
+                (title, normalize_details_blocks(&rest))
+            } else {
+                ("展开详情".to_string(), normalize_details_blocks(inner))
+            };
+            let title = if summary_text.is_empty() {
+                "展开详情".to_string()
+            } else {
+                summary_text
+            };
+            format!("<blockquote><p><strong>▶ {title}</strong></p>{body_html}</blockquote>")
+        },
+    )
+}
+
+/// 将 Discourse 剧透块与行内剧透标记为带明示标签的可读内容。
+fn normalize_spoiler_blocks(input: &str) -> String {
+    let block_done = transform_tag_block_with_predicate(
+        input,
+        "div",
+        |attrs| attrs_has_class(attrs, "spoiler"),
+        |_, inner| {
+            let nested = normalize_spoiler_blocks(inner);
+            format!("<blockquote><p><strong>【剧透折叠内容】</strong></p>{nested}</blockquote>")
+        },
+    );
+    transform_tag_block_with_predicate(
+        &block_done,
+        "span",
+        |attrs| attrs_has_class(attrs, "spoiled") || attrs_has_class(attrs, "spoiler"),
+        |_, inner| format!("<span>【剧透：{inner}】</span>"),
+    )
+}
+
+/// 将 `<aside class="onebox ...">` 外部链接预览卡片规整为清爽的原生引用块。
+fn normalize_onebox_asides(input: &str) -> String {
+    transform_tag_block_with_predicate(
+        input,
+        "aside",
+        |attrs| attrs_has_class(attrs, "onebox"),
+        |attrs, inner| {
+            let onebox_url = extract_attr(attrs, "data-onebox-src");
+            let body = strip_tag_block_with_predicate(inner, "header", |_| true);
+            let search_scope = if body.trim().is_empty() {
+                inner
+            } else {
+                body.as_str()
+            };
+            let lower = search_scope.to_ascii_lowercase();
+            let mut first_href: Option<String> = None;
+            let mut first_title = String::new();
+            let mut scan = 0usize;
+            while let Some(a_pos) = find_tag_start(&lower, scan, "a") {
+                let Some((a_attrs, open_end)) = read_open_tag(search_scope, a_pos, "a") else {
+                    break;
+                };
+                let (close_pos, after_close) =
+                    find_matching_close_end(search_scope, &lower, open_end, "a");
+                let text = collapse_whitespace(&strip_all_tags(&search_scope[open_end..close_pos]));
+                if !text.is_empty() && let Some(href) = extract_attr(a_attrs, "href") {
+                    first_href = Some(href);
+                    first_title = text;
+                    break;
+                }
+                scan = after_close;
+            }
+
+            let target_href = first_href.or(onebox_url);
+            let clean_body = collapse_whitespace(&strip_all_tags(&body));
+            match target_href {
+                Some(href) => {
+                    let label = if first_title.is_empty() {
+                        href.clone()
+                    } else {
+                        first_title
+                    };
+                    let extra = if clean_body.is_empty() || clean_body == label {
+                        String::new()
+                    } else {
+                        format!("<p>{clean_body}</p>")
+                    };
+                    format!(
+                        "<blockquote><p><strong>🔗 链接卡片：</strong><a href=\"{href}\">{label}</a></p>{extra}</blockquote>"
+                    )
+                }
+                None => format!("<blockquote><p><strong>🔗 链接卡片</strong></p><p>{clean_body}</p></blockquote>"),
+            }
+        },
+    )
+}
+
+/// 将 `<div class="poll" ...>` 投票块规整为选项清单并附加说明提示。
+fn normalize_poll_blocks(input: &str) -> String {
+    transform_tag_block_with_predicate(
+        input,
+        "div",
+        |attrs| attrs_has_class(attrs, "poll"),
+        |_, inner| {
+            let lower = inner.to_ascii_lowercase();
+            let mut options = Vec::new();
+            let mut scan = 0usize;
+            while let Some(li_pos) = find_tag_start(&lower, scan, "li") {
+                let Some((_, open_end)) = read_open_tag(inner, li_pos, "li") else {
+                    break;
+                };
+                let (close_pos, after_close) =
+                    find_matching_close_end(inner, &lower, open_end, "li");
+                let opt_text = collapse_whitespace(&strip_all_tags(&inner[open_end..close_pos]));
+                if !opt_text.is_empty() {
+                    options.push(format!("<li>{opt_text}</li>"));
+                }
+                scan = after_close;
+            }
+
+            if options.is_empty() {
+                let fallback = collapse_whitespace(&strip_all_tags(inner));
+                format!(
+                    "<blockquote><p><strong>📊 话题投票（网页端或阶段 3 支持投票）</strong></p><p>{fallback}</p></blockquote>"
+                )
+            } else {
+                format!(
+                    "<blockquote><p><strong>📊 话题投票（网页端或阶段 3 支持投票）</strong></p><ul>{}</ul></blockquote>",
+                    options.join("")
+                )
+            }
+        },
+    )
 }
 
 /// 将 Discourse `<aside class="quote">...</aside>` 中的 `<div class="title">...</div>` 规整化，
@@ -291,6 +745,79 @@ mod tests {
         assert_eq!(
             extract_internal_topic_id("https://linux.do/c/develop/1", base),
             None
+        );
+    }
+
+    #[test]
+    fn normalizes_details_spoiler_onebox_and_poll_blocks() {
+        let cooked = r#"
+<details><summary>配置明细</summary><p>隐藏步骤 1</p></details>
+<div class="spoiler"><p>大结局剧透</p></div>
+<p>内联<span class="spoiled">关键数字</span>测试</p>
+<aside class="onebox allowlistedgeneric"><header><a href="https://example.com">Source</a></header><article class="onebox-body"><h3><a href="/t/demo/100">示例文档</a></h3><p>一段简介</p></article></aside>
+<div class="poll" data-poll-name="poll"><ul><li data-poll-option-id="1">方案 A</li><li data-poll-option-id="2">方案 B</li></ul></div>
+"#;
+        let cleaned = preprocess_discourse_html(cooked, "https://linux.do");
+        assert!(cleaned.contains("▶ 配置明细"));
+        assert!(cleaned.contains("隐藏步骤 1"));
+        assert!(cleaned.contains("【剧透折叠内容】"));
+        assert!(cleaned.contains("【剧透：关键数字】"));
+        assert!(cleaned.contains("🔗 链接卡片："));
+        assert!(cleaned.contains("https://linux.do/t/demo/100"));
+        assert!(cleaned.contains("示例文档"));
+        assert!(cleaned.contains("📊 话题投票"));
+        assert!(cleaned.contains("<li>方案 A</li><li>方案 B</li>"));
+    }
+
+    #[test]
+    fn extracts_post_images_and_filters_emojis_and_avatars() {
+        let cooked = r#"
+<p><img src="/images/emoji/twemoji/smile.png" class="emoji" alt=":smile:"></p>
+<p><img src="/user_avatar/linux.do/neo/48/1.png" class="avatar"></p>
+<div class="lightbox-wrapper"><a class="lightbox" href="/uploads/default/original/1X/full.png"><img src="/uploads/default/optimized/1X/thumb.png" alt="架构图"></a></div>
+<p><img src="/uploads/default/original/2X/plain.jpg" alt="附图"></p>
+<div class="lightbox-wrapper"><a class="lightbox" href="https://linux.do/uploads/default/original/1X/full.png"><img src="/uploads/default/optimized/1X/thumb.png" alt="重复图"></a></div>
+"#;
+        let imgs = extract_post_images(cooked, "https://linux.do");
+        assert_eq!(imgs.len(), 2);
+        assert_eq!(
+            imgs[0],
+            PostImage {
+                src: "https://linux.do/uploads/default/optimized/1X/thumb.png".to_string(),
+                full_url: "https://linux.do/uploads/default/original/1X/full.png".to_string(),
+                alt: "架构图".to_string(),
+            }
+        );
+        assert_eq!(
+            imgs[1],
+            PostImage {
+                src: "https://linux.do/uploads/default/original/2X/plain.jpg".to_string(),
+                full_url: "https://linux.do/uploads/default/original/2X/plain.jpg".to_string(),
+                alt: "附图".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn extracts_html_toc_ignoring_quotes() {
+        let cooked = r#"
+<aside class="quote"><blockquote><h2>引用他人标题</h2></blockquote></aside>
+<h1>第一章 &amp; 总览</h1>
+<h2 id="sub">核心 <code>设计</code> 方案</h2>
+"#;
+        let toc = extract_html_toc(cooked);
+        assert_eq!(
+            toc,
+            vec![
+                TocEntry {
+                    level: 1,
+                    title: "第一章 & 总览".to_string(),
+                },
+                TocEntry {
+                    level: 2,
+                    title: "核心 设计 方案".to_string(),
+                },
+            ]
         );
     }
 }
