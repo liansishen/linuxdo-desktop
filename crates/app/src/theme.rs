@@ -6,6 +6,7 @@ use gpui_kit::{
     App, Global, Hsla, Rgba, SharedString, px, rgb, rgba,
     component::{Theme, ThemeMode},
 };
+use linuxdo_core::settings::FontPreset;
 
 /// Claude 人文温润设计令牌。
 #[derive(Debug, Clone, Copy)]
@@ -81,10 +82,11 @@ impl ClaudePalette {
     }
 }
 
-/// 全局界面字体配置（优先使用运行时加载的霞鹜文楷屏幕阅读版）。
+/// 全局界面字体配置（优先使用运行时加载的霞鹜文楷屏幕阅读版，支持设置页实时切换）。
 #[derive(Debug, Clone)]
 pub struct UiFontConfig {
     pub ui_font: SharedString,
+    pub detected_wenkai: SharedString,
     pub mono_font: SharedString,
 }
 
@@ -155,9 +157,49 @@ pub fn init_ui_fonts(cx: &mut App) {
         .unwrap_or_else(|| "Microsoft YaHei UI".to_string());
 
     let ui_font: SharedString = resolved.into();
+    let detected_wenkai = ui_font.clone();
     let mono_font: SharedString = "Cascadia Mono".into();
     tracing::info!(ui_font = %ui_font, mono_font = %mono_font, "确定全局界面字体族");
-    cx.set_global(UiFontConfig { ui_font, mono_font });
+    cx.set_global(UiFontConfig {
+        ui_font,
+        detected_wenkai,
+        mono_font,
+    });
+}
+
+/// 运行时动态切换主题明暗、字体预设与全局字号缩放百分比。
+pub fn apply_appearance_settings(
+    dark: bool,
+    font_preset: FontPreset,
+    scale_percent: u16,
+    cx: &mut App,
+) {
+    let detected_wenkai = cx
+        .try_global::<UiFontConfig>()
+        .map(|cfg| cfg.detected_wenkai.clone())
+        .unwrap_or_else(|| "Microsoft YaHei UI".into());
+    let mono_font = cx
+        .try_global::<UiFontConfig>()
+        .map(|cfg| cfg.mono_font.clone())
+        .unwrap_or_else(|| "Cascadia Mono".into());
+
+    let ui_font: SharedString = match font_preset {
+        FontPreset::WenkaiScreen => detected_wenkai.clone(),
+        FontPreset::YaHei => "Microsoft YaHei UI".into(),
+        FontPreset::SystemDefault => "Segoe UI".into(),
+    };
+    cx.set_global(UiFontConfig {
+        ui_font,
+        detected_wenkai,
+        mono_font,
+    });
+
+    apply_claude_theme(dark, cx);
+    let scale = f32::from(scale_percent.clamp(80, 140)) / 100.0;
+    Theme::update(cx, |theme| {
+        theme.font_size = px(15.5 * scale);
+        theme.mono_font_size = px(14.0 * scale);
+    });
 }
 
 /// 将 Claude 暖色调色板及全局字体配置注入 `gpui_component::Theme`。

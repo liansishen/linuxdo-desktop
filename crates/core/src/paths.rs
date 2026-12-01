@@ -19,6 +19,16 @@ pub fn media_cache_dir() -> PathBuf {
     app_data_dir().join("media_cache")
 }
 
+/// 返回客户端偏好设置 JSON 路径。
+pub fn settings_file_path() -> PathBuf {
+    app_data_dir().join("settings.json")
+}
+
+/// 返回本地历史、稍后阅读与多账号索引状态 JSON 路径。
+pub fn local_state_file_path() -> PathBuf {
+    app_data_dir().join("local_state.json")
+}
+
 /// 返回「霞鹜文楷 屏幕阅读版」字体文件路径探测列表（按优先级顺序）。
 pub fn wenkai_screen_font_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::with_capacity(4);
@@ -56,10 +66,14 @@ mod tests {
         let root = app_data_dir();
         let wv = webview2_user_data_dir();
         let mc = media_cache_dir();
+        let sp = settings_file_path();
+        let lp = local_state_file_path();
         assert!(wv.starts_with(&root));
         assert!(wv.ends_with("webview2"));
         assert!(mc.starts_with(&root));
         assert!(mc.ends_with("media_cache"));
+        assert!(sp.starts_with(&root));
+        assert!(lp.starts_with(&root));
     }
 
     #[test]

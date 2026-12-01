@@ -18,12 +18,14 @@ use url::Url;
 
 use crate::{
     api_models::{
-        CreatePostOutcome, CurrentUser, GlobalSearchResult, MessageBusEvent,
+        BookmarkEntry, CreatePostOutcome, CurrentUser, GlobalSearchResult, MessageBusEvent,
         NotificationListData, ReactionToggleResult, SiteInfo, TopicDetailData, TopicFeedFilter,
-        TopicListPage, TopicPost, parse_create_post_response, parse_current_session_json,
-        parse_global_search_json, parse_message_bus_events, parse_notifications_json,
-        parse_post_stream_json, parse_reaction_toggle_json, parse_single_post_json,
-        parse_site_info_json, parse_topic_detail_json, parse_topic_list_json,
+        TopicListPage, TopicPost, UserProfile, UserSummaryStats, parse_create_post_response,
+        parse_current_session_json, parse_global_search_json, parse_message_bus_events,
+        parse_notifications_json, parse_post_stream_json, parse_reaction_toggle_json,
+        parse_single_post_json, parse_site_info_json, parse_topic_detail_json,
+        parse_topic_list_json, parse_user_bookmarks_json, parse_user_profile_json,
+        parse_user_summary_json,
     },
     cf::is_cf_challenge,
     cookie_store::SharedCookieStore,
@@ -791,6 +793,144 @@ impl DiscourseClient {
             )
             .await?;
         parse_message_bus_events(&text).map_err(|e| DiscourseError::Parse(e.to_string()))
+    }
+
+    /// 获取用户公开档案卡片（`/u/{username}.json`）。
+    pub async fn fetch_user_profile(&self, username: &str) -> Result<UserProfile, DiscourseError> {
+        let mut url = Url::parse(&format!("{}/u", self.inner.base_url))
+            .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        url.path_segments_mut()
+            .map_err(|_| DiscourseError::Parse("构造用户主页路径失败".to_string()))?
+            .push(&format!("{}.json", username.trim()));
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
+            .await?;
+        parse_user_profile_json(&text, &self.inner.base_url)
+            .map_err(|e| DiscourseError::Parse(e.to_string()))
+    }
+
+    /// 获取用户活跃统计摘要（`/u/{username}/summary.json`）。
+    pub async fn fetch_user_summary(
+        &self,
+        username: &str,
+    ) -> Result<UserSummaryStats, DiscourseError> {
+        let mut url = Url::parse(&format!("{}/u", self.inner.base_url))
+            .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        url.path_segments_mut()
+            .map_err(|_| DiscourseError::Parse("构造用户统计路径失败".to_string()))?
+            .push(username.trim())
+            .push("summary.json");
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
+            .await?;
+        parse_user_summary_json(&text).map_err(|e| DiscourseError::Parse(e.to_string()))
+    }
+
+    /// 按路径段分页获取标准 TopicList（供发帖历史、浏览历史、私信收发复用）。
+    async fn fetch_topic_list_at_segments(
+        &self,
+        segments: &[&str],
+        page: u32,
+    ) -> Result<TopicListPage, DiscourseError> {
+        let mut url = Url::parse(&self.inner.base_url)
+            .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        {
+            let mut path = url
+                .path_segments_mut()
+                .map_err(|_| DiscourseError::Parse("构造话题列表路径失败".to_string()))?;
+            for seg in segments {
+                path.push(seg);
+            }
+        }
+        if page > 0 {
+            url.query_pairs_mut().append_pair("page", &page.to_string());
+        }
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
+            .await?;
+        parse_topic_list_json(&text, &self.inner.base_url, page)
+            .map_err(|e| DiscourseError::Parse(e.to_string()))
+    }
+
+    /// 拉取指定用户发布过的话题列表。
+    pub async fn fetch_user_created_topics(
+        &self,
+        username: &str,
+        page: u32,
+    ) -> Result<TopicListPage, DiscourseError> {
+        let file = format!("{}.json", username.trim());
+        self.fetch_topic_list_at_segments(&["topics", "created-by", &file], page)
+            .await
+    }
+
+    /// 拉取云端浏览历史（`/read.json`）。
+    pub async fn fetch_browsing_history(&self, page: u32) -> Result<TopicListPage, DiscourseError> {
+        self.fetch_topic_list_at_segments(&["read.json"], page).await
+    }
+
+    /// 拉取站内私信会话列表（`sent=false` 为收件箱，`sent=true` 为已发送）。
+    pub async fn fetch_private_messages(
+        &self,
+        username: &str,
+        sent: bool,
+        page: u32,
+    ) -> Result<TopicListPage, DiscourseError> {
+        let endpoint = if sent {
+            "private-messages-sent"
+        } else {
+            "private-messages"
+        };
+        let file = format!("{}.json", username.trim());
+        self.fetch_topic_list_at_segments(&["topics", endpoint, &file], page)
+            .await
+    }
+
+    /// 拉取用户书签清单（`/u/{username}/bookmarks.json`）。
+    pub async fn fetch_user_bookmarks(
+        &self,
+        username: &str,
+        page: u32,
+    ) -> Result<Vec<BookmarkEntry>, DiscourseError> {
+        let mut url = Url::parse(&format!("{}/u", self.inner.base_url))
+            .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        url.path_segments_mut()
+            .map_err(|_| DiscourseError::Parse("构造用户书签路径失败".to_string()))?
+            .push(username.trim())
+            .push("bookmarks.json");
+        if page > 0 {
+            url.query_pairs_mut().append_pair("page", &page.to_string());
+        }
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
+            .await?;
+        parse_user_bookmarks_json(&text).map_err(|e| DiscourseError::Parse(e.to_string()))
+    }
+
+    /// 发送站内私信主题（`archetype=private_message`）。
+    pub async fn create_private_message(
+        &self,
+        title: &str,
+        raw: &str,
+        recipients: &[String],
+    ) -> Result<CreatePostOutcome, DiscourseError> {
+        self.ensure_csrf_for_write().await?;
+        let target_recipients = recipients
+            .iter()
+            .map(|r| r.trim().trim_start_matches('@'))
+            .filter(|r| !r.is_empty())
+            .collect::<Vec<_>>()
+            .join(",");
+        let form = vec![
+            ("title".to_string(), title.to_string()),
+            ("raw".to_string(), raw.to_string()),
+            ("archetype".to_string(), "private_message".to_string()),
+            ("target_recipients".to_string(), target_recipients),
+        ];
+        let url = format!("{}/posts.json", self.inner.base_url);
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::POST, &url, None, Some(form), &[])
+            .await?;
+        parse_create_post_response(&text, &self.inner.base_url).map_err(DiscourseError::Parse)
     }
 
     /// 通用二进制资源拉取（供 GPUI 图片代理加载带认证/过盾的站内图与头像）。

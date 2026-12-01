@@ -33,6 +33,7 @@ impl WorkspaceView {
 
         let offset_y = f32::from(self.detail_scroll_handle.offset().y);
         let max_offset_y = f32::from(self.detail_scroll_handle.max_offset().y);
+        let body_font_px = 15.5 * (f32::from(self.app_settings.font_scale_percent.clamp(80, 140)) / 100.0);
         let scrolled_y = (-offset_y).max(0.0);
         let scroll_ratio = if max_offset_y > 1.0 {
             (scrolled_y / max_offset_y).clamp(0.0, 1.0)
@@ -53,7 +54,7 @@ impl WorkspaceView {
             .unwrap_or(0);
 
         if max_offset_y > 1.0
-            && self.pending_scroll_post.is_some()
+            && (self.pending_scroll_post.is_some() || self.pending_scroll_y.is_some())
             && !self.post_scroll_queued
         {
             self.post_scroll_queued = true;
@@ -87,20 +88,30 @@ impl WorkspaceView {
             });
         }
 
-        h_flex()
+        v_flex()
             .size_full()
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
             .bg(palette.background)
+            .when(!self.open_tabs.is_empty(), |col| {
+                col.child(self.render_topic_tabs_bar(&palette, cx))
+            })
             .child(
-                div()
-                    .relative()
+                h_flex()
                     .flex_1()
+                    .w_full()
                     .min_w_0()
-                    .h_full()
+                    .min_h_0()
                     .overflow_hidden()
-                    .child(if self.detail_loading {
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .overflow_hidden()
+                            .child(if self.detail_loading {
                         v_flex()
                             .size_full()
                             .items_center()
@@ -213,6 +224,7 @@ impl WorkspaceView {
                                                                 rp,
                                                                 can_edit_post,
                                                                 picker_open,
+                                                                body_font_px,
                                                                 &palette,
                                                                 weak_view.clone(),
                                                             )
@@ -242,24 +254,98 @@ impl WorkspaceView {
                             .child("从左侧话题列表选择一个帖子开始阅读")
                             .into_any_element()
                     }),
-            )
-            // 右侧透明悬浮阅读时间轴（无背景条、无左竖边框）
-            .when(
-                self.reading_rail_visible && self.detail.is_some() && !self.detail_loading,
-                |flex| {
-                    if let Some(active) = &self.detail {
-                        flex.child(self.render_reading_rail(
-                            active,
-                            scroll_ratio,
-                            &palette,
-                            cx,
-                        ))
-                    } else {
-                        flex
-                    }
-                },
+                    )
+                    // 右侧透明悬浮阅读时间轴（无背景条、无左竖边框）
+                    .when(
+                        self.reading_rail_visible && self.detail.is_some() && !self.detail_loading,
+                        |flex| {
+                            if let Some(active) = &self.detail {
+                                flex.child(self.render_reading_rail(
+                                    active,
+                                    scroll_ratio,
+                                    &palette,
+                                    cx,
+                                ))
+                            } else {
+                                flex
+                            }
+                        },
+                    ),
             )
             .into_any_element()
+    }
+
+    fn render_topic_tabs_bar(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        h_flex()
+            .w_full()
+            .h(px(36.))
+            .flex_shrink_0()
+            .px_3()
+            .gap_1p5()
+            .items_center()
+            .bg(palette.surface1)
+            .border_b_1()
+            .border_color(palette.border)
+            .overflow_hidden()
+            .children(self.open_tabs.iter().map(|tab| {
+                let tid = tab.topic_id;
+                let active = self.selected_topic_id == Some(tid);
+                h_flex()
+                    .id(("topic-tab", tid as usize))
+                    .max_w(px(180.))
+                    .h(px(26.))
+                    .px_2p5()
+                    .gap_1p5()
+                    .items_center()
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .bg(if active {
+                        palette.background
+                    } else {
+                        rgba(0x00000000).into()
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        palette.border_strong
+                    } else {
+                        rgba(0x00000000).into()
+                    })
+                    .hover(|s| s.bg(palette.surface2))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.switch_topic_tab(tid, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(if active {
+                                palette.text_primary
+                            } else {
+                                palette.text_secondary
+                            })
+                            .when(active, |d| d.font_semibold())
+                            .child(tab.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .id(("topic-tab-close", tid as usize))
+                            .p(px(2.))
+                            .rounded(px(4.))
+                            .text_color(palette.text_muted)
+                            .hover(|s| s.bg(palette.surface3).text_color(palette.text_primary))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                cx.stop_propagation();
+                                view.close_topic_tab(tid, cx);
+                            }))
+                            .child(Icon::new(IconName::Close).size(px(11.))),
+                    )
+            }))
     }
 
     fn render_topic_header(
@@ -350,6 +436,27 @@ impl WorkspaceView {
                                     .child(Icon::new(LucideIcon::Bell).size(px(12.5)))
                                     .child(level_label)
                             })
+                            .child(
+                                Button::new("hdr-topic-read-later-btn")
+                                    .ghost()
+                                    .small()
+                                    .icon(
+                                        Icon::new(LucideIcon::Clock).when(
+                                            self.local_state.has_read_later(detail.id),
+                                            |ic| ic.text_color(palette.accent),
+                                        ),
+                                    )
+                                    .on_click({
+                                        let tid = detail.id;
+                                        let ttitle = detail.title.clone();
+                                        let tslug = detail.slug.clone();
+                                        cx.listener(move |view, _, _, cx| {
+                                            view.toggle_read_later_topic(
+                                                tid, &ttitle, &tslug, cx,
+                                            );
+                                        })
+                                    }),
+                            )
                             .child(
                                 Button::new("hdr-topic-bookmark-btn")
                                     .ghost()
@@ -589,6 +696,7 @@ impl WorkspaceView {
         rendered: &RenderedPost,
         can_edit_post: bool,
         reaction_picker_open: bool,
+        body_font_px: f32,
         palette: &ClaudePalette,
         weak_view: WeakEntity<Self>,
     ) -> impl IntoElement {
@@ -601,6 +709,8 @@ impl WorkspaceView {
             .filter(|s| !s.is_empty())
             .unwrap_or(&post.username);
 
+        let weak_profile = weak_view.clone();
+        let profile_uname = post.username.clone();
         let weak_like_pill = weak_view.clone();
         let weak_like = weak_view.clone();
         let weak_react = weak_view.clone();
@@ -628,10 +738,18 @@ impl WorkspaceView {
                     .gap_3()
                     .child(
                         h_flex()
+                            .id(("post-author-link", post_id_usize))
                             .items_center()
                             .gap_2p5()
                             .min_w_0()
                             .flex_1()
+                            .cursor_pointer()
+                            .on_click(move |_, _, cx| {
+                                let uname = profile_uname.clone();
+                                let _ = weak_profile.update(cx, |view, cx| {
+                                    view.open_profile_panel(Some(uname), cx);
+                                });
+                            })
                             .child(render_round_avatar(
                                 post.avatar_url.as_deref(),
                                 author_display_name,
@@ -768,8 +886,8 @@ impl WorkspaceView {
             .child(
                 TextView::html(("post-body", post_id_usize), rendered.clean_html.clone())
                     .w_full()
-                    .text_size(px(15.5))
-                    .line_height(px(26.))
+                    .text_size(px(body_font_px))
+                    .line_height(px(body_font_px * 1.65))
                     .selectable(true)
                     .on_link_click({
                         let weak_view = weak_view.clone();

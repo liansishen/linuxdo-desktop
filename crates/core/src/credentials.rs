@@ -153,9 +153,13 @@ pub fn decode_session_bytes(bytes: &[u8]) -> Result<Option<PersistedSession>> {
     bail!("解析 Windows 凭据管理器中的会话数据失败（既不是有效 UTF-8 也非有效 UTF-16LE 会话 JSON）")
 }
 
-/// 从 Windows 凭据管理器读取已保存的会话；未登录或未存储时返回 `Ok(None)`。
-pub fn load_session() -> Result<Option<PersistedSession>> {
-    let entry = Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
+/// 构建指定用户对应的 Windows 凭据子槽键名（统一规范为小写避免大小写冲突）。
+pub fn account_keyring_key(username: &str) -> String {
+    format!("account:{}", username.trim().to_ascii_lowercase())
+}
+
+fn load_session_for_key(account_key: &str) -> Result<Option<PersistedSession>> {
+    let entry = Entry::new(KEYRING_SERVICE, account_key)
         .context("初始化 Windows 凭据管理器条目失败")?;
     match entry.get_secret() {
         Ok(bytes) => decode_session_bytes(&bytes),
@@ -164,10 +168,9 @@ pub fn load_session() -> Result<Option<PersistedSession>> {
     }
 }
 
-/// 将会话核心凭据保存至 Windows 凭据管理器（写入原始 UTF-8 字节，避免 UTF-16LE 体积翻倍）。
-pub fn save_session(session: &PersistedSession) -> Result<()> {
+fn save_session_for_key(account_key: &str, session: &PersistedSession) -> Result<()> {
     let payload = compact_session_for_storage(session)?;
-    let entry = Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
+    let entry = Entry::new(KEYRING_SERVICE, account_key)
         .context("初始化 Windows 凭据管理器条目失败")?;
     entry
         .set_secret(payload.as_bytes())
@@ -175,14 +178,46 @@ pub fn save_session(session: &PersistedSession) -> Result<()> {
     Ok(())
 }
 
-/// 从 Windows 凭据管理器清除已保存会话；本来无记录时视作成功。
-pub fn clear_session() -> Result<()> {
-    let entry = Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
+fn clear_session_for_key(account_key: &str) -> Result<()> {
+    let entry = Entry::new(KEYRING_SERVICE, account_key)
         .context("初始化 Windows 凭据管理器条目失败")?;
     match entry.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(err) => Err(err).context("清除 Windows 凭据管理器会话失败"),
     }
+}
+
+/// 从 Windows 凭据管理器读取已保存的默认主会话；未登录或未存储时返回 `Ok(None)`。
+pub fn load_session() -> Result<Option<PersistedSession>> {
+    load_session_for_key(KEYRING_ACCOUNT)
+}
+
+/// 将默认会话核心凭据保存至 Windows 凭据管理器（写入原始 UTF-8 字节，避免 UTF-16LE 体积翻倍）。
+pub fn save_session(session: &PersistedSession) -> Result<()> {
+    save_session_for_key(KEYRING_ACCOUNT, session)
+}
+
+/// 从 Windows 凭据管理器清除已保存的默认主会话；本来无记录时视作成功。
+pub fn clear_session() -> Result<()> {
+    clear_session_for_key(KEYRING_ACCOUNT)
+}
+
+/// 读取指定多账号槽位的持久化会话。
+pub fn load_account_session(username: &str) -> Result<Option<PersistedSession>> {
+    let key = account_keyring_key(username);
+    load_session_for_key(&key)
+}
+
+/// 保存指定多账号槽位的持久化会话。
+pub fn save_account_session(username: &str, session: &PersistedSession) -> Result<()> {
+    let key = account_keyring_key(username);
+    save_session_for_key(&key, session)
+}
+
+/// 删除指定多账号槽位在 Windows 凭据管理器中的记录。
+pub fn delete_account_session(username: &str) -> Result<()> {
+    let key = account_keyring_key(username);
+    clear_session_for_key(&key)
 }
 
 #[cfg(test)]
@@ -216,6 +251,7 @@ mod tests {
         let names: Vec<&str> = filtered.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["_t", "cf_clearance", "_forum_session", "__cf_bm"]);
         assert_eq!(filtered[0].value, "new_token");
+        assert_eq!(account_keyring_key(" Neo_01 "), "account:neo_01");
     }
 
     #[test]

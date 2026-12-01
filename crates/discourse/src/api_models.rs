@@ -303,6 +303,48 @@ pub struct NotificationListData {
     pub total_rows: usize,
 }
 
+/// 用户详细档案卡片（来自 `/u/{username}.json`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserProfile {
+    pub id: u64,
+    pub username: String,
+    pub name: Option<String>,
+    pub avatar_url: Option<String>,
+    pub bio_excerpt: Option<String>,
+    pub title: Option<String>,
+    pub trust_level: u8,
+    pub badge_count: u32,
+    pub created_at: Option<String>,
+    pub last_seen_at: Option<String>,
+}
+
+/// 用户统计摘要（来自 `/u/{username}/summary.json`）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct UserSummaryStats {
+    pub topics_entered: u32,
+    pub posts_read_count: u32,
+    pub days_visited: u32,
+    pub likes_given: u32,
+    pub likes_received: u32,
+    pub topic_count: u32,
+    pub post_count: u32,
+    pub time_read_secs: u64,
+    pub bookmark_count: u32,
+}
+
+/// 个人书签列表条目（来自 `/u/{username}/bookmarks.json`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookmarkEntry {
+    pub id: u64,
+    pub bookmarkable_id: u64,
+    pub bookmarkable_type: String,
+    pub topic_id: Option<u64>,
+    pub post_number: Option<u32>,
+    pub title: String,
+    pub name: Option<String>,
+    pub created_at: String,
+}
+
 /// MessageBus 实时消息条目。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MessageBusEvent {
@@ -1246,6 +1288,191 @@ pub fn parse_message_bus_events(json: &str) -> Result<Vec<MessageBusEvent>, serd
     serde_json::from_str(trimmed)
 }
 
+/// 解析 `/u/{username}.json` 用户资料响应体。
+pub fn parse_user_profile_json(
+    json: &str,
+    base_url: &str,
+) -> Result<UserProfile, serde_json::Error> {
+    #[derive(Debug, Deserialize)]
+    struct RawUserObj {
+        #[serde(default)]
+        id: u64,
+        #[serde(default)]
+        username: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        avatar_template: String,
+        #[serde(default)]
+        bio_excerpt: Option<String>,
+        #[serde(default)]
+        bio_raw: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        trust_level: u8,
+        #[serde(default)]
+        badge_count: u32,
+        #[serde(default)]
+        created_at: Option<String>,
+        #[serde(default)]
+        last_seen_at: Option<String>,
+    }
+    #[derive(Debug, Deserialize)]
+    struct RawUserEnvelope {
+        user: Option<RawUserObj>,
+    }
+
+    let val: serde_json::Value = serde_json::from_str(json)?;
+    let raw = if val.get("user").is_some() {
+        let env: RawUserEnvelope = serde_json::from_value(val)?;
+        env.user.unwrap_or(RawUserObj {
+            id: 0,
+            username: String::new(),
+            name: None,
+            avatar_template: String::new(),
+            bio_excerpt: None,
+            bio_raw: None,
+            title: None,
+            trust_level: 0,
+            badge_count: 0,
+            created_at: None,
+            last_seen_at: None,
+        })
+    } else {
+        serde_json::from_value(val)?
+    };
+    let bio = raw
+        .bio_excerpt
+        .or(raw.bio_raw)
+        .map(|s| clean_excerpt_text(&s))
+        .filter(|s| !s.is_empty());
+
+    Ok(UserProfile {
+        id: raw.id,
+        username: raw.username,
+        name: clean_optional_str(raw.name),
+        avatar_url: resolve_avatar_url(&raw.avatar_template, base_url, 120),
+        bio_excerpt: bio,
+        title: clean_optional_str(raw.title),
+        trust_level: raw.trust_level,
+        badge_count: raw.badge_count,
+        created_at: clean_optional_str(raw.created_at),
+        last_seen_at: clean_optional_str(raw.last_seen_at),
+    })
+}
+
+/// 解析 `/u/{username}/summary.json` 个人统计摘要。
+pub fn parse_user_summary_json(json: &str) -> Result<UserSummaryStats, serde_json::Error> {
+    #[derive(Debug, Default, Deserialize)]
+    struct RawSummary {
+        #[serde(default)]
+        topics_entered: u32,
+        #[serde(default)]
+        posts_read_count: u32,
+        #[serde(default)]
+        days_visited: u32,
+        #[serde(default)]
+        likes_given: u32,
+        #[serde(default)]
+        likes_received: u32,
+        #[serde(default)]
+        topic_count: u32,
+        #[serde(default)]
+        post_count: u32,
+        #[serde(default)]
+        time_read: u64,
+        #[serde(default)]
+        bookmark_count: u32,
+    }
+    #[derive(Debug, Deserialize)]
+    struct RawEnvelope {
+        #[serde(default)]
+        user_summary: Option<RawSummary>,
+    }
+
+    let env: RawEnvelope = serde_json::from_str(json)?;
+    let s = env.user_summary.unwrap_or_default();
+    Ok(UserSummaryStats {
+        topics_entered: s.topics_entered,
+        posts_read_count: s.posts_read_count,
+        days_visited: s.days_visited,
+        likes_given: s.likes_given,
+        likes_received: s.likes_received,
+        topic_count: s.topic_count,
+        post_count: s.post_count,
+        time_read_secs: s.time_read,
+        bookmark_count: s.bookmark_count,
+    })
+}
+
+/// 解析 `/u/{username}/bookmarks.json` 书签列表。
+pub fn parse_user_bookmarks_json(json: &str) -> Result<Vec<BookmarkEntry>, serde_json::Error> {
+    #[derive(Debug, Deserialize)]
+    struct RawBookmark {
+        id: u64,
+        #[serde(default)]
+        bookmarkable_id: Option<u64>,
+        #[serde(default)]
+        bookmarkable_type: Option<String>,
+        #[serde(default)]
+        topic_id: Option<u64>,
+        #[serde(default)]
+        linked_post_number: Option<u32>,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        fancy_title: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        created_at: String,
+    }
+    #[derive(Debug, Deserialize)]
+    struct RawListWrap {
+        #[serde(default)]
+        bookmarks: Vec<RawBookmark>,
+    }
+    #[derive(Debug, Deserialize)]
+    struct RawEnvelope {
+        #[serde(default)]
+        user_bookmark_list: Option<RawListWrap>,
+        #[serde(default)]
+        bookmarks: Vec<RawBookmark>,
+    }
+
+    let env: RawEnvelope = serde_json::from_str(json)?;
+    let list = if let Some(wrapped) = env.user_bookmark_list {
+        wrapped.bookmarks
+    } else {
+        env.bookmarks
+    };
+    Ok(list
+        .into_iter()
+        .map(|b| {
+            let b_type = b
+                .bookmarkable_type
+                .unwrap_or_else(|| "Topic".to_string());
+            let title = b
+                .title
+                .or(b.fancy_title)
+                .map(|s| clean_excerpt_text(&s))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "无标题书签".to_string());
+            BookmarkEntry {
+                id: b.id,
+                bookmarkable_id: b.bookmarkable_id.or(b.topic_id).unwrap_or(b.id),
+                bookmarkable_type: b_type,
+                topic_id: b.topic_id,
+                post_number: b.linked_post_number,
+                title,
+                name: clean_optional_str(b.name),
+                created_at: b.created_at,
+            }
+        })
+        .collect())
+}
+
 fn convert_raw_post(raw: RawPostItem, base_url: &str) -> TopicPost {
     let like_item = raw.actions_summary.iter().find(|a| a.id == 2);
     let like_from_summary = like_item.map(|a| a.count).unwrap_or(0);
@@ -1584,5 +1811,63 @@ mod tests {
         assert_eq!(created.topic_id, Some(100));
         assert_eq!(created.draft_sequence, Some(5));
         assert!(created.post.unwrap().can_edit);
+    }
+
+    #[test]
+    fn parses_user_profile_summary_and_bookmarks_payloads() {
+        let user_json = r#"{
+            "user": {
+                "id": 9,
+                "username": "neo",
+                "name": "Neo Anderson",
+                "avatar_template": "/user_avatar/linux.do/neo/{size}/5.png",
+                "bio_excerpt": "<p>Rust &amp; GPUI</p>",
+                "title": "L3",
+                "trust_level": 3,
+                "badge_count": 15,
+                "created_at": "2024-01-01T00:00:00Z"
+            }
+        }"#;
+        let prof = parse_user_profile_json(user_json, "https://linux.do").unwrap();
+        assert_eq!(prof.username, "neo");
+        assert_eq!(prof.trust_level, 3);
+        assert_eq!(prof.bio_excerpt.as_deref(), Some("Rust & GPUI"));
+
+        let summary_json = r#"{
+            "user_summary": {
+                "topics_entered": 120,
+                "posts_read_count": 3400,
+                "days_visited": 88,
+                "likes_given": 42,
+                "likes_received": 95,
+                "topic_count": 12,
+                "post_count": 64,
+                "time_read": 7200,
+                "bookmark_count": 8
+            }
+        }"#;
+        let sum = parse_user_summary_json(summary_json).unwrap();
+        assert_eq!(sum.posts_read_count, 3400);
+        assert_eq!(sum.likes_received, 95);
+
+        let bm_json = r#"{
+            "user_bookmark_list": {
+                "bookmarks": [{
+                    "id": 501,
+                    "bookmarkable_id": 888,
+                    "bookmarkable_type": "Post",
+                    "topic_id": 777,
+                    "linked_post_number": 9,
+                    "title": "深度好文",
+                    "name": "待复盘",
+                    "created_at": "2026-12-01T01:00:00Z"
+                }]
+            }
+        }"#;
+        let bms = parse_user_bookmarks_json(bm_json).unwrap();
+        assert_eq!(bms.len(), 1);
+        assert_eq!(bms[0].topic_id, Some(777));
+        assert_eq!(bms[0].post_number, Some(9));
+        assert_eq!(bms[0].name.as_deref(), Some("待复盘"));
     }
 }

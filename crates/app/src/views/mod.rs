@@ -1,13 +1,16 @@
 //! 桌面主工作区各视图子模块（对齐 CFluxDo 三栏 + ReadingRail + 按需浮层结构）。
 
+pub mod command_palette;
 pub mod components;
 pub mod composer;
 pub mod detail;
 pub mod lightbox;
 pub mod notifications;
 pub mod overlays;
+pub mod profile;
 pub mod rail;
 pub mod search_overlay;
+pub mod settings;
 pub mod topic_list;
 
 use gpui_kit::{

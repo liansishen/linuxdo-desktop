@@ -2,7 +2,9 @@
 
 pub mod credentials;
 pub mod deeplink;
+pub mod local_state;
 pub mod logging;
 pub mod paths;
+pub mod settings;
 pub mod shell;
 pub mod time;

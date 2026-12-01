@@ -155,11 +155,44 @@ impl WorkspaceView {
                     .h(px(1.))
                     .bg(palette.border),
             )
-            // 底部固定操作区：过 CF 盾 / 亮暗主题 / 登录或头像入口
+            // 底部固定操作区：命令面板 / 个人与私信 / 设置 / 过 CF 盾 / 亮暗主题 / 登录入口
             .child(
                 v_flex()
                     .px_2()
                     .gap_1()
+                    .child(self.render_rail_action_button(
+                        "rail-cmd-palette-btn",
+                        LucideIcon::Command,
+                        "命令面板",
+                        self.command_palette_open,
+                        false,
+                        palette,
+                        cx.listener(|view, _, window, cx| {
+                            view.toggle_command_palette(window, cx);
+                        }),
+                    ))
+                    .child(self.render_rail_action_button(
+                        "rail-profile-btn",
+                        LucideIcon::User,
+                        "个人与私信",
+                        self.profile_panel.open,
+                        false,
+                        palette,
+                        cx.listener(|view, _, _, cx| {
+                            view.open_profile_panel(None, cx);
+                        }),
+                    ))
+                    .child(self.render_rail_action_button(
+                        "rail-settings-btn",
+                        IconName::Settings,
+                        "设置中心",
+                        self.settings_open,
+                        false,
+                        palette,
+                        cx.listener(|view, _, _, cx| {
+                            view.open_settings_panel(cx);
+                        }),
+                    ))
                     .child(self.render_rail_action_button(
                         "rail-cf-btn",
                         IconName::Globe,

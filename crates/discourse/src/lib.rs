@@ -10,10 +10,11 @@ pub mod mock;
 pub mod models;
 
 pub use api_models::{
-    CreatePostOutcome, CurrentUser, GlobalSearchResult, MessageBusEvent, NotificationItem,
-    NotificationListData, PostReaction, ReactionToggleResult, SearchPostHit, SearchUserHit,
-    SiteCategory, SiteInfo, TopicDetailData, TopicFeedFilter, TopicListItem, TopicListPage,
-    TopicParticipant, TopicPost, resolve_avatar_url, resolve_site_url,
+    BookmarkEntry, CreatePostOutcome, CurrentUser, GlobalSearchResult, MessageBusEvent,
+    NotificationItem, NotificationListData, PostReaction, ReactionToggleResult, SearchPostHit,
+    SearchUserHit, SiteCategory, SiteInfo, TopicDetailData, TopicFeedFilter, TopicListItem,
+    TopicListPage, TopicParticipant, TopicPost, UserProfile, UserSummaryStats,
+    resolve_avatar_url, resolve_site_url,
 };
 pub use cf::is_cf_challenge;
 pub use client::DiscourseClient;

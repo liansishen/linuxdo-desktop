@@ -50,6 +50,18 @@ impl WorkspaceView {
             layers.push(composer);
         }
 
+        if let Some(profile) = self.render_profile_overlay(&palette, cx) {
+            layers.push(profile);
+        }
+
+        if let Some(settings) = self.render_settings_overlay(&palette, cx) {
+            layers.push(settings);
+        }
+
+        if let Some(cmd) = self.render_command_palette_overlay(&palette, cx) {
+            layers.push(cmd);
+        }
+
         if let Some(quoted) = self.render_quoted_post_preview_overlay(&palette, cx) {
             layers.push(quoted);
         }

@@ -10,9 +10,9 @@ use std::{
 use anyhow::Context as _;
 use futures::{StreamExt as _, channel::mpsc};
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, Focusable as _, IntoElement, ListAlignment,
-    ListState, ParentElement as _, Pixels, Render, ScrollHandle, SharedString, Styled,
-    Subscription, Window, div, point, px,
+    AppContext as _, ClipboardItem, Context, Entity, Focusable as _, IntoElement, KeystrokeEvent,
+    ListAlignment, ListState, ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
+    Styled, Subscription, Window, div, point, px,
     component::{
         ActiveTheme as _, h_flex, h_resizable,
         input::{InputEvent, InputState, TextareaState},
@@ -21,24 +21,30 @@ use gpui_kit::{
 };
 use linuxdo_auth_webview::{AuthMode, AuthResult, BrowserOAuthSession, run_webview_auth};
 use linuxdo_core::{
-    credentials::{PersistedSession, StoredCookie, clear_session, load_session, save_session},
+    credentials::{
+        PersistedSession, StoredCookie, clear_session, delete_account_session,
+        load_account_session, load_session, save_account_session, save_session,
+    },
     deeplink::register_discourse_protocol,
+    local_state::{AccountProfileSlot, LocalAppState, load_local_state, save_local_state},
     paths::webview2_user_data_dir,
+    settings::{AppSettings, FontPreset, load_settings, save_settings},
     shell::open_external_url,
 };
 use linuxdo_discourse::{
-    CurrentUser, DiscourseClient, DiscourseError, MessageBusEvent, MessageBusHandle,
-    NotificationItem, SearchPostHit, SearchUserHit, SiteCategory, SiteInfo, TopicDetailData,
-    TopicFeedFilter, TopicListItem, TopicListPage, TopicPost, spawn_message_bus,
+    BookmarkEntry, CurrentUser, DiscourseClient, DiscourseError, MessageBusEvent,
+    MessageBusHandle, NotificationItem, SearchPostHit, SearchUserHit, SiteCategory, SiteInfo,
+    TopicDetailData, TopicFeedFilter, TopicListItem, TopicListPage, TopicPost, UserProfile,
+    UserSummaryStats, resolve_avatar_url, spawn_message_bus,
 };
-use linuxdo_media::DiskMediaCache;
+use linuxdo_media::{DiskMediaCache, MediaCacheStats};
 use linuxdo_richtext::{
     PostImage, TocEntry, extract_html_toc, extract_post_images, preprocess_discourse_html,
 };
 use tokio::{runtime::Runtime, sync::oneshot};
 use tracing::{debug, info, warn};
 
-use crate::theme::{ClaudePalette, apply_claude_theme};
+use crate::theme::{ClaudePalette, apply_appearance_settings};
 
 /// 站点根地址（支持统一传递给 HTML 预处理、WebView2、浏览器 OAuth 与 Discourse 客户端）。
 pub const SITE_ORIGIN: &str = "https://linux.do";
@@ -134,6 +140,47 @@ pub(crate) struct NotificationsPanelState {
     pub items: Vec<NotificationItem>,
     #[allow(dead_code)]
     pub total_rows: usize,
+}
+
+/// 多话题顶部标签项（最多保留 8 个）。
+#[derive(Debug, Clone)]
+pub(crate) struct TopicTab {
+    pub topic_id: u64,
+    pub title: String,
+    #[allow(dead_code)]
+    pub slug: String,
+    pub scroll_y: f32,
+}
+
+/// 个人中心 / 用户资料面板页签。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ProfileTab {
+    #[default]
+    CreatedTopics,
+    Bookmarks,
+    PmInbox,
+    PmSent,
+    CloudHistory,
+    ReadLater,
+    LocalHistory,
+}
+
+/// 个人主页、书签、私信与历史面板状态。
+#[derive(Default)]
+pub(crate) struct ProfilePanelState {
+    pub open: bool,
+    pub target_username: String,
+    pub active_tab: ProfileTab,
+    #[allow(dead_code)]
+    pub loading_header: bool,
+    pub loading_list: bool,
+    pub profile: Option<UserProfile>,
+    pub summary: Option<UserSummaryStats>,
+    pub topics: Vec<TopicListItem>,
+    pub bookmarks: Vec<BookmarkEntry>,
+    pub pm_composer_open: bool,
+    pub pm_submitting: bool,
+    pub req_gen: u64,
 }
 
 /// 已进入渲染态的详情数据（含预清洗楼层与已加载 ID 索引）。
@@ -414,8 +461,10 @@ fn merge_cookies_by_name(
 pub struct WorkspaceView {
     tokio_rt: Arc<Runtime>,
     client: DiscourseClient,
-    #[allow(dead_code)]
     pub(crate) media_cache: Arc<DiskMediaCache>,
+    pub(crate) media_stats_cache: MediaCacheStats,
+    pub(crate) app_settings: AppSettings,
+    pub(crate) local_state: LocalAppState,
     pub(crate) dark_mode: bool,
 
     // 布局与浮层开关
@@ -430,6 +479,9 @@ pub struct WorkspaceView {
     pub(crate) composer: Option<ComposerState>,
     pub(crate) search_overlay: SearchOverlayState,
     pub(crate) notifications_panel: NotificationsPanelState,
+    pub(crate) command_palette_open: bool,
+    pub(crate) profile_panel: ProfilePanelState,
+    pub(crate) settings_open: bool,
     pub(crate) reaction_picker_post_id: Option<u64>,
 
     // 会话、OAuth、MessageBus 与安全校验状态
@@ -488,7 +540,13 @@ pub struct WorkspaceView {
     pub(crate) composer_tags_input: Entity<InputState>,
     pub(crate) composer_body_input: Entity<TextareaState>,
     composer_draft_gen: u64,
+    pub(crate) command_palette_input: Entity<InputState>,
+    pub(crate) pm_recipients_input: Entity<InputState>,
+    pub(crate) pm_title_input: Entity<InputState>,
+    pub(crate) pm_body_input: Entity<TextareaState>,
+    pub(crate) open_tabs: Vec<TopicTab>,
     pub(crate) pending_scroll_post: Option<u32>,
+    pub(crate) pending_scroll_y: Option<f32>,
     pub(crate) post_scroll_queued: bool,
     topic_opened_at: Option<(u64, Instant, Vec<u32>)>,
 
@@ -496,7 +554,7 @@ pub struct WorkspaceView {
 }
 
 impl WorkspaceView {
-    /// 初始化主工作区：默认 `72px` 窄图标栏、事件驱动监听深链与 MessageBus 并加载真实数据。
+    /// 初始化主工作区：默认 `72px` 窄图标栏、事件驱动监听深链/MessageBus/全局按键并加载数据。
     pub fn new(
         tokio_rt: Arc<Runtime>,
         client: DiscourseClient,
@@ -524,6 +582,19 @@ impl WorkspaceView {
                 .auto_grow(6, 15)
                 .placeholder("请输入 Markdown 正文（支持代码块、<details> 折叠、[spoiler] 剧透）...")
         });
+        let command_palette_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入指令或板块名称（如：新帖、设置、搜索、主题）...")
+        });
+        let pm_recipients_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("收件人用户名（多个请用逗号分隔，如: neo, alice）")
+        });
+        let pm_title_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("私信标题..."));
+        let pm_body_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(4, 10)
+                .placeholder("请输入私信正文...")
+        });
 
         let subscriptions = vec![
             cx.subscribe_in(&search_input, window, Self::on_search_input_event),
@@ -539,14 +610,24 @@ impl WorkspaceView {
                 window,
                 Self::on_composer_body_input_event,
             ),
+            cx.subscribe_in(
+                &command_palette_input,
+                window,
+                Self::on_cmd_palette_input_event,
+            ),
+            cx.observe_keystrokes(Self::on_global_keystroke),
         ];
 
         let (message_bus, mb_rx) = spawn_message_bus(&tokio_rt, client.clone());
+        let media_stats_cache = media_cache.stats();
 
         let mut view = Self {
             tokio_rt,
             client,
             media_cache,
+            media_stats_cache,
+            app_settings: AppSettings::default(),
+            local_state: LocalAppState::default(),
             dark_mode: false,
 
             rail_expanded: false,
@@ -560,6 +641,9 @@ impl WorkspaceView {
             composer: None,
             search_overlay: SearchOverlayState::default(),
             notifications_panel: NotificationsPanelState::default(),
+            command_palette_open: false,
+            profile_panel: ProfilePanelState::default(),
+            settings_open: false,
             reaction_picker_post_id: None,
 
             current_user: None,
@@ -614,7 +698,13 @@ impl WorkspaceView {
             composer_tags_input,
             composer_body_input,
             composer_draft_gen: 0,
+            command_palette_input,
+            pm_recipients_input,
+            pm_title_input,
+            pm_body_input,
+            open_tabs: Vec::new(),
             pending_scroll_post: None,
+            pending_scroll_y: None,
             post_scroll_queued: false,
             topic_opened_at: None,
 
@@ -658,6 +748,9 @@ impl WorkspaceView {
         self.composer = None;
         self.search_overlay.open = false;
         self.notifications_panel.open = false;
+        self.command_palette_open = false;
+        self.profile_panel.open = false;
+        self.settings_open = false;
         self.reaction_picker_post_id = None;
         cx.notify();
     }
@@ -673,6 +766,8 @@ impl WorkspaceView {
 
     pub(crate) fn toggle_reading_rail(&mut self, cx: &mut Context<Self>) {
         self.reading_rail_visible = !self.reading_rail_visible;
+        self.app_settings.show_reading_rail = self.reading_rail_visible;
+        self.persist_settings_async();
         cx.notify();
     }
 
@@ -960,8 +1055,16 @@ impl WorkspaceView {
         .detach();
     }
 
-    /// 按当前渲染楼层集合估算并应用等待中的楼层滚动位置。
+    /// 按当前渲染楼层集合或标签记录估算并应用等待中的滚动位置。
     pub(crate) fn apply_pending_post_scroll(&mut self, max_offset_y: f32) -> bool {
+        if let Some(target_y) = self.pending_scroll_y.take() {
+            if max_offset_y > 1.0 {
+                let clamped = target_y.clamp(-max_offset_y, 0.0);
+                self.detail_scroll_handle.set_offset(point(px(0.), px(clamped)));
+                return true;
+            }
+            return false;
+        }
         let Some(target_no) = self.pending_scroll_post.take() else {
             return false;
         };
@@ -994,6 +1097,703 @@ impl WorkspaceView {
         let y = (max_offset_y * ratio).clamp(0.0, max_offset_y);
         self.detail_scroll_handle.set_offset(point(px(0.), px(-y)));
         true
+    }
+
+    // ---------- Stage 4：全局快捷键、命令面板、个人与私信、设置、多标签与多账号 ----------
+
+    fn on_global_keystroke(
+        &mut self,
+        event: &KeystrokeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.to_ascii_lowercase();
+        if event.keystroke.modifiers.control {
+            match key.as_str() {
+                "k" => {
+                    self.toggle_command_palette(window, cx);
+                    cx.stop_propagation();
+                }
+                "f" => {
+                    self.open_global_search(window, cx);
+                    cx.stop_propagation();
+                }
+                "n" => {
+                    self.open_new_topic_composer(window, cx);
+                    cx.stop_propagation();
+                }
+                "r" => {
+                    if self.selected_topic_id.is_some() {
+                        self.refresh_current_topic(cx);
+                    } else {
+                        self.reload_topics(cx);
+                    }
+                    cx.stop_propagation();
+                }
+                "w" if self.close_active_tab(cx) => {
+                    cx.stop_propagation();
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if key == "escape" && self.handle_escape_shortcut(cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    fn handle_escape_shortcut(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.lightbox.take().is_some()
+            || self.quoted_post_preview.take().is_some()
+            || self.composer.take().is_some()
+        {
+            self.composer_draft_gen = self.composer_draft_gen.wrapping_add(1);
+            cx.notify();
+            return true;
+        }
+        if self.command_palette_open {
+            self.command_palette_open = false;
+            cx.notify();
+            return true;
+        }
+        if self.search_overlay.open {
+            self.search_overlay.open = false;
+            cx.notify();
+            return true;
+        }
+        if self.notifications_panel.open {
+            self.notifications_panel.open = false;
+            cx.notify();
+            return true;
+        }
+        if self.profile_panel.open {
+            self.profile_panel.open = false;
+            cx.notify();
+            return true;
+        }
+        if self.settings_open {
+            self.settings_open = false;
+            cx.notify();
+            return true;
+        }
+        if self.drawer_open
+            || self.feed_menu_open
+            || self.account_panel_open
+            || self.reaction_picker_post_id.is_some()
+        {
+            self.close_all_overlays(cx);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn toggle_command_palette(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_open = self.command_palette_open;
+        self.close_all_overlays(cx);
+        self.command_palette_open = !was_open;
+        if self.command_palette_open {
+            self.command_palette_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            let handle = self.command_palette_input.read(cx).focus_handle(cx);
+            handle.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn on_cmd_palette_input_event(
+        &mut self,
+        _state: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, InputEvent::Change) {
+            cx.notify();
+            return;
+        }
+        if matches!(event, InputEvent::PressEnter { .. })
+            && self.command_palette_open
+            && let Some(first) = self.filtered_palette_items(cx).into_iter().next()
+        {
+            self.run_palette_action(first.action, window, cx);
+        }
+    }
+
+    // --- 个人中心、他人主页与私信 ---
+
+    pub(crate) fn open_profile_panel(
+        &mut self,
+        target_username: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let uname = match target_username {
+            Some(u) if !u.trim().is_empty() => u.trim().to_string(),
+            _ => {
+                if !self.require_login("打开个人中心与私信", cx) {
+                    return;
+                }
+                self.current_user
+                    .as_ref()
+                    .map(|u| u.username.clone())
+                    .unwrap_or_default()
+            }
+        };
+        if uname.is_empty() {
+            return;
+        }
+        let was_same = self.profile_panel.open && self.profile_panel.target_username == uname;
+        self.close_all_overlays(cx);
+        if was_same {
+            return;
+        }
+
+        let req_gen = self.profile_panel.req_gen.wrapping_add(1);
+        self.profile_panel = ProfilePanelState {
+            open: true,
+            target_username: uname.clone(),
+            active_tab: ProfileTab::CreatedTopics,
+            loading_header: true,
+            loading_list: true,
+            profile: None,
+            summary: None,
+            topics: Vec::new(),
+            bookmarks: Vec::new(),
+            pm_composer_open: false,
+            pm_submitting: false,
+            req_gen,
+        };
+        cx.notify();
+
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        let header_user = uname.clone();
+        cx.spawn(async move |this, cx| {
+            let (prof_res, sum_res) = spawn_tokio(&tokio_rt, async move {
+                let c2 = client.clone();
+                futures::join!(
+                    client.fetch_user_profile(&header_user),
+                    c2.fetch_user_summary(&header_user),
+                )
+            })
+            .await
+            .unwrap_or_else(|e| {
+                (
+                    Err(DiscourseError::Network(e.to_string())),
+                    Err(DiscourseError::Network(e.to_string())),
+                )
+            });
+
+            let _ = this.update(cx, |view, cx| {
+                if view.profile_panel.req_gen != req_gen {
+                    return;
+                }
+                view.profile_panel.loading_header = false;
+                if let Ok(prof) = prof_res {
+                    view.profile_panel.profile = Some(prof);
+                }
+                if let Ok(sum) = sum_res {
+                    view.profile_panel.summary = Some(sum);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+
+        self.load_profile_tab_data(cx);
+    }
+
+    pub(crate) fn close_profile_panel(&mut self, cx: &mut Context<Self>) {
+        if self.profile_panel.open {
+            self.profile_panel.open = false;
+            self.profile_panel.pm_composer_open = false;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn switch_profile_tab(&mut self, tab: ProfileTab, cx: &mut Context<Self>) {
+        if self.profile_panel.active_tab == tab {
+            return;
+        }
+        self.profile_panel.active_tab = tab;
+        self.load_profile_tab_data(cx);
+    }
+
+    fn load_profile_tab_data(&mut self, cx: &mut Context<Self>) {
+        let tab = self.profile_panel.active_tab;
+        if matches!(tab, ProfileTab::ReadLater | ProfileTab::LocalHistory) {
+            self.profile_panel.loading_list = false;
+            cx.notify();
+            return;
+        }
+        let target = self.profile_panel.target_username.clone();
+        if target.is_empty() {
+            return;
+        }
+        self.profile_panel.req_gen = self.profile_panel.req_gen.wrapping_add(1);
+        let req_gen = self.profile_panel.req_gen;
+        self.profile_panel.loading_list = true;
+        self.profile_panel.topics.clear();
+        self.profile_panel.bookmarks.clear();
+        cx.notify();
+
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            enum TabRes {
+                Topics(Vec<TopicListItem>),
+                Bookmarks(Vec<BookmarkEntry>),
+            }
+
+            let res: Result<TabRes, DiscourseError> = spawn_tokio(&tokio_rt, async move {
+                match tab {
+                    ProfileTab::CreatedTopics => {
+                        let page = client.fetch_user_created_topics(&target, 0).await?;
+                        Ok(TabRes::Topics(page.topics))
+                    }
+                    ProfileTab::Bookmarks => {
+                        let bms = client.fetch_user_bookmarks(&target, 0).await?;
+                        Ok(TabRes::Bookmarks(bms))
+                    }
+                    ProfileTab::PmInbox => {
+                        let page = client.fetch_private_messages(&target, false, 0).await?;
+                        Ok(TabRes::Topics(page.topics))
+                    }
+                    ProfileTab::PmSent => {
+                        let page = client.fetch_private_messages(&target, true, 0).await?;
+                        Ok(TabRes::Topics(page.topics))
+                    }
+                    ProfileTab::CloudHistory => {
+                        let page = client.fetch_browsing_history(0).await?;
+                        Ok(TabRes::Topics(page.topics))
+                    }
+                    ProfileTab::ReadLater | ProfileTab::LocalHistory => {
+                        Ok(TabRes::Topics(Vec::new()))
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| {
+                if view.profile_panel.req_gen != req_gen {
+                    return;
+                }
+                view.profile_panel.loading_list = false;
+                match res {
+                    Ok(TabRes::Topics(items)) => {
+                        view.profile_panel.topics = items;
+                    }
+                    Ok(TabRes::Bookmarks(items)) => {
+                        view.profile_panel.bookmarks = items;
+                    }
+                    Err(err) => {
+                        view.handle_discourse_error(&err, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn toggle_pm_composer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.require_login("发送站内私信", cx) {
+            return;
+        }
+        let next = !self.profile_panel.pm_composer_open;
+        self.profile_panel.pm_composer_open = next;
+        if next {
+            let target = self.profile_panel.target_username.clone();
+            let is_self = self
+                .current_user
+                .as_ref()
+                .is_some_and(|u| u.username.eq_ignore_ascii_case(&target));
+            let initial_recipient = if is_self { String::new() } else { target };
+            self.pm_recipients_input
+                .update(cx, |s, cx| s.set_value(initial_recipient, window, cx));
+            self.pm_title_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.pm_body_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn submit_private_message(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.profile_panel.pm_submitting {
+            return;
+        }
+        let recipients: Vec<String> = self
+            .pm_recipients_input
+            .read(cx)
+            .value()
+            .split([',', '，', ' '])
+            .map(|s| s.trim().trim_start_matches('@'))
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        let title = self.pm_title_input.read(cx).value().trim().to_string();
+        let raw = self.pm_body_input.read(cx).value().to_string();
+        if recipients.is_empty() || title.is_empty() || raw.trim().is_empty() {
+            self.show_notice("请填写私信收件人、标题与正文内容", cx);
+            return;
+        }
+
+        self.profile_panel.pm_submitting = true;
+        cx.notify();
+
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        let win_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move {
+                client.create_private_message(&title, &raw, &recipients).await
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = cx.update_window(win_handle, |_, window, cx| {
+                let _ = this.update(cx, |view, cx| {
+                    view.profile_panel.pm_submitting = false;
+                    match res {
+                        Ok(out) => {
+                            view.profile_panel.pm_composer_open = false;
+                            view.pm_title_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            view.pm_body_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            view.show_notice("站内私信已发送成功", cx);
+                            if let Some(tid) = out.topic_id {
+                                view.close_profile_panel(cx);
+                                view.select_topic(tid, Some(1), cx);
+                            } else if view.profile_panel.active_tab == ProfileTab::PmSent {
+                                view.load_profile_tab_data(cx);
+                            }
+                        }
+                        Err(err) => view.handle_discourse_error(&err, cx),
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    // --- 设置中心、本地持久化与多账号切换 ---
+
+    pub(crate) fn open_settings_panel(&mut self, cx: &mut Context<Self>) {
+        let was_open = self.settings_open;
+        self.close_all_overlays(cx);
+        self.settings_open = !was_open;
+        if self.settings_open {
+            self.refresh_media_cache_stats(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn persist_settings_async(&self) {
+        let snapshot = self.app_settings.clone();
+        self.tokio_rt.spawn_blocking(move || {
+            if let Err(err) = save_settings(&snapshot) {
+                warn!("保存偏好设置失败: {err:#}");
+            }
+        });
+    }
+
+    fn persist_local_state_async(&self) {
+        let snapshot = self.local_state.clone();
+        self.tokio_rt.spawn_blocking(move || {
+            if let Err(err) = save_local_state(&snapshot) {
+                warn!("保存本地状态失败: {err:#}");
+            }
+        });
+    }
+
+    pub(crate) fn update_font_preset(&mut self, preset: FontPreset, cx: &mut Context<Self>) {
+        self.app_settings.font_preset = preset;
+        apply_appearance_settings(
+            self.dark_mode,
+            self.app_settings.font_preset,
+            self.app_settings.font_scale_percent,
+            cx,
+        );
+        self.persist_settings_async();
+        self.show_notice(format!("已切换字体为：{}", preset.display_name()), cx);
+    }
+
+    pub(crate) fn update_font_scale(&mut self, scale: u16, cx: &mut Context<Self>) {
+        self.app_settings.font_scale_percent = scale.clamp(80, 140);
+        apply_appearance_settings(
+            self.dark_mode,
+            self.app_settings.font_preset,
+            self.app_settings.font_scale_percent,
+            cx,
+        );
+        self.persist_settings_async();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_minimize_to_tray_pref(&mut self, cx: &mut Context<Self>) {
+        self.app_settings.minimize_to_tray = !self.app_settings.minimize_to_tray;
+        self.persist_settings_async();
+        cx.notify();
+    }
+
+    pub(crate) fn refresh_media_cache_stats(&mut self, cx: &mut Context<Self>) {
+        let cache = Arc::clone(&self.media_cache);
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            if let Ok(stats) = spawn_blocking_io(&tokio_rt, move || cache.stats()).await {
+                let _ = this.update(cx, |view, cx| {
+                    view.media_stats_cache = stats;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn clear_media_cache_now(&mut self, cx: &mut Context<Self>) {
+        let cache = Arc::clone(&self.media_cache);
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = spawn_blocking_io(&tokio_rt, move || {
+                cache.clear_all()?;
+                Ok::<_, anyhow::Error>(cache.stats())
+            })
+            .await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(Ok(stats)) => {
+                    view.media_stats_cache = stats;
+                    view.show_notice("已清空本地内存与磁盘媒体缓存", cx);
+                }
+                Ok(Err(err)) | Err(err) => {
+                    view.show_error(format!("清空媒体缓存失败: {err:#}"), false, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn clear_local_history_now(&mut self, cx: &mut Context<Self>) {
+        self.local_state.clear_history();
+        self.persist_local_state_async();
+        self.show_notice("已清空本地浏览历史记录", cx);
+    }
+
+    fn persist_current_account_slot(&mut self) {
+        let Some(user) = self.current_user.as_ref() else {
+            return;
+        };
+        let session = self.client.export_session(&Some(user.clone()));
+        if !session.cookies.iter().any(|c| c.name == "_t") {
+            return;
+        }
+        let uname = user.username.clone();
+        let slot = AccountProfileSlot {
+            username: uname.clone(),
+            name: user.name.clone(),
+            avatar_url: resolve_avatar_url(&user.avatar_template, SITE_ORIGIN, 96),
+        };
+        self.local_state.upsert_account(slot);
+        let state_snap = self.local_state.clone();
+        self.tokio_rt.spawn_blocking(move || {
+            if let Err(err) = save_account_session(&uname, &session) {
+                warn!("写入多账号槽位失败: {err:#}");
+            }
+            if let Err(err) = save_local_state(&state_snap) {
+                warn!("写入多账号索引失败: {err:#}");
+            }
+        });
+    }
+
+    pub(crate) fn switch_account(&mut self, username: String, cx: &mut Context<Self>) {
+        self.settings_open = false;
+        self.show_persistent_notice(format!("正在切换至账号 @{username}..."), cx);
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        let target = username.clone();
+
+        cx.spawn(async move |this, cx| {
+            let load_res =
+                spawn_blocking_io(&tokio_rt, move || load_account_session(&target)).await;
+            let loaded_opt = match load_res {
+                Ok(Ok(opt)) => opt,
+                Ok(Err(err)) | Err(err) => {
+                    let _ = this.update(cx, |view, cx| {
+                        view.status_notice = None;
+                        view.show_error(format!("读取账号 @{username} 凭据失败: {err:#}"), false, cx);
+                    });
+                    return;
+                }
+            };
+            let Some(session) = loaded_opt else {
+                let _ = this.update(cx, |view, cx| {
+                    view.status_notice = None;
+                    view.show_notice(format!("账号 @{username} 的本地凭据已不存在，请重新登录"), cx);
+                });
+                return;
+            };
+
+            client.apply_session(&session);
+            let session_for_main = session.clone();
+            let _ = spawn_blocking_io(&tokio_rt, move || save_session(&session_for_main)).await;
+
+            let user_res = spawn_tokio(&tokio_rt, async move {
+                let _ = client.refresh_csrf_token().await;
+                client.fetch_current_user().await
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| match user_res {
+                Ok(Some(user)) => {
+                    view.set_current_user(Some(user.clone()));
+                    view.local_state.active_account = Some(user.username.clone());
+                    view.persist_current_account_slot();
+                    view.notifications_panel.items.clear();
+                    view.refresh_all(cx);
+                    if view.selected_topic_id.is_some() {
+                        view.refresh_current_topic(cx);
+                    }
+                    view.show_notice(format!("已切换并激活账号 @{}", user.username), cx);
+                }
+                Ok(None) => {
+                    view.set_current_user(None);
+                    view.show_notice(
+                        format!("账号 @{username} 会话已过期，请通过登录面板重新授权"),
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    view.handle_discourse_error(&err, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn remove_saved_account(&mut self, username: String, cx: &mut Context<Self>) {
+        self.local_state.remove_account(&username);
+        self.persist_local_state_async();
+        let target = username.clone();
+        self.tokio_rt.spawn_blocking(move || {
+            let _ = delete_account_session(&target);
+        });
+        self.show_notice(format!("已移除已存档账号 @{username}"), cx);
+    }
+
+    // --- 稍后阅读、本地历史与多标签栏 ---
+
+    pub(crate) fn toggle_read_later_topic(
+        &mut self,
+        topic_id: u64,
+        title: &str,
+        slug: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let added = self.local_state.toggle_read_later(topic_id, title, slug);
+        self.persist_local_state_async();
+        self.show_notice(
+            if added {
+                "已加入「稍后阅读」队列（可在个人中心查看）"
+            } else {
+                "已从「稍后阅读」移出"
+            },
+            cx,
+        );
+    }
+
+    fn record_topic_visit(&mut self, topic_id: u64, title: &str, slug: &str, category_id: u32) {
+        self.local_state
+            .record_history(topic_id, title, slug, category_id);
+        self.persist_local_state_async();
+    }
+
+    fn upsert_open_tab(&mut self, topic_id: u64, title: &str, slug: &str) {
+        let existing_scroll = self
+            .open_tabs
+            .iter()
+            .find(|t| t.topic_id == topic_id)
+            .map(|t| t.scroll_y)
+            .unwrap_or(0.0);
+        self.open_tabs.retain(|t| t.topic_id != topic_id);
+        self.open_tabs.push(TopicTab {
+            topic_id,
+            title: title.to_string(),
+            slug: slug.to_string(),
+            scroll_y: existing_scroll,
+        });
+        while self.open_tabs.len() > 8 {
+            self.open_tabs.remove(0);
+        }
+    }
+
+    pub(crate) fn switch_topic_tab(&mut self, topic_id: u64, cx: &mut Context<Self>) {
+        if self.selected_topic_id == Some(topic_id) {
+            return;
+        }
+        let saved_y = self
+            .open_tabs
+            .iter()
+            .find(|t| t.topic_id == topic_id)
+            .map(|t| t.scroll_y)
+            .filter(|&y| y < -1.0);
+        self.select_topic(topic_id, None, cx);
+        self.pending_scroll_y = saved_y;
+    }
+
+    pub(crate) fn close_topic_tab(&mut self, topic_id: u64, cx: &mut Context<Self>) {
+        let Some(pos) = self.open_tabs.iter().position(|t| t.topic_id == topic_id) else {
+            return;
+        };
+        self.open_tabs.remove(pos);
+        if self.selected_topic_id == Some(topic_id) {
+            if let Some(next_tab) = self.open_tabs.last().cloned() {
+                self.select_topic(next_tab.topic_id, None, cx);
+            } else {
+                self.flush_reading_timings();
+                self.selected_topic_id = None;
+                self.detail = None;
+                self.message_bus.set_topic(None);
+                cx.notify();
+            }
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn close_active_tab(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(tid) = self.selected_topic_id
+            && self.open_tabs.iter().any(|t| t.topic_id == tid)
+        {
+            self.close_topic_tab(tid, cx);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn close_all_tabs(&mut self, cx: &mut Context<Self>) {
+        self.open_tabs.clear();
+        self.flush_reading_timings();
+        self.selected_topic_id = None;
+        self.detail = None;
+        self.message_bus.set_topic(None);
+        cx.notify();
     }
 
     pub(crate) fn copy_current_topic_url(&mut self, cx: &mut Context<Self>) {
@@ -2275,7 +3075,33 @@ impl WorkspaceView {
         let req_gen = self.topics_req_gen;
 
         cx.spawn(async move |this, cx| {
-            let loaded_session = spawn_blocking_io(&tokio_rt, load_session).await;
+            let loaded_boot = spawn_blocking_io(&tokio_rt, || {
+                let settings = load_settings().unwrap_or_default();
+                let local_state = load_local_state().unwrap_or_default();
+                let session = load_session();
+                (settings, local_state, session)
+            })
+            .await;
+
+            let (loaded_settings, loaded_local_state, loaded_session) = match loaded_boot {
+                Ok((s, ls, sess)) => (s, ls, Ok(sess)),
+                Err(err) => (AppSettings::default(), LocalAppState::default(), Err(err)),
+            };
+
+            let _ = this.update(cx, |view, cx| {
+                view.dark_mode = loaded_settings.dark_mode;
+                view.reading_rail_visible = loaded_settings.show_reading_rail;
+                view.app_settings = loaded_settings.clone();
+                view.local_state = loaded_local_state;
+                apply_appearance_settings(
+                    loaded_settings.dark_mode,
+                    loaded_settings.font_preset,
+                    loaded_settings.font_scale_percent,
+                    cx,
+                );
+                cx.notify();
+            });
+
             let mut restored_notice: Option<String> = None;
             let mut load_err_msg: Option<String> = None;
             let mut had_saved_auth = false;
@@ -2359,6 +3185,7 @@ impl WorkspaceView {
         match user_res {
             Ok(Some(user)) => {
                 self.set_current_user(Some(user));
+                self.persist_current_account_slot();
             }
             Ok(None) => {
                 self.set_current_user(None);
@@ -2682,6 +3509,11 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.flush_reading_timings();
+        if let Some(prev_tid) = self.selected_topic_id
+            && let Some(prev_tab) = self.open_tabs.iter_mut().find(|t| t.topic_id == prev_tid)
+        {
+            prev_tab.scroll_y = f32::from(self.detail_scroll_handle.offset().y);
+        }
 
         self.detail_req_gen = self.detail_req_gen.wrapping_add(1);
         let req_gen = self.detail_req_gen;
@@ -2689,6 +3521,7 @@ impl WorkspaceView {
         self.selected_topic_id = Some(topic_id);
         self.message_bus.set_topic(Some(topic_id));
         self.reaction_picker_post_id = None;
+        self.pending_scroll_y = None;
         if let Some(topic) = self.topics.iter_mut().find(|t| t.id == topic_id) {
             topic.unseen = false;
             topic.unread_posts = 0;
@@ -2730,6 +3563,8 @@ impl WorkspaceView {
                         let post_numbers: Vec<u32> =
                             data.posts.iter().map(|p| p.post_number).collect();
                         let tid = data.id;
+                        view.upsert_open_tab(tid, &data.title, &data.slug);
+                        view.record_topic_visit(tid, &data.title, &data.slug, data.category_id);
                         view.detail = Some(ActiveTopicDetail::from_data(data));
                         view.topic_opened_at = Some((tid, Instant::now(), post_numbers));
                     }
@@ -3019,6 +3854,7 @@ impl WorkspaceView {
                         if let Some(ref user) = verified_user {
                             info!("系统浏览器 OAuth 登录成功: @{}", user.username);
                             view.set_current_user(Some(user.clone()));
+                            view.persist_current_account_slot();
                             view.show_notice(
                                 if save_err_msg.is_none() {
                                     format!(
@@ -3211,6 +4047,7 @@ impl WorkspaceView {
                         if let Some(ref user) = verified_user {
                             info!("WebView2 会话生效，当前用户: @{}", user.username);
                             view.set_current_user(Some(user.clone()));
+                            view.persist_current_account_slot();
                             view.pending_oauth_otp = None;
                             view.pending_oauth_api_key = None;
                         } else if matches!(mode, AuthMode::CfChallenge { .. }) && !had_user {
@@ -3326,7 +4163,14 @@ impl WorkspaceView {
 
     pub(crate) fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         self.dark_mode = !self.dark_mode;
-        apply_claude_theme(self.dark_mode, cx);
+        self.app_settings.dark_mode = self.dark_mode;
+        apply_appearance_settings(
+            self.dark_mode,
+            self.app_settings.font_preset,
+            self.app_settings.font_scale_percent,
+            cx,
+        );
+        self.persist_settings_async();
         cx.notify();
     }
 }
