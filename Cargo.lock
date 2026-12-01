@@ -4234,6 +4234,7 @@ dependencies = [
  "linuxdo-discourse",
  "linuxdo-media",
  "linuxdo-richtext",
+ "serde_json",
  "tokio",
  "tracing",
 ]
@@ -4243,6 +4244,7 @@ name = "linuxdo-discourse"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures",
  "linuxdo-core",
  "reqwest",
  "serde",

@@ -18,9 +18,12 @@ use url::Url;
 
 use crate::{
     api_models::{
-        CurrentUser, SiteInfo, TopicDetailData, TopicFeedFilter, TopicListPage, TopicPost,
-        parse_current_session_json, parse_post_stream_json, parse_site_info_json,
-        parse_topic_detail_json, parse_topic_list_json,
+        CreatePostOutcome, CurrentUser, GlobalSearchResult, MessageBusEvent,
+        NotificationListData, ReactionToggleResult, SiteInfo, TopicDetailData, TopicFeedFilter,
+        TopicListPage, TopicPost, parse_create_post_response, parse_current_session_json,
+        parse_global_search_json, parse_message_bus_events, parse_notifications_json,
+        parse_post_stream_json, parse_reaction_toggle_json, parse_single_post_json,
+        parse_site_info_json, parse_topic_detail_json, parse_topic_list_json,
     },
     cf::is_cf_challenge,
     cookie_store::SharedCookieStore,
@@ -34,9 +37,16 @@ struct ClientInner {
     base_url: String,
     http: Client,
     http_no_redirect: Client,
+    http_long_poll: Client,
     cookie_store: Arc<SharedCookieStore>,
     user_agent: RwLock<String>,
     csrf_token: RwLock<Option<String>>,
+}
+
+enum RequestPayload {
+    Form(Vec<(String, String)>),
+    #[allow(dead_code)]
+    Json(serde_json::Value),
 }
 
 /// 线程安全、可廉价 Clone 的 Discourse API 客户端。
@@ -67,12 +77,18 @@ impl DiscourseClient {
             .timeout(Duration::from_secs(20))
             .connect_timeout(Duration::from_secs(10))
             .build()?;
+        let http_long_poll = Client::builder()
+            .cookie_provider(cookie_store.clone())
+            .timeout(Duration::from_secs(45))
+            .connect_timeout(Duration::from_secs(10))
+            .build()?;
 
         Ok(Self {
             inner: Arc::new(ClientInner {
                 base_url,
                 http,
                 http_no_redirect,
+                http_long_poll,
                 cookie_store,
                 user_agent: RwLock::new(DEFAULT_USER_AGENT.to_string()),
                 csrf_token: RwLock::new(None),
@@ -416,6 +432,367 @@ impl DiscourseClient {
         Ok(())
     }
 
+    /// 创建回复（可选指定回复目标楼层与草稿键值）。
+    pub async fn create_reply(
+        &self,
+        topic_id: u64,
+        raw: &str,
+        reply_to_post_number: Option<u32>,
+        draft_key: Option<&str>,
+    ) -> Result<CreatePostOutcome, DiscourseError> {
+        self.ensure_csrf_for_write().await?;
+        let mut form = vec![
+            ("topic_id".to_string(), topic_id.to_string()),
+            ("raw".to_string(), raw.to_string()),
+        ];
+        if let Some(no) = reply_to_post_number {
+            form.push(("reply_to_post_number".to_string(), no.to_string()));
+        }
+        if let Some(dk) = draft_key.filter(|s| !s.trim().is_empty()) {
+            form.push(("draft_key".to_string(), dk.to_string()));
+        }
+        let url = format!("{}/posts.json", self.inner.base_url);
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::POST, &url, None, Some(form), &[])
+            .await?;
+        parse_create_post_response(&text, &self.inner.base_url).map_err(DiscourseError::Parse)
+    }
+
+    /// 发布新话题。
+    pub async fn create_topic(
+        &self,
+        title: &str,
+        raw: &str,
+        category_id: u32,
+        tags: &[String],
+        draft_key: Option<&str>,
+    ) -> Result<CreatePostOutcome, DiscourseError> {
+        self.ensure_csrf_for_write().await?;
+        let mut form = vec![
+            ("title".to_string(), title.to_string()),
+            ("raw".to_string(), raw.to_string()),
+            ("category".to_string(), category_id.to_string()),
+            ("archetype".to_string(), "regular".to_string()),
+        ];
+        for tag in tags {
+            let trimmed = tag.trim();
+            if !trimmed.is_empty() {
+                form.push(("tags[]".to_string(), trimmed.to_string()));
+            }
+        }
+        if let Some(dk) = draft_key.filter(|s| !s.trim().is_empty()) {
+            form.push(("draft_key".to_string(), dk.to_string()));
+        }
+        let url = format!("{}/posts.json", self.inner.base_url);
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::POST, &url, None, Some(form), &[])
+            .await?;
+        parse_create_post_response(&text, &self.inner.base_url).map_err(DiscourseError::Parse)
+    }
+
+    /// 拉取单个帖子完整数据（包含 `raw` 源码与最新互动态）。
+    pub async fn fetch_post(&self, post_id: u64) -> Result<TopicPost, DiscourseError> {
+        let url = format!("{}/posts/{post_id}.json", self.inner.base_url);
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::GET, &url, None, None, &[])
+            .await?;
+        parse_single_post_json(&text, &self.inner.base_url)
+            .map_err(|e| DiscourseError::Parse(e.to_string()))
+    }
+
+    /// 获取帖子原始 Markdown 文本（用于二次编辑）。
+    pub async fn fetch_post_raw(&self, post_id: u64) -> Result<String, DiscourseError> {
+        let post = self.fetch_post(post_id).await?;
+        post.raw
+            .ok_or_else(|| DiscourseError::Parse("服务端未返回该楼层的 raw 源码".to_string()))
+    }
+
+    /// 编辑并更新已有帖子。
+    pub async fn update_post(
+        &self,
+        post_id: u64,
+        raw: &str,
+        edit_reason: Option<&str>,
+    ) -> Result<TopicPost, DiscourseError> {
+        self.ensure_csrf_for_write().await?;
+        let mut form = vec![("post[raw]".to_string(), raw.to_string())];
+        if let Some(reason) = edit_reason.map(str::trim).filter(|s| !s.is_empty()) {
+            form.push(("post[edit_reason]".to_string(), reason.to_string()));
+        }
+        let url = format!("{}/posts/{post_id}.json", self.inner.base_url);
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::PUT, &url, None, Some(form), &[])
+            .await?;
+        parse_single_post_json(&text, &self.inner.base_url)
+            .map_err(|e| DiscourseError::Parse(e.to_string()))
+    }
+
+    /// 点赞楼层（`post_action_type_id = 2`）。
+    pub async fn like_post(&self, post_id: u64) -> Result<(), DiscourseError> {
+        self.ensure_csrf_for_write().await?;
+        let url = format!("{}/post_actions", self.inner.base_url);
+        let form = vec![
+            ("id".to_string(), post_id.to_string()),
+            ("post_action_type_id".to_string(), "2".to_string()),
+        ];
+        let _ = self
+            .send_text_allow_statuses(Method::POST, &url, None, Some(form), &[])
+            .await?;
+        Ok(())
+    }
+
+    /// 取消楼层点赞。
+    pub async fn unlike_post(&self, post_id: u64) -> Result<(), DiscourseError> {
+        self.ensure_csrf_for_write().await?;
+        let url = format!(
+            "{}/post_actions/{post_id}?post_action_type_id=2",
+            self.inner.base_url
+        );
+        let _ = self
+            .send_text_allow_statuses(Method::DELETE, &url, None, None, &[])
+            .await?;
+        Ok(())
+    }
+
+    /// 切换指定表情回应（`discourse-reactions` 插件）。
+    pub async fn toggle_reaction(
+        &self,
+        post_id: u64,
+        reaction: &str,
+    ) -> Result<ReactionToggleResult, DiscourseError> {
+        self.ensure_csrf_for_write().await?;
+        let mut url = Url::parse(&format!(
+            "{}/discourse-reactions/posts/{post_id}/custom-reactions",
+            self.inner.base_url
+        ))
+        .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        url.path_segments_mut()
+            .map_err(|_| DiscourseError::Parse("构造表情回应路径失败".to_string()))?
+            .push(reaction.trim())
+            .push("toggle.json");
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::PUT, url.as_str(), None, None, &[])
+            .await?;
+        parse_reaction_toggle_json(&text).map_err(|e| DiscourseError::Parse(e.to_string()))
+    }
+
+    /// 添加书签（`Topic` 或 `Post`），返回服务端分配的 `bookmark_id`。
+    pub async fn bookmark_target(
+        &self,
+        bookmarkable_type: &str,
+        bookmarkable_id: u64,
+        name: Option<&str>,
+    ) -> Result<u64, DiscourseError> {
+        self.ensure_csrf_for_write().await?;
+        let mut form = vec![
+            ("bookmarkable_id".to_string(), bookmarkable_id.to_string()),
+            (
+                "bookmarkable_type".to_string(),
+                bookmarkable_type.to_string(),
+            ),
+        ];
+        if let Some(note) = name.map(str::trim).filter(|s| !s.is_empty()) {
+            form.push(("name".to_string(), note.to_string()));
+        }
+        let url = format!("{}/bookmarks.json", self.inner.base_url);
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::POST, &url, None, Some(form), &[])
+            .await?;
+        let val: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        val.get("id")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| DiscourseError::Parse("书签响应缺少 id 字段".to_string()))
+    }
+
+    /// 为整个话题添加书签。
+    pub async fn bookmark_topic(
+        &self,
+        topic_id: u64,
+        name: Option<&str>,
+    ) -> Result<u64, DiscourseError> {
+        self.bookmark_target("Topic", topic_id, name).await
+    }
+
+    /// 为指定楼层添加书签。
+    pub async fn bookmark_post(
+        &self,
+        post_id: u64,
+        name: Option<&str>,
+    ) -> Result<u64, DiscourseError> {
+        self.bookmark_target("Post", post_id, name).await
+    }
+
+    /// 删除指定书签。
+    pub async fn delete_bookmark(&self, bookmark_id: u64) -> Result<(), DiscourseError> {
+        self.ensure_csrf_for_write().await?;
+        let url = format!("{}/bookmarks/{bookmark_id}.json", self.inner.base_url);
+        let _ = self
+            .send_text_allow_statuses(Method::DELETE, &url, None, None, &[404])
+            .await?;
+        Ok(())
+    }
+
+    /// 设置话题通知订阅级别（`0=免打扰 / 1=常规 / 2=追踪 / 3=关注`）。
+    pub async fn set_topic_notification_level(
+        &self,
+        topic_id: u64,
+        level: u8,
+    ) -> Result<(), DiscourseError> {
+        self.ensure_csrf_for_write().await?;
+        let url = format!("{}/t/{topic_id}/notifications", self.inner.base_url);
+        let form = vec![("notification_level".to_string(), level.min(3).to_string())];
+        let _ = self
+            .send_text_allow_statuses(Method::POST, &url, None, Some(form), &[])
+            .await?;
+        Ok(())
+    }
+
+    /// 全站搜索（支持可选 `type_filter`: `topic` / `post` / `user`）。
+    pub async fn global_search(
+        &self,
+        query: &str,
+        page: u32,
+        type_filter: Option<&str>,
+    ) -> Result<GlobalSearchResult, DiscourseError> {
+        let mut url = Url::parse(&format!("{}/search.json", self.inner.base_url))
+            .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("q", query.trim());
+            if page > 1 {
+                pairs.append_pair("page", &page.to_string());
+            }
+            if let Some(tf) = type_filter.map(str::trim).filter(|s| !s.is_empty()) {
+                pairs.append_pair("type_filter", tf);
+            }
+        }
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
+            .await?;
+        parse_global_search_json(&text, &self.inner.base_url)
+            .map_err(|e| DiscourseError::Parse(e.to_string()))
+    }
+
+    /// 拉取当前登录用户的通知列表（`unread_only` 对应 `filter=unread`）。
+    pub async fn fetch_notifications(
+        &self,
+        unread_only: bool,
+        offset: u32,
+    ) -> Result<NotificationListData, DiscourseError> {
+        let mut url = Url::parse(&format!("{}/notifications.json", self.inner.base_url))
+            .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("limit", "40");
+            if offset > 0 {
+                pairs.append_pair("offset", &offset.to_string());
+            }
+            if unread_only {
+                pairs.append_pair("filter", "unread");
+            }
+        }
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
+            .await?;
+        parse_notifications_json(&text, &self.inner.base_url)
+            .map_err(|e| DiscourseError::Parse(e.to_string()))
+    }
+
+    /// 标记单条通知为已读（若 `id == None` 则标记全部为已读）。
+    pub async fn mark_notifications_read(&self, id: Option<u64>) -> Result<(), DiscourseError> {
+        self.ensure_csrf_for_write().await?;
+        let url = format!("{}/notifications/mark-read", self.inner.base_url);
+        let form = id.map(|nid| vec![("id".to_string(), nid.to_string())]);
+        let _ = self
+            .send_text_allow_statuses(Method::PUT, &url, None, form, &[])
+            .await?;
+        Ok(())
+    }
+
+    /// 保存或更新服务端草稿（遭遇 HTTP 409 返回 `DiscourseError::DraftConflict`）。
+    pub async fn save_draft(
+        &self,
+        draft_key: &str,
+        data_json: &str,
+        sequence: u32,
+        force_save: bool,
+    ) -> Result<u32, DiscourseError> {
+        self.ensure_csrf_for_write().await?;
+        let mut form = vec![
+            ("draft_key".to_string(), draft_key.to_string()),
+            ("data".to_string(), data_json.to_string()),
+            ("sequence".to_string(), sequence.to_string()),
+        ];
+        if force_save {
+            form.push(("force_save".to_string(), "true".to_string()));
+        }
+        let url = format!("{}/drafts.json", self.inner.base_url);
+        let (status, text) = self
+            .send_text_allow_statuses(Method::POST, &url, None, Some(form), &[409])
+            .await?;
+        if status == 409 {
+            return Err(DiscourseError::DraftConflict);
+        }
+        let val: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+        let next_seq = val
+            .get("draft_sequence")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32)
+            .unwrap_or(sequence + 1);
+        Ok(next_seq)
+    }
+
+    /// 删除服务端草稿（若草稿已被清理则返回 `Ok(())`）。
+    pub async fn delete_draft(&self, draft_key: &str, sequence: u32) -> Result<(), DiscourseError> {
+        self.ensure_csrf_for_write().await?;
+        let mut url = Url::parse(&format!("{}/drafts", self.inner.base_url))
+            .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        url.path_segments_mut()
+            .map_err(|_| DiscourseError::Parse("构造草稿路径失败".to_string()))?
+            .push(&format!("{draft_key}.json"));
+        url.query_pairs_mut()
+            .append_pair("sequence", &sequence.to_string());
+        let _ = self
+            .send_text_allow_statuses(Method::DELETE, url.as_str(), None, None, &[404])
+            .await?;
+        Ok(())
+    }
+
+    /// 执行一轮 MessageBus 长轮询（`Dont-Chunk: true` 稳健模式）。
+    pub async fn poll_message_bus(
+        &self,
+        client_id: &str,
+        channels: &[(String, i64)],
+        seq: u64,
+    ) -> Result<Vec<MessageBusEvent>, DiscourseError> {
+        if channels.is_empty() {
+            return Ok(Vec::new());
+        }
+        let url = format!("{}/message-bus/{client_id}/poll", self.inner.base_url);
+        let mut form: Vec<(String, String)> = Vec::with_capacity(channels.len() + 1);
+        for (channel, last_id) in channels {
+            form.push((channel.clone(), last_id.to_string()));
+        }
+        form.push(("__seq".to_string(), seq.to_string()));
+
+        let mut extra = HeaderMap::new();
+        extra.insert("X-SILENCE-LOGGER", HeaderValue::from_static("true"));
+        extra.insert("Dont-Chunk", HeaderValue::from_static("true"));
+
+        let (_status, text) = self
+            .send_request_with_client(
+                &self.inner.http_long_poll,
+                Method::POST,
+                &url,
+                Some(extra),
+                Some(RequestPayload::Form(form)),
+                &[],
+            )
+            .await?;
+        parse_message_bus_events(&text).map_err(|e| DiscourseError::Parse(e.to_string()))
+    }
+
     /// 通用二进制资源拉取（供 GPUI 图片代理加载带认证/过盾的站内图与头像）。
     pub async fn fetch_raw_resource(
         &self,
@@ -485,6 +862,26 @@ impl DiscourseClient {
         form: Option<Vec<(String, String)>>,
         allowed_non_2xx: &[u16],
     ) -> Result<(u16, String), DiscourseError> {
+        self.send_request_with_client(
+            &self.inner.http,
+            method,
+            url,
+            extra_headers,
+            form.map(RequestPayload::Form),
+            allowed_non_2xx,
+        )
+        .await
+    }
+
+    async fn send_request_with_client(
+        &self,
+        http_client: &Client,
+        method: Method,
+        url: &str,
+        extra_headers: Option<HeaderMap>,
+        payload: Option<RequestPayload>,
+        allowed_non_2xx: &[u16],
+    ) -> Result<(u16, String), DiscourseError> {
         let ua = self
             .inner
             .user_agent
@@ -492,9 +889,7 @@ impl DiscourseClient {
             .map(|s| s.clone())
             .unwrap_or_else(|_| DEFAULT_USER_AGENT.to_string());
 
-        let mut builder = self
-            .inner
-            .http
+        let mut builder = http_client
             .request(method.clone(), url)
             .header(USER_AGENT, ua)
             .header(ACCEPT, "application/json, text/javascript, */*; q=0.01")
@@ -524,8 +919,14 @@ impl DiscourseClient {
         if let Some(extra) = extra_headers {
             builder = builder.headers(extra);
         }
-        if let Some(form_fields) = form {
-            builder = builder.form(&form_fields);
+        match payload {
+            Some(RequestPayload::Form(form_fields)) => {
+                builder = builder.form(&form_fields);
+            }
+            Some(RequestPayload::Json(json_val)) => {
+                builder = builder.json(&json_val);
+            }
+            None => {}
         }
 
         let resp = builder

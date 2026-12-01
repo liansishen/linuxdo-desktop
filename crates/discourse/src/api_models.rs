@@ -151,6 +151,20 @@ pub struct TopicListPage {
     pub next_page: u32,
 }
 
+/// 帖子表情回应统计项（来自 `discourse-reactions` 插件）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostReaction {
+    pub id: String,
+    pub count: u32,
+}
+
+/// 切换表情回应后的权威返回结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReactionToggleResult {
+    pub reactions: Vec<PostReaction>,
+    pub current_user_reaction: Option<String>,
+}
+
 /// 真实帖子楼层模型。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TopicPost {
@@ -164,6 +178,20 @@ pub struct TopicPost {
     pub created_at: String,
     pub updated_at: String,
     pub like_count: u32,
+    #[serde(default)]
+    pub liked: bool,
+    #[serde(default)]
+    pub bookmarked: bool,
+    #[serde(default)]
+    pub bookmark_id: Option<u64>,
+    #[serde(default)]
+    pub reactions: Vec<PostReaction>,
+    #[serde(default)]
+    pub current_user_reaction: Option<String>,
+    #[serde(default)]
+    pub can_edit: bool,
+    #[serde(default)]
+    pub raw: Option<String>,
     pub reply_count: u32,
     pub reply_to_post_number: Option<u32>,
     pub moderator: bool,
@@ -198,6 +226,14 @@ pub struct TopicDetailData {
     pub participant_count: u32,
     #[serde(default)]
     pub participants: Vec<TopicParticipant>,
+    #[serde(default = "default_notification_level")]
+    pub notification_level: u8,
+    #[serde(default)]
+    pub bookmarked: bool,
+    #[serde(default)]
+    pub bookmark_id: Option<u64>,
+    #[serde(default)]
+    pub draft_sequence: u32,
     pub created_at: String,
     pub last_posted_at: String,
     pub closed: bool,
@@ -206,6 +242,84 @@ pub struct TopicDetailData {
     pub tags: Vec<String>,
     pub stream_post_ids: Vec<u64>,
     pub posts: Vec<TopicPost>,
+}
+
+fn default_notification_level() -> u8 {
+    1
+}
+
+/// 全站搜索命中的帖子条目。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchPostHit {
+    pub post_id: u64,
+    pub topic_id: u64,
+    pub post_number: u32,
+    pub username: String,
+    pub name: Option<String>,
+    pub avatar_url: Option<String>,
+    pub blurb: String,
+    pub created_at: String,
+    pub topic_title: String,
+    pub category_id: Option<u32>,
+}
+
+/// 全站搜索命中的用户条目。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchUserHit {
+    pub id: u64,
+    pub username: String,
+    pub name: Option<String>,
+    pub avatar_url: Option<String>,
+}
+
+/// 全站搜索结果集。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalSearchResult {
+    pub posts: Vec<SearchPostHit>,
+    pub users: Vec<SearchUserHit>,
+    pub has_more_posts: bool,
+}
+
+/// 单条论坛通知模型。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationItem {
+    pub id: u64,
+    pub notification_type: u32,
+    pub read: bool,
+    pub created_at: String,
+    pub topic_id: Option<u64>,
+    pub post_number: Option<u32>,
+    pub slug: Option<String>,
+    pub topic_title: Option<String>,
+    pub acting_username: Option<String>,
+    pub avatar_url: Option<String>,
+    pub excerpt: Option<String>,
+}
+
+/// 通知列表响应结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationListData {
+    pub notifications: Vec<NotificationItem>,
+    pub total_rows: usize,
+}
+
+/// MessageBus 实时消息条目。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageBusEvent {
+    pub channel: String,
+    pub message_id: i64,
+    #[serde(default)]
+    pub data: serde_json::Value,
+}
+
+/// 发帖或回帖接口响应解析结果。
+#[derive(Debug, Clone)]
+pub struct CreatePostOutcome {
+    pub post: Option<TopicPost>,
+    pub topic_id: Option<u64>,
+    pub enqueued: bool,
+    pub pending_count: u32,
+    pub draft_sequence: Option<u32>,
 }
 
 /// 将站内相对资源 URL（如分类图标、头像、上传图片）转换为绝对 URL。
@@ -375,6 +489,19 @@ struct RawActionSummaryItem {
     id: u32,
     #[serde(default)]
     count: u32,
+    #[serde(default)]
+    acted: bool,
+    #[allow(dead_code)]
+    #[serde(default)]
+    can_act: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawPostReaction {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    count: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -414,6 +541,18 @@ struct RawPostItem {
     read: bool,
     #[serde(default)]
     ios_device_name: Option<String>,
+    #[serde(default)]
+    can_edit: bool,
+    #[serde(default)]
+    bookmarked: bool,
+    #[serde(default)]
+    bookmark_id: Option<u64>,
+    #[serde(default)]
+    reactions: Vec<RawPostReaction>,
+    #[serde(default)]
+    current_user_reaction: Option<RawPostReaction>,
+    #[serde(default)]
+    raw: Option<String>,
 }
 
 fn default_post_type() -> u32 {
@@ -446,6 +585,18 @@ struct RawTopicParticipant {
 struct RawTopicDetails {
     #[serde(default)]
     participants: Vec<RawTopicParticipant>,
+    #[serde(default)]
+    notification_level: Option<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawTopicBookmark {
+    #[serde(default)]
+    id: Option<u64>,
+    #[serde(default)]
+    bookmarkable_id: Option<u64>,
+    #[serde(default)]
+    bookmarkable_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -467,6 +618,14 @@ struct RawTopicDetailEnvelope {
     participant_count: u32,
     #[serde(default)]
     details: Option<RawTopicDetails>,
+    #[serde(default)]
+    bookmarked: bool,
+    #[serde(default)]
+    bookmark_id: Option<u64>,
+    #[serde(default)]
+    bookmarks: Vec<RawTopicBookmark>,
+    #[serde(default)]
+    draft_sequence: Option<u32>,
     #[serde(default)]
     created_at: String,
     #[serde(default)]
@@ -636,10 +795,41 @@ pub fn parse_topic_detail_json(
         stream: Vec::new(),
         posts: Vec::new(),
     });
+
+    let mut topic_bookmarked = raw.bookmarked;
+    let mut topic_bookmark_id = raw.bookmark_id;
+    let mut post_bookmark_map: HashMap<u64, u64> = HashMap::new();
+    for bm in &raw.bookmarks {
+        match bm.bookmarkable_type.as_deref() {
+            Some("Topic") => {
+                topic_bookmarked = true;
+                if topic_bookmark_id.is_none() {
+                    topic_bookmark_id = bm.id;
+                }
+            }
+            Some("Post") => {
+                if let (Some(target_id), Some(bm_id)) = (bm.bookmarkable_id, bm.id) {
+                    post_bookmark_map.insert(target_id, bm_id);
+                }
+            }
+            _ => {}
+        }
+    }
+    if topic_bookmark_id.is_some() {
+        topic_bookmarked = true;
+    }
+
     let posts = stream
         .posts
         .into_iter()
-        .map(|p| convert_raw_post(p, base_url))
+        .map(|p| {
+            let mut post = convert_raw_post(p, base_url);
+            if let Some(&bm_id) = post_bookmark_map.get(&post.id) {
+                post.bookmarked = true;
+                post.bookmark_id.get_or_insert(bm_id);
+            }
+            post
+        })
         .collect();
     let tags = raw
         .tags
@@ -648,9 +838,13 @@ pub fn parse_topic_detail_json(
         .filter(|s| !s.trim().is_empty())
         .collect();
     let last_posted_at = raw.last_posted_at.unwrap_or_else(|| raw.created_at.clone());
+    let mut notification_level = 1u8;
     let participants: Vec<TopicParticipant> = raw
         .details
         .map(|d| {
+            if let Some(level) = d.notification_level {
+                notification_level = level.min(3);
+            }
             d.participants
                 .into_iter()
                 .take(8)
@@ -680,6 +874,10 @@ pub fn parse_topic_detail_json(
         like_count: raw.like_count,
         participant_count,
         participants,
+        notification_level,
+        bookmarked: topic_bookmarked,
+        bookmark_id: topic_bookmark_id,
+        draft_sequence: raw.draft_sequence.unwrap_or(0),
         created_at: raw.created_at,
         last_posted_at,
         closed: raw.closed,
@@ -709,15 +907,364 @@ pub fn parse_post_stream_json(
     Ok(posts)
 }
 
+/// 解析单条帖子响应（`/posts/{id}.json` 或含 `{ "post": ... }` 外壳的响应）。
+pub fn parse_single_post_json(
+    json: &str,
+    base_url: &str,
+) -> Result<TopicPost, serde_json::Error> {
+    let val: serde_json::Value = serde_json::from_str(json)?;
+    let post_val = val.get("post").cloned().unwrap_or(val);
+    let raw: RawPostItem = serde_json::from_value(post_val)?;
+    Ok(convert_raw_post(raw, base_url))
+}
+
+/// 解析发帖/回帖响应，统一提取新楼层、话题 ID、草稿序列号及审核队列标记。
+pub fn parse_create_post_response(json: &str, base_url: &str) -> Result<CreatePostOutcome, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("响应 JSON 解析失败: {e}"))?;
+
+    if val.get("action").and_then(|a| a.as_str()) == Some("enqueued") {
+        let pending_count = val
+            .get("pending_count")
+            .and_then(|c| c.as_u64())
+            .unwrap_or(1) as u32;
+        return Ok(CreatePostOutcome {
+            post: None,
+            topic_id: None,
+            enqueued: true,
+            pending_count,
+            draft_sequence: None,
+        });
+    }
+
+    if val.get("success").and_then(|s| s.as_bool()) == Some(false) {
+        let err_msg = extract_error_list(&val).unwrap_or_else(|| "发帖或回复被服务端拒绝".into());
+        return Err(err_msg);
+    }
+
+    let draft_sequence = val
+        .get("target")
+        .and_then(|t| t.get("draft_sequence"))
+        .or_else(|| val.get("draft_sequence"))
+        .and_then(|n| n.as_u64())
+        .map(|n| n as u32);
+
+    let post_val = val.get("post").filter(|v| v.is_object()).cloned().or_else(|| {
+        if val.get("id").is_some() && val.get("post_number").is_some() {
+            Some(val.clone())
+        } else {
+            None
+        }
+    });
+
+    let post_topic_id = post_val
+        .as_ref()
+        .and_then(|p| p.get("topic_id"))
+        .and_then(|id| id.as_u64());
+    let top_topic_id = val.get("topic_id").and_then(|id| id.as_u64());
+
+    let post = match post_val {
+        Some(pv) => Some(
+            serde_json::from_value::<RawPostItem>(pv)
+                .map(|r| convert_raw_post(r, base_url))
+                .map_err(|e| format!("解析新建帖子字段失败: {e}"))?,
+        ),
+        None => None,
+    };
+
+    if post.is_none() && top_topic_id.is_none() {
+        return Err(extract_error_list(&val).unwrap_or_else(|| "服务端未返回帖子对象或话题 ID".into()));
+    }
+
+    Ok(CreatePostOutcome {
+        post,
+        topic_id: post_topic_id.or(top_topic_id),
+        enqueued: false,
+        pending_count: 0,
+        draft_sequence,
+    })
+}
+
+fn extract_error_list(val: &serde_json::Value) -> Option<String> {
+    if let Some(arr) = val.get("errors").and_then(|e| e.as_array()) {
+        let joined: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+        if !joined.is_empty() {
+            return Some(joined.join("；"));
+        }
+    }
+    val.get("error")
+        .and_then(|e| e.as_str())
+        .map(str::to_string)
+}
+
+/// 解析切换表情回应响应（`/discourse-reactions/posts/{id}/custom-reactions/{name}/toggle.json`）。
+pub fn parse_reaction_toggle_json(json: &str) -> Result<ReactionToggleResult, serde_json::Error> {
+    #[derive(Debug, Deserialize)]
+    struct RawToggleEnvelope {
+        #[serde(default)]
+        reactions: Vec<RawPostReaction>,
+        #[serde(default)]
+        current_user_reaction: Option<RawPostReaction>,
+    }
+
+    let raw: RawToggleEnvelope = serde_json::from_str(json)?;
+    Ok(ReactionToggleResult {
+        reactions: raw
+            .reactions
+            .into_iter()
+            .filter(|r| r.count > 0 && !r.id.is_empty())
+            .map(|r| PostReaction {
+                id: r.id,
+                count: r.count,
+            })
+            .collect(),
+        current_user_reaction: raw
+            .current_user_reaction
+            .map(|r| r.id)
+            .filter(|s| !s.is_empty()),
+    })
+}
+
+/// 解析全站搜索结果（`/search.json`）。
+pub fn parse_global_search_json(
+    json: &str,
+    base_url: &str,
+) -> Result<GlobalSearchResult, serde_json::Error> {
+    #[derive(Debug, Deserialize)]
+    struct RawSearchTopic {
+        id: u64,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        category_id: Option<u32>,
+    }
+    #[derive(Debug, Deserialize)]
+    struct RawSearchPost {
+        id: u64,
+        #[serde(default)]
+        topic_id: Option<u64>,
+        #[serde(default = "default_post_type")]
+        post_number: u32,
+        #[serde(default)]
+        username: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        avatar_template: String,
+        #[serde(default)]
+        blurb: String,
+        #[serde(default)]
+        created_at: String,
+    }
+    #[derive(Debug, Deserialize)]
+    struct RawSearchUser {
+        id: u64,
+        #[serde(default)]
+        username: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        avatar_template: String,
+    }
+    #[derive(Debug, Deserialize)]
+    struct RawGroupedResult {
+        #[serde(default)]
+        more_posts: Option<bool>,
+        #[serde(default)]
+        more_full_page_results: Option<bool>,
+    }
+    #[derive(Debug, Deserialize)]
+    struct RawSearchEnvelope {
+        #[serde(default)]
+        posts: Vec<RawSearchPost>,
+        #[serde(default)]
+        topics: Vec<RawSearchTopic>,
+        #[serde(default)]
+        users: Vec<RawSearchUser>,
+        #[serde(default)]
+        grouped_search_result: Option<RawGroupedResult>,
+    }
+
+    let raw: RawSearchEnvelope = serde_json::from_str(json)?;
+    let topic_map: HashMap<u64, RawSearchTopic> =
+        raw.topics.into_iter().map(|t| (t.id, t)).collect();
+
+    let posts = raw
+        .posts
+        .into_iter()
+        .filter_map(|p| {
+            let tid = p.topic_id?;
+            let topic_info = topic_map.get(&tid);
+            Some(SearchPostHit {
+                post_id: p.id,
+                topic_id: tid,
+                post_number: p.post_number,
+                username: p.username,
+                name: clean_optional_str(p.name),
+                avatar_url: resolve_avatar_url(&p.avatar_template, base_url, 64),
+                blurb: clean_excerpt_text(&p.blurb),
+                created_at: p.created_at,
+                topic_title: topic_info
+                    .map(|t| t.title.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("话题 #{tid}")),
+                category_id: topic_info.and_then(|t| t.category_id),
+            })
+        })
+        .collect();
+
+    let users = raw
+        .users
+        .into_iter()
+        .map(|u| SearchUserHit {
+            id: u.id,
+            username: u.username,
+            name: clean_optional_str(u.name),
+            avatar_url: resolve_avatar_url(&u.avatar_template, base_url, 64),
+        })
+        .collect();
+
+    let has_more_posts = raw
+        .grouped_search_result
+        .map(|g| g.more_full_page_results.unwrap_or(false) || g.more_posts.unwrap_or(false))
+        .unwrap_or(false);
+
+    Ok(GlobalSearchResult {
+        posts,
+        users,
+        has_more_posts,
+    })
+}
+
+/// 解析用户通知列表 JSON（`/notifications.json`）。
+pub fn parse_notifications_json(
+    json: &str,
+    base_url: &str,
+) -> Result<NotificationListData, serde_json::Error> {
+    #[derive(Debug, Deserialize)]
+    struct RawNotification {
+        id: u64,
+        #[serde(default)]
+        notification_type: u32,
+        #[serde(default)]
+        read: bool,
+        #[serde(default)]
+        created_at: String,
+        #[serde(default)]
+        topic_id: Option<u64>,
+        #[serde(default)]
+        post_number: Option<u32>,
+        #[serde(default)]
+        slug: Option<String>,
+        #[serde(default)]
+        fancy_title: Option<String>,
+        #[serde(default)]
+        acting_user_avatar_template: Option<String>,
+        #[serde(default)]
+        data: serde_json::Value,
+    }
+    #[derive(Debug, Deserialize)]
+    struct RawNotificationEnvelope {
+        #[serde(default)]
+        notifications: Vec<RawNotification>,
+        #[serde(default)]
+        total_rows_notifications: Option<usize>,
+    }
+
+    let raw: RawNotificationEnvelope = serde_json::from_str(json)?;
+    let total = raw.total_rows_notifications.unwrap_or(raw.notifications.len());
+    let notifications = raw
+        .notifications
+        .into_iter()
+        .map(|n| {
+            let data_obj = match n.data {
+                serde_json::Value::String(s) => {
+                    serde_json::from_str::<serde_json::Value>(&s).unwrap_or(serde_json::Value::Null)
+                }
+                other => other,
+            };
+            let topic_title = data_obj
+                .get("topic_title")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or(n.fancy_title)
+                .map(|s| clean_excerpt_text(&s))
+                .filter(|s| !s.is_empty());
+            let acting_username = data_obj
+                .get("display_username")
+                .or_else(|| data_obj.get("username"))
+                .or_else(|| data_obj.get("original_username"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let avatar_tmpl = n
+                .acting_user_avatar_template
+                .as_deref()
+                .or_else(|| {
+                    data_obj
+                        .get("acting_user_avatar_template")
+                        .or_else(|| data_obj.get("avatar_template"))
+                        .and_then(|v| v.as_str())
+                })
+                .unwrap_or("");
+            let excerpt = data_obj
+                .get("badge_name")
+                .or_else(|| data_obj.get("boost_raw"))
+                .or_else(|| data_obj.get("group_name"))
+                .and_then(|v| v.as_str())
+                .map(clean_excerpt_text)
+                .filter(|s| !s.is_empty());
+
+            NotificationItem {
+                id: n.id,
+                notification_type: n.notification_type,
+                read: n.read,
+                created_at: n.created_at,
+                topic_id: n.topic_id,
+                post_number: n.post_number,
+                slug: clean_optional_str(n.slug),
+                topic_title,
+                acting_username,
+                avatar_url: resolve_avatar_url(avatar_tmpl, base_url, 64),
+                excerpt,
+            }
+        })
+        .collect();
+
+    Ok(NotificationListData {
+        notifications,
+        total_rows: total,
+    })
+}
+
+/// 解析 MessageBus `/message-bus/{client_id}/poll` 返回的 JSON 消息数组。
+pub fn parse_message_bus_events(json: &str) -> Result<Vec<MessageBusEvent>, serde_json::Error> {
+    let trimmed = json.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str(trimmed)
+}
+
 fn convert_raw_post(raw: RawPostItem, base_url: &str) -> TopicPost {
-    let like_from_summary = raw
-        .actions_summary
-        .iter()
-        .find(|a| a.id == 2)
-        .map(|a| a.count)
-        .unwrap_or(0);
+    let like_item = raw.actions_summary.iter().find(|a| a.id == 2);
+    let like_from_summary = like_item.map(|a| a.count).unwrap_or(0);
     let like_count = raw.like_count.unwrap_or(like_from_summary);
+    let liked = like_item.is_some_and(|a| a.acted);
     let avatar_url = resolve_avatar_url(&raw.avatar_template, base_url, 96);
+    let reactions = raw
+        .reactions
+        .into_iter()
+        .filter(|r| r.count > 0 && !r.id.is_empty())
+        .map(|r| PostReaction {
+            id: r.id,
+            count: r.count,
+        })
+        .collect();
+    let current_user_reaction = raw
+        .current_user_reaction
+        .map(|r| r.id)
+        .filter(|s| !s.is_empty());
 
     TopicPost {
         id: raw.id,
@@ -730,6 +1277,13 @@ fn convert_raw_post(raw: RawPostItem, base_url: &str) -> TopicPost {
         created_at: raw.created_at,
         updated_at: raw.updated_at,
         like_count,
+        liked,
+        bookmarked: raw.bookmarked,
+        bookmark_id: raw.bookmark_id,
+        reactions,
+        current_user_reaction,
+        can_edit: raw.can_edit,
+        raw: clean_optional_str(raw.raw),
         reply_count: raw.reply_count,
         reply_to_post_number: raw.reply_to_post_number,
         moderator: raw.moderator,
@@ -958,5 +1512,77 @@ mod tests {
             Some("iPhone 16 Pro")
         );
         assert_eq!(detail.posts[0].cooked, "<p>Hello Discourse</p>");
+    }
+
+    #[test]
+    fn parses_search_notifications_reactions_and_create_post_payloads() {
+        let search_json = r#"{
+            "topics": [{"id": 100, "title": "GPUI 开发笔记", "category_id": 4}],
+            "posts": [{
+                "id": 999,
+                "topic_id": 100,
+                "post_number": 3,
+                "username": "neo",
+                "avatar_template": "/user_avatar/linux.do/neo/{size}/1.png",
+                "blurb": "<span class='search-highlight'>桌面端</span> 性能优化",
+                "created_at": "2026-12-01T08:00:00Z"
+            }],
+            "users": [{
+                "id": 7,
+                "username": "alice",
+                "name": "Alice",
+                "avatar_template": "/user_avatar/linux.do/alice/{size}/2.png"
+            }],
+            "grouped_search_result": {"more_full_page_results": true}
+        }"#;
+        let search = parse_global_search_json(search_json, "https://linux.do").unwrap();
+        assert!(search.has_more_posts);
+        assert_eq!(search.posts.len(), 1);
+        assert_eq!(search.posts[0].topic_title, "GPUI 开发笔记");
+        assert_eq!(search.posts[0].blurb, "桌面端 性能优化");
+        assert_eq!(search.users[0].name.as_deref(), Some("Alice"));
+
+        let notif_json = r#"{
+            "notifications": [{
+                "id": 88,
+                "notification_type": 2,
+                "read": false,
+                "created_at": "2026-12-01T09:00:00Z",
+                "topic_id": 100,
+                "post_number": 5,
+                "data": "{\"topic_title\":\"标题测试\",\"display_username\":\"Bob\"}"
+            }],
+            "total_rows_notifications": 12
+        }"#;
+        let notifs = parse_notifications_json(notif_json, "https://linux.do").unwrap();
+        assert_eq!(notifs.total_rows, 12);
+        assert_eq!(notifs.notifications[0].topic_title.as_deref(), Some("标题测试"));
+        assert_eq!(notifs.notifications[0].acting_username.as_deref(), Some("Bob"));
+
+        let react_json = r#"{
+            "reactions": [{"id": "heart", "count": 4}, {"id": "tada", "count": 0}],
+            "current_user_reaction": {"id": "heart", "count": 1}
+        }"#;
+        let react = parse_reaction_toggle_json(react_json).unwrap();
+        assert_eq!(react.reactions.len(), 1);
+        assert_eq!(react.current_user_reaction.as_deref(), Some("heart"));
+
+        let create_json = r#"{
+            "action": "create_post",
+            "post": {
+                "id": 202,
+                "topic_id": 100,
+                "post_number": 4,
+                "username": "neo",
+                "cooked": "<p>reply</p>",
+                "can_edit": true
+            },
+            "target": {"draft_sequence": 5}
+        }"#;
+        let created = parse_create_post_response(create_json, "https://linux.do").unwrap();
+        assert!(!created.enqueued);
+        assert_eq!(created.topic_id, Some(100));
+        assert_eq!(created.draft_sequence, Some(5));
+        assert!(created.post.unwrap().can_edit);
     }
 }

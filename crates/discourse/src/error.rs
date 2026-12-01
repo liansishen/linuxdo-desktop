@@ -17,6 +17,14 @@ pub enum DiscourseError {
     #[error("请求过于频繁，请稍后重试")]
     RateLimited { retry_after_secs: Option<u64> },
 
+    /// 服务端存在更新的草稿序号（HTTP 409）。
+    #[error("云端存在更新的草稿版本，请确认是否覆盖（HTTP 409）")]
+    DraftConflict,
+
+    /// 发帖或回帖已提交至服务端人工审核队列。
+    #[error("内容已提交审核队列（当前待审 {pending_count} 条）")]
+    Enqueued { pending_count: u32 },
+
     /// 其他非 2xx HTTP 状态码。
     #[error("服务端返回异常状态码 HTTP {status}: {body_preview}")]
     HttpStatus { status: u16, body_preview: String },

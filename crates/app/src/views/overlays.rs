@@ -38,6 +38,18 @@ impl WorkspaceView {
             layers.push(self.render_account_panel_overlay(&palette, cx));
         }
 
+        if let Some(notifs) = self.render_notifications_overlay(&palette, cx) {
+            layers.push(notifs);
+        }
+
+        if let Some(search) = self.render_search_overlay(&palette, cx) {
+            layers.push(search);
+        }
+
+        if let Some(composer) = self.render_composer_overlay(&palette, cx) {
+            layers.push(composer);
+        }
+
         if let Some(quoted) = self.render_quoted_post_preview_overlay(&palette, cx) {
             layers.push(quoted);
         }

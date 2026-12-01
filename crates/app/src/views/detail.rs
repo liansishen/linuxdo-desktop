@@ -198,9 +198,21 @@ impl WorkspaceView {
                                                     })
                                                     .children(visible_posts.into_iter().map(
                                                         |rp| {
+                                                            let can_edit_post = rp.post.can_edit
+                                                                || self
+                                                                    .current_user
+                                                                    .as_ref()
+                                                                    .is_some_and(|u| {
+                                                                        u.username == rp.post.username
+                                                                    });
+                                                            let picker_open = self
+                                                                .reaction_picker_post_id
+                                                                == Some(rp.post.id);
                                                             Self::render_post_item(
                                                                 detail.id,
                                                                 rp,
+                                                                can_edit_post,
+                                                                picker_open,
                                                                 &palette,
                                                                 weak_view.clone(),
                                                             )
@@ -297,6 +309,60 @@ impl WorkspaceView {
                             .items_center()
                             .gap_1()
                             .flex_shrink_0()
+                            .child({
+                                let level_label = match detail.notification_level {
+                                    0 => "免打扰",
+                                    2 => "追踪中",
+                                    3 => "特别关注",
+                                    _ => "常规",
+                                };
+                                let highlighted = detail.notification_level >= 2;
+                                div()
+                                    .id("hdr-topic-notif-level")
+                                    .px_2p5()
+                                    .py(px(3.))
+                                    .rounded(px(8.))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .bg(if highlighted {
+                                        palette.accent_soft
+                                    } else {
+                                        palette.surface1
+                                    })
+                                    .border_1()
+                                    .border_color(if highlighted {
+                                        palette.accent.opacity(0.45)
+                                    } else {
+                                        palette.border
+                                    })
+                                    .text_size(px(12.5))
+                                    .text_color(if highlighted {
+                                        palette.accent
+                                    } else {
+                                        palette.text_secondary
+                                    })
+                                    .hover(|s| s.border_color(palette.accent))
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.cycle_topic_notification_level(cx);
+                                    }))
+                                    .child(Icon::new(LucideIcon::Bell).size(px(12.5)))
+                                    .child(level_label)
+                            })
+                            .child(
+                                Button::new("hdr-topic-bookmark-btn")
+                                    .ghost()
+                                    .small()
+                                    .icon(
+                                        Icon::new(LucideIcon::Bookmark).when(detail.bookmarked, |ic| {
+                                            ic.text_color(palette.accent)
+                                        }),
+                                    )
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.toggle_topic_bookmark(cx);
+                                    })),
+                            )
                             .when(!self.reading_rail_visible, |row| {
                                 row.child(
                                     Button::new("hdr-refresh-topic-btn")
@@ -521,6 +587,8 @@ impl WorkspaceView {
     fn render_post_item(
         topic_id: u64,
         rendered: &RenderedPost,
+        can_edit_post: bool,
+        reaction_picker_open: bool,
         palette: &ClaudePalette,
         weak_view: WeakEntity<Self>,
     ) -> impl IntoElement {
@@ -533,12 +601,17 @@ impl WorkspaceView {
             .filter(|s| !s.is_empty())
             .unwrap_or(&post.username);
 
+        let weak_like_pill = weak_view.clone();
         let weak_like = weak_view.clone();
         let weak_react = weak_view.clone();
+        let weak_bm = weak_view.clone();
         let weak_reply = weak_view.clone();
+        let weak_edit = weak_view.clone();
         let weak_copy = weak_view.clone();
+        let post_id = post.id;
         let post_id_usize = post.id as usize;
         let post_no = post.post_number;
+        let reply_author_name = author_display_name.to_string();
 
         v_flex()
             .w_full()
@@ -756,66 +829,209 @@ impl WorkspaceView {
                         ),
                 )
             })
-            // 3. 底部轻操作栏：左置点赞胶囊，右置极简圆角图标栏
+            // 3. 表情精选展开条（点击「回应」后按需出现）
+            .when(reaction_picker_open, |col| {
+                const QUICK_REACTIONS: [(&str, &str); 6] = [
+                    ("heart", "❤️"),
+                    ("+1", "👍"),
+                    ("laughing", "😄"),
+                    ("tada", "🎉"),
+                    ("thinking", "🤔"),
+                    ("eyes", "👀"),
+                ];
+                let current_react = post.current_user_reaction.clone();
+                col.child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded(px(10.))
+                        .bg(palette.surface1)
+                        .border_1()
+                        .border_color(palette.border_strong)
+                        .children(QUICK_REACTIONS.into_iter().map(|(rid, emoji)| {
+                            let active = current_react.as_deref() == Some(rid);
+                            let weak_pick = weak_view.clone();
+                            div()
+                                .id(("post-react-pick", post_id_usize * 10 + rid.len()))
+                                .px_2()
+                                .py(px(2.))
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .text_size(px(14.))
+                                .bg(if active {
+                                    palette.accent_soft
+                                } else {
+                                    rgba(0x00000000).into()
+                                })
+                                .hover(|s| s.bg(palette.surface2))
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak_pick.update(cx, |view, cx| {
+                                        view.toggle_post_reaction(post_id, rid.to_string(), cx);
+                                    });
+                                })
+                                .child(emoji)
+                        })),
+                )
+            })
+            // 4. 底部操作栏：左置点赞 + 已聚合表情胶囊，右置点赞/回应/书签/回复/编辑/复制
             .child(
                 h_flex()
                     .w_full()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .pt_1()
-                    .child(if post.like_count > 0 {
+                    .child(
                         h_flex()
                             .items_center()
-                            .gap_1()
-                            .px_2p5()
-                            .py(px(3.))
-                            .rounded_full()
-                            .bg(palette.surface1)
-                            .text_size(px(12.5))
-                            .text_color(palette.text_secondary)
-                            .child(Icon::new(LucideIcon::Heart).size(px(13.)))
-                            .child(format_compact_count(post.like_count))
-                            .into_any_element()
-                    } else {
-                        div().into_any_element()
-                    })
+                            .flex_wrap()
+                            .gap_1p5()
+                            .when(post.like_count > 0 || post.liked, |row| {
+                                row.child(
+                                    h_flex()
+                                        .id(("post-like-pill", post_id_usize))
+                                        .items_center()
+                                        .gap_1()
+                                        .px_2p5()
+                                        .py(px(3.))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(if post.liked {
+                                            palette.accent_soft
+                                        } else {
+                                            palette.surface1
+                                        })
+                                        .text_size(px(12.5))
+                                        .text_color(if post.liked {
+                                            palette.accent
+                                        } else {
+                                            palette.text_secondary
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            let _ = weak_like_pill.update(cx, |view, cx| {
+                                                view.toggle_post_like(post_id, cx);
+                                            });
+                                        })
+                                        .child(Icon::new(LucideIcon::Heart).size(px(13.)))
+                                        .child(format_compact_count(post.like_count)),
+                                )
+                            })
+                            .children(post.reactions.iter().enumerate().map(|(r_idx, r)| {
+                                let rid = r.id.clone();
+                                let active = post.current_user_reaction.as_deref() == Some(rid.as_str());
+                                let emoji_text = reaction_emoji_label(&rid);
+                                let weak_r = weak_view.clone();
+                                div()
+                                    .id(("post-reaction-chip", post_id_usize * 100 + r_idx))
+                                    .px_2()
+                                    .py(px(3.))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .bg(if active {
+                                        palette.accent_soft
+                                    } else {
+                                        palette.surface1
+                                    })
+                                    .border_1()
+                                    .border_color(if active {
+                                        palette.accent.opacity(0.45)
+                                    } else {
+                                        palette.border.opacity(0.5)
+                                    })
+                                    .text_size(px(12.))
+                                    .text_color(if active {
+                                        palette.accent
+                                    } else {
+                                        palette.text_secondary
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        let id_clone = rid.clone();
+                                        let _ = weak_r.update(cx, |view, cx| {
+                                            view.toggle_post_reaction(post_id, id_clone, cx);
+                                        });
+                                    })
+                                    .child(format!("{emoji_text} {}", r.count))
+                            })),
+                    )
                     .child(
                         h_flex()
                             .items_center()
                             .gap_1()
+                            .flex_shrink_0()
                             .child(Self::render_post_icon_action(
                                 ("post-like-btn", post_id_usize),
                                 Icon::new(LucideIcon::Heart).size(px(15.)),
+                                post.liked,
                                 palette,
                                 move |_, _, cx| {
                                     let _ = weak_like.update(cx, |view, cx| {
-                                        view.show_stage3_hint("楼层点赞", cx);
+                                        view.toggle_post_like(post_id, cx);
                                     });
                                 },
                             ))
                             .child(Self::render_post_icon_action(
                                 ("post-react-btn", post_id_usize),
                                 Icon::new(LucideIcon::HeartPlus).size(px(15.)),
+                                reaction_picker_open,
                                 palette,
                                 move |_, _, cx| {
                                     let _ = weak_react.update(cx, |view, cx| {
-                                        view.show_stage3_hint("表情回应", cx);
+                                        view.toggle_reaction_picker(post_id, cx);
+                                    });
+                                },
+                            ))
+                            .child(Self::render_post_icon_action(
+                                ("post-bookmark-btn", post_id_usize),
+                                Icon::new(LucideIcon::Bookmark).size(px(15.)),
+                                post.bookmarked,
+                                palette,
+                                move |_, _, cx| {
+                                    let _ = weak_bm.update(cx, |view, cx| {
+                                        view.toggle_post_bookmark(post_id, cx);
                                     });
                                 },
                             ))
                             .child(Self::render_post_icon_action(
                                 ("post-reply-btn", post_id_usize),
                                 Icon::new(LucideIcon::Reply).size(px(15.)),
+                                false,
                                 palette,
-                                move |_, _, cx| {
+                                move |_, window, cx| {
+                                    let uname = reply_author_name.clone();
                                     let _ = weak_reply.update(cx, |view, cx| {
-                                        view.show_stage3_hint("楼层回复", cx);
+                                        view.open_reply_composer(
+                                            Some(post_no),
+                                            Some(uname),
+                                            window,
+                                            cx,
+                                        );
                                     });
                                 },
                             ))
+                            .when(can_edit_post, |row| {
+                                row.child(Self::render_post_icon_action(
+                                    ("post-edit-btn", post_id_usize),
+                                    Icon::new(LucideIcon::Pencil).size(px(14.5)),
+                                    false,
+                                    palette,
+                                    move |_, window, cx| {
+                                        let _ = weak_edit.update(cx, |view, cx| {
+                                            view.open_edit_post_composer(
+                                                post_id, post_no, window, cx,
+                                            );
+                                        });
+                                    },
+                                ))
+                            })
                             .child(Self::render_post_icon_action(
                                 ("post-more-btn", post_id_usize),
                                 Icon::new(IconName::Ellipsis).size(px(15.)),
+                                false,
                                 palette,
                                 move |_, _, cx| {
                                     let _ = weak_copy.update(cx, |view, cx| {
@@ -830,6 +1046,7 @@ impl WorkspaceView {
     fn render_post_icon_action(
         id: (&'static str, usize),
         icon: Icon,
+        active: bool,
         palette: &ClaudePalette,
         on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut App) + 'static,
     ) -> impl IntoElement {
@@ -842,7 +1059,16 @@ impl WorkspaceView {
             .flex()
             .items_center()
             .justify_center()
-            .text_color(palette.text_muted)
+            .bg(if active {
+                palette.accent_soft
+            } else {
+                rgba(0x00000000).into()
+            })
+            .text_color(if active {
+                palette.accent
+            } else {
+                palette.text_muted
+            })
             .hover(|s| s.bg(palette.surface1).text_color(palette.text_primary))
             .on_click(on_click)
             .child(icon)
@@ -1146,7 +1372,7 @@ impl WorkspaceView {
                     })
                     .into_any_element()
             })
-            // 3. 柔和灰胶囊回复入口（阶段 3 接编辑器）
+            // 3. 柔和灰胶囊回复入口
             .child(
                 h_flex()
                     .id("rail-quick-reply-pill")
@@ -1159,8 +1385,8 @@ impl WorkspaceView {
                     .hover(|s| s.bg(palette.surface3))
                     .items_center()
                     .gap_2()
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.show_stage3_hint("回帖编辑器", cx);
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.open_reply_composer(None, None, window, cx);
                     }))
                     .child(
                         Icon::new(LucideIcon::Pencil)
@@ -1276,10 +1502,12 @@ impl WorkspaceView {
                     .gap_1()
                     .child(Self::render_rail_bottom_icon(
                         "rail-bookmark-btn",
-                        Icon::new(LucideIcon::Bookmark).size(px(15.)),
+                        Icon::new(LucideIcon::Bookmark)
+                            .size(px(15.))
+                            .when(active.data.bookmarked, |ic| ic.text_color(palette.accent)),
                         palette,
                         cx.listener(|view, _, _, cx| {
-                            view.show_stage3_hint("话题书签", cx);
+                            view.toggle_topic_bookmark(cx);
                         }),
                     ))
                     .child(Self::render_rail_bottom_icon(
@@ -1362,5 +1590,19 @@ impl WorkspaceView {
                 view.show_error(err_msg, false, cx);
             });
         }
+    }
+}
+
+fn reaction_emoji_label(id: &str) -> String {
+    match id {
+        "heart" => "❤️".to_string(),
+        "+1" => "👍".to_string(),
+        "laughing" => "😄".to_string(),
+        "tada" => "🎉".to_string(),
+        "thinking" => "🤔".to_string(),
+        "eyes" => "👀".to_string(),
+        "clap" => "👏".to_string(),
+        "rocket" => "🚀".to_string(),
+        other => format!(":{other}:"),
     }
 }

@@ -5,16 +5,20 @@ pub mod cf;
 pub mod client;
 pub mod cookie_store;
 pub mod error;
+pub mod message_bus;
 pub mod mock;
 pub mod models;
 
 pub use api_models::{
-    CurrentUser, SiteCategory, SiteInfo, TopicDetailData, TopicFeedFilter, TopicListItem,
-    TopicListPage, TopicParticipant, TopicPost, resolve_avatar_url, resolve_site_url,
+    CreatePostOutcome, CurrentUser, GlobalSearchResult, MessageBusEvent, NotificationItem,
+    NotificationListData, PostReaction, ReactionToggleResult, SearchPostHit, SearchUserHit,
+    SiteCategory, SiteInfo, TopicDetailData, TopicFeedFilter, TopicListItem, TopicListPage,
+    TopicParticipant, TopicPost, resolve_avatar_url, resolve_site_url,
 };
 pub use cf::is_cf_challenge;
 pub use client::DiscourseClient;
 pub use cookie_store::SharedCookieStore;
 pub use error::DiscourseError;
+pub use message_bus::{MessageBusCommand, MessageBusHandle, spawn_message_bus};
 pub use mock::{filter_topics, generate_mock_dataset};
 pub use models::{CategoryDef, PostReply, TopicSummary};

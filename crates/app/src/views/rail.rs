@@ -2,8 +2,10 @@
 
 use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled, div, prelude::FluentBuilder as _, px,
+    StatefulInteractiveElement as _, Styled,
+    assets::IconName as LucideIcon,
     component::{Icon, IconName, StyledExt as _, h_flex, scroll::ScrollableElement as _, v_flex},
+    div, prelude::FluentBuilder as _, px,
 };
 
 use super::components::{render_category_icon, render_round_avatar};
@@ -63,6 +65,39 @@ impl WorkspaceView {
                         cx.listener(|view, _, _, cx| {
                             view.drawer_open = false;
                             view.select_category(None, cx);
+                        }),
+                    ))
+                    .child(self.render_rail_action_button(
+                        "rail-new-topic-btn",
+                        LucideIcon::SquarePen,
+                        "发布新帖",
+                        self.composer.is_some(),
+                        false,
+                        palette,
+                        cx.listener(|view, _, window, cx| {
+                            view.open_new_topic_composer(window, cx);
+                        }),
+                    ))
+                    .child(self.render_rail_action_button(
+                        "rail-global-search-btn",
+                        IconName::Search,
+                        "全站搜索",
+                        self.search_overlay.open,
+                        false,
+                        palette,
+                        cx.listener(|view, _, window, cx| {
+                            view.open_global_search(window, cx);
+                        }),
+                    ))
+                    .child(self.render_rail_action_button(
+                        "rail-notifications-btn",
+                        LucideIcon::Bell,
+                        "通知中心",
+                        self.notifications_panel.open,
+                        self.unread_notifications_count > 0,
+                        palette,
+                        cx.listener(|view, _, _, cx| {
+                            view.open_notifications_panel(cx);
                         }),
                     )),
             )
@@ -173,13 +208,14 @@ impl WorkspaceView {
     fn render_rail_action_button(
         &self,
         id: &'static str,
-        icon: IconName,
+        icon: impl Into<Icon>,
         label: &'static str,
         active: bool,
         badge_dot: bool,
         palette: ClaudePalette,
         on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
     ) -> AnyElement {
+        let icon_el: Icon = icon.into();
         let expanded = self.rail_expanded;
         let icon_color = if active {
             palette.accent
@@ -229,7 +265,7 @@ impl WorkspaceView {
                                 div()
                                     .relative()
                                     .flex_shrink_0()
-                                    .child(Icon::new(icon).size(px(20.)).text_color(icon_color))
+                                    .child(icon_el.size(px(20.)).text_color(icon_color))
                                     .when(badge_dot, |dot_wrap| {
                                         dot_wrap.child(
                                             div()

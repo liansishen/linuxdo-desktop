@@ -15,7 +15,7 @@ use gpui_kit::{
     Subscription, Window, div, point, px,
     component::{
         ActiveTheme as _, h_flex, h_resizable,
-        input::{InputEvent, InputState},
+        input::{InputEvent, InputState, TextareaState},
         resizable_panel, v_flex,
     },
 };
@@ -27,8 +27,9 @@ use linuxdo_core::{
     shell::open_external_url,
 };
 use linuxdo_discourse::{
-    CurrentUser, DiscourseClient, DiscourseError, SiteCategory, SiteInfo, TopicDetailData,
-    TopicFeedFilter, TopicListItem, TopicListPage, TopicPost,
+    CurrentUser, DiscourseClient, DiscourseError, MessageBusEvent, MessageBusHandle,
+    NotificationItem, SearchPostHit, SearchUserHit, SiteCategory, SiteInfo, TopicDetailData,
+    TopicFeedFilter, TopicListItem, TopicListPage, TopicPost, spawn_message_bus,
 };
 use linuxdo_media::DiskMediaCache;
 use linuxdo_richtext::{
@@ -77,6 +78,62 @@ pub(crate) struct QuotedPostPreview {
     pub topic_id: u64,
     pub post: TopicPost,
     pub clean_html: SharedString,
+}
+
+/// Markdown 编辑器工作模式。
+#[derive(Debug, Clone)]
+pub(crate) enum ComposerMode {
+    NewTopic,
+    Reply {
+        topic_id: u64,
+        topic_title: String,
+        reply_to_post_number: Option<u32>,
+        reply_to_username: Option<String>,
+    },
+    EditPost {
+        topic_id: u64,
+        post_id: u64,
+        post_number: u32,
+    },
+}
+
+/// 编辑器浮层状态（含双端防抖草稿与 409 冲突标记）。
+pub(crate) struct ComposerState {
+    pub mode: ComposerMode,
+    pub preview_mode: bool,
+    pub submitting: bool,
+    pub draft_key: String,
+    pub draft_sequence: u32,
+    pub draft_conflict: bool,
+    pub draft_status: Option<String>,
+    pub selected_category_id: Option<u32>,
+}
+
+/// 全站搜索模态面板状态。
+#[derive(Default)]
+pub(crate) struct SearchOverlayState {
+    pub open: bool,
+    pub loading: bool,
+    pub loading_more: bool,
+    pub page: u32,
+    pub type_filter: Option<&'static str>,
+    pub last_query: String,
+    pub req_gen: u64,
+    pub posts: Vec<SearchPostHit>,
+    pub users: Vec<SearchUserHit>,
+    pub has_more_posts: bool,
+}
+
+/// 通知中心面板状态。
+#[derive(Default)]
+pub(crate) struct NotificationsPanelState {
+    pub open: bool,
+    pub unread_only: bool,
+    pub loading: bool,
+    pub req_gen: u64,
+    pub items: Vec<NotificationItem>,
+    #[allow(dead_code)]
+    pub total_rows: usize,
 }
 
 /// 已进入渲染态的详情数据（含预清洗楼层与已加载 ID 索引）。
@@ -131,6 +188,45 @@ impl ActiveTopicDetail {
         if added {
             self.data.posts.sort_by_key(|p| p.post_number);
             self.rendered_posts.sort_by_key(|rp| rp.post.post_number);
+        }
+    }
+
+    fn upsert_post(&mut self, post: TopicPost) {
+        let clean_html: SharedString = preprocess_discourse_html(&post.cooked, SITE_ORIGIN).into();
+        let toc_entries = extract_html_toc(&post.cooked);
+        let images = extract_post_images(&post.cooked, SITE_ORIGIN);
+        let new_rendered = RenderedPost {
+            post: post.clone(),
+            clean_html,
+            toc_entries,
+            images,
+        };
+
+        if let Some(pos) = self.rendered_posts.iter().position(|r| r.post.id == post.id) {
+            self.rendered_posts[pos] = new_rendered;
+        } else {
+            self.loaded_post_ids.insert(post.id);
+            if !self.data.stream_post_ids.contains(&post.id) {
+                self.data.stream_post_ids.push(post.id);
+            }
+            self.rendered_posts.push(new_rendered);
+            self.rendered_posts.sort_by_key(|r| r.post.post_number);
+        }
+
+        if let Some(pos) = self.data.posts.iter().position(|p| p.id == post.id) {
+            self.data.posts[pos] = post;
+        } else {
+            self.data.posts.push(post);
+            self.data.posts.sort_by_key(|p| p.post_number);
+        }
+    }
+
+    fn update_post_in_place(&mut self, post_id: u64, mut updater: impl FnMut(&mut TopicPost)) {
+        if let Some(rp) = self.rendered_posts.iter_mut().find(|r| r.post.id == post_id) {
+            updater(&mut rp.post);
+        }
+        if let Some(p) = self.data.posts.iter_mut().find(|p| p.id == post_id) {
+            updater(p);
         }
     }
 
@@ -331,9 +427,15 @@ pub struct WorkspaceView {
     pub(crate) reading_rail_visible: bool,
     pub(crate) lightbox: Option<LightboxState>,
     pub(crate) quoted_post_preview: Option<QuotedPostPreview>,
+    pub(crate) composer: Option<ComposerState>,
+    pub(crate) search_overlay: SearchOverlayState,
+    pub(crate) notifications_panel: NotificationsPanelState,
+    pub(crate) reaction_picker_post_id: Option<u64>,
 
-    // 会话、OAuth 与安全校验状态
+    // 会话、OAuth、MessageBus 与安全校验状态
     pub(crate) current_user: Option<CurrentUser>,
+    pub(crate) unread_notifications_count: u32,
+    message_bus: MessageBusHandle,
     pub(crate) auth_in_flight: bool,
     pub(crate) oauth_waiting: bool,
     pending_oauth_session: Option<BrowserOAuthSession>,
@@ -381,6 +483,11 @@ pub struct WorkspaceView {
     pub(crate) only_op_filter: bool,
     pub(crate) rail_toc_tab: bool,
     pub(crate) jump_floor_input: Entity<InputState>,
+    pub(crate) global_search_input: Entity<InputState>,
+    pub(crate) composer_title_input: Entity<InputState>,
+    pub(crate) composer_tags_input: Entity<InputState>,
+    pub(crate) composer_body_input: Entity<TextareaState>,
+    composer_draft_gen: u64,
     pub(crate) pending_scroll_post: Option<u32>,
     pub(crate) post_scroll_queued: bool,
     topic_opened_at: Option<(u64, Instant, Vec<u32>)>,
@@ -389,7 +496,7 @@ pub struct WorkspaceView {
 }
 
 impl WorkspaceView {
-    /// 初始化主工作区：默认 `72px` 窄图标栏、事件驱动监听深链回调并加载真实数据。
+    /// 初始化主工作区：默认 `72px` 窄图标栏、事件驱动监听深链与 MessageBus 并加载真实数据。
     pub fn new(
         tokio_rt: Arc<Runtime>,
         client: DiscourseClient,
@@ -403,11 +510,38 @@ impl WorkspaceView {
         });
         let jump_floor_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入 #楼层"));
+        let global_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入全站关键词（如 in:title rust status:solved）并回车...")
+        });
+        let composer_title_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("请输入话题标题（不少于 4 个字）...")
+        });
+        let composer_tags_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("可选标签（多个请用英文逗号分隔，如: rust, gpui）")
+        });
+        let composer_body_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(6, 15)
+                .placeholder("请输入 Markdown 正文（支持代码块、<details> 折叠、[spoiler] 剧透）...")
+        });
 
         let subscriptions = vec![
             cx.subscribe_in(&search_input, window, Self::on_search_input_event),
             cx.subscribe_in(&jump_floor_input, window, Self::on_jump_floor_input_event),
+            cx.subscribe_in(
+                &global_search_input,
+                window,
+                Self::on_global_search_input_event,
+            ),
+            cx.subscribe_in(&composer_title_input, window, Self::on_composer_input_event),
+            cx.subscribe_in(
+                &composer_body_input,
+                window,
+                Self::on_composer_body_input_event,
+            ),
         ];
+
+        let (message_bus, mb_rx) = spawn_message_bus(&tokio_rt, client.clone());
 
         let mut view = Self {
             tokio_rt,
@@ -423,8 +557,14 @@ impl WorkspaceView {
             reading_rail_visible: true,
             lightbox: None,
             quoted_post_preview: None,
+            composer: None,
+            search_overlay: SearchOverlayState::default(),
+            notifications_panel: NotificationsPanelState::default(),
+            reaction_picker_post_id: None,
 
             current_user: None,
+            unread_notifications_count: 0,
+            message_bus,
             auth_in_flight: false,
             oauth_waiting: false,
             pending_oauth_session: None,
@@ -469,6 +609,11 @@ impl WorkspaceView {
             only_op_filter: false,
             rail_toc_tab: false,
             jump_floor_input,
+            global_search_input,
+            composer_title_input,
+            composer_tags_input,
+            composer_body_input,
+            composer_draft_gen: 0,
             pending_scroll_post: None,
             post_scroll_queued: false,
             topic_opened_at: None,
@@ -479,6 +624,7 @@ impl WorkspaceView {
         if let Some(rx) = deeplink_rx {
             view.listen_deeplink_callbacks(rx, cx);
         }
+        view.listen_message_bus_events(mb_rx, cx);
         view.bootstrap(cx);
         view
     }
@@ -509,6 +655,10 @@ impl WorkspaceView {
         self.account_panel_open = false;
         self.lightbox = None;
         self.quoted_post_preview = None;
+        self.composer = None;
+        self.search_overlay.open = false;
+        self.notifications_panel.open = false;
+        self.reaction_picker_post_id = None;
         cx.notify();
     }
 
@@ -867,8 +1017,1174 @@ impl WorkspaceView {
         self.show_notice(format!("已复制 #{post_number} 楼链接到剪贴板"), cx);
     }
 
-    pub(crate) fn show_stage3_hint(&mut self, feature: &str, cx: &mut Context<Self>) {
-        self.show_notice(format!("{feature}将在阶段 3 交互闭环中接入"), cx);
+    fn set_current_user(&mut self, user: Option<CurrentUser>) {
+        let uid = user.as_ref().map(|u| u.id);
+        let unread = user
+            .as_ref()
+            .map(|u| {
+                u.unread_notifications
+                    .saturating_add(u.unread_high_priority_notifications)
+            })
+            .unwrap_or(0);
+        self.unread_notifications_count = unread;
+        self.current_user = user;
+        self.message_bus.set_user(uid);
+    }
+
+    fn require_login(&mut self, action_label: &str, cx: &mut Context<Self>) -> bool {
+        if self.current_user.is_some() && self.client.has_auth_token() {
+            return true;
+        }
+        self.close_all_overlays(cx);
+        self.account_panel_open = true;
+        self.show_notice(format!("{action_label}需要先登录 Linux.do 账号"), cx);
+        false
+    }
+
+    /// 监听并消费后台 MessageBus 实时推送事件。
+    fn listen_message_bus_events(
+        &self,
+        mut rx: mpsc::UnboundedReceiver<MessageBusEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            while let Some(ev) = rx.next().await {
+                let res = this.update(cx, |view, cx| {
+                    view.handle_message_bus_event(ev, cx);
+                });
+                if res.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn handle_message_bus_event(&mut self, ev: MessageBusEvent, cx: &mut Context<Self>) {
+        if ev.channel.starts_with("/notification/") {
+            let new_unread = ev
+                .data
+                .get("unread_notifications")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32);
+            let new_hp = ev
+                .data
+                .get("unread_high_priority_notifications")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32);
+
+            let prev = self.unread_notifications_count;
+            self.unread_notifications_count = match (new_unread, new_hp) {
+                (Some(a), Some(b)) => a.saturating_add(b),
+                (Some(a), None) => a,
+                _ => prev.saturating_add(1),
+            };
+            if self.unread_notifications_count > prev {
+                self.show_notice("收到新的社区通知，点击左侧铃铛图标查看", cx);
+            }
+            if self.notifications_panel.open {
+                self.load_notifications(cx);
+            } else {
+                cx.notify();
+            }
+            return;
+        }
+
+        if let Some(tid_str) = ev.channel.strip_prefix("/topic/")
+            && let Ok(tid) = tid_str.parse::<u64>()
+            && self.selected_topic_id == Some(tid)
+        {
+            let kind = ev.data.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if matches!(kind, "created" | "revised")
+                && let Some(post_id) = ev.data.get("id").and_then(|v| v.as_u64())
+            {
+                let already_loaded = self
+                    .detail
+                    .as_ref()
+                    .is_some_and(|d| d.loaded_post_ids.contains(&post_id));
+                if kind == "revised" || !already_loaded {
+                    let client = self.client.clone();
+                    let tokio_rt = self.tokio_rt.clone();
+                    let is_new_post = kind == "created";
+                    cx.spawn(async move |this, cx| {
+                        let res = spawn_tokio(&tokio_rt, async move {
+                            client.fetch_posts_by_ids(tid, &[post_id]).await
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+                        if let Ok(posts) = res {
+                            let _ = this.update(cx, |view, cx| {
+                                if let Some(active) = view.detail.as_mut()
+                                    && active.data.id == tid
+                                {
+                                    for post in posts {
+                                        active.upsert_post(post);
+                                    }
+                                    if is_new_post {
+                                        active.data.posts_count = active
+                                            .data
+                                            .posts_count
+                                            .max(active.rendered_posts.len() as u32);
+                                        view.show_notice("当前话题刚刚收到新回复", cx);
+                                    } else {
+                                        cx.notify();
+                                    }
+                                }
+                            });
+                        }
+                    })
+                    .detach();
+                }
+            }
+        }
+    }
+
+    // ---------- Stage 3：发帖 / 回复 / 编辑与草稿防抖 ----------
+
+    pub(crate) fn open_new_topic_composer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.require_login("发布新话题", cx) {
+            return;
+        }
+        let default_cat = self
+            .selected_category_id
+            .or_else(|| self.ordered_categories.first().map(|c| c.category.id));
+        self.close_all_overlays(cx);
+        self.composer_draft_gen = self.composer_draft_gen.wrapping_add(1);
+        self.composer_title_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.composer_tags_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.composer_body_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.composer = Some(ComposerState {
+            mode: ComposerMode::NewTopic,
+            preview_mode: false,
+            submitting: false,
+            draft_key: "new_topic".to_string(),
+            draft_sequence: 0,
+            draft_conflict: false,
+            draft_status: None,
+            selected_category_id: default_cat,
+        });
+        let handle = self.composer_title_input.read(cx).focus_handle(cx);
+        handle.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_reply_composer(
+        &mut self,
+        reply_to_post_number: Option<u32>,
+        reply_to_username: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.require_login("发表回复", cx) {
+            return;
+        }
+        let Some(active) = &self.detail else {
+            return;
+        };
+        let topic_id = active.data.id;
+        let topic_title = active.data.title.clone();
+        let draft_seq = active.data.draft_sequence;
+
+        self.close_all_overlays(cx);
+        self.composer_draft_gen = self.composer_draft_gen.wrapping_add(1);
+        self.composer_body_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.composer = Some(ComposerState {
+            mode: ComposerMode::Reply {
+                topic_id,
+                topic_title,
+                reply_to_post_number,
+                reply_to_username,
+            },
+            preview_mode: false,
+            submitting: false,
+            draft_key: format!("topic_{topic_id}"),
+            draft_sequence: draft_seq,
+            draft_conflict: false,
+            draft_status: None,
+            selected_category_id: None,
+        });
+        let handle = self.composer_body_input.read(cx).focus_handle(cx);
+        handle.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_edit_post_composer(
+        &mut self,
+        post_id: u64,
+        post_number: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.require_login("编辑楼层", cx) {
+            return;
+        }
+        let Some(active) = &self.detail else {
+            return;
+        };
+        let topic_id = active.data.id;
+        let cached_raw = active
+            .rendered_posts
+            .iter()
+            .find(|rp| rp.post.id == post_id)
+            .and_then(|rp| rp.post.raw.clone());
+
+        self.close_all_overlays(cx);
+        self.composer_draft_gen = self.composer_draft_gen.wrapping_add(1);
+        self.composer_body_input.update(cx, |s, cx| {
+            s.set_value(cached_raw.as_deref().unwrap_or(""), window, cx)
+        });
+        self.composer = Some(ComposerState {
+            mode: ComposerMode::EditPost {
+                topic_id,
+                post_id,
+                post_number,
+            },
+            preview_mode: false,
+            submitting: false,
+            draft_key: String::new(),
+            draft_sequence: 0,
+            draft_conflict: false,
+            draft_status: Some(if cached_raw.is_some() {
+                "已载入源码，支持编辑保存".to_string()
+            } else {
+                "正在拉取该楼层 Markdown 源码...".to_string()
+            }),
+            selected_category_id: None,
+        });
+        let handle = self.composer_body_input.read(cx).focus_handle(cx);
+        handle.focus(window, cx);
+        cx.notify();
+
+        if cached_raw.is_none() {
+            let client = self.client.clone();
+            let tokio_rt = self.tokio_rt.clone();
+            let req_gen = self.composer_draft_gen;
+            let body_entity = self.composer_body_input.clone();
+            let win_handle = window.window_handle();
+            cx.spawn(async move |this, cx| {
+                let res = spawn_tokio(&tokio_rt, async move { client.fetch_post_raw(post_id).await })
+                    .await
+                    .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+                let _ = cx.update_window(win_handle, |_, window, cx| {
+                    let _ = this.update(cx, |view, cx| {
+                        if view.composer_draft_gen != req_gen {
+                            return;
+                        }
+                        if let Some(comp) = view.composer.as_mut()
+                            && matches!(comp.mode, ComposerMode::EditPost { post_id: pid, .. } if pid == post_id)
+                        {
+                            match res {
+                                Ok(raw) => {
+                                    body_entity.update(cx, |s, cx| s.set_value(raw, window, cx));
+                                    comp.draft_status = Some("已同步原楼层 Markdown 源码".to_string());
+                                }
+                                Err(err) => {
+                                    comp.draft_status = Some("拉取源码失败，可手动重写后保存".to_string());
+                                    view.handle_discourse_error(&err, cx);
+                                }
+                            }
+                            cx.notify();
+                        }
+                    });
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub(crate) fn close_composer(&mut self, cx: &mut Context<Self>) {
+        if self.composer.take().is_some() {
+            self.composer_draft_gen = self.composer_draft_gen.wrapping_add(1);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_composer_preview(&mut self, cx: &mut Context<Self>) {
+        if let Some(comp) = self.composer.as_mut() {
+            comp.preview_mode = !comp.preview_mode;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn select_composer_category(&mut self, category_id: u32, cx: &mut Context<Self>) {
+        if let Some(comp) = self.composer.as_mut() {
+            comp.selected_category_id = Some(category_id);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn insert_markdown_snippet(
+        &mut self,
+        snippet: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = snippet.to_string();
+        self.composer_body_input.update(cx, |state, cx| {
+            state.insert(text, window, cx);
+        });
+        let handle = self.composer_body_input.read(cx).focus_handle(cx);
+        handle.focus(window, cx);
+    }
+
+    fn on_composer_input_event(
+        &mut self,
+        _state: &Entity<InputState>,
+        event: &InputEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, InputEvent::Change) {
+            self.handle_composer_text_changed(cx);
+        }
+    }
+
+    fn on_composer_body_input_event(
+        &mut self,
+        _state: &Entity<TextareaState>,
+        event: &InputEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, InputEvent::Change) {
+            self.handle_composer_text_changed(cx);
+        }
+    }
+
+    fn handle_composer_text_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(comp) = self.composer.as_mut() else {
+            return;
+        };
+        if matches!(comp.mode, ComposerMode::EditPost { .. }) || comp.draft_key.is_empty() {
+            return;
+        }
+        comp.draft_conflict = false;
+        comp.draft_status = Some("正在编辑（1.5 秒后自动存草稿）...".to_string());
+        self.composer_draft_gen = self.composer_draft_gen.wrapping_add(1);
+        let ticket = self.composer_draft_gen;
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1500))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.composer_draft_gen == ticket {
+                    view.save_composer_draft_now(false, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn force_save_composer_draft(&mut self, cx: &mut Context<Self>) {
+        self.save_composer_draft_now(true, cx);
+    }
+
+    fn build_composer_draft_payload(&self, cx: &Context<Self>) -> Option<(String, String, u32)> {
+        let comp = self.composer.as_ref()?;
+        if matches!(comp.mode, ComposerMode::EditPost { .. }) || comp.draft_key.is_empty() {
+            return None;
+        }
+        let raw = self.composer_body_input.read(cx).value().to_string();
+        let title = self.composer_title_input.read(cx).value().to_string();
+        if raw.trim().is_empty() && title.trim().is_empty() {
+            return None;
+        }
+        let payload = match &comp.mode {
+            ComposerMode::NewTopic => serde_json::json!({
+                "reply": raw,
+                "action": "createTopic",
+                "title": title,
+                "categoryId": comp.selected_category_id,
+                "metaData": serde_json::Value::Null,
+            }),
+            ComposerMode::Reply {
+                reply_to_post_number,
+                ..
+            } => serde_json::json!({
+                "reply": raw,
+                "action": "reply",
+                "categoryId": serde_json::Value::Null,
+                "replyToPostNumber": reply_to_post_number,
+            }),
+            ComposerMode::EditPost { .. } => return None,
+        };
+        Some((comp.draft_key.clone(), payload.to_string(), comp.draft_sequence))
+    }
+
+    fn save_composer_draft_now(&mut self, force_save: bool, cx: &mut Context<Self>) {
+        let Some((draft_key, data_json, sequence)) = self.build_composer_draft_payload(cx) else {
+            return;
+        };
+        if let Some(comp) = self.composer.as_mut() {
+            comp.draft_status = Some("正在同步草稿到云端...".to_string());
+            cx.notify();
+        }
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        let key_for_req = draft_key.clone();
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move {
+                client
+                    .save_draft(&key_for_req, &data_json, sequence, force_save)
+                    .await
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| {
+                if let Some(comp) = view.composer.as_mut()
+                    && comp.draft_key == draft_key
+                {
+                    match res {
+                        Ok(next_seq) => {
+                            comp.draft_sequence = next_seq;
+                            comp.draft_conflict = false;
+                            comp.draft_status = Some(format!("已自动保存草稿 (seq={next_seq})"));
+                            if let Some(active) = view.detail.as_mut()
+                                && draft_key == format!("topic_{}", active.data.id)
+                            {
+                                active.data.draft_sequence = next_seq;
+                            }
+                        }
+                        Err(DiscourseError::DraftConflict) => {
+                            comp.draft_conflict = true;
+                            comp.draft_status =
+                                Some("云端存在冲突草稿（HTTP 409），未自动覆盖".to_string());
+                        }
+                        Err(err) => {
+                            comp.draft_status = Some(format!("草稿保存未完成: {err}"));
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn submit_composer(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(comp) = self.composer.as_mut() else {
+            return;
+        };
+        if comp.submitting {
+            return;
+        }
+        let body_raw = self.composer_body_input.read(cx).value().to_string();
+        if body_raw.trim().is_empty() {
+            self.show_notice("正文内容不能为空", cx);
+            return;
+        }
+
+        let mode = comp.mode.clone();
+        let draft_key = comp.draft_key.clone();
+        let draft_seq = comp.draft_sequence;
+        let selected_cat = comp.selected_category_id;
+
+        if matches!(mode, ComposerMode::NewTopic) {
+            let title = self.composer_title_input.read(cx).value().trim().to_string();
+            if title.chars().count() < 4 {
+                self.show_notice("标题长度请至少保留 4 个字符", cx);
+                return;
+            }
+            if selected_cat.is_none() {
+                self.show_notice("请选择话题所属板块", cx);
+                return;
+            }
+        }
+
+        let title = self.composer_title_input.read(cx).value().trim().to_string();
+        let tags: Vec<String> = self
+            .composer_tags_input
+            .read(cx)
+            .value()
+            .split([',', '，'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+
+        if let Some(c) = self.composer.as_mut() {
+            c.submitting = true;
+        }
+        self.composer_draft_gen = self.composer_draft_gen.wrapping_add(1);
+        cx.notify();
+
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+
+        cx.spawn(async move |this, cx| {
+            enum SubmitRes {
+                Created(linuxdo_discourse::CreatePostOutcome),
+                Updated(u64, TopicPost),
+            }
+
+            let res: Result<SubmitRes, DiscourseError> = spawn_tokio(&tokio_rt, async move {
+                let outcome = match mode {
+                    ComposerMode::NewTopic => {
+                        let cat_id = selected_cat.unwrap_or(1);
+                        let out = client
+                            .create_topic(&title, &body_raw, cat_id, &tags, Some(&draft_key))
+                            .await?;
+                        let next_seq = out.draft_sequence.unwrap_or(draft_seq);
+                        let _ = client.delete_draft(&draft_key, next_seq).await;
+                        SubmitRes::Created(out)
+                    }
+                    ComposerMode::Reply {
+                        topic_id,
+                        reply_to_post_number,
+                        ..
+                    } => {
+                        let out = client
+                            .create_reply(
+                                topic_id,
+                                &body_raw,
+                                reply_to_post_number,
+                                Some(&draft_key),
+                            )
+                            .await?;
+                        let next_seq = out.draft_sequence.unwrap_or(draft_seq);
+                        let _ = client.delete_draft(&draft_key, next_seq).await;
+                        SubmitRes::Created(out)
+                    }
+                    ComposerMode::EditPost {
+                        topic_id,
+                        post_id,
+                        ..
+                    } => {
+                        let post = client.update_post(post_id, &body_raw, None).await?;
+                        SubmitRes::Updated(topic_id, post)
+                    }
+                };
+                Ok(outcome)
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| {
+                if let Some(c) = view.composer.as_mut() {
+                    c.submitting = false;
+                }
+                match res {
+                    Ok(SubmitRes::Created(out)) => {
+                        view.composer = None;
+                        if out.enqueued {
+                            view.show_notice(
+                                format!("内容已成功提交审核队列（待审 {} 条）", out.pending_count),
+                                cx,
+                            );
+                        } else if let Some(new_post) = out.post {
+                            let target_tid = out.topic_id;
+                            let new_no = new_post.post_number;
+                            if let Some(tid) = target_tid
+                                && view.selected_topic_id == Some(tid)
+                                && let Some(active) = view.detail.as_mut()
+                            {
+                                active.upsert_post(new_post);
+                                active.data.posts_count =
+                                    active.data.posts_count.max(new_no);
+                                if let Some(seq) = out.draft_sequence {
+                                    active.data.draft_sequence = seq;
+                                }
+                                view.pending_scroll_post = Some(new_no);
+                                view.show_notice(format!("回复成功（#{new_no} 楼）"), cx);
+                            } else if let Some(tid) = target_tid {
+                                view.reload_topics(cx);
+                                view.select_topic(tid, Some(1), cx);
+                                view.show_notice("新话题已发布成功", cx);
+                            }
+                        } else if let Some(tid) = out.topic_id {
+                            view.reload_topics(cx);
+                            view.select_topic(tid, Some(1), cx);
+                            view.show_notice("发布成功，正在打开新话题", cx);
+                        }
+                    }
+                    Ok(SubmitRes::Updated(target_tid, post)) => {
+                        let post_no = post.post_number;
+                        view.composer = None;
+                        if let Some(active) = view.detail.as_mut()
+                            && active.data.id == target_tid
+                        {
+                            active.upsert_post(post);
+                        }
+                        view.show_notice(format!("已保存对 #{post_no} 楼的编辑"), cx);
+                    }
+                    Err(err) => {
+                        view.handle_discourse_error(&err, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ---------- Stage 3：楼层与话题互动（点赞 / 表情回应 / 书签 / 订阅等级） ----------
+
+    pub(crate) fn toggle_post_like(&mut self, post_id: u64, cx: &mut Context<Self>) {
+        if !self.require_login("点赞楼层", cx) {
+            return;
+        }
+        let Some(active) = self.detail.as_mut() else {
+            return;
+        };
+        let Some(prev_post) = active
+            .rendered_posts
+            .iter()
+            .find(|r| r.post.id == post_id)
+            .map(|r| r.post.clone())
+        else {
+            return;
+        };
+        let was_liked = prev_post.liked;
+        let prev_count = prev_post.like_count;
+        let topic_id = active.data.id;
+
+        active.update_post_in_place(post_id, |p| {
+            p.liked = !was_liked;
+            p.like_count = if was_liked {
+                prev_count.saturating_sub(1)
+            } else {
+                prev_count.saturating_add(1)
+            };
+        });
+        cx.notify();
+
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move {
+                if was_liked {
+                    client.unlike_post(post_id).await
+                } else {
+                    client.like_post(post_id).await
+                }
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            if let Err(err) = res {
+                let _ = this.update(cx, |view, cx| {
+                    if let Some(active) = view.detail.as_mut()
+                        && active.data.id == topic_id
+                    {
+                        active.update_post_in_place(post_id, |p| {
+                            p.liked = was_liked;
+                            p.like_count = prev_count;
+                        });
+                    }
+                    view.handle_discourse_error(&err, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn toggle_reaction_picker(&mut self, post_id: u64, cx: &mut Context<Self>) {
+        if self.reaction_picker_post_id == Some(post_id) {
+            self.reaction_picker_post_id = None;
+        } else {
+            self.reaction_picker_post_id = Some(post_id);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_post_reaction(
+        &mut self,
+        post_id: u64,
+        reaction_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.require_login("表情回应", cx) {
+            return;
+        }
+        self.reaction_picker_post_id = None;
+        let Some(topic_id) = self.detail.as_ref().map(|d| d.data.id) else {
+            return;
+        };
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move {
+                client.toggle_reaction(post_id, &reaction_id).await
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(updated) => {
+                    if let Some(active) = view.detail.as_mut()
+                        && active.data.id == topic_id
+                    {
+                        active.update_post_in_place(post_id, |p| {
+                            p.reactions = updated.reactions.clone();
+                            p.current_user_reaction = updated.current_user_reaction.clone();
+                        });
+                    }
+                    cx.notify();
+                }
+                Err(err) => {
+                    view.handle_discourse_error(&err, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn toggle_post_bookmark(&mut self, post_id: u64, cx: &mut Context<Self>) {
+        if !self.require_login("收藏楼层书签", cx) {
+            return;
+        }
+        let Some(active) = self.detail.as_mut() else {
+            return;
+        };
+        let Some(prev) = active
+            .rendered_posts
+            .iter()
+            .find(|r| r.post.id == post_id)
+            .map(|r| (r.post.bookmarked, r.post.bookmark_id))
+        else {
+            return;
+        };
+        let (was_bookmarked, prev_bm_id) = prev;
+        let topic_id = active.data.id;
+
+        active.update_post_in_place(post_id, |p| {
+            p.bookmarked = !was_bookmarked;
+        });
+        cx.notify();
+
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res: Result<Option<u64>, DiscourseError> = spawn_tokio(&tokio_rt, async move {
+                if was_bookmarked {
+                    if let Some(bm_id) = prev_bm_id {
+                        client.delete_bookmark(bm_id).await?;
+                    }
+                    Ok(None)
+                } else {
+                    let id = client.bookmark_post(post_id, None).await?;
+                    Ok(Some(id))
+                }
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(new_bm_id) => {
+                    if let Some(active) = view.detail.as_mut()
+                        && active.data.id == topic_id
+                    {
+                        active.update_post_in_place(post_id, |p| {
+                            p.bookmarked = new_bm_id.is_some();
+                            p.bookmark_id = new_bm_id;
+                        });
+                    }
+                    view.show_notice(
+                        if new_bm_id.is_some() {
+                            "已将楼层添加到我的书签"
+                        } else {
+                            "已取消楼层书签"
+                        },
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    if let Some(active) = view.detail.as_mut()
+                        && active.data.id == topic_id
+                    {
+                        active.update_post_in_place(post_id, |p| {
+                            p.bookmarked = was_bookmarked;
+                            p.bookmark_id = prev_bm_id;
+                        });
+                    }
+                    view.handle_discourse_error(&err, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn toggle_topic_bookmark(&mut self, cx: &mut Context<Self>) {
+        if !self.require_login("收藏话题书签", cx) {
+            return;
+        }
+        let Some(active) = self.detail.as_mut() else {
+            return;
+        };
+        let topic_id = active.data.id;
+        let was_bookmarked = active.data.bookmarked;
+        let prev_bm_id = active.data.bookmark_id;
+
+        active.data.bookmarked = !was_bookmarked;
+        cx.notify();
+
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res: Result<Option<u64>, DiscourseError> = spawn_tokio(&tokio_rt, async move {
+                if was_bookmarked {
+                    if let Some(bm_id) = prev_bm_id {
+                        client.delete_bookmark(bm_id).await?;
+                    }
+                    Ok(None)
+                } else {
+                    let id = client.bookmark_topic(topic_id, None).await?;
+                    Ok(Some(id))
+                }
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(new_bm_id) => {
+                    if let Some(active) = view.detail.as_mut()
+                        && active.data.id == topic_id
+                    {
+                        active.data.bookmarked = new_bm_id.is_some();
+                        active.data.bookmark_id = new_bm_id;
+                    }
+                    view.show_notice(
+                        if new_bm_id.is_some() {
+                            "已将当前话题加入书签"
+                        } else {
+                            "已移出话题书签"
+                        },
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    if let Some(active) = view.detail.as_mut()
+                        && active.data.id == topic_id
+                    {
+                        active.data.bookmarked = was_bookmarked;
+                        active.data.bookmark_id = prev_bm_id;
+                    }
+                    view.handle_discourse_error(&err, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn cycle_topic_notification_level(&mut self, cx: &mut Context<Self>) {
+        if !self.require_login("设置话题提醒级别", cx) {
+            return;
+        }
+        let Some(active) = self.detail.as_mut() else {
+            return;
+        };
+        let topic_id = active.data.id;
+        let prev_level = active.data.notification_level;
+        let next_level = match prev_level {
+            1 => 2,
+            2 => 3,
+            3 => 0,
+            _ => 1,
+        };
+        let label = match next_level {
+            0 => "免打扰",
+            2 => "追踪中（有新回复提示）",
+            3 => "特别关注（通知提醒）",
+            _ => "常规提醒",
+        };
+        active.data.notification_level = next_level;
+        cx.notify();
+
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move {
+                client
+                    .set_topic_notification_level(topic_id, next_level)
+                    .await
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(()) => {
+                    view.show_notice(format!("已将本帖订阅设为：{label}"), cx);
+                }
+                Err(err) => {
+                    if let Some(active) = view.detail.as_mut()
+                        && active.data.id == topic_id
+                    {
+                        active.data.notification_level = prev_level;
+                    }
+                    view.handle_discourse_error(&err, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    // ---------- Stage 3：全站搜索与通知中心 ----------
+
+    fn on_global_search_input_event(
+        &mut self,
+        _state: &Entity<InputState>,
+        event: &InputEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, InputEvent::PressEnter { .. }) {
+            self.execute_global_search(1, cx);
+        }
+    }
+
+    pub(crate) fn open_global_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_open = self.search_overlay.open;
+        self.close_all_overlays(cx);
+        self.search_overlay.open = !was_open;
+        if self.search_overlay.open {
+            let handle = self.global_search_input.read(cx).focus_handle(cx);
+            handle.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_search_overlay(&mut self, cx: &mut Context<Self>) {
+        if self.search_overlay.open {
+            self.search_overlay.open = false;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn append_search_token(
+        &mut self,
+        token: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cur = self.global_search_input.read(cx).value().trim().to_string();
+        let next = if cur.is_empty() {
+            format!("{token} ")
+        } else {
+            format!("{cur} {token} ")
+        };
+        self.global_search_input
+            .update(cx, |s, cx| s.set_value(next, window, cx));
+        let handle = self.global_search_input.read(cx).focus_handle(cx);
+        handle.focus(window, cx);
+    }
+
+    pub(crate) fn set_search_type_filter(
+        &mut self,
+        type_filter: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.search_overlay.type_filter == type_filter {
+            return;
+        }
+        self.search_overlay.type_filter = type_filter;
+        let query = self.global_search_input.read(cx).value().trim().to_string();
+        if !query.is_empty() {
+            self.execute_global_search(1, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn execute_global_search(&mut self, page: u32, cx: &mut Context<Self>) {
+        let query = self.global_search_input.read(cx).value().trim().to_string();
+        if query.is_empty() {
+            self.show_notice("请输入要搜索的关键词", cx);
+            return;
+        }
+        let page = page.max(1);
+        self.search_overlay.req_gen = self.search_overlay.req_gen.wrapping_add(1);
+        let req_gen = self.search_overlay.req_gen;
+        let type_filter = self.search_overlay.type_filter;
+        self.search_overlay.last_query = query.clone();
+        if page == 1 {
+            self.search_overlay.loading = true;
+            self.search_overlay.loading_more = false;
+            self.search_overlay.posts.clear();
+            self.search_overlay.users.clear();
+            self.search_overlay.has_more_posts = false;
+        } else {
+            self.search_overlay.loading_more = true;
+        }
+        self.search_overlay.page = page;
+        cx.notify();
+
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move {
+                client.global_search(&query, page, type_filter).await
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| {
+                if view.search_overlay.req_gen != req_gen {
+                    return;
+                }
+                view.search_overlay.loading = false;
+                view.search_overlay.loading_more = false;
+                match res {
+                    Ok(data) => {
+                        if page == 1 {
+                            view.search_overlay.posts = data.posts;
+                            view.search_overlay.users = data.users;
+                        } else {
+                            view.search_overlay.posts.extend(data.posts);
+                        }
+                        view.search_overlay.has_more_posts = data.has_more_posts;
+                    }
+                    Err(err) => {
+                        view.handle_discourse_error(&err, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_notifications_panel(&mut self, cx: &mut Context<Self>) {
+        if !self.require_login("查看通知中心", cx) {
+            return;
+        }
+        let was_open = self.notifications_panel.open;
+        self.close_all_overlays(cx);
+        self.notifications_panel.open = !was_open;
+        if self.notifications_panel.open {
+            self.load_notifications(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn close_notifications_panel(&mut self, cx: &mut Context<Self>) {
+        if self.notifications_panel.open {
+            self.notifications_panel.open = false;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_notifications_unread_only(
+        &mut self,
+        unread_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.notifications_panel.unread_only != unread_only {
+            self.notifications_panel.unread_only = unread_only;
+            self.load_notifications(cx);
+        }
+    }
+
+    pub(crate) fn load_notifications(&mut self, cx: &mut Context<Self>) {
+        self.notifications_panel.req_gen = self.notifications_panel.req_gen.wrapping_add(1);
+        let req_gen = self.notifications_panel.req_gen;
+        let unread_only = self.notifications_panel.unread_only;
+        self.notifications_panel.loading = true;
+        cx.notify();
+
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move {
+                client.fetch_notifications(unread_only, 0).await
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| {
+                if view.notifications_panel.req_gen != req_gen {
+                    return;
+                }
+                view.notifications_panel.loading = false;
+                match res {
+                    Ok(data) => {
+                        let unread_count =
+                            data.notifications.iter().filter(|n| !n.read).count() as u32;
+                        if unread_only || unread_count > 0 || view.unread_notifications_count > 0 {
+                            view.unread_notifications_count = unread_count;
+                        }
+                        view.notifications_panel.items = data.notifications;
+                        view.notifications_panel.total_rows = data.total_rows;
+                    }
+                    Err(err) => {
+                        view.handle_discourse_error(&err, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn mark_all_notifications_read(&mut self, cx: &mut Context<Self>) {
+        if !self.require_login("标记通知已读", cx) {
+            return;
+        }
+        for item in &mut self.notifications_panel.items {
+            item.read = true;
+        }
+        self.unread_notifications_count = 0;
+        cx.notify();
+
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move {
+                client.mark_notifications_read(None).await
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(()) => view.show_notice("已将全部通知标记为已读", cx),
+                Err(err) => view.handle_discourse_error(&err, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn click_notification_item(
+        &mut self,
+        item: NotificationItem,
+        cx: &mut Context<Self>,
+    ) {
+        if !item.read {
+            for row in &mut self.notifications_panel.items {
+                if row.id == item.id {
+                    row.read = true;
+                }
+            }
+            self.unread_notifications_count = self.unread_notifications_count.saturating_sub(1);
+            let client = self.client.clone();
+            let nid = item.id;
+            self.tokio_rt.spawn(async move {
+                let _ = client.mark_notifications_read(Some(nid)).await;
+            });
+        }
+        self.notifications_panel.open = false;
+        if let Some(tid) = item.topic_id {
+            self.select_topic(tid, item.post_number, cx);
+        } else {
+            self.show_notice("该系统通知未关联可跳转话题", cx);
+        }
     }
 
     /// 展示 3 秒后自动消失的轻量通知 Toast（仅当 `toast_gen` 未被后续提示更新时清除）。
@@ -1042,10 +2358,10 @@ impl WorkspaceView {
 
         match user_res {
             Ok(Some(user)) => {
-                self.current_user = Some(user);
+                self.set_current_user(Some(user));
             }
             Ok(None) => {
-                self.current_user = None;
+                self.set_current_user(None);
                 if had_saved_auth {
                     self.show_notice("本地保存的登录凭据已失效，请重新登录或通过浏览器授权", cx);
                 }
@@ -1371,6 +2687,8 @@ impl WorkspaceView {
         let req_gen = self.detail_req_gen;
 
         self.selected_topic_id = Some(topic_id);
+        self.message_bus.set_topic(Some(topic_id));
+        self.reaction_picker_post_id = None;
         if let Some(topic) = self.topics.iter_mut().find(|t| t.id == topic_id) {
             topic.unseen = false;
             topic.unread_posts = 0;
@@ -1700,7 +3018,7 @@ impl WorkspaceView {
 
                         if let Some(ref user) = verified_user {
                             info!("系统浏览器 OAuth 登录成功: @{}", user.username);
-                            view.current_user = Some(user.clone());
+                            view.set_current_user(Some(user.clone()));
                             view.show_notice(
                                 if save_err_msg.is_none() {
                                     format!(
@@ -1892,11 +3210,14 @@ impl WorkspaceView {
 
                         if let Some(ref user) = verified_user {
                             info!("WebView2 会话生效，当前用户: @{}", user.username);
-                            view.current_user = Some(user.clone());
+                            view.set_current_user(Some(user.clone()));
                             view.pending_oauth_otp = None;
                             view.pending_oauth_api_key = None;
                         } else if matches!(mode, AuthMode::CfChallenge { .. }) && !had_user {
-                            view.current_user = None;
+                            view.set_current_user(None);
+                        }
+                        if had_cf_block || verified_user.is_some() {
+                            view.message_bus.resume_after_cf();
                         }
 
                         if should_refresh {
@@ -1967,7 +3288,10 @@ impl WorkspaceView {
     pub(crate) fn logout(&mut self, cx: &mut Context<Self>) {
         self.flush_reading_timings();
         self.client.clear_session();
-        self.current_user = None;
+        self.set_current_user(None);
+        self.composer = None;
+        self.notifications_panel.open = false;
+        self.notifications_panel.items.clear();
         self.oauth_waiting = false;
         self.pending_oauth_session = None;
         self.pending_oauth_otp = None;

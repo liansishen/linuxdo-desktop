@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+futures.workspace = true
 linuxdo-core = { path = "../core" }
 reqwest.workspace = true
 serde.workspace = true
