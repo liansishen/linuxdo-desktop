@@ -17,7 +17,7 @@ use gpui_kit::{
 };
 use linuxdo_core::{shell::open_external_url, time::format_relative_cn};
 use linuxdo_discourse::TopicDetailData;
-use linuxdo_richtext::extract_internal_topic_id;
+use linuxdo_richtext::{CodeBlock, extract_internal_topic_id};
 
 use super::components::{format_compact_count, render_category_icon, render_round_avatar};
 use crate::{
@@ -94,7 +94,10 @@ impl WorkspaceView {
             .min_h_0()
             .overflow_hidden()
             .bg(palette.background)
-            .when(!self.open_tabs.is_empty(), |col| {
+            .when(self.focus_reading_mode && self.detail.is_some(), |col| {
+                col.child(self.render_focus_reading_bar(&palette, cx))
+            })
+            .when(!self.focus_reading_mode && !self.open_tabs.is_empty(), |col| {
                 col.child(self.render_topic_tabs_bar(&palette, cx))
             })
             .child(
@@ -176,6 +179,13 @@ impl WorkspaceView {
                                                         &palette,
                                                         cx,
                                                     ))
+                                                    .when(self.ai_summary_expanded, |col| {
+                                                        col.child(
+                                                            self.render_topic_ai_summary_card(
+                                                                detail.id, &palette, cx,
+                                                            ),
+                                                        )
+                                                    })
                                                     .when(self.only_op_filter, |col| {
                                                         col.child(
                                                             h_flex()
@@ -348,6 +358,235 @@ impl WorkspaceView {
             }))
     }
 
+    fn render_focus_reading_bar(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let current_scale = self.app_settings.font_scale_percent.clamp(80, 140);
+        h_flex()
+            .w_full()
+            .h(px(38.))
+            .flex_shrink_0()
+            .px_4()
+            .items_center()
+            .justify_between()
+            .bg(palette.surface1)
+            .border_b_1()
+            .border_color(palette.border)
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Icon::new(LucideIcon::BookOpen)
+                            .size(px(14.5))
+                            .text_color(palette.accent),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_semibold()
+                            .text_color(palette.text_primary)
+                            .child("纯净阅读模式"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(palette.text_muted)
+                            .child("隐藏导航与话题流 · 按 Esc 可快速退出"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        Button::new("focus-font-dec")
+                            .ghost()
+                            .small()
+                            .disabled(current_scale <= 80)
+                            .label("A-")
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.update_font_scale(current_scale.saturating_sub(10), cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .px_1p5()
+                            .text_size(px(12.))
+                            .text_color(palette.text_secondary)
+                            .child(format!("{current_scale}%")),
+                    )
+                    .child(
+                        Button::new("focus-font-inc")
+                            .ghost()
+                            .small()
+                            .disabled(current_scale >= 140)
+                            .label("A+")
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.update_font_scale(current_scale.saturating_add(10), cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("focus-exit-btn")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Close)
+                            .label("退出纯净阅读")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.toggle_focus_reading_mode(cx);
+                            })),
+                    ),
+            )
+    }
+
+    fn render_topic_ai_summary_card(
+        &self,
+        topic_id: u64,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_current = self.ai_summary_topic_id == Some(topic_id);
+        let summary = if is_current {
+            self.topic_ai_summary.as_ref()
+        } else {
+            None
+        };
+        let loading = is_current && self.ai_summary_loading;
+        let error = if is_current {
+            self.ai_summary_error.as_deref()
+        } else {
+            None
+        };
+
+        v_flex()
+            .w_full()
+            .mt_3()
+            .p_3p5()
+            .gap_2()
+            .rounded(px(12.))
+            .bg(palette.surface1)
+            .border_1()
+            .border_color(palette.accent.opacity(0.35))
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Icon::new(LucideIcon::Sparkles)
+                                    .size(px(15.))
+                                    .text_color(palette.accent),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_semibold()
+                                    .text_color(palette.text_primary)
+                                    .child("Discourse AI 话题摘要"),
+                            )
+                            .when_some(summary.and_then(|s| s.algorithm.as_ref()), |row, algo| {
+                                row.child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(palette.surface2)
+                                        .text_size(px(11.))
+                                        .text_color(palette.text_muted)
+                                        .child(algo.clone()),
+                                )
+                            })
+                            .when(summary.is_some_and(|s| s.outdated), |row| {
+                                row.child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(palette.accent_soft)
+                                        .text_size(px(11.))
+                                        .text_color(palette.accent)
+                                        .child("已有新回复 · 可刷新"),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .when(
+                                !loading && summary.is_none_or(|s| s.can_regenerate || s.outdated),
+                                |row| {
+                                    row.child(
+                                        Button::new("ai-summary-regen-btn")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::RefreshCw)
+                                            .label("重新生成")
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.request_topic_ai_summary(true, cx);
+                                            })),
+                                    )
+                                },
+                            )
+                            .child(
+                                Button::new("ai-summary-collapse-btn")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Close)
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.toggle_ai_summary_expanded(cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .when_some(error, |col, err_msg| {
+                col.child(
+                    div()
+                        .p_2()
+                        .rounded(px(8.))
+                        .bg(palette.error.opacity(0.1))
+                        .text_size(px(12.5))
+                        .text_color(palette.error)
+                        .child(err_msg.to_string()),
+                )
+            })
+            .when_some(
+                summary.filter(|s| !s.summarized_text.trim().is_empty()),
+                |col, sum| {
+                    col.child(
+                        TextView::markdown(
+                            ("topic-ai-summary-md", topic_id as usize),
+                            sum.summarized_text.clone(),
+                        )
+                        .text_size(px(13.5))
+                        .line_height(px(21.))
+                        .selectable(true),
+                    )
+                },
+            )
+            .when(loading, |col| {
+                col.child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_size(px(12.5))
+                        .text_color(palette.text_muted)
+                        .child(Icon::new(IconName::LoaderCircle).size(px(13.)))
+                        .child(if summary.is_some() {
+                            "正在接收流式增量内容..."
+                        } else {
+                            "正在请求 Discourse AI 生成话题总结..."
+                        }),
+                )
+            })
+    }
+
     fn render_topic_header(
         &self,
         detail: &TopicDetailData,
@@ -435,6 +674,48 @@ impl WorkspaceView {
                                     }))
                                     .child(Icon::new(LucideIcon::Bell).size(px(12.5)))
                                     .child(level_label)
+                            })
+                            .child({
+                                let active_ai = self.ai_summary_expanded
+                                    || (self.ai_summary_topic_id == Some(detail.id)
+                                        && self.topic_ai_summary.is_some());
+                                h_flex()
+                                    .id("hdr-ai-summary-btn")
+                                    .px_2p5()
+                                    .py(px(3.))
+                                    .rounded(px(8.))
+                                    .cursor_pointer()
+                                    .items_center()
+                                    .gap_1()
+                                    .bg(if active_ai {
+                                        palette.accent_soft
+                                    } else {
+                                        palette.surface1
+                                    })
+                                    .border_1()
+                                    .border_color(if active_ai {
+                                        palette.accent.opacity(0.45)
+                                    } else {
+                                        palette.border
+                                    })
+                                    .text_size(px(12.5))
+                                    .text_color(if active_ai {
+                                        palette.accent
+                                    } else {
+                                        palette.text_secondary
+                                    })
+                                    .hover(|s| s.border_color(palette.accent))
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.request_topic_ai_summary(false, cx);
+                                    }))
+                                    .child(Icon::new(LucideIcon::Sparkles).size(px(12.5)))
+                                    .child(if self.ai_summary_loading
+                                        && self.ai_summary_topic_id == Some(detail.id)
+                                    {
+                                        "生成中..."
+                                    } else {
+                                        "AI 摘要"
+                                    })
                             })
                             .child(
                                 Button::new("hdr-topic-read-later-btn")
@@ -946,6 +1227,16 @@ impl WorkspaceView {
                                 })),
                         ),
                 )
+            })
+            // 2c. 楼层代码块一键复制条
+            .when(!rendered.code_blocks.is_empty(), |post_col| {
+                let code_blocks = rendered.code_blocks.clone();
+                post_col.child(Self::render_post_code_copy_bar(
+                    post.id,
+                    &code_blocks,
+                    palette,
+                    &weak_view,
+                ))
             })
             // 3. 表情精选展开条（点击「回应」后按需出现）
             .when(reaction_picker_open, |col| {
@@ -1556,6 +1847,37 @@ impl WorkspaceView {
                     )
                     .child(
                         h_flex()
+                            .id("rail-action-focus-reading")
+                            .px_2()
+                            .py_1()
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .items_center()
+                            .gap_2()
+                            .text_size(px(13.))
+                            .bg(if self.focus_reading_mode {
+                                palette.accent_soft
+                            } else {
+                                rgba(0x00000000).into()
+                            })
+                            .text_color(if self.focus_reading_mode {
+                                palette.accent
+                            } else {
+                                palette.text_secondary
+                            })
+                            .hover(|s| s.bg(palette.surface1).text_color(palette.text_primary))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.toggle_focus_reading_mode(cx);
+                            }))
+                            .child(Icon::new(LucideIcon::BookOpen).size(px(14.)))
+                            .child(if self.focus_reading_mode {
+                                "退出纯净阅读"
+                            } else {
+                                "纯净阅读"
+                            }),
+                    )
+                    .child(
+                        h_flex()
                             .id("rail-action-top")
                             .px_2()
                             .py_1()
@@ -1659,6 +1981,52 @@ impl WorkspaceView {
                         }),
                     )),
             )
+    }
+
+    fn render_post_code_copy_bar(
+        post_id: u64,
+        blocks: &[CodeBlock],
+        palette: &ClaudePalette,
+        weak_view: &WeakEntity<Self>,
+    ) -> impl IntoElement {
+        let post_id_usize = post_id as usize;
+        h_flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5()
+            .pt_1()
+            .children(blocks.iter().enumerate().map(|(idx, blk)| {
+                let code = blk.code.clone();
+                let lang = blk.language.clone();
+                let label = match &blk.language {
+                    Some(l) if !l.is_empty() => format!("复制代码 #{} ({l})", idx + 1),
+                    _ => format!("复制代码 #{}", idx + 1),
+                };
+                let weak_copy = weak_view.clone();
+                h_flex()
+                    .id(("post-copy-code", post_id_usize * 100 + idx))
+                    .px_2p5()
+                    .py(px(3.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .items_center()
+                    .gap_1()
+                    .bg(palette.surface1)
+                    .border_1()
+                    .border_color(palette.border)
+                    .text_size(px(12.))
+                    .text_color(palette.text_secondary)
+                    .hover(|s| s.border_color(palette.accent).text_color(palette.accent))
+                    .on_click(move |_, _, cx| {
+                        let c = code.clone();
+                        let l = lang.clone();
+                        let _ = weak_copy.update(cx, |view, cx| {
+                            view.copy_code_block(c, l, idx, cx);
+                        });
+                    })
+                    .child(Icon::new(LucideIcon::Copy).size(px(12.)))
+                    .child(label)
+            }))
     }
 
     fn render_rail_bottom_icon(

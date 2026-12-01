@@ -15,6 +15,13 @@ pub struct PostImage {
     pub alt: String,
 }
 
+/// 从帖子正文提取出的代码块（含可选语言标识与原始源码文本）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeBlock {
+    pub language: Option<String>,
+    pub code: String,
+}
+
 /// 清洗并规范化 Discourse 服务端下发的 `cooked` HTML，以适配原生 `TextView::html` 渲染：
 /// 1. 将 `<details>`、`<div class="spoiler">` / `<span class="spoiled">`、`<aside class="onebox">` 与 `<div class="poll">` 规整为清晰易读的原生区块；
 /// 2. 剔除 Lightbox 冗余 `<div class="meta">...</div>`、`<svg ...>...</svg>` 与 `<span class="badge-notification...">...</span>` 装饰节点；
@@ -161,6 +168,81 @@ pub fn extract_html_toc(cooked: &str) -> Vec<TocEntry> {
     }
 
     entries
+}
+
+/// 从 Discourse `cooked` HTML 提取所有代码块（`<pre><code>...</code></pre>`），保留原始缩进与换行。
+pub fn extract_code_blocks(cooked: &str) -> Vec<CodeBlock> {
+    let lower = cooked.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    let mut blocks = Vec::new();
+
+    while cursor < cooked.len() {
+        let Some(pre_pos) = find_tag_start(&lower, cursor, "pre") else {
+            break;
+        };
+        let Some((pre_attrs, pre_open_end)) = read_open_tag(cooked, pre_pos, "pre") else {
+            cursor = pre_pos + 4;
+            continue;
+        };
+        let (pre_close_pos, after_pre) =
+            find_matching_close_end(cooked, &lower, pre_open_end, "pre");
+        let pre_inner = &cooked[pre_open_end..pre_close_pos];
+        let pre_inner_lower = pre_inner.to_ascii_lowercase();
+
+        let (code_attrs, code_raw) = if let Some(code_pos) = find_tag_start(&pre_inner_lower, 0, "code")
+            && let Some((attrs, code_open_end)) = read_open_tag(pre_inner, code_pos, "code")
+        {
+            let (code_close_pos, _) =
+                find_matching_close_end(pre_inner, &pre_inner_lower, code_open_end, "code");
+            (Some(attrs), &pre_inner[code_open_end..code_close_pos])
+        } else {
+            (None, pre_inner)
+        };
+
+        let language = code_attrs
+            .and_then(extract_code_language)
+            .or_else(|| extract_code_language(pre_attrs));
+        let cleaned = decode_basic_entities(&strip_tags_preserve_whitespace(code_raw));
+        let normalized = cleaned.replace("\r\n", "\n");
+        let code = normalized.trim_matches('\n').to_string();
+        if !code.trim().is_empty() {
+            blocks.push(CodeBlock { language, code });
+        }
+
+        cursor = after_pre;
+    }
+
+    blocks
+}
+
+fn extract_code_language(attrs: &str) -> Option<String> {
+    let class_str = extract_attr(attrs, "class")?;
+    for token in class_str.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        let lang = lower
+            .strip_prefix("language-")
+            .or_else(|| lower.strip_prefix("lang-"));
+        if let Some(name) = lang
+            && !matches!(name, "" | "auto" | "nohighlight" | "plaintext")
+        {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+fn strip_tags_preserve_whitespace(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// 识别论坛站内话题链接（`/t/{slug}/{id}`、`/t/{slug}/{id}/{post_number}`、`/t/{id}` 等），
@@ -819,5 +901,29 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn extracts_code_blocks_with_language_and_entities() {
+        let cooked = r#"
+<p>第一段代码：</p>
+<pre><code class="lang-rust hljs"><span class="hljs-keyword">fn</span> main() {
+    let s = &quot;hi&quot;;
+    println!("1 &lt; 2 &amp;&amp; {}", s);
+}
+</code></pre>
+<pre class="language-bash"><code>echo "hello"
+</code></pre>
+<pre><code class="lang-auto">   </code></pre>
+"#;
+        let blocks = extract_code_blocks(cooked);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].language.as_deref(), Some("rust"));
+        assert_eq!(
+            blocks[0].code,
+            "fn main() {\n    let s = \"hi\";\n    println!(\"1 < 2 && {}\", s);\n}"
+        );
+        assert_eq!(blocks[1].language.as_deref(), Some("bash"));
+        assert_eq!(blocks[1].code, "echo \"hello\"");
     }
 }

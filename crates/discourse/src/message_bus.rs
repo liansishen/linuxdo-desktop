@@ -24,6 +24,10 @@ pub enum MessageBusCommand {
     SetUser(Option<u64>),
     /// 切换当前阅读话题频道（`Some(topic_id)` 订阅 `/topic/{topic_id}`，`None` 退订）。
     SetTopic(Option<u64>),
+    /// 切换当前活跃 Chat 频道（`Some(channel_id)` 订阅 `/chat/{channel_id}`，`None` 退订）。
+    SetChatChannel(Option<u64>),
+    /// 切换正在生成 AI 摘要的话题（`Some(topic_id)` 订阅 `/discourse-ai/summaries/topic/{topic_id}`，`None` 退订）。
+    SetAiSummaryTopic(Option<u64>),
     /// 过盾或刷新会话后恢复被 CF 挑战暂停的轮询。
     ResumeAfterCf,
     /// 停止后台轮询循环。
@@ -45,6 +49,20 @@ impl MessageBusHandle {
     /// 更新当前打开阅读的话题 ID 以感知新楼层实时更新。
     pub fn set_topic(&self, topic_id: Option<u64>) {
         let _ = self.cmd_tx.send(MessageBusCommand::SetTopic(topic_id));
+    }
+
+    /// 更新当前打开的 Chat 频道 ID（仅活跃频道订阅 `/chat/{id}`）。
+    pub fn set_chat_channel(&self, channel_id: Option<u64>) {
+        let _ = self
+            .cmd_tx
+            .send(MessageBusCommand::SetChatChannel(channel_id));
+    }
+
+    /// 更新正在监听流式生成的 AI 摘要话题 ID。
+    pub fn set_ai_summary_topic(&self, topic_id: Option<u64>) {
+        let _ = self
+            .cmd_tx
+            .send(MessageBusCommand::SetAiSummaryTopic(topic_id));
     }
 
     /// WebView2 过盾完成后恢复实时推送。
@@ -123,6 +141,20 @@ fn apply_command(
             channels.retain(|ch, _| !ch.starts_with("/topic/"));
             if let Some(tid) = topic_id {
                 channels.entry(format!("/topic/{tid}")).or_insert(-1);
+            }
+        }
+        MessageBusCommand::SetChatChannel(channel_id) => {
+            channels.retain(|ch, _| !ch.starts_with("/chat/"));
+            if let Some(cid) = channel_id {
+                channels.entry(format!("/chat/{cid}")).or_insert(-1);
+            }
+        }
+        MessageBusCommand::SetAiSummaryTopic(topic_id) => {
+            channels.retain(|ch, _| !ch.starts_with("/discourse-ai/summaries/topic/"));
+            if let Some(tid) = topic_id {
+                channels
+                    .entry(format!("/discourse-ai/summaries/topic/{tid}"))
+                    .or_insert(-1);
             }
         }
         MessageBusCommand::ResumeAfterCf => {
@@ -283,6 +315,37 @@ mod tests {
             &mut stopped,
         );
         assert!(!channels.contains_key("/notification/42"));
+
+        apply_command(
+            MessageBusCommand::SetChatChannel(Some(77)),
+            &mut channels,
+            &mut paused,
+            &mut stopped,
+        );
+        apply_command(
+            MessageBusCommand::SetAiSummaryTopic(Some(888)),
+            &mut channels,
+            &mut paused,
+            &mut stopped,
+        );
+        assert_eq!(channels.get("/chat/77"), Some(&-1));
+        assert_eq!(channels.get("/discourse-ai/summaries/topic/888"), Some(&-1));
+
+        apply_command(
+            MessageBusCommand::SetChatChannel(Some(99)),
+            &mut channels,
+            &mut paused,
+            &mut stopped,
+        );
+        apply_command(
+            MessageBusCommand::SetAiSummaryTopic(None),
+            &mut channels,
+            &mut paused,
+            &mut stopped,
+        );
+        assert!(!channels.contains_key("/chat/77"));
+        assert_eq!(channels.get("/chat/99"), Some(&-1));
+        assert!(!channels.contains_key("/discourse-ai/summaries/topic/888"));
 
         apply_command(
             MessageBusCommand::ResumeAfterCf,

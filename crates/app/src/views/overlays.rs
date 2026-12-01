@@ -42,6 +42,10 @@ impl WorkspaceView {
             layers.push(notifs);
         }
 
+        if let Some(chat) = self.render_chat_overlay(&palette, cx) {
+            layers.push(chat);
+        }
+
         if let Some(search) = self.render_search_overlay(&palette, cx) {
             layers.push(search);
         }

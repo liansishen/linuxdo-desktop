@@ -345,6 +345,90 @@ pub struct BookmarkEntry {
     pub created_at: String,
 }
 
+/// Discourse Chat 频道概要模型（公共频道或私聊/群聊）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatChannelItem {
+    pub id: u64,
+    pub title: String,
+    pub description: Option<String>,
+    pub is_direct_message: bool,
+    pub is_group_dm: bool,
+    pub dm_usernames: Vec<String>,
+    pub dm_avatar_url: Option<String>,
+    pub category_color: Option<String>,
+    pub unread_count: u32,
+    pub mention_count: u32,
+    pub last_message_preview: Option<String>,
+    pub last_message_at: Option<String>,
+    pub last_read_message_id: Option<u64>,
+    pub message_bus_last_id: Option<i64>,
+}
+
+/// 当前用户的聊天频道列表快照（`/chat/api/me/channels`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MyChatChannels {
+    pub public_channels: Vec<ChatChannelItem>,
+    pub direct_message_channels: Vec<ChatChannelItem>,
+}
+
+impl MyChatChannels {
+    /// 计算所有公共频道与私聊频道的总未读数。
+    pub fn total_unread(&self) -> u32 {
+        self.public_channels
+            .iter()
+            .chain(self.direct_message_channels.iter())
+            .map(|c| c.unread_count)
+            .sum()
+    }
+}
+
+/// Chat 消息表情回应聚合。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatReactionItem {
+    pub emoji: String,
+    pub count: u32,
+    pub reacted: bool,
+}
+
+/// 单条 Chat 消息模型。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessageItem {
+    pub id: u64,
+    pub channel_id: u64,
+    pub user_id: Option<u64>,
+    pub username: String,
+    pub name: Option<String>,
+    pub avatar_url: Option<String>,
+    pub message: String,
+    pub cooked: String,
+    pub created_at: String,
+    pub deleted: bool,
+    pub edited: bool,
+    pub in_reply_to_id: Option<u64>,
+    pub in_reply_to_user: Option<String>,
+    pub in_reply_to_excerpt: Option<String>,
+    pub reactions: Vec<ChatReactionItem>,
+}
+
+/// 单次 Chat 消息游标分页响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessagesPage {
+    pub messages: Vec<ChatMessageItem>,
+    pub can_load_more_past: bool,
+}
+
+/// 话题 AI 摘要数据（来自 `/discourse-ai/summarization/t/{id}` 或 MessageBus 增量广播）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicAiSummary {
+    pub summarized_text: String,
+    pub algorithm: Option<String>,
+    pub outdated: bool,
+    pub can_regenerate: bool,
+    pub new_posts_since_summary: u32,
+    pub updated_at: Option<String>,
+    pub done: bool,
+}
+
 /// MessageBus 实时消息条目。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MessageBusEvent {
@@ -1473,6 +1557,351 @@ pub fn parse_user_bookmarks_json(json: &str) -> Result<Vec<BookmarkEntry>, serde
         .collect())
 }
 
+/// 解析 `/chat/api/me/channels` 聊天频道与未读状态快照。
+pub fn parse_my_chat_channels_json(
+    json: &str,
+    base_url: &str,
+) -> Result<MyChatChannels, serde_json::Error> {
+    let val: serde_json::Value = serde_json::from_str(json)?;
+    let channel_tracking = val
+        .get("tracking")
+        .and_then(|t| t.get("channel_tracking"))
+        .and_then(|ct| ct.as_object());
+
+    let parse_list = |key: &str, default_dm: bool| -> Vec<ChatChannelItem> {
+        val.get(key)
+            .and_then(|arr| arr.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        parse_chat_channel_value(item, channel_tracking, default_dm, base_url)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    Ok(MyChatChannels {
+        public_channels: parse_list("public_channels", false),
+        direct_message_channels: parse_list("direct_message_channels", true),
+    })
+}
+
+fn parse_chat_channel_value(
+    val: &serde_json::Value,
+    tracking_map: Option<&serde_json::Map<String, serde_json::Value>>,
+    default_dm: bool,
+    base_url: &str,
+) -> Option<ChatChannelItem> {
+    let id = val.get("id").and_then(|v| v.as_u64())?;
+    let chatable_type = val
+        .get("chatable_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let is_direct_message = chatable_type == "DirectMessage" || (chatable_type.is_empty() && default_dm);
+    let chatable = val.get("chatable");
+    let is_group_dm = chatable
+        .and_then(|c| c.get("group"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let mut dm_usernames = Vec::new();
+    let mut dm_avatar_url = None;
+    if let Some(users) = chatable.and_then(|c| c.get("users")).and_then(|u| u.as_array()) {
+        for user in users {
+            if let Some(uname) = user
+                .get("username")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                dm_usernames.push(uname.to_string());
+            }
+            if dm_avatar_url.is_none()
+                && let Some(tmpl) = user.get("avatar_template").and_then(|v| v.as_str())
+            {
+                dm_avatar_url = resolve_avatar_url(tmpl, base_url, 64);
+            }
+        }
+    }
+
+    let raw_title = val
+        .get("unicode_title")
+        .or_else(|| val.get("title"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(clean_excerpt_text);
+
+    let title = raw_title.unwrap_or_else(|| {
+        if !dm_usernames.is_empty() {
+            dm_usernames.join(", ")
+        } else {
+            format!("频道 #{id}")
+        }
+    });
+
+    let description = val
+        .get("description")
+        .and_then(|v| v.as_str())
+        .map(clean_excerpt_text)
+        .filter(|s| !s.is_empty());
+
+    let category_color = chatable
+        .and_then(|c| c.get("color"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_start_matches('#').to_string());
+
+    let tracking_entry = tracking_map.and_then(|map| map.get(&id.to_string()));
+    let unread_count = tracking_entry
+        .and_then(|t| t.get("unread_count"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+    let mention_count = tracking_entry
+        .and_then(|t| t.get("mention_count"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+
+    let last_read_message_id = val
+        .get("current_user_membership")
+        .and_then(|m| m.get("last_read_message_id"))
+        .and_then(|v| v.as_u64());
+    let message_bus_last_id = val
+        .get("meta")
+        .and_then(|m| m.get("message_bus_last_ids"))
+        .and_then(|ids| ids.get("channel_message_bus_last_id"))
+        .and_then(|v| v.as_i64());
+
+    let last_msg = val
+        .get("last_message")
+        .filter(|m| m.get("id").and_then(|idv| idv.as_u64()).is_some());
+    let last_message_preview = last_msg.and_then(|m| {
+        let raw = m
+            .get("message")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(clean_excerpt_text)
+            .or_else(|| {
+                m.get("cooked")
+                    .and_then(|v| v.as_str())
+                    .map(clean_excerpt_text)
+            })?;
+        if raw.is_empty() { None } else { Some(raw) }
+    });
+    let last_message_at = last_msg
+        .and_then(|m| m.get("created_at"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+
+    Some(ChatChannelItem {
+        id,
+        title,
+        description,
+        is_direct_message,
+        is_group_dm,
+        dm_usernames,
+        dm_avatar_url,
+        category_color,
+        unread_count,
+        mention_count,
+        last_message_preview,
+        last_message_at,
+        last_read_message_id,
+        message_bus_last_id,
+    })
+}
+
+/// 解析单个 Chat 消息 JSON 对象（供分页拉取与 MessageBus 增量广播共享）。
+pub fn parse_chat_message_value(
+    val: &serde_json::Value,
+    fallback_channel_id: u64,
+    base_url: &str,
+) -> Option<ChatMessageItem> {
+    let id = val.get("id").and_then(|v| v.as_u64())?;
+    let channel_id = val
+        .get("chat_channel_id")
+        .or_else(|| val.get("channel_id"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(fallback_channel_id);
+
+    let user = val.get("user");
+    let user_id = user.and_then(|u| u.get("id")).and_then(|v| v.as_u64());
+    let username = user
+        .and_then(|u| u.get("username"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("system")
+        .to_string();
+    let name = user
+        .and_then(|u| u.get("name"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| clean_optional_str(Some(s.to_string())));
+    let avatar_url = user
+        .and_then(|u| u.get("avatar_template"))
+        .and_then(|v| v.as_str())
+        .and_then(|tmpl| resolve_avatar_url(tmpl, base_url, 64));
+
+    let message = val
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let cooked = val
+        .get("cooked")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let created_at = val
+        .get("created_at")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let deleted = val
+        .get("deleted_at")
+        .is_some_and(|v| !v.is_null() && v.as_str().is_some_and(|s| !s.is_empty()));
+    let edited = val
+        .get("edited")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let reply_ref = val.get("in_reply_to");
+    let in_reply_to_id = reply_ref
+        .and_then(|r| r.get("id"))
+        .and_then(|v| v.as_u64());
+    let in_reply_to_user = reply_ref
+        .and_then(|r| r.get("user"))
+        .and_then(|u| u.get("username"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let in_reply_to_excerpt = reply_ref
+        .and_then(|r| r.get("excerpt"))
+        .and_then(|v| v.as_str())
+        .map(clean_excerpt_text)
+        .filter(|s| !s.is_empty());
+
+    let reactions = val
+        .get("reactions")
+        .and_then(|r| r.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let emoji = item
+                        .get("emoji")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?
+                        .to_string();
+                    let count = item.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                    if count == 0 {
+                        return None;
+                    }
+                    let reacted = item
+                        .get("reacted")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    Some(ChatReactionItem {
+                        emoji,
+                        count,
+                        reacted,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Some(ChatMessageItem {
+        id,
+        channel_id,
+        user_id,
+        username,
+        name,
+        avatar_url,
+        message,
+        cooked,
+        created_at,
+        deleted,
+        edited,
+        in_reply_to_id,
+        in_reply_to_user,
+        in_reply_to_excerpt,
+        reactions,
+    })
+}
+
+/// 解析 `/chat/api/channels/{id}/messages` 消息分页响应。
+pub fn parse_chat_messages_json(
+    json: &str,
+    channel_id: u64,
+    base_url: &str,
+) -> Result<ChatMessagesPage, serde_json::Error> {
+    let val: serde_json::Value = serde_json::from_str(json)?;
+    let messages = val
+        .get("messages")
+        .and_then(|m| m.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| parse_chat_message_value(item, channel_id, base_url))
+                .collect()
+        })
+        .unwrap_or_default();
+    let can_load_more_past = val
+        .get("meta")
+        .and_then(|m| m.get("can_load_more_past"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    Ok(ChatMessagesPage {
+        messages,
+        can_load_more_past,
+    })
+}
+
+/// 解析 Discourse AI 话题摘要 JSON 值（兼容顶层包 `ai_topic_summary` 与流式分片格式）。
+pub fn parse_topic_ai_summary_value(val: &serde_json::Value) -> Option<TopicAiSummary> {
+    let top_done = val.get("done").and_then(|v| v.as_bool());
+    let summary_obj = val.get("ai_topic_summary").filter(|v| v.is_object())?;
+    let summarized_text = summary_obj
+        .get("summarized_text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let algorithm = summary_obj
+        .get("algorithm")
+        .and_then(|v| v.as_str())
+        .and_then(|s| clean_optional_str(Some(s.to_string())));
+    let outdated = summary_obj
+        .get("outdated")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let can_regenerate = summary_obj
+        .get("can_regenerate")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let new_posts_since_summary = summary_obj
+        .get("new_posts_since_summary")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+    let updated_at = summary_obj
+        .get("updated_at")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let obj_done = summary_obj.get("done").and_then(|v| v.as_bool());
+    let done = top_done.or(obj_done).unwrap_or(true);
+
+    Some(TopicAiSummary {
+        summarized_text,
+        algorithm,
+        outdated,
+        can_regenerate,
+        new_posts_since_summary,
+        updated_at,
+        done,
+    })
+}
+
 fn convert_raw_post(raw: RawPostItem, base_url: &str) -> TopicPost {
     let like_item = raw.actions_summary.iter().find(|a| a.id == 2);
     let like_from_summary = like_item.map(|a| a.count).unwrap_or(0);
@@ -1869,5 +2298,81 @@ mod tests {
         assert_eq!(bms[0].topic_id, Some(777));
         assert_eq!(bms[0].post_number, Some(9));
         assert_eq!(bms[0].name.as_deref(), Some("待复盘"));
+    }
+
+    #[test]
+    fn parses_chat_channels_messages_and_ai_summary_payloads() {
+        let channels_json = r##"{
+            "public_channels": [{
+                "id": 10,
+                "title": "摸鱼闲聊",
+                "chatable_type": "Category",
+                "chatable": {"color": "#0088CC"},
+                "current_user_membership": {"last_read_message_id": 500},
+                "last_message": {"id": 502, "message": "晚上吃什么", "created_at": "2026-12-01T12:00:00Z"},
+                "meta": {"message_bus_last_ids": {"channel_message_bus_last_id": 88}}
+            }],
+            "direct_message_channels": [{
+                "id": 21,
+                "chatable_type": "DirectMessage",
+                "chatable": {
+                    "group": false,
+                    "users": [{"username": "alice", "avatar_template": "/user_avatar/linux.do/alice/{size}/1.png"}]
+                },
+                "last_message": {"id": 900, "cooked": "<p>私聊测试</p>"}
+            }],
+            "tracking": {
+                "channel_tracking": {
+                    "10": {"unread_count": 3, "mention_count": 1},
+                    "21": {"unread_count": 2, "mention_count": 0}
+                }
+            }
+        }"##;
+        let channels = parse_my_chat_channels_json(channels_json, "https://linux.do").unwrap();
+        assert_eq!(channels.total_unread(), 5);
+        assert_eq!(channels.public_channels[0].title, "摸鱼闲聊");
+        assert_eq!(channels.public_channels[0].category_color.as_deref(), Some("0088CC"));
+        assert_eq!(channels.public_channels[0].unread_count, 3);
+        assert_eq!(channels.public_channels[0].message_bus_last_id, Some(88));
+        assert_eq!(channels.direct_message_channels[0].title, "alice");
+        assert_eq!(channels.direct_message_channels[0].unread_count, 2);
+
+        let msgs_json = r#"{
+            "messages": [{
+                "id": 502,
+                "chat_channel_id": 10,
+                "message": "晚上吃什么",
+                "cooked": "<p>晚上吃什么</p>",
+                "created_at": "2026-12-01T12:00:00Z",
+                "user": {"id": 2, "username": "bob", "avatar_template": "/user_avatar/linux.do/bob/{size}/2.png"},
+                "in_reply_to": {"id": 501, "excerpt": "午饭", "user": {"username": "alice"}},
+                "reactions": [{"emoji": "heart", "count": 2, "reacted": true}, {"emoji": "+1", "count": 0, "reacted": false}]
+            }],
+            "meta": {"can_load_more_past": true}
+        }"#;
+        let page = parse_chat_messages_json(msgs_json, 10, "https://linux.do").unwrap();
+        assert!(page.can_load_more_past);
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(page.messages[0].in_reply_to_user.as_deref(), Some("alice"));
+        assert_eq!(page.messages[0].reactions.len(), 1);
+        assert!(page.messages[0].reactions[0].reacted);
+
+        let sum_val: serde_json::Value = serde_json::from_str(
+            r#"{
+                "done": false,
+                "ai_topic_summary": {
+                    "summarized_text": "要点一：Rust + GPUI。",
+                    "algorithm": "gpt-4o",
+                    "outdated": false,
+                    "can_regenerate": true,
+                    "new_posts_since_summary": 0
+                }
+            }"#,
+        )
+        .unwrap();
+        let summary = parse_topic_ai_summary_value(&sum_val).unwrap();
+        assert!(!summary.done);
+        assert_eq!(summary.summarized_text, "要点一：Rust + GPUI。");
+        assert!(summary.can_regenerate);
     }
 }

@@ -32,14 +32,16 @@ use linuxdo_core::{
     shell::open_external_url,
 };
 use linuxdo_discourse::{
-    BookmarkEntry, CurrentUser, DiscourseClient, DiscourseError, MessageBusEvent,
-    MessageBusHandle, NotificationItem, SearchPostHit, SearchUserHit, SiteCategory, SiteInfo,
-    TopicDetailData, TopicFeedFilter, TopicListItem, TopicListPage, TopicPost, UserProfile,
-    UserSummaryStats, resolve_avatar_url, spawn_message_bus,
+    BookmarkEntry, ChatMessageItem, CurrentUser, DiscourseClient, DiscourseError, MessageBusEvent,
+    MessageBusHandle, MyChatChannels, NotificationItem, SearchPostHit, SearchUserHit,
+    SiteCategory, SiteInfo, TopicAiSummary, TopicDetailData, TopicFeedFilter, TopicListItem,
+    TopicListPage, TopicPost, UserProfile, UserSummaryStats, parse_topic_ai_summary_value,
+    resolve_avatar_url, spawn_message_bus,
 };
 use linuxdo_media::{DiskMediaCache, MediaCacheStats};
 use linuxdo_richtext::{
-    PostImage, TocEntry, extract_html_toc, extract_post_images, preprocess_discourse_html,
+    CodeBlock, PostImage, TocEntry, extract_code_blocks, extract_html_toc, extract_post_images,
+    preprocess_discourse_html,
 };
 use tokio::{runtime::Runtime, sync::oneshot};
 use tracing::{debug, info, warn};
@@ -63,12 +65,27 @@ const POSTS_LOAD_BATCH: usize = 20;
 const MAX_RAIL_QUICK_CATEGORIES: usize = 6;
 const MAX_VISIBLE_TOP_TAGS: usize = 18;
 
-/// 预清洗后的单楼层展示模型，避免重绘时重复执行 HTML 清洗、目录与图片抽取。
+/// 预清洗后的单楼层展示模型，避免重绘时重复执行 HTML 清洗、目录、图片与代码块抽取。
 pub(crate) struct RenderedPost {
     pub post: TopicPost,
     pub clean_html: SharedString,
     pub toc_entries: Vec<TocEntry>,
     pub images: Vec<PostImage>,
+    pub code_blocks: Vec<CodeBlock>,
+}
+
+fn build_rendered_post(post: TopicPost) -> RenderedPost {
+    let clean_html: SharedString = preprocess_discourse_html(&post.cooked, SITE_ORIGIN).into();
+    let toc_entries = extract_html_toc(&post.cooked);
+    let images = extract_post_images(&post.cooked, SITE_ORIGIN);
+    let code_blocks = extract_code_blocks(&post.cooked);
+    RenderedPost {
+        post,
+        clean_html,
+        toc_entries,
+        images,
+        code_blocks,
+    }
 }
 
 /// 原生图片灯箱浏览状态（支持多图切换与 50%~300% 缩放）。
@@ -183,6 +200,24 @@ pub(crate) struct ProfilePanelState {
     pub req_gen: u64,
 }
 
+/// Discourse Chat 双栏聊天浮层状态。
+#[derive(Default)]
+pub(crate) struct ChatOverlayState {
+    pub open: bool,
+    pub loading_channels: bool,
+    pub channels_error: Option<String>,
+    pub channels: MyChatChannels,
+    pub active_channel_id: Option<u64>,
+    pub messages: Vec<ChatMessageItem>,
+    pub loading_messages: bool,
+    pub loading_more: bool,
+    pub can_load_more_past: bool,
+    pub messages_error: Option<String>,
+    pub sending: bool,
+    pub reply_to: Option<(u64, String, String)>,
+    pub req_gen: u64,
+}
+
 /// 已进入渲染态的详情数据（含预清洗楼层与已加载 ID 索引）。
 pub(crate) struct ActiveTopicDetail {
     pub data: TopicDetailData,
@@ -199,12 +234,7 @@ impl ActiveTopicDetail {
             .iter()
             .map(|p| {
                 loaded_post_ids.insert(p.id);
-                RenderedPost {
-                    post: p.clone(),
-                    clean_html: preprocess_discourse_html(&p.cooked, SITE_ORIGIN).into(),
-                    toc_entries: extract_html_toc(&p.cooked),
-                    images: extract_post_images(&p.cooked, SITE_ORIGIN),
-                }
+                build_rendered_post(p.clone())
             })
             .collect();
         Self {
@@ -218,16 +248,7 @@ impl ActiveTopicDetail {
         let mut added = false;
         for post in new_posts {
             if self.loaded_post_ids.insert(post.id) {
-                let clean_html: SharedString =
-                    preprocess_discourse_html(&post.cooked, SITE_ORIGIN).into();
-                let toc_entries = extract_html_toc(&post.cooked);
-                let images = extract_post_images(&post.cooked, SITE_ORIGIN);
-                self.rendered_posts.push(RenderedPost {
-                    post: post.clone(),
-                    clean_html,
-                    toc_entries,
-                    images,
-                });
+                self.rendered_posts.push(build_rendered_post(post.clone()));
                 self.data.posts.push(post);
                 added = true;
             }
@@ -239,22 +260,15 @@ impl ActiveTopicDetail {
     }
 
     fn upsert_post(&mut self, post: TopicPost) {
-        let clean_html: SharedString = preprocess_discourse_html(&post.cooked, SITE_ORIGIN).into();
-        let toc_entries = extract_html_toc(&post.cooked);
-        let images = extract_post_images(&post.cooked, SITE_ORIGIN);
-        let new_rendered = RenderedPost {
-            post: post.clone(),
-            clean_html,
-            toc_entries,
-            images,
-        };
+        let post_id = post.id;
+        let new_rendered = build_rendered_post(post.clone());
 
-        if let Some(pos) = self.rendered_posts.iter().position(|r| r.post.id == post.id) {
+        if let Some(pos) = self.rendered_posts.iter().position(|r| r.post.id == post_id) {
             self.rendered_posts[pos] = new_rendered;
         } else {
-            self.loaded_post_ids.insert(post.id);
-            if !self.data.stream_post_ids.contains(&post.id) {
-                self.data.stream_post_ids.push(post.id);
+            self.loaded_post_ids.insert(post_id);
+            if !self.data.stream_post_ids.contains(&post_id) {
+                self.data.stream_post_ids.push(post_id);
             }
             self.rendered_posts.push(new_rendered);
             self.rendered_posts.sort_by_key(|r| r.post.post_number);
@@ -295,7 +309,7 @@ pub(crate) struct OrderedCategory {
 }
 
 /// 将异步网络任务投递到共享 Tokio 运行时，并通过 runtime 无关的 oneshot 回传 GPUI。
-fn spawn_tokio<T, F>(
+pub(crate) fn spawn_tokio<T, F>(
     tokio_rt: &Arc<Runtime>,
     fut: F,
 ) -> impl Future<Output = anyhow::Result<T>> + 'static
@@ -459,8 +473,8 @@ fn merge_cookies_by_name(
 
 /// 对齐 CFluxDo 桌面形态的主工作区视图控制器。
 pub struct WorkspaceView {
-    tokio_rt: Arc<Runtime>,
-    client: DiscourseClient,
+    pub(crate) tokio_rt: Arc<Runtime>,
+    pub(crate) client: DiscourseClient,
     pub(crate) media_cache: Arc<DiskMediaCache>,
     pub(crate) media_stats_cache: MediaCacheStats,
     pub(crate) app_settings: AppSettings,
@@ -482,12 +496,15 @@ pub struct WorkspaceView {
     pub(crate) command_palette_open: bool,
     pub(crate) profile_panel: ProfilePanelState,
     pub(crate) settings_open: bool,
+    pub(crate) chat_overlay: ChatOverlayState,
+    pub(crate) focus_reading_mode: bool,
     pub(crate) reaction_picker_post_id: Option<u64>,
 
     // 会话、OAuth、MessageBus 与安全校验状态
     pub(crate) current_user: Option<CurrentUser>,
     pub(crate) unread_notifications_count: u32,
-    message_bus: MessageBusHandle,
+    pub(crate) chat_unread_total: u32,
+    pub(crate) message_bus: MessageBusHandle,
     pub(crate) auth_in_flight: bool,
     pub(crate) oauth_waiting: bool,
     pending_oauth_session: Option<BrowserOAuthSession>,
@@ -544,11 +561,19 @@ pub struct WorkspaceView {
     pub(crate) pm_recipients_input: Entity<InputState>,
     pub(crate) pm_title_input: Entity<InputState>,
     pub(crate) pm_body_input: Entity<TextareaState>,
+    pub(crate) chat_input: Entity<TextareaState>,
+    pub(crate) chat_channel_scroll: ScrollHandle,
+    pub(crate) chat_message_scroll: ScrollHandle,
     pub(crate) open_tabs: Vec<TopicTab>,
     pub(crate) pending_scroll_post: Option<u32>,
     pub(crate) pending_scroll_y: Option<f32>,
     pub(crate) post_scroll_queued: bool,
     topic_opened_at: Option<(u64, Instant, Vec<u32>)>,
+    pub(crate) topic_ai_summary: Option<TopicAiSummary>,
+    pub(crate) ai_summary_topic_id: Option<u64>,
+    pub(crate) ai_summary_loading: bool,
+    pub(crate) ai_summary_expanded: bool,
+    pub(crate) ai_summary_error: Option<String>,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -594,6 +619,11 @@ impl WorkspaceView {
             TextareaState::new(window, cx)
                 .auto_grow(4, 10)
                 .placeholder("请输入私信正文...")
+        });
+        let chat_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 5)
+                .placeholder("输入聊天内容，点击右侧发送...")
         });
 
         let subscriptions = vec![
@@ -644,10 +674,13 @@ impl WorkspaceView {
             command_palette_open: false,
             profile_panel: ProfilePanelState::default(),
             settings_open: false,
+            chat_overlay: ChatOverlayState::default(),
+            focus_reading_mode: false,
             reaction_picker_post_id: None,
 
             current_user: None,
             unread_notifications_count: 0,
+            chat_unread_total: 0,
             message_bus,
             auth_in_flight: false,
             oauth_waiting: false,
@@ -702,11 +735,19 @@ impl WorkspaceView {
             pm_recipients_input,
             pm_title_input,
             pm_body_input,
+            chat_input,
+            chat_channel_scroll: ScrollHandle::new(),
+            chat_message_scroll: ScrollHandle::new(),
             open_tabs: Vec::new(),
             pending_scroll_post: None,
             pending_scroll_y: None,
             post_scroll_queued: false,
             topic_opened_at: None,
+            topic_ai_summary: None,
+            ai_summary_topic_id: None,
+            ai_summary_loading: false,
+            ai_summary_expanded: false,
+            ai_summary_error: None,
 
             _subscriptions: subscriptions,
         };
@@ -751,6 +792,10 @@ impl WorkspaceView {
         self.command_palette_open = false;
         self.profile_panel.open = false;
         self.settings_open = false;
+        if self.chat_overlay.open {
+            self.chat_overlay.open = false;
+            self.message_bus.set_chat_channel(None);
+        }
         self.reaction_picker_post_id = None;
         cx.notify();
     }
@@ -1177,12 +1222,21 @@ impl WorkspaceView {
             cx.notify();
             return true;
         }
+        if self.chat_overlay.open {
+            self.close_chat_panel(cx);
+            return true;
+        }
         if self.drawer_open
             || self.feed_menu_open
             || self.account_panel_open
             || self.reaction_picker_post_id.is_some()
         {
             self.close_all_overlays(cx);
+            return true;
+        }
+        if self.focus_reading_mode {
+            self.focus_reading_mode = false;
+            cx.notify();
             return true;
         }
         false
@@ -1666,6 +1720,10 @@ impl WorkspaceView {
                     view.local_state.active_account = Some(user.username.clone());
                     view.persist_current_account_slot();
                     view.notifications_panel.items.clear();
+                    view.chat_overlay.channels = MyChatChannels::default();
+                    view.chat_overlay.active_channel_id = None;
+                    view.chat_overlay.messages.clear();
+                    view.refresh_chat_unread_silent(cx);
                     view.refresh_all(cx);
                     if view.selected_topic_id.is_some() {
                         view.refresh_current_topic(cx);
@@ -1831,7 +1889,7 @@ impl WorkspaceView {
         self.message_bus.set_user(uid);
     }
 
-    fn require_login(&mut self, action_label: &str, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn require_login(&mut self, action_label: &str, cx: &mut Context<Self>) -> bool {
         if self.current_user.is_some() && self.client.has_auth_token() {
             return true;
         }
@@ -1885,6 +1943,46 @@ impl WorkspaceView {
             if self.notifications_panel.open {
                 self.load_notifications(cx);
             } else {
+                cx.notify();
+            }
+            return;
+        }
+
+        if let Some(tid_str) = ev.channel.strip_prefix("/chat/")
+            && let Ok(cid) = tid_str.parse::<u64>()
+        {
+            self.handle_chat_message_bus_event(cid, &ev.data, cx);
+            return;
+        }
+
+        if let Some(tid_str) = ev.channel.strip_prefix("/discourse-ai/summaries/topic/")
+            && let Ok(tid) = tid_str.parse::<u64>()
+            && self.selected_topic_id == Some(tid)
+        {
+            if ev.data.get("error").and_then(|v| v.as_bool()) == Some(true) {
+                let msg = ev
+                    .data
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("话题 AI 摘要生成失败")
+                    .to_string();
+                self.ai_summary_loading = false;
+                self.ai_summary_error = Some(msg);
+                self.ai_summary_expanded = true;
+                cx.notify();
+            } else if let Some(summary) = parse_topic_ai_summary_value(&ev.data) {
+                let is_done = ev
+                    .data
+                    .get("done")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(summary.done);
+                self.ai_summary_topic_id = Some(tid);
+                self.topic_ai_summary = Some(summary);
+                self.ai_summary_expanded = true;
+                self.ai_summary_error = None;
+                if is_done {
+                    self.ai_summary_loading = false;
+                }
                 cx.notify();
             }
             return;
@@ -3186,6 +3284,7 @@ impl WorkspaceView {
             Ok(Some(user)) => {
                 self.set_current_user(Some(user));
                 self.persist_current_account_slot();
+                self.refresh_chat_unread_silent(cx);
             }
             Ok(None) => {
                 self.set_current_user(None);
@@ -3262,7 +3361,7 @@ impl WorkspaceView {
             .collect();
     }
 
-    fn handle_discourse_error(&mut self, err: &DiscourseError, cx: &mut Context<Self>) {
+    pub(crate) fn handle_discourse_error(&mut self, err: &DiscourseError, cx: &mut Context<Self>) {
         match err {
             DiscourseError::CfChallenge { url, status } => {
                 self.cf_challenge_url = Some(url.clone());
@@ -3520,6 +3619,14 @@ impl WorkspaceView {
 
         self.selected_topic_id = Some(topic_id);
         self.message_bus.set_topic(Some(topic_id));
+        if self.ai_summary_topic_id != Some(topic_id) {
+            self.topic_ai_summary = None;
+            self.ai_summary_topic_id = None;
+            self.ai_summary_loading = false;
+            self.ai_summary_expanded = false;
+            self.ai_summary_error = None;
+            self.message_bus.set_ai_summary_topic(None);
+        }
         self.reaction_picker_post_id = None;
         self.pending_scroll_y = None;
         if let Some(topic) = self.topics.iter_mut().find(|t| t.id == topic_id) {
@@ -3855,6 +3962,7 @@ impl WorkspaceView {
                             info!("系统浏览器 OAuth 登录成功: @{}", user.username);
                             view.set_current_user(Some(user.clone()));
                             view.persist_current_account_slot();
+                            view.refresh_chat_unread_silent(cx);
                             view.show_notice(
                                 if save_err_msg.is_none() {
                                     format!(
@@ -4048,6 +4156,9 @@ impl WorkspaceView {
                             info!("WebView2 会话生效，当前用户: @{}", user.username);
                             view.set_current_user(Some(user.clone()));
                             view.persist_current_account_slot();
+                            if user_changed {
+                                view.refresh_chat_unread_silent(cx);
+                            }
                             view.pending_oauth_otp = None;
                             view.pending_oauth_api_key = None;
                         } else if matches!(mode, AuthMode::CfChallenge { .. }) && !had_user {
@@ -4129,6 +4240,9 @@ impl WorkspaceView {
         self.composer = None;
         self.notifications_panel.open = false;
         self.notifications_panel.items.clear();
+        self.chat_overlay = ChatOverlayState::default();
+        self.chat_unread_total = 0;
+        self.message_bus.set_chat_channel(None);
         self.oauth_waiting = false;
         self.pending_oauth_session = None;
         self.pending_oauth_otp = None;
@@ -4173,6 +4287,122 @@ impl WorkspaceView {
         self.persist_settings_async();
         cx.notify();
     }
+
+    // ---------- Stage 5：纯净专注阅读、AI 话题摘要与代码块复制 ----------
+
+    pub(crate) fn toggle_focus_reading_mode(&mut self, cx: &mut Context<Self>) {
+        if !self.focus_reading_mode && self.detail.is_none() {
+            self.show_notice("请先打开一个话题再开启纯净阅读模式", cx);
+            return;
+        }
+        self.focus_reading_mode = !self.focus_reading_mode;
+        if self.focus_reading_mode {
+            self.close_all_overlays(cx);
+            self.show_notice("已开启纯净专注阅读模式，按 Esc 或顶部按钮可随时退出", cx);
+        } else {
+            self.show_notice("已退出纯净专注阅读模式", cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_ai_summary_expanded(&mut self, cx: &mut Context<Self>) {
+        self.ai_summary_expanded = !self.ai_summary_expanded;
+        cx.notify();
+    }
+
+    pub(crate) fn request_topic_ai_summary(&mut self, regenerate: bool, cx: &mut Context<Self>) {
+        let Some(topic_id) = self.selected_topic_id else {
+            self.show_notice("请先选择一个话题后再生成 AI 摘要", cx);
+            return;
+        };
+        if !regenerate
+            && self.ai_summary_topic_id == Some(topic_id)
+            && self.topic_ai_summary.is_some()
+            && !self.ai_summary_loading
+        {
+            self.ai_summary_expanded = !self.ai_summary_expanded;
+            cx.notify();
+            return;
+        }
+        if self.ai_summary_loading && self.ai_summary_topic_id == Some(topic_id) && !regenerate {
+            self.ai_summary_expanded = true;
+            cx.notify();
+            return;
+        }
+
+        // 在发 HTTP 请求之前先订阅 MessageBus，避免流式首包分片丢失
+        self.message_bus.set_ai_summary_topic(Some(topic_id));
+        self.ai_summary_topic_id = Some(topic_id);
+        self.ai_summary_loading = true;
+        self.ai_summary_expanded = true;
+        self.ai_summary_error = None;
+        if regenerate {
+            self.topic_ai_summary = None;
+        }
+        cx.notify();
+
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move {
+                client.fetch_topic_ai_summary(topic_id, regenerate).await
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| {
+                if view.selected_topic_id != Some(topic_id) {
+                    return;
+                }
+                match res {
+                    Ok(Some(summary)) => {
+                        view.ai_summary_loading = !summary.done;
+                        view.ai_summary_error = None;
+                        view.topic_ai_summary = Some(summary);
+                    }
+                    Ok(None) => {
+                        // 等待 MessageBus `/discourse-ai/summaries/topic/{topic_id}` 分片抵达
+                    }
+                    Err(err) => {
+                        view.ai_summary_loading = false;
+                        let msg = match &err {
+                            DiscourseError::HttpStatus { status: 403, .. } => {
+                                "当前账号或话题暂未开放 AI 摘要权限 (HTTP 403)".to_string()
+                            }
+                            DiscourseError::HttpStatus { status: 404, .. } => {
+                                "站点未针对该话题提供 AI 摘要接口 (HTTP 404)".to_string()
+                            }
+                            DiscourseError::Unauthorized => {
+                                "请先登录后再使用话题 AI 摘要功能".to_string()
+                            }
+                            _ => err.to_string(),
+                        };
+                        view.ai_summary_error = Some(msg);
+                        if matches!(err, DiscourseError::CfChallenge { .. }) {
+                            view.handle_discourse_error(&err, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn copy_code_block(
+        &mut self,
+        code: String,
+        lang: Option<String>,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        cx.write_to_clipboard(ClipboardItem::new_string(code));
+        let label = match lang {
+            Some(l) if !l.is_empty() => format!("已复制代码块 #{} ({l}) 到剪贴板", index + 1),
+            _ => format!("已复制代码块 #{} 到剪贴板", index + 1),
+        };
+        self.show_notice(label, cx);
+    }
 }
 
 impl Render for WorkspaceView {
@@ -4181,6 +4411,7 @@ impl Render for WorkspaceView {
         let text_color = cx.theme().foreground;
         let font_family = cx.theme().font_family.clone();
         let bg_color = palette.background;
+        let focus_only = self.focus_reading_mode && self.detail.is_some();
 
         v_flex()
             .size_full()
@@ -4195,7 +4426,13 @@ impl Render for WorkspaceView {
                     .min_h_0()
                     .w_full()
                     .overflow_hidden()
-                    .child(
+                    .child(if focus_only {
+                        div()
+                            .size_full()
+                            .min_w_0()
+                            .child(self.render_detail_panel(cx))
+                            .into_any_element()
+                    } else {
                         h_flex()
                             .size_full()
                             .child(self.render_navigation_rail(cx))
@@ -4215,8 +4452,9 @@ impl Render for WorkspaceView {
                                                 .child(self.render_detail_panel(cx)),
                                         ),
                                 ),
-                            ),
-                    )
+                            )
+                            .into_any_element()
+                    })
                     .children(self.render_overlays(cx)),
             )
     }

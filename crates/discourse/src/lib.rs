@@ -10,11 +10,12 @@ pub mod mock;
 pub mod models;
 
 pub use api_models::{
-    BookmarkEntry, CreatePostOutcome, CurrentUser, GlobalSearchResult, MessageBusEvent,
+    BookmarkEntry, ChatChannelItem, ChatMessageItem, ChatMessagesPage, ChatReactionItem,
+    CreatePostOutcome, CurrentUser, GlobalSearchResult, MessageBusEvent, MyChatChannels,
     NotificationItem, NotificationListData, PostReaction, ReactionToggleResult, SearchPostHit,
-    SearchUserHit, SiteCategory, SiteInfo, TopicDetailData, TopicFeedFilter, TopicListItem,
-    TopicListPage, TopicParticipant, TopicPost, UserProfile, UserSummaryStats,
-    resolve_avatar_url, resolve_site_url,
+    SearchUserHit, SiteCategory, SiteInfo, TopicAiSummary, TopicDetailData, TopicFeedFilter,
+    TopicListItem, TopicListPage, TopicParticipant, TopicPost, UserProfile, UserSummaryStats,
+    parse_chat_message_value, parse_topic_ai_summary_value, resolve_avatar_url, resolve_site_url,
 };
 pub use cf::is_cf_challenge;
 pub use client::DiscourseClient;

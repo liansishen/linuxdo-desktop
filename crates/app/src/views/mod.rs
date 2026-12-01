@@ -1,5 +1,6 @@
 //! 桌面主工作区各视图子模块（对齐 CFluxDo 三栏 + ReadingRail + 按需浮层结构）。
 
+pub mod chat;
 pub mod command_palette;
 pub mod components;
 pub mod composer;

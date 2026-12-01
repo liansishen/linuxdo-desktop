@@ -99,6 +99,17 @@ impl WorkspaceView {
                         cx.listener(|view, _, _, cx| {
                             view.open_notifications_panel(cx);
                         }),
+                    ))
+                    .child(self.render_rail_action_button(
+                        "rail-chat-btn",
+                        LucideIcon::MessagesSquare,
+                        "聊天室",
+                        self.chat_overlay.open,
+                        self.chat_unread_total > 0,
+                        palette,
+                        cx.listener(|view, _, window, cx| {
+                            view.open_chat_panel(window, cx);
+                        }),
                     )),
             )
             // 细分割线

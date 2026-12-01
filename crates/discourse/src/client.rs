@@ -18,14 +18,15 @@ use url::Url;
 
 use crate::{
     api_models::{
-        BookmarkEntry, CreatePostOutcome, CurrentUser, GlobalSearchResult, MessageBusEvent,
-        NotificationListData, ReactionToggleResult, SiteInfo, TopicDetailData, TopicFeedFilter,
-        TopicListPage, TopicPost, UserProfile, UserSummaryStats, parse_create_post_response,
+        BookmarkEntry, ChatMessagesPage, CreatePostOutcome, CurrentUser, GlobalSearchResult,
+        MessageBusEvent, MyChatChannels, NotificationListData, ReactionToggleResult, SiteInfo,
+        TopicAiSummary, TopicDetailData, TopicFeedFilter, TopicListPage, TopicPost, UserProfile,
+        UserSummaryStats, parse_chat_messages_json, parse_create_post_response,
         parse_current_session_json, parse_global_search_json, parse_message_bus_events,
-        parse_notifications_json, parse_post_stream_json, parse_reaction_toggle_json,
-        parse_single_post_json, parse_site_info_json, parse_topic_detail_json,
-        parse_topic_list_json, parse_user_bookmarks_json, parse_user_profile_json,
-        parse_user_summary_json,
+        parse_my_chat_channels_json, parse_notifications_json, parse_post_stream_json,
+        parse_reaction_toggle_json, parse_single_post_json, parse_site_info_json,
+        parse_topic_ai_summary_value, parse_topic_detail_json, parse_topic_list_json,
+        parse_user_bookmarks_json, parse_user_profile_json, parse_user_summary_json,
     },
     cf::is_cf_challenge,
     cookie_store::SharedCookieStore,
@@ -931,6 +932,193 @@ impl DiscourseClient {
             .send_text_allow_statuses(Method::POST, &url, None, Some(form), &[])
             .await?;
         parse_create_post_response(&text, &self.inner.base_url).map_err(DiscourseError::Parse)
+    }
+
+    /// 拉取当前用户的 Discourse Chat 频道列表及未读统计（`/chat/api/me/channels`）。
+    pub async fn fetch_my_chat_channels(&self) -> Result<MyChatChannels, DiscourseError> {
+        let url = format!("{}/chat/api/me/channels", self.inner.base_url);
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::GET, &url, None, None, &[])
+            .await?;
+        parse_my_chat_channels_json(&text, &self.inner.base_url)
+            .map_err(|e| DiscourseError::Parse(e.to_string()))
+    }
+
+    /// 拉取指定 Chat 频道的消息列表（支持向更早消息游标翻页）。
+    pub async fn fetch_chat_messages(
+        &self,
+        channel_id: u64,
+        before_message_id: Option<u64>,
+        page_size: u32,
+    ) -> Result<ChatMessagesPage, DiscourseError> {
+        let mut url = Url::parse(&format!(
+            "{}/chat/api/channels/{channel_id}/messages",
+            self.inner.base_url
+        ))
+        .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("page_size", &page_size.clamp(1, 50).to_string());
+            if let Some(target_id) = before_message_id {
+                pairs.append_pair("direction", "past");
+                pairs.append_pair("target_message_id", &target_id.to_string());
+            }
+        }
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
+            .await?;
+        parse_chat_messages_json(&text, channel_id, &self.inner.base_url)
+            .map_err(|e| DiscourseError::Parse(e.to_string()))
+    }
+
+    /// 在 Chat 频道发送消息（`POST /chat/{channel_id}`）。
+    pub async fn send_chat_message(
+        &self,
+        channel_id: u64,
+        message: &str,
+        in_reply_to_id: Option<u64>,
+    ) -> Result<Option<u64>, DiscourseError> {
+        self.ensure_csrf_for_write().await?;
+        let url = format!("{}/chat/{channel_id}", self.inner.base_url);
+        let mut body = serde_json::Map::new();
+        body.insert(
+            "message".to_string(),
+            serde_json::Value::String(message.to_string()),
+        );
+        if let Some(reply_id) = in_reply_to_id {
+            body.insert(
+                "in_reply_to_id".to_string(),
+                serde_json::Value::Number(reply_id.into()),
+            );
+        }
+        let (_status, text) = self
+            .send_request_with_client(
+                &self.inner.http,
+                Method::POST,
+                &url,
+                None,
+                Some(RequestPayload::Json(serde_json::Value::Object(body))),
+                &[],
+            )
+            .await?;
+        let val: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        Ok(val
+            .get("message_id")
+            .and_then(|v| v.as_u64())
+            .or_else(|| {
+                val.get("chat_message")
+                    .and_then(|m| m.get("id"))
+                    .and_then(|v| v.as_u64())
+            }))
+    }
+
+    /// 切换指定 Chat 消息上的表情回应（`PUT /chat/{channel_id}/react/{message_id}`）。
+    pub async fn toggle_chat_reaction(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        emoji: &str,
+        add: bool,
+    ) -> Result<(), DiscourseError> {
+        self.ensure_csrf_for_write().await?;
+        let url = format!("{}/chat/{channel_id}/react/{message_id}", self.inner.base_url);
+        let body = serde_json::json!({
+            "emoji": emoji,
+            "react_action": if add { "add" } else { "remove" },
+        });
+        let (_status, _text) = self
+            .send_request_with_client(
+                &self.inner.http,
+                Method::PUT,
+                &url,
+                None,
+                Some(RequestPayload::Json(body)),
+                &[],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// 上报 Chat 频道已读进度。
+    pub async fn mark_chat_channel_read(
+        &self,
+        channel_id: u64,
+        message_id: Option<u64>,
+    ) -> Result<(), DiscourseError> {
+        self.ensure_csrf_for_write().await?;
+        let mut url = Url::parse(&format!(
+            "{}/chat/api/channels/{channel_id}/read",
+            self.inner.base_url
+        ))
+        .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        if let Some(mid) = message_id {
+            url.query_pairs_mut()
+                .append_pair("message_id", &mid.to_string());
+        }
+        let (_status, _text) = self
+            .send_text_allow_statuses(Method::PUT, url.as_str(), None, None, &[])
+            .await?;
+        Ok(())
+    }
+
+    /// 探测并触发话题 AI 摘要（支持缓存直出与 MessageBus 流式增量推送）。
+    pub async fn fetch_topic_ai_summary(
+        &self,
+        topic_id: u64,
+        skip_age_check: bool,
+    ) -> Result<Option<TopicAiSummary>, DiscourseError> {
+        let endpoint = format!("{}/discourse-ai/summarization/t/{topic_id}", self.inner.base_url);
+        let mut get_url = Url::parse(&endpoint).map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        {
+            let mut pairs = get_url.query_pairs_mut();
+            pairs.append_pair("stream", "true");
+            if skip_age_check {
+                pairs.append_pair("skip_age_check", "true");
+            }
+        }
+
+        if !skip_age_check {
+            let (status, text) = self
+                .send_text_allow_statuses(Method::GET, get_url.as_str(), None, None, &[404, 405])
+                .await?;
+            if (200..300).contains(&status) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+                    && let Some(summary) = parse_topic_ai_summary_value(&val)
+                {
+                    return Ok(Some(summary));
+                }
+                return Ok(None);
+            }
+        }
+
+        self.ensure_csrf_for_write().await?;
+        let mut form = vec![("stream".to_string(), "true".to_string())];
+        if skip_age_check {
+            form.push(("skip_age_check".to_string(), "true".to_string()));
+        }
+        let (post_status, post_text) = self
+            .send_text_allow_statuses(Method::POST, &endpoint, None, Some(form), &[404, 405])
+            .await?;
+        if (200..300).contains(&post_status) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&post_text)
+                && let Some(summary) = parse_topic_ai_summary_value(&val)
+            {
+                return Ok(Some(summary));
+            }
+            return Ok(None);
+        }
+
+        let (fallback_status, fallback_text) = self
+            .send_text_allow_statuses(Method::GET, get_url.as_str(), None, None, &[])
+            .await?;
+        if (200..300).contains(&fallback_status)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&fallback_text)
+            && let Some(summary) = parse_topic_ai_summary_value(&val)
+        {
+            return Ok(Some(summary));
+        }
+        Ok(None)
     }
 
     /// 通用二进制资源拉取（供 GPUI 图片代理加载带认证/过盾的站内图与头像）。
