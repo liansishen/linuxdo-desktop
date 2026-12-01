@@ -1,0 +1,8 @@
+//! 核心基础设施 crate：统一时间转换、路径管理、凭据存储、系统外壳与日志初始化。
+
+pub mod credentials;
+pub mod deeplink;
+pub mod logging;
+pub mod paths;
+pub mod shell;
+pub mod time;

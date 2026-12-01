@@ -1,0 +1,20 @@
+[package]
+name = "linuxdo-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+gpui-fast = ["gpui-kit/gpui-fast"]
+
+[dependencies]
+anyhow.workspace = true
+futures.workspace = true
+gpui-kit.workspace = true
+linuxdo-auth-webview = { path = "../auth-webview" }
+linuxdo-core = { path = "../core" }
+linuxdo-discourse = { path = "../discourse" }
+linuxdo-richtext = { path = "../richtext" }
+tokio.workspace = true
+tracing.workspace = true

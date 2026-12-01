@@ -1,0 +1,362 @@
+//! WebView2 独立弹窗认证与 Cloudflare 过盾模块。
+//!
+//! 弹窗在按需触发时创建独立 Win32 STA 线程与原生 WebView2 窗口，完成登录或过盾后
+//! 提取全量 Cookie（含 `HttpOnly`）与浏览器一致的 User-Agent，随后立即关闭销毁
+//! WebView2 进程以维持平时零浏览器内存与 GPU 占用。
+
+pub mod browser_oauth;
+#[cfg(target_os = "windows")]
+mod windows_webview;
+
+pub use browser_oauth::{BrowserOAuthPayload, BrowserOAuthSession};
+
+use std::path::Path;
+
+use anyhow::Result;
+use linuxdo_core::credentials::{StoredCookie, is_essential_cookie_name};
+use serde::{Deserialize, Serialize};
+
+/// 弹窗认证模式。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AuthMode {
+    /// 打开登录页完成账号登录并采集会话。
+    Login,
+    /// 打开目标地址完成 Cloudflare 人机或 JS 挑战并采集 `cf_clearance`。
+    CfChallenge { target_url: String },
+}
+
+/// 认证窗口返回的结果快照。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthResult {
+    pub site_origin: String,
+    pub user_agent: String,
+    pub cookies: Vec<StoredCookie>,
+    pub completed_automatically: bool,
+}
+
+/// 返回站点默认的 Cloudflare 安全校验网页入口（`/challenge`）。
+pub fn default_cf_challenge_url(site_origin: &str) -> String {
+    format!("{}/challenge", site_origin.trim_end_matches('/'))
+}
+
+/// 判断目标 URL 路径是否指向 `.json` 接口端点。
+fn is_json_endpoint_url(url: &str) -> bool {
+    let path = extract_url_path(url);
+    path.trim_end_matches('/')
+        .to_ascii_lowercase()
+        .ends_with(".json")
+}
+
+/// 根据认证模式推导弹窗初始导航目标 URL。
+///
+/// 在过盾模式下，若调用方误传入 `.json` API 地址、空串或非同源地址，将自动归一化为
+/// 站点 `/challenge` 网页入口，避免 WebView2 打开纯 JSON 接口文本。
+pub fn target_url_for_mode(site_origin: &str, mode: &AuthMode) -> String {
+    let origin = site_origin.trim_end_matches('/');
+    match mode {
+        AuthMode::Login => format!("{origin}/login"),
+        AuthMode::CfChallenge { target_url } => {
+            let trimmed = target_url.trim();
+            if trimmed.is_empty() || is_json_endpoint_url(trimmed) {
+                return default_cf_challenge_url(origin);
+            }
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                let same_origin = trimmed == origin
+                    || trimmed
+                        .strip_prefix(origin)
+                        .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('?'));
+                if same_origin {
+                    trimmed.to_string()
+                } else {
+                    default_cf_challenge_url(origin)
+                }
+            } else if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+                format!("{origin}{trimmed}")
+            } else {
+                default_cf_challenge_url(origin)
+            }
+        }
+    }
+}
+
+/// 查找 Cookie 列表中指定名称的最新值（不区分大小写）。
+pub fn find_cookie_value<'a>(cookies: &'a [StoredCookie], name: &str) -> Option<&'a str> {
+    cookies
+        .iter()
+        .rev()
+        .find(|c| c.name.eq_ignore_ascii_case(name) && !c.value.is_empty())
+        .map(|c| c.value.as_str())
+}
+
+/// 判定是否为 Cloudflare 挑战占位页标题。
+pub fn is_challenge_page_title(title: &str) -> bool {
+    let lower = title.trim().to_ascii_lowercase();
+    lower.contains("just a moment")
+        || lower.contains("attention required")
+        || lower.contains("checking your browser")
+        || title.contains("请稍候")
+}
+
+/// 提取 URL 路径部分（以 `/` 开头，不含 query/fragment）。
+fn extract_url_path(url: &str) -> String {
+    let without_scheme = url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(url);
+    let path_and_query = match without_scheme.find('/') {
+        Some(idx) => &without_scheme[idx..],
+        None => "/",
+    };
+    path_and_query
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("/")
+        .to_string()
+}
+
+/// 判定登录模式是否已自动完成。
+pub fn should_finish_login(
+    initial_t: Option<&str>,
+    current_cookies: &[StoredCookie],
+    current_url: &str,
+    current_title: &str,
+    site_origin: &str,
+    navigations_completed: u32,
+) -> bool {
+    let Some(curr_t) = find_cookie_value(current_cookies, "_t") else {
+        return false;
+    };
+    if is_challenge_page_title(current_title) {
+        return false;
+    }
+    if initial_t != Some(curr_t) {
+        return true;
+    }
+    if navigations_completed == 0 {
+        return false;
+    }
+    let origin = site_origin.trim_end_matches('/');
+    if !current_url.starts_with(origin) {
+        return false;
+    }
+    let path = extract_url_path(current_url).to_ascii_lowercase();
+    !path.starts_with("/login") && !path.starts_with("/session") && !path.starts_with("/challenge")
+}
+
+/// 判定过盾模式是否已自动完成。
+pub fn should_finish_cf_challenge(
+    initial_cf: Option<&str>,
+    current_cookies: &[StoredCookie],
+    current_url: &str,
+    current_title: &str,
+    site_origin: &str,
+    navigations_completed: u32,
+) -> bool {
+    if is_challenge_page_title(current_title) {
+        return false;
+    }
+    let Some(curr_cf) = find_cookie_value(current_cookies, "cf_clearance") else {
+        return false;
+    };
+    if initial_cf != Some(curr_cf) {
+        return true;
+    }
+    navigations_completed > 0 && current_url.starts_with(site_origin.trim_end_matches('/'))
+}
+
+/// 判定用户手动关闭窗口时抓取到的 Cookie 是否足以构成有效会话。
+pub fn has_usable_manual_cookies(cookies: &[StoredCookie]) -> bool {
+    cookies
+        .iter()
+        .any(|c| !c.value.is_empty() && (is_essential_cookie_name(&c.name) || c.name == "_t"))
+        || !cookies.is_empty()
+}
+
+/// 解析用户手动粘贴的 Cookie 请求头字符串（如 `_t=abc; cf_clearance=def`）作为兜底导入方案。
+pub fn parse_manual_cookie_header(raw: &str, domain: &str) -> Vec<StoredCookie> {
+    let cleaned_domain = domain.trim().trim_start_matches('.');
+    let normalized_domain = if cleaned_domain.is_empty() {
+        "linux.do".to_string()
+    } else {
+        format!(".{cleaned_domain}")
+    };
+
+    let header_body = raw
+        .trim()
+        .strip_prefix("Cookie:")
+        .or_else(|| raw.trim().strip_prefix("cookie:"))
+        .unwrap_or(raw.trim());
+
+    let mut result = Vec::new();
+    for pair in header_body.split(';') {
+        let trimmed = pair.trim();
+        let Some((name, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty() || value.is_empty() {
+            continue;
+        }
+        result.push(StoredCookie {
+            name: name.to_string(),
+            value: value.to_string(),
+            domain: normalized_domain.clone(),
+            path: "/".to_string(),
+            secure: true,
+            http_only: true,
+        });
+    }
+    result
+}
+
+/// 打开独立原生 WebView2 弹窗完成登录或过盾。
+///
+/// 本函数会在当前线程运行 Win32 消息循环直到认证成功或用户关闭窗口，
+/// 调用方应通过 `std::thread::spawn` 在独立线程中执行，避免阻塞 GPUI 主渲染线程。
+pub fn run_webview_auth(
+    site_origin: &str,
+    mode: AuthMode,
+    user_data_dir: &Path,
+) -> Result<AuthResult> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_webview::run_webview_auth_win32(site_origin, mode, user_data_dir)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (site_origin, mode, user_data_dir);
+        bail!("WebView2 认证弹窗仅支持 Windows 平台")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cookie(name: &str, value: &str) -> StoredCookie {
+        StoredCookie {
+            name: name.to_string(),
+            value: value.to_string(),
+            domain: ".linux.do".to_string(),
+            path: "/".to_string(),
+            secure: true,
+            http_only: true,
+        }
+    }
+
+    #[test]
+    fn parses_manual_cookie_header_properly() {
+        let parsed = parse_manual_cookie_header(
+            "Cookie: _t=token123; cf_clearance=cf_val=with_eq; empty=; bad",
+            "linux.do",
+        );
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].name, "_t");
+        assert_eq!(parsed[0].value, "token123");
+        assert_eq!(parsed[0].domain, ".linux.do");
+        assert_eq!(parsed[1].name, "cf_clearance");
+        assert_eq!(parsed[1].value, "cf_val=with_eq");
+    }
+
+    #[test]
+    fn detects_login_and_cf_completion_states() {
+        let with_t = vec![cookie("_t", "new_tok")];
+        assert!(should_finish_login(
+            None,
+            &with_t,
+            "https://linux.do/login",
+            "登录 - LINUX DO",
+            "https://linux.do",
+            0,
+        ));
+        assert!(!should_finish_login(
+            Some("old_tok"),
+            &[cookie("_t", "old_tok")],
+            "https://linux.do/login",
+            "登录 - LINUX DO",
+            "https://linux.do",
+            1,
+        ));
+        assert!(should_finish_login(
+            Some("old_tok"),
+            &[cookie("_t", "old_tok")],
+            "https://linux.do/latest",
+            "LINUX DO",
+            "https://linux.do",
+            1,
+        ));
+
+        let with_cf = vec![cookie("cf_clearance", "cf_123")];
+        assert!(!should_finish_cf_challenge(
+            None,
+            &with_cf,
+            "https://linux.do/",
+            "Just a moment...",
+            "https://linux.do",
+            1,
+        ));
+        assert!(should_finish_cf_challenge(
+            None,
+            &with_cf,
+            "https://linux.do/",
+            "LINUX DO - 新的理想型社区",
+            "https://linux.do",
+            1,
+        ));
+    }
+
+    #[test]
+    fn builds_mode_target_urls() {
+        assert_eq!(
+            target_url_for_mode("https://linux.do/", &AuthMode::Login),
+            "https://linux.do/login"
+        );
+        assert_eq!(
+            target_url_for_mode(
+                "https://linux.do",
+                &AuthMode::CfChallenge {
+                    target_url: "/latest.json".to_string()
+                }
+            ),
+            "https://linux.do/challenge"
+        );
+        assert_eq!(
+            target_url_for_mode(
+                "https://linux.do",
+                &AuthMode::CfChallenge {
+                    target_url: "https://linux.do/t/3282217.json?track_visit=true".to_string()
+                }
+            ),
+            "https://linux.do/challenge"
+        );
+        assert_eq!(
+            target_url_for_mode(
+                "https://linux.do",
+                &AuthMode::CfChallenge {
+                    target_url: String::new()
+                }
+            ),
+            "https://linux.do/challenge"
+        );
+        assert_eq!(
+            target_url_for_mode(
+                "https://linux.do",
+                &AuthMode::CfChallenge {
+                    target_url: "/challenge".to_string()
+                }
+            ),
+            "https://linux.do/challenge"
+        );
+        assert_eq!(
+            target_url_for_mode(
+                "https://linux.do",
+                &AuthMode::CfChallenge {
+                    target_url: "https://linux.do/".to_string()
+                }
+            ),
+            "https://linux.do/"
+        );
+    }
+}

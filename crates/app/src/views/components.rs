@@ -1,0 +1,298 @@
+//! 公共桌面 UI 原语：真圆形头像、板块图标映射与紧凑数字缩写。
+
+use gpui_kit::{
+    AnyElement, Hsla, IntoElement, ObjectFit, ParentElement as _, Pixels, Styled, StyledImage as _,
+    assets::IconName as LucideIcon,
+    component::{Icon, StyledExt as _},
+    div, img, px, rgb,
+};
+use linuxdo_discourse::SiteCategory;
+
+use crate::theme::ClaudePalette;
+
+/// 渲染真圆形头像：在 `img()` 本身叠加 `.rounded_full().object_fit(ObjectFit::Cover)` 确保 GPU 圆角裁切。
+pub(crate) fn render_round_avatar(
+    avatar_url: Option<&str>,
+    display_name: &str,
+    size: Pixels,
+    palette: &ClaudePalette,
+    ring_color: Option<Hsla>,
+    thick_ring: bool,
+) -> AnyElement {
+    let initial = avatar_initial(display_name);
+    let fallback_bg = avatar_fallback_color(display_name, palette);
+    let font_px = f32::from(size) * 0.42;
+
+    let mut frame = div()
+        .w(size)
+        .h(size)
+        .flex_shrink_0()
+        .rounded_full()
+        .overflow_hidden()
+        .bg(fallback_bg);
+
+    if let Some(color) = ring_color {
+        frame = if thick_ring {
+            frame.border_2().border_color(color)
+        } else {
+            frame.border_1().border_color(color)
+        };
+    }
+
+    match avatar_url.filter(|u| !u.trim().is_empty()) {
+        Some(url) => frame
+            .child(
+                img(url.to_string())
+                    .size_full()
+                    .rounded_full()
+                    .object_fit(ObjectFit::Cover),
+            )
+            .into_any_element(),
+        None => frame
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(font_px.clamp(10.0, 20.0)))
+            .font_semibold()
+            .text_color(rgb(0xFFFFFF))
+            .child(initial)
+            .into_any_element(),
+    }
+}
+
+fn avatar_initial(name: &str) -> String {
+    name.trim()
+        .chars()
+        .next()
+        .map(|ch| {
+            if ch.is_ascii_alphabetic() {
+                ch.to_ascii_uppercase().to_string()
+            } else {
+                ch.to_string()
+            }
+        })
+        .unwrap_or_else(|| "U".to_string())
+}
+
+fn avatar_fallback_color(seed: &str, palette: &ClaudePalette) -> Hsla {
+    const SWATCHES_LIGHT: [u32; 6] = [0x0E7490, 0x2E7D32, 0xB45309, 0x4F46E5, 0x9D174D, 0xDA7756];
+    const SWATCHES_DARK: [u32; 6] = [0x2299B5, 0x40916C, 0xD97706, 0x6366F1, 0xBE185D, 0xE07A5F];
+    let hash = seed
+        .bytes()
+        .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+    let hex = if palette.dark {
+        SWATCHES_DARK[hash % SWATCHES_DARK.len()]
+    } else {
+        SWATCHES_LIGHT[hash % SWATCHES_LIGHT.len()]
+    };
+    rgb(hex).into()
+}
+
+/// 将 Discourse 分类的 FontAwesome 图标名映射到全量 Lucide 图标。
+pub(crate) fn resolve_fa_icon(raw: Option<&str>) -> Option<LucideIcon> {
+    let raw = raw?.trim().to_ascii_lowercase();
+    if raw.is_empty() {
+        return None;
+    }
+
+    let core = raw.split_whitespace().rfind(|part| {
+        !matches!(
+            *part,
+            "fa" | "fas" | "far" | "fab" | "fal" | "fat" | "fad"
+                | "fa-solid"
+                | "fa-regular"
+                | "fa-brands"
+                | "fa-light"
+                | "fa-thin"
+                | "fa-duotone"
+        )
+    })?;
+
+    let clean = core
+        .strip_prefix("fa-")
+        .or_else(|| core.strip_prefix("fas-"))
+        .or_else(|| core.strip_prefix("far-"))
+        .or_else(|| core.strip_prefix("fab-"))
+        .unwrap_or(core);
+
+    Some(match clean {
+        "code" | "laptop-code" => LucideIcon::Code,
+        "terminal" | "square-terminal" => LucideIcon::Terminal,
+        "microchip" | "cpu" => LucideIcon::Cpu,
+        "gift" => LucideIcon::Gift,
+        "tag" => LucideIcon::Tag,
+        "tags" => LucideIcon::Tags,
+        "mug-hot" | "coffee" | "mug-saucer" => LucideIcon::Coffee,
+        "comments" => LucideIcon::MessagesSquare,
+        "comment" | "comment-dots" | "message" => LucideIcon::MessageSquare,
+        "newspaper" | "rss" => LucideIcon::Newspaper,
+        "bolt" | "bolt-lightning" | "zap" => LucideIcon::Zap,
+        "book" => LucideIcon::Book,
+        "book-open" => LucideIcon::BookOpen,
+        "file-lines" | "file-alt" | "file-text" => LucideIcon::FileText,
+        "briefcase" => LucideIcon::Briefcase,
+        "rocket" | "space-shuttle" => LucideIcon::Rocket,
+        "bullhorn" | "megaphone" => LucideIcon::Megaphone,
+        "wrench" | "tools" | "screwdriver-wrench" => LucideIcon::Wrench,
+        "cog" | "cogs" | "gear" | "gears" => LucideIcon::Settings,
+        "globe" | "earth-asia" | "earth-americas" => LucideIcon::Globe,
+        "cloud" => LucideIcon::Cloud,
+        "gem" | "diamond" => LucideIcon::Gem,
+        "box" | "box-open" | "boxes-stacked" | "cube" => LucideIcon::Package,
+        "shield" | "shield-halved" | "shield-alt" => LucideIcon::Shield,
+        "lightbulb" => LucideIcon::Lightbulb,
+        "fire" | "fire-flame-curved" | "flame" => LucideIcon::Flame,
+        "bug" => LucideIcon::Bug,
+        "coins" => LucideIcon::Coins,
+        "wallet" => LucideIcon::Wallet,
+        "graduation-cap" => LucideIcon::GraduationCap,
+        "trophy" | "award" => LucideIcon::Trophy,
+        "gamepad" => LucideIcon::Gamepad2,
+        "music" => LucideIcon::Music,
+        "camera" => LucideIcon::Camera,
+        "video" | "film" => LucideIcon::Film,
+        "users" | "user-group" => LucideIcon::Users,
+        "star" => LucideIcon::Star,
+        "heart" => LucideIcon::Heart,
+        "bell" => LucideIcon::Bell,
+        "flag" => LucideIcon::Flag,
+        "thumbtack" | "map-pin" => LucideIcon::Pin,
+        "server" => LucideIcon::Server,
+        "database" => LucideIcon::Database,
+        "wifi" | "network-wired" => LucideIcon::Wifi,
+        "mobile" | "mobile-screen" | "smartphone" => LucideIcon::Smartphone,
+        "laptop" => LucideIcon::Laptop,
+        "desktop" | "tv" | "display" => LucideIcon::Monitor,
+        "lock" => LucideIcon::Lock,
+        "compass" => LucideIcon::Compass,
+        "layer-group" | "layers" => LucideIcon::Layers,
+        "folder" | "folder-open" => LucideIcon::Folder,
+        "shopping-bag" | "bag-shopping" => LucideIcon::ShoppingBag,
+        "shopping-cart" | "cart-shopping" => LucideIcon::ShoppingCart,
+        "robot" => LucideIcon::Bot,
+        "sparkles" | "wand-magic-sparkles" => LucideIcon::Sparkles,
+        "house" | "home" => LucideIcon::House,
+        _ => return None,
+    })
+}
+
+/// 判断板块是否拥有可识别图标、上传 Logo 或私密锁标志（无汉字回退）。
+pub(crate) fn has_category_mark(cat: &SiteCategory) -> bool {
+    resolve_fa_icon(cat.icon.as_deref()).is_some()
+        || cat
+            .uploaded_logo_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+        || cat.read_restricted
+}
+
+/// 按与 CFluxDo 一致的优先级渲染板块图标：`icon` 矢量 → `uploaded_logo` 原图 → 私密锁 → 纯净彩色圆点。
+pub(crate) fn render_category_icon(
+    cat: &SiteCategory,
+    color: Hsla,
+    size: Pixels,
+) -> AnyElement {
+    if let Some(icon) = resolve_fa_icon(cat.icon.as_deref()) {
+        return Icon::new(icon)
+            .size(size * 0.88)
+            .text_color(color)
+            .into_any_element();
+    }
+
+    if let Some(url) = cat.uploaded_logo_url.as_deref().filter(|u| !u.trim().is_empty()) {
+        return img(url.to_string())
+            .w(size)
+            .h(size)
+            .flex_shrink_0()
+            .object_fit(ObjectFit::Contain)
+            .rounded(px(4.))
+            .into_any_element();
+    }
+
+    if cat.read_restricted {
+        return Icon::new(LucideIcon::Lock)
+            .size(size * 0.82)
+            .text_color(color)
+            .into_any_element();
+    }
+
+    let dot_size = size * 0.52;
+    div()
+        .w(dot_size)
+        .h(dot_size)
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(color)
+        .into_any_element()
+}
+
+/// 渲染板块标记：抽屉列表中无自带图标/Logo 时显示 `8x8` 圆角 `2px` 墨笺色块。
+pub(crate) fn render_category_mark_or_square(
+    cat: &SiteCategory,
+    color: Hsla,
+    icon_size: Pixels,
+) -> AnyElement {
+    if has_category_mark(cat) {
+        render_category_icon(cat, color, icon_size)
+    } else {
+        div()
+            .w(px(8.))
+            .h(px(8.))
+            .flex_shrink_0()
+            .rounded(px(2.))
+            .bg(color)
+            .into_any_element()
+    }
+}
+
+/// 格式化浏览/点赞/回复等计数值为紧凑缩写（如 `2.2k`、`40.1w`）。
+pub(crate) fn format_compact_count(n: u32) -> String {
+    if n < 1_000 {
+        return n.to_string();
+    }
+    if n < 10_000 {
+        let k = (n as f64) / 1_000.0;
+        let formatted = trim_decimal_zero(format!("{k:.1}"));
+        if formatted == "10" {
+            return "1w".to_string();
+        }
+        return format!("{formatted}k");
+    }
+    let w = (n as f64) / 10_000.0;
+    let formatted = trim_decimal_zero(format!("{w:.1}"));
+    format!("{formatted}w")
+}
+
+fn trim_decimal_zero(s: String) -> String {
+    if let Some(stripped) = s.strip_suffix(".0") {
+        stripped.to_string()
+    } else {
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_compact_counts() {
+        assert_eq!(format_compact_count(0), "0");
+        assert_eq!(format_compact_count(999), "999");
+        assert_eq!(format_compact_count(1000), "1k");
+        assert_eq!(format_compact_count(2200), "2.2k");
+        assert_eq!(format_compact_count(9999), "1w");
+        assert_eq!(format_compact_count(10_000), "1w");
+        assert_eq!(format_compact_count(401_000), "40.1w");
+    }
+
+    #[test]
+    fn maps_common_font_awesome_icons() {
+        assert_eq!(resolve_fa_icon(Some("fa-solid fa-code")), Some(LucideIcon::Code));
+        assert_eq!(resolve_fa_icon(Some("fas fa-mug-hot")), Some(LucideIcon::Coffee));
+        assert_eq!(resolve_fa_icon(Some("robot")), Some(LucideIcon::Bot));
+        assert_eq!(resolve_fa_icon(Some("fa-lock")), Some(LucideIcon::Lock));
+        assert_eq!(resolve_fa_icon(Some("")), None);
+        assert_eq!(resolve_fa_icon(Some("unknown-icon-xyz")), None);
+    }
+}

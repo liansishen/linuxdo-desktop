@@ -1,0 +1,490 @@
+//! 最左侧固定/可展开 `NavigationRail`（对齐 CFluxDo `AdaptiveNavigationRail`）。
+
+use gpui_kit::{
+    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled, div, prelude::FluentBuilder as _, px,
+    component::{Icon, IconName, StyledExt as _, h_flex, scroll::ScrollableElement as _, v_flex},
+};
+
+use super::components::{render_category_icon, render_round_avatar};
+use crate::{
+    theme::{ClaudePalette, resolve_category_color},
+    workspace::{SITE_ORIGIN, WorkspaceView},
+};
+
+impl WorkspaceView {
+    /// 渲染左侧 `NavigationRail`：默认 72px 窄图标栏，可一键切换 180px 图文宽栏。
+    pub(crate) fn render_navigation_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = *cx.global::<ClaudePalette>();
+        let expanded = self.rail_expanded;
+        let width = self.rail_width();
+        let home_active =
+            self.selected_category_id.is_none() && self.selected_tag.is_none() && !self.drawer_open;
+        let has_cf_alert = self.cf_challenge_url.is_some();
+        let has_pending_auth_attention =
+            self.oauth_waiting || self.pending_oauth_otp.is_some();
+
+        v_flex()
+            .w(width)
+            .flex_shrink_0()
+            .h_full()
+            .bg(palette.surface1)
+            .border_r_1()
+            .border_color(palette.border)
+            .py_2p5()
+            .gap_1p5()
+            // 顶部：宽窄切换 + 首页入口
+            .child(
+                v_flex()
+                    .px_2()
+                    .gap_1()
+                    .child(self.render_rail_action_button(
+                        "rail-toggle-expand",
+                        if expanded {
+                            IconName::PanelLeftClose
+                        } else {
+                            IconName::PanelLeftOpen
+                        },
+                        "收起导航栏",
+                        false,
+                        false,
+                        palette,
+                        cx.listener(|view, _, _, cx| {
+                            view.toggle_rail_expanded(cx);
+                        }),
+                    ))
+                    .child(self.render_rail_action_button(
+                        "rail-home-btn",
+                        IconName::LayoutDashboard,
+                        "首页话题流",
+                        home_active,
+                        false,
+                        palette,
+                        cx.listener(|view, _, _, cx| {
+                            view.drawer_open = false;
+                            view.select_category(None, cx);
+                        }),
+                    )),
+            )
+            // 细分割线
+            .child(
+                div()
+                    .mx_3()
+                    .my_1()
+                    .h(px(1.))
+                    .bg(palette.border),
+            )
+            // 中部可滚动分类快捷入口 + 全部分类按钮
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("rail-shortcuts-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.rail_cat_scroll_handle)
+                            .child(
+                                v_flex()
+                                    .px_2()
+                                    .gap_1()
+                                    .children(
+                                        self.top_level_quick_categories
+                                            .iter()
+                                            .map(|cat| self.render_rail_category_item(cat, palette, cx)),
+                                    )
+                                    .child(self.render_rail_action_button(
+                                        "rail-open-drawer-btn",
+                                        IconName::Plus,
+                                        "全部板块与标签",
+                                        self.drawer_open,
+                                        false,
+                                        palette,
+                                        cx.listener(|view, _, _, cx| {
+                                            view.toggle_drawer(cx);
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .vertical_scrollbar(&self.rail_cat_scroll_handle),
+            )
+            // 细分割线
+            .child(
+                div()
+                    .mx_3()
+                    .my_1()
+                    .h(px(1.))
+                    .bg(palette.border),
+            )
+            // 底部固定操作区：过 CF 盾 / 亮暗主题 / 登录或头像入口
+            .child(
+                v_flex()
+                    .px_2()
+                    .gap_1()
+                    .child(self.render_rail_action_button(
+                        "rail-cf-btn",
+                        IconName::Globe,
+                        "过 CF 盾验证",
+                        false,
+                        has_cf_alert,
+                        palette,
+                        cx.listener(|view, _, _, cx| {
+                            view.close_all_overlays(cx);
+                            view.start_webview_auth(
+                                linuxdo_auth_webview::AuthMode::CfChallenge {
+                                    target_url: format!("{SITE_ORIGIN}/challenge"),
+                                },
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(self.render_rail_action_button(
+                        "rail-theme-btn",
+                        if self.dark_mode {
+                            IconName::Sun
+                        } else {
+                            IconName::Moon
+                        },
+                        if self.dark_mode {
+                            "切换暖羊皮"
+                        } else {
+                            "切换暖炭黑"
+                        },
+                        false,
+                        false,
+                        palette,
+                        cx.listener(|view, _, _, cx| {
+                            view.toggle_theme(cx);
+                        }),
+                    ))
+                    .child(self.render_rail_account_button(
+                        has_pending_auth_attention,
+                        palette,
+                        cx,
+                    )),
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_rail_action_button(
+        &self,
+        id: &'static str,
+        icon: IconName,
+        label: &'static str,
+        active: bool,
+        badge_dot: bool,
+        palette: ClaudePalette,
+        on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
+    ) -> AnyElement {
+        let expanded = self.rail_expanded;
+        let icon_color = if active {
+            palette.accent
+        } else {
+            palette.text_secondary
+        };
+
+        div()
+            .relative()
+            .w_full()
+            .when(active, |wrap| {
+                wrap.child(
+                    div()
+                        .absolute()
+                        .left(px(-6.))
+                        .top(px(10.))
+                        .bottom(px(10.))
+                        .w(px(3.))
+                        .rounded_full()
+                        .bg(palette.accent),
+                )
+            })
+            .child(
+                div()
+                    .id(id)
+                    .w_full()
+                    .h(px(42.))
+                    .px_2p5()
+                    .rounded(px(10.))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .when(!expanded, |btn| btn.justify_center())
+                    .bg(if active {
+                        palette.surface2
+                    } else {
+                        gpui_kit::rgba(0x00000000).into()
+                    })
+                    .hover(|s| s.bg(palette.surface2))
+                    .on_click(on_click)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2p5()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex_shrink_0()
+                                    .child(Icon::new(icon).size(px(20.)).text_color(icon_color))
+                                    .when(badge_dot, |dot_wrap| {
+                                        dot_wrap.child(
+                                            div()
+                                                .absolute()
+                                                .top(px(-2.))
+                                                .right(px(-3.))
+                                                .w(px(7.))
+                                                .h(px(7.))
+                                                .rounded_full()
+                                                .bg(palette.warning),
+                                        )
+                                    }),
+                            )
+                            .when(expanded, |row| {
+                                row.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(13.5))
+                                        .truncate()
+                                        .text_color(if active {
+                                            palette.text_primary
+                                        } else {
+                                            palette.text_secondary
+                                        })
+                                        .when(active, |el| el.font_semibold())
+                                        .child(label),
+                                )
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_rail_category_item(
+        &self,
+        cat: &linuxdo_discourse::SiteCategory,
+        palette: ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let cat_id = cat.id;
+        let expanded = self.rail_expanded;
+        let active = self.selected_category_id == Some(cat_id);
+        let dot_color = resolve_category_color(&cat.color, palette.dark);
+
+        div()
+            .relative()
+            .w_full()
+            .when(active, |wrap| {
+                wrap.child(
+                    div()
+                        .absolute()
+                        .left(px(-6.))
+                        .top(px(10.))
+                        .bottom(px(10.))
+                        .w(px(3.))
+                        .rounded_full()
+                        .bg(palette.accent),
+                )
+            })
+            .child(
+                div()
+                    .id(("rail-cat", cat_id as usize))
+                    .w_full()
+                    .h(px(if expanded { 40. } else { 44. }))
+                    .px_2p5()
+                    .rounded(px(10.))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .when(!expanded, |btn| btn.justify_center())
+                    .bg(if active {
+                        palette.surface2
+                    } else {
+                        gpui_kit::rgba(0x00000000).into()
+                    })
+                    .hover(|s| s.bg(palette.surface2))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.drawer_open = false;
+                        view.select_category(Some(cat_id), cx);
+                    }))
+                    .child(if expanded {
+                        h_flex()
+                            .items_center()
+                            .gap_2p5()
+                            .min_w_0()
+                            .w_full()
+                            .child(
+                                div()
+                                    .w(px(20.))
+                                    .h(px(20.))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(render_category_icon(cat, dot_color, px(18.))),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(13.5))
+                                    .truncate()
+                                    .text_color(if active {
+                                        palette.text_primary
+                                    } else {
+                                        palette.text_secondary
+                                    })
+                                    .when(active, |el| el.font_semibold())
+                                    .child(cat.name.clone()),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .w(px(34.))
+                            .h(px(34.))
+                            .rounded(px(10.))
+                            .bg(dot_color.opacity(if active { 0.24 } else { 0.12 }))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(render_category_icon(cat, dot_color, px(20.)))
+                            .into_any_element()
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_rail_account_button(
+        &self,
+        attention: bool,
+        palette: ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let expanded = self.rail_expanded;
+        let open = self.account_panel_open;
+
+        div()
+            .id("rail-account-btn")
+            .w_full()
+            .h(px(46.))
+            .px_2p5()
+            .rounded(px(10.))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .when(!expanded, |btn| btn.justify_center())
+            .bg(if open {
+                palette.accent_soft
+            } else {
+                gpui_kit::rgba(0x00000000).into()
+            })
+            .hover(|s| s.bg(palette.surface2))
+            .on_click(cx.listener(|view, _, _, cx| {
+                let next = !view.account_panel_open;
+                view.close_all_overlays(cx);
+                view.account_panel_open = next;
+                cx.notify();
+            }))
+            .child(match &self.current_user {
+                Some(user) => {
+                    let avatar_url = linuxdo_discourse::resolve_avatar_url(
+                        &user.avatar_template,
+                        SITE_ORIGIN,
+                        64,
+                    );
+                    let display_name = user
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&user.username);
+
+                    h_flex()
+                        .items_center()
+                        .gap_2p5()
+                        .min_w_0()
+                        .child(render_round_avatar(
+                            avatar_url.as_deref(),
+                            display_name,
+                            px(32.),
+                            &palette,
+                            Some(palette.accent.opacity(0.65)),
+                            false,
+                        ))
+                        .when(expanded, |row| {
+                            row.child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .font_semibold()
+                                            .truncate()
+                                            .text_color(palette.text_primary)
+                                            .child(display_name.to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .text_color(palette.text_muted)
+                                            .child(format!("TL{}", user.trust_level)),
+                                    ),
+                            )
+                        })
+                        .into_any_element()
+                }
+                None => h_flex()
+                    .items_center()
+                    .gap_2p5()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .relative()
+                            .w(px(32.))
+                            .h(px(32.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(palette.accent_soft)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::new(IconName::User)
+                                    .size(px(17.))
+                                    .text_color(palette.accent),
+                            )
+                            .when(attention, |w| {
+                                w.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(0.))
+                                        .right(px(0.))
+                                        .w(px(8.))
+                                        .h(px(8.))
+                                        .rounded_full()
+                                        .bg(palette.warning),
+                                )
+                            }),
+                    )
+                    .when(expanded, |row| {
+                        row.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(13.5))
+                                .font_semibold()
+                                .truncate()
+                                .text_color(palette.accent)
+                                .child("登录 / 授权"),
+                        )
+                    })
+                    .into_any_element(),
+            })
+            .into_any_element()
+    }
+}

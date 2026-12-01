@@ -1,0 +1,775 @@
+//! Windows 原生 Win32 + WebView2 独立弹窗实现。
+
+use std::{
+    cell::RefCell,
+    mem,
+    path::Path,
+    rc::Rc,
+    sync::{Once, mpsc},
+};
+
+use anyhow::{Context as _, Result};
+use linuxdo_core::credentials::StoredCookie;
+use tracing::{debug, info, warn};
+use webview2_com::{
+    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    GetCookiesCompletedHandler, Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
+    NewWindowRequestedEventHandler, take_pwstr,
+};
+use windows::{
+    Win32::{
+        Foundation::{E_POINTER, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Graphics::Gdi::UpdateWindow,
+        System::{
+            Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
+            LibraryLoader::GetModuleHandleW,
+        },
+        UI::{
+            HiDpi::GetDpiForWindow,
+            Input::KeyboardAndMouse::SetFocus,
+            WindowsAndMessaging::{
+                CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+                GWLP_USERDATA, GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
+                IDC_ARROW, KillTimer, LoadCursorW, MSG, PostQuitMessage, RegisterClassW,
+                SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SetTimer, SetWindowLongPtrW, SetWindowTextW,
+                ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_SIZE, WM_TIMER, WNDCLASSW,
+                WS_OVERLAPPEDWINDOW,
+            },
+        },
+    },
+};
+use windows_core::{Interface as _, PCWSTR, PWSTR, w};
+
+use crate::{
+    AuthMode, AuthResult, find_cookie_value, has_usable_manual_cookies,
+    should_finish_cf_challenge, should_finish_login, target_url_for_mode,
+};
+
+const WINDOW_CLASS_NAME: PCWSTR = w!("LinuxdoWebView2AuthWindow");
+const AUTH_POLL_TIMER_ID: usize = 1;
+const AUTH_POLL_INTERVAL_MS: u32 = 1200;
+
+static REGISTER_CLASS: Once = Once::new();
+
+/// COM 生命周期守卫，确保退出 STA 线程前配对调用 `CoUninitialize`。
+struct ComGuard;
+
+impl ComGuard {
+    fn init_sta() -> Result<Self> {
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+            .ok()
+            .context("初始化 WebView2 STA COM 套件失败")?;
+        Ok(Self)
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+}
+
+struct PopupState {
+    hwnd: HWND,
+    site_origin: String,
+    mode: AuthMode,
+    controller: ICoreWebView2Controller,
+    webview: ICoreWebView2,
+    user_agent: String,
+    initial_t: Option<String>,
+    initial_cf: Option<String>,
+    navigations_completed: u32,
+    sampling_in_flight: bool,
+    closing: bool,
+    finished: Option<Result<AuthResult>>,
+    nav_token: i64,
+    new_window_token: i64,
+}
+
+impl PopupState {
+    fn inspect_and_maybe_finish(state_rc: &Rc<RefCell<Self>>, manual_close: bool) {
+        let (webview, site_origin) = {
+            let mut s = state_rc.borrow_mut();
+            if s.finished.is_some() {
+                return;
+            }
+            if s.sampling_in_flight {
+                return;
+            }
+            s.sampling_in_flight = true;
+            (s.webview.clone(), s.site_origin.clone())
+        };
+
+        let Ok(webview2) = webview.cast::<ICoreWebView2_2>() else {
+            let mut s = state_rc.borrow_mut();
+            s.sampling_in_flight = false;
+            if manual_close {
+                s.finished = Some(Err(anyhow::anyhow!("获取 WebView2 CookieManager 接口失败")));
+                let hwnd = s.hwnd;
+                drop(s);
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+            return;
+        };
+
+        let Ok(cookie_mgr) = (unsafe { webview2.CookieManager() }) else {
+            let mut s = state_rc.borrow_mut();
+            s.sampling_in_flight = false;
+            if manual_close {
+                s.finished = Some(Err(anyhow::anyhow!("获取 WebView2 CookieManager 失败")));
+                let hwnd = s.hwnd;
+                drop(s);
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+            return;
+        };
+
+        let state_weak = Rc::downgrade(state_rc);
+        let origin_wide = to_wide_null(&site_origin);
+        let handler = GetCookiesCompletedHandler::create(Box::new(move |error_code, list| {
+            let Some(state_rc) = state_weak.upgrade() else {
+                return Ok(());
+            };
+            let cookies = if error_code.is_ok() {
+                list.map(|l| read_cookie_list(&l)).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+
+            let mut s = state_rc.borrow_mut();
+            s.sampling_in_flight = false;
+            if s.finished.is_some() {
+                return Ok(());
+            }
+
+            let curr_url = read_webview_source(&s.webview);
+            let curr_title = read_webview_title(&s.webview);
+
+            let auto_done = match &s.mode {
+                AuthMode::Login => should_finish_login(
+                    s.initial_t.as_deref(),
+                    &cookies,
+                    &curr_url,
+                    &curr_title,
+                    &s.site_origin,
+                    s.navigations_completed,
+                ),
+                AuthMode::CfChallenge { .. } => should_finish_cf_challenge(
+                    s.initial_cf.as_deref(),
+                    &cookies,
+                    &curr_url,
+                    &curr_title,
+                    &s.site_origin,
+                    s.navigations_completed,
+                ),
+            };
+
+            if auto_done {
+                info!(
+                    url = %curr_url,
+                    cookie_count = cookies.len(),
+                    "WebView2 认证/过盾已自动完成"
+                );
+                let result = AuthResult {
+                    site_origin: s.site_origin.clone(),
+                    user_agent: s.user_agent.clone(),
+                    cookies,
+                    completed_automatically: true,
+                };
+                s.finished = Some(Ok(result));
+                let hwnd = s.hwnd;
+                drop(s);
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), AUTH_POLL_TIMER_ID);
+                    let _ = DestroyWindow(hwnd);
+                }
+                return Ok(());
+            }
+
+            if manual_close || s.closing {
+                let result = if has_usable_manual_cookies(&cookies) {
+                    Ok(AuthResult {
+                        site_origin: s.site_origin.clone(),
+                        user_agent: s.user_agent.clone(),
+                        cookies,
+                        completed_automatically: false,
+                    })
+                } else {
+                    Err(anyhow::anyhow!("用户关闭了 WebView2 窗口且未获取到有效 Cookie"))
+                };
+                s.finished = Some(result);
+                let hwnd = s.hwnd;
+                drop(s);
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), AUTH_POLL_TIMER_ID);
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+
+            Ok(())
+        }));
+
+        if let Err(err) = unsafe { cookie_mgr.GetCookies(PCWSTR::from_raw(origin_wide.as_ptr()), &handler) } {
+            warn!("调用 GetCookies 失败: {err:?}");
+            let mut s = state_rc.borrow_mut();
+            s.sampling_in_flight = false;
+            if manual_close {
+                s.finished = Some(Err(anyhow::anyhow!("读取 WebView2 Cookie 失败: {err}")));
+                let hwnd = s.hwnd;
+                drop(s);
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn run_webview_auth_win32(
+    site_origin: &str,
+    mode: AuthMode,
+    user_data_dir: &Path,
+) -> Result<AuthResult> {
+    let _com = ComGuard::init_sta()?;
+    std::fs::create_dir_all(user_data_dir).context("创建 WebView2 用户数据目录失败")?;
+
+    register_window_class();
+    let hwnd = create_auth_window(&mode)?;
+
+    let user_data_str = user_data_dir.to_string_lossy().to_string();
+    let environment = create_environment(&user_data_str)?;
+    let controller = create_controller(&environment, hwnd)?;
+    let webview = unsafe { controller.CoreWebView2() }.context("获取 CoreWebView2 实例失败")?;
+
+    sync_controller_bounds(hwnd, &controller);
+    unsafe {
+        let _ = controller.SetIsVisible(true);
+    }
+
+    let user_agent = read_user_agent(&webview).unwrap_or_else(|| {
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0".to_string()
+    });
+
+    // 读取初始 Cookie 快照，确保只在登录或过盾取得新凭据/完成导航后自动关闭
+    let initial_cookies = read_initial_cookies_blocking(&webview, site_origin).unwrap_or_default();
+    let initial_t = find_cookie_value(&initial_cookies, "_t").map(str::to_string);
+    let initial_cf = find_cookie_value(&initial_cookies, "cf_clearance").map(str::to_string);
+
+    let state = Rc::new(RefCell::new(PopupState {
+        hwnd,
+        site_origin: site_origin.trim_end_matches('/').to_string(),
+        mode: mode.clone(),
+        controller,
+        webview: webview.clone(),
+        user_agent,
+        initial_t,
+        initial_cf,
+        navigations_completed: 0,
+        sampling_in_flight: false,
+        closing: false,
+        finished: None,
+        nav_token: 0,
+        new_window_token: 0,
+    }));
+
+    // 将窗口关联指针存入 GWLP_USERDATA
+    let raw_ptr = Rc::into_raw(state.clone());
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr as isize);
+    }
+
+    // 绑定导航完成回调
+    let nav_weak = Rc::downgrade(&state);
+    let nav_handler = NavigationCompletedEventHandler::create(Box::new(move |_sender, _args| {
+        if let Some(state_rc) = nav_weak.upgrade() {
+            {
+                let mut s = state_rc.borrow_mut();
+                s.navigations_completed = s.navigations_completed.saturating_add(1);
+            }
+            PopupState::inspect_and_maybe_finish(&state_rc, false);
+        }
+        Ok(())
+    }));
+    let mut nav_token = 0_i64;
+    unsafe {
+        webview
+            .add_NavigationCompleted(&nav_handler, &mut nav_token)
+            .context("注册 NavigationCompleted 回调失败")?;
+    }
+    state.borrow_mut().nav_token = nav_token;
+
+    // 承接登录页内第三方 OAuth 等发起的新窗口请求，在当前 WebView2 会话内直接跳转
+    let nw_webview = webview.clone();
+    let new_window_handler =
+        NewWindowRequestedEventHandler::create(Box::new(move |_sender, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut uri_pw = PWSTR::null();
+            if unsafe { args.Uri(&mut uri_pw) }.is_ok() {
+                let target_uri = take_pwstr(uri_pw);
+                let trimmed = target_uri.trim();
+                let lower = trimmed.to_ascii_lowercase();
+                if lower.starts_with("http://") || lower.starts_with("https://") {
+                    let _ = unsafe { args.SetHandled(true) };
+                    let wide = to_wide_null(trimmed);
+                    let _ = unsafe { nw_webview.Navigate(PCWSTR::from_raw(wide.as_ptr())) };
+                }
+            }
+            Ok(())
+        }));
+    let mut new_window_token = 0_i64;
+    unsafe {
+        webview
+            .add_NewWindowRequested(&new_window_handler, &mut new_window_token)
+            .context("注册 NewWindowRequested 回调失败")?;
+    }
+    state.borrow_mut().new_window_token = new_window_token;
+
+    // 过盾模式下仅清除 WebView2 内旧 `cf_clearance`，促使 Cloudflare 触发并签发全新挑战凭据，
+    // 同时完整保留 `_t` 等登录态 Cookie。
+    if matches!(mode, AuthMode::CfChallenge { .. }) {
+        clear_cf_clearance_cookie(&webview, site_origin);
+    }
+
+    // 启动仅存活于弹窗生命周期的轮询定时器（检测挑战页 JS 自动写 Cookie）
+    unsafe {
+        let _ = SetTimer(Some(hwnd), AUTH_POLL_TIMER_ID, AUTH_POLL_INTERVAL_MS, None);
+    }
+
+    let target_url = target_url_for_mode(site_origin, &mode);
+    let url_wide = to_wide_null(&target_url);
+    unsafe {
+        webview
+            .Navigate(PCWSTR::from_raw(url_wide.as_ptr()))
+            .context("导航至目标认证页面失败")?;
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = UpdateWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+    }
+
+    let mut msg = MSG::default();
+    loop {
+        let ret = unsafe { GetMessageW(&mut msg, None, 0, 0).0 };
+        if ret == -1 {
+            return Err(windows::core::Error::from_thread().into());
+        }
+        if ret == 0 {
+            break;
+        }
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    let result = {
+        let mut guard = state.borrow_mut();
+        guard.finished.take()
+    };
+    result.unwrap_or_else(|| Err(anyhow::anyhow!("WebView2 认证窗口已退出")))
+}
+
+fn register_window_class() {
+    REGISTER_CLASS.call_once(|| {
+        let hinstance = unsafe { GetModuleHandleW(None) }
+            .ok()
+            .map(|m| HINSTANCE(m.0))
+            .unwrap_or_default();
+        let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(auth_window_proc),
+            hInstance: hinstance,
+            hCursor: cursor,
+            lpszClassName: WINDOW_CLASS_NAME,
+            ..Default::default()
+        };
+        unsafe {
+            RegisterClassW(&wc);
+        }
+    });
+}
+
+fn create_auth_window(mode: &AuthMode) -> Result<HWND> {
+    let hinstance = unsafe { GetModuleHandleW(None) }
+        .ok()
+        .map(|m| HINSTANCE(m.0));
+    let title = match mode {
+        AuthMode::Login => "Linux.do 登录验证（完成后自动关闭）",
+        AuthMode::CfChallenge { .. } => "Linux.do Cloudflare 安全校验（通过后自动关闭）",
+    };
+    let title_wide = to_wide_null(title);
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            WINDOW_CLASS_NAME,
+            PCWSTR::from_raw(title_wide.as_ptr()),
+            WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            1080,
+            760,
+            None,
+            None,
+            hinstance,
+            None,
+        )
+    }
+    .context("创建 Win32 WebView2 容器窗口失败")?;
+
+    // 按当前显示器 DPI 缩放并居中窗口
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let width = ((1080_u32 * dpi) / 96) as i32;
+    let height = ((760_u32 * dpi) / 96) as i32;
+    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(width);
+    let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(height);
+    let x = (screen_w - width) / 2;
+    let y = (screen_h - height) / 2;
+
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            width,
+            height,
+            windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
+                | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+        );
+        let _ = SetWindowTextW(hwnd, PCWSTR::from_raw(title_wide.as_ptr()));
+    }
+
+    Ok(hwnd)
+}
+
+fn create_environment(user_data_dir: &str) -> Result<ICoreWebView2Environment> {
+    let (tx, rx) = mpsc::channel();
+    let dir_wide = to_wide_null(user_data_dir);
+
+    CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
+        Box::new(move |handler| unsafe {
+            CreateCoreWebView2EnvironmentWithOptions(
+                PCWSTR::null(),
+                PCWSTR::from_raw(dir_wide.as_ptr()),
+                None::<&ICoreWebView2EnvironmentOptions>,
+                &handler,
+            )
+            .map_err(webview2_com::Error::WindowsError)
+        }),
+        Box::new(move |error_code, env| {
+            error_code?;
+            tx.send(env.ok_or_else(|| windows::core::Error::from(E_POINTER)))
+                .ok();
+            Ok(())
+        }),
+    )
+    .map_err(|err| anyhow::anyhow!("创建 WebView2 Environment 失败: {err}"))?;
+
+    let env = rx
+        .recv()
+        .context("接收 WebView2 Environment 结果失败")?
+        .context("WebView2 Environment 初始化失败（请确认已安装 WebView2 Runtime）")?;
+    Ok(env)
+}
+
+fn create_controller(
+    environment: &ICoreWebView2Environment,
+    hwnd: HWND,
+) -> Result<ICoreWebView2Controller> {
+    let (tx, rx) = mpsc::channel();
+    let env = environment.clone();
+
+    CreateCoreWebView2ControllerCompletedHandler::wait_for_async_operation(
+        Box::new(move |handler| unsafe {
+            env.CreateCoreWebView2Controller(hwnd, &handler)
+                .map_err(webview2_com::Error::WindowsError)
+        }),
+        Box::new(move |error_code, controller| {
+            error_code?;
+            tx.send(controller.ok_or_else(|| windows::core::Error::from(E_POINTER)))
+                .ok();
+            Ok(())
+        }),
+    )
+    .map_err(|err| anyhow::anyhow!("创建 WebView2 Controller 失败: {err}"))?;
+
+    let controller = rx
+        .recv()
+        .context("接收 WebView2 Controller 结果失败")?
+        .context("WebView2 Controller 初始化失败")?;
+    Ok(controller)
+}
+
+fn sync_controller_bounds(hwnd: HWND, controller: &ICoreWebView2Controller) {
+    let mut rect = RECT::default();
+    unsafe {
+        if GetClientRect(hwnd, &mut rect).is_ok() {
+            let _ = controller.SetBounds(rect);
+        }
+    }
+}
+
+fn read_user_agent(webview: &ICoreWebView2) -> Option<String> {
+    let settings = unsafe { webview.Settings() }.ok()?;
+    let settings2: ICoreWebView2Settings2 = settings.cast().ok()?;
+    let mut ua = PWSTR::null();
+    unsafe { settings2.UserAgent(&mut ua) }.ok()?;
+    let result = take_pwstr(ua);
+    if result.is_empty() {
+        None
+    } else {
+        Some(result)
+    }
+}
+
+fn read_webview_source(webview: &ICoreWebView2) -> String {
+    let mut uri = PWSTR::null();
+    if unsafe { webview.Source(&mut uri) }.is_ok() {
+        take_pwstr(uri)
+    } else {
+        String::new()
+    }
+}
+
+fn read_webview_title(webview: &ICoreWebView2) -> String {
+    let mut title = PWSTR::null();
+    if unsafe { webview.DocumentTitle(&mut title) }.is_ok() {
+        take_pwstr(title)
+    } else {
+        String::new()
+    }
+}
+
+fn read_initial_cookies_blocking(
+    webview: &ICoreWebView2,
+    site_origin: &str,
+) -> Result<Vec<StoredCookie>> {
+    let webview2: ICoreWebView2_2 = webview.cast()?;
+    let cookie_mgr = unsafe { webview2.CookieManager() }?;
+    let origin_wide = to_wide_null(site_origin);
+    let (tx, rx) = mpsc::channel();
+
+    GetCookiesCompletedHandler::wait_for_async_operation(
+        Box::new(move |handler| unsafe {
+            cookie_mgr
+                .GetCookies(PCWSTR::from_raw(origin_wide.as_ptr()), &handler)
+                .map_err(webview2_com::Error::WindowsError)
+        }),
+        Box::new(move |error_code, list| {
+            error_code?;
+            let cookies = list.map(|l| read_cookie_list(&l)).unwrap_or_default();
+            let _ = tx.send(cookies);
+            Ok(())
+        }),
+    )
+    .map_err(|err| anyhow::anyhow!("读取初始 WebView2 Cookie 失败: {err}"))?;
+
+    Ok(rx.recv().unwrap_or_default())
+}
+
+fn extract_host(origin: &str) -> &str {
+    let without_scheme = origin
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(origin);
+    let authority = without_scheme.split('/').next().unwrap_or("");
+    authority.split(':').next().unwrap_or("").trim()
+}
+
+/// 仅清除旧 `cf_clearance` Cookie，促使 Cloudflare 稳定发起新挑战而不影响 `_t` 登录态。
+fn clear_cf_clearance_cookie(webview: &ICoreWebView2, site_origin: &str) {
+    let Ok(webview2) = webview.cast::<ICoreWebView2_2>() else {
+        return;
+    };
+    let Ok(cookie_mgr) = (unsafe { webview2.CookieManager() }) else {
+        return;
+    };
+
+    let name_wide = to_wide_null("cf_clearance");
+    let origin_wide = to_wide_null(site_origin);
+    if let Err(err) = unsafe {
+        cookie_mgr.DeleteCookies(
+            PCWSTR::from_raw(name_wide.as_ptr()),
+            PCWSTR::from_raw(origin_wide.as_ptr()),
+        )
+    } {
+        debug!("清理 WebView2 按 URI 维度 cf_clearance 忽略返回: {err:?}");
+    }
+
+    let host = extract_host(site_origin);
+    if !host.is_empty() {
+        let path_wide = to_wide_null("/");
+        for domain in [format!(".{host}"), host.to_string()] {
+            let domain_wide = to_wide_null(&domain);
+            if let Err(err) = unsafe {
+                cookie_mgr.DeleteCookiesWithDomainAndPath(
+                    PCWSTR::from_raw(name_wide.as_ptr()),
+                    PCWSTR::from_raw(domain_wide.as_ptr()),
+                    PCWSTR::from_raw(path_wide.as_ptr()),
+                )
+            } {
+                debug!(domain = %domain, "清理 WebView2 旧 cf_clearance 忽略返回: {err:?}");
+            }
+        }
+    }
+}
+
+fn read_cookie_list(list: &ICoreWebView2CookieList) -> Vec<StoredCookie> {
+    let mut count = 0_u32;
+    if unsafe { list.Count(&mut count) }.is_err() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::with_capacity(count as usize);
+    for idx in 0..count {
+        let Ok(cookie) = (unsafe { list.GetValueAtIndex(idx) }) else {
+            continue;
+        };
+
+        let mut name_pw = PWSTR::null();
+        let mut value_pw = PWSTR::null();
+        let mut domain_pw = PWSTR::null();
+        let mut path_pw = PWSTR::null();
+        let mut secure = windows_core::BOOL(0);
+        let mut http_only = windows_core::BOOL(0);
+
+        if unsafe { cookie.Name(&mut name_pw) }.is_err()
+            || unsafe { cookie.Value(&mut value_pw) }.is_err()
+        {
+            continue;
+        }
+        let _ = unsafe { cookie.Domain(&mut domain_pw) };
+        let _ = unsafe { cookie.Path(&mut path_pw) };
+        let _ = unsafe { cookie.IsSecure(&mut secure) };
+        let _ = unsafe { cookie.IsHttpOnly(&mut http_only) };
+
+        let name = take_pwstr(name_pw);
+        let value = take_pwstr(value_pw);
+        let domain = take_pwstr(domain_pw);
+        let path = take_pwstr(path_pw);
+
+        if name.is_empty() {
+            continue;
+        }
+
+        out.push(StoredCookie {
+            name,
+            value,
+            domain: if domain.is_empty() {
+                ".linux.do".to_string()
+            } else {
+                domain
+            },
+            path: if path.is_empty() {
+                "/".to_string()
+            } else {
+                path
+            },
+            secure: secure.as_bool(),
+            http_only: http_only.as_bool(),
+        });
+    }
+    out
+}
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn borrow_window_state(hwnd: HWND) -> Option<Rc<RefCell<PopupState>>> {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<PopupState>;
+    if ptr.is_null() {
+        return None;
+    }
+    let rc = unsafe { Rc::from_raw(ptr) };
+    let cloned = rc.clone();
+    mem::forget(rc);
+    Some(cloned)
+}
+
+extern "system" fn auth_window_proc(
+    hwnd: HWND,
+    msg: u32,
+    w_param: WPARAM,
+    l_param: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_SIZE => {
+            if let Some(state_rc) = borrow_window_state(hwnd) {
+                let s = state_rc.borrow();
+                sync_controller_bounds(hwnd, &s.controller);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if w_param.0 == AUTH_POLL_TIMER_ID
+                && let Some(state_rc) = borrow_window_state(hwnd)
+            {
+                PopupState::inspect_and_maybe_finish(&state_rc, false);
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            if let Some(state_rc) = borrow_window_state(hwnd) {
+                let should_trigger_capture = {
+                    let mut s = state_rc.borrow_mut();
+                    if s.finished.is_some() {
+                        false
+                    } else if s.closing {
+                        // 第二次点关闭时强制销毁窗口，避免卡死
+                        s.finished = Some(Err(anyhow::anyhow!("用户关闭了 WebView2 窗口")));
+                        false
+                    } else {
+                        s.closing = true;
+                        true
+                    }
+                };
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), AUTH_POLL_TIMER_ID);
+                }
+                if should_trigger_capture {
+                    PopupState::inspect_and_maybe_finish(&state_rc, true);
+                } else {
+                    unsafe {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                }
+            } else {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let ptr =
+                unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *const RefCell<PopupState>;
+            if !ptr.is_null() {
+                let state_rc = unsafe { Rc::from_raw(ptr) };
+                {
+                    let s = state_rc.borrow();
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), AUTH_POLL_TIMER_ID);
+                        let _ = s.webview.remove_NavigationCompleted(s.nav_token);
+                        let _ = s.webview.remove_NewWindowRequested(s.new_window_token);
+                        let _ = s.controller.Close();
+                    }
+                }
+                drop(state_rc);
+            }
+            unsafe {
+                PostQuitMessage(0);
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) },
+    }
+}

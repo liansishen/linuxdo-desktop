@@ -1,0 +1,1822 @@
+//! 对齐 CFluxDo 桌面骨架的 `WorkspaceView`：状态管理、异步业务闭环与三栏/阅读轨装配。
+
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use anyhow::Context as _;
+use futures::{StreamExt as _, channel::mpsc};
+use gpui_kit::{
+    AppContext as _, ClipboardItem, Context, Entity, Focusable as _, IntoElement, ListAlignment,
+    ListState, ParentElement as _, Pixels, Render, ScrollHandle, SharedString, Styled,
+    Subscription, Window, div, point, px,
+    component::{
+        ActiveTheme as _, h_flex, h_resizable,
+        input::{InputEvent, InputState},
+        resizable_panel, v_flex,
+    },
+};
+use linuxdo_auth_webview::{AuthMode, AuthResult, BrowserOAuthSession, run_webview_auth};
+use linuxdo_core::{
+    credentials::{PersistedSession, StoredCookie, clear_session, load_session, save_session},
+    deeplink::register_discourse_protocol,
+    paths::webview2_user_data_dir,
+    shell::open_external_url,
+};
+use linuxdo_discourse::{
+    CurrentUser, DiscourseClient, DiscourseError, SiteCategory, SiteInfo, TopicDetailData,
+    TopicFeedFilter, TopicListItem, TopicListPage, TopicPost,
+};
+use linuxdo_richtext::preprocess_discourse_html;
+use tokio::{runtime::Runtime, sync::oneshot};
+use tracing::{debug, info, warn};
+
+use crate::theme::{ClaudePalette, apply_claude_theme};
+
+/// 站点根地址（支持统一传递给 HTML 预处理、WebView2、浏览器 OAuth 与 Discourse 客户端）。
+pub const SITE_ORIGIN: &str = "https://linux.do";
+
+/// 左侧 `NavigationRail` 窄图标栏默认宽度与展开图文栏宽度（对齐 CFluxDo `AdaptiveNavigationRail`）。
+pub(crate) const RAIL_NARROW_WIDTH: Pixels = px(72.);
+pub(crate) const RAIL_WIDE_WIDTH: Pixels = px(180.);
+
+/// 变高话题卡片在未测量前的初始估算高度（仅用于滚动条比例估算）。
+const TOPIC_ROW_HEIGHT_HINT: Pixels = px(96.);
+
+/// 增量加载后续楼层的单批数量（与 Discourse `/t/{id}/posts.json` 上限对齐）。
+const POSTS_LOAD_BATCH: usize = 20;
+
+/// Rail 中部快捷分类与全局抽屉热门标签展示上限。
+const MAX_RAIL_QUICK_CATEGORIES: usize = 6;
+const MAX_VISIBLE_TOP_TAGS: usize = 18;
+
+/// 预清洗后的单楼层展示模型，避免重绘时重复执行 HTML 清洗。
+pub(crate) struct RenderedPost {
+    pub post: TopicPost,
+    pub clean_html: SharedString,
+}
+
+/// 已进入渲染态的详情数据（含预清洗楼层与已加载 ID 索引）。
+pub(crate) struct ActiveTopicDetail {
+    pub data: TopicDetailData,
+    pub rendered_posts: Vec<RenderedPost>,
+    pub loaded_post_ids: HashSet<u64>,
+}
+
+impl ActiveTopicDetail {
+    fn from_data(mut data: TopicDetailData) -> Self {
+        let mut loaded_post_ids = HashSet::with_capacity(data.posts.len());
+        data.posts.sort_by_key(|p| p.post_number);
+        let rendered_posts = data
+            .posts
+            .iter()
+            .map(|p| {
+                loaded_post_ids.insert(p.id);
+                RenderedPost {
+                    post: p.clone(),
+                    clean_html: preprocess_discourse_html(&p.cooked, SITE_ORIGIN).into(),
+                }
+            })
+            .collect();
+        Self {
+            data,
+            rendered_posts,
+            loaded_post_ids,
+        }
+    }
+
+    fn append_posts(&mut self, new_posts: Vec<TopicPost>) {
+        let mut added = false;
+        for post in new_posts {
+            if self.loaded_post_ids.insert(post.id) {
+                let clean_html: SharedString =
+                    preprocess_discourse_html(&post.cooked, SITE_ORIGIN).into();
+                self.rendered_posts.push(RenderedPost {
+                    post: post.clone(),
+                    clean_html,
+                });
+                self.data.posts.push(post);
+                added = true;
+            }
+        }
+        if added {
+            self.data.posts.sort_by_key(|p| p.post_number);
+            self.rendered_posts.sort_by_key(|rp| rp.post.post_number);
+        }
+    }
+
+    fn next_missing_post_ids(&self, limit: usize) -> Vec<u64> {
+        self.data
+            .stream_post_ids
+            .iter()
+            .copied()
+            .filter(|id| !self.loaded_post_ids.contains(id))
+            .take(limit)
+            .collect()
+    }
+}
+
+/// 侧边抽屉整理后的分类项（用于区分一级与二级分类缩进）。
+pub(crate) struct OrderedCategory {
+    pub category: SiteCategory,
+    pub is_child: bool,
+}
+
+/// 将异步网络任务投递到共享 Tokio 运行时，并通过 runtime 无关的 oneshot 回传 GPUI。
+fn spawn_tokio<T, F>(
+    tokio_rt: &Arc<Runtime>,
+    fut: F,
+) -> impl Future<Output = anyhow::Result<T>> + 'static
+where
+    T: Send + 'static,
+    F: Future<Output = T> + Send + 'static,
+{
+    let (tx, rx) = oneshot::channel();
+    tokio_rt.spawn(async move {
+        let result = fut.await;
+        let _ = tx.send(result);
+    });
+    async move { rx.await.map_err(|_| anyhow::anyhow!("后台网络任务异常中止")) }
+}
+
+/// 将阻塞型系统操作（Windows 凭据管理器、注册表、RSA 密钥生成等）放到 Tokio blocking 线程池执行。
+fn spawn_blocking_io<T, F>(
+    tokio_rt: &Arc<Runtime>,
+    job: F,
+) -> impl Future<Output = anyhow::Result<T>> + 'static
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let (tx, rx) = oneshot::channel();
+    tokio_rt.spawn_blocking(move || {
+        let result = job();
+        let _ = tx.send(result);
+    });
+    async move { rx.await.map_err(|_| anyhow::anyhow!("后台 IO 任务异常中止")) }
+}
+
+/// 将 WebView2 弹窗等待放到专属轻量系统线程，不占用 Tokio 核心或阻塞 GPUI UI 线程。
+fn spawn_webview_thread(
+    mode: AuthMode,
+) -> impl Future<Output = anyhow::Result<AuthResult>> + 'static {
+    let (tx, rx) = oneshot::channel();
+    let spawn_res = std::thread::Builder::new()
+        .name("webview2-auth-host".to_string())
+        .spawn(move || {
+            let dir = webview2_user_data_dir();
+            let result = run_webview_auth(SITE_ORIGIN, mode, &dir);
+            let _ = tx.send(result);
+        });
+
+    async move {
+        if let Err(err) = spawn_res {
+            return Err(anyhow::anyhow!("启动 WebView2 线程失败: {err}"));
+        }
+        rx.await
+            .map_err(|_| anyhow::anyhow!("WebView2 认证窗口通信通道已关闭"))?
+    }
+}
+
+/// 按顶级板块 + 子分类（各按 `position` 升序）整理站点分类列表。
+fn build_ordered_categories(categories: &[SiteCategory]) -> Vec<OrderedCategory> {
+    let mut parents: Vec<&SiteCategory> = categories
+        .iter()
+        .filter(|c| c.parent_category_id.is_none() && !c.name.trim().is_empty())
+        .collect();
+    parents.sort_by_key(|c| (c.position, -(c.topic_count as isize), c.id));
+
+    let mut children_by_parent: HashMap<u32, Vec<&SiteCategory>> = HashMap::new();
+    for cat in categories {
+        if let Some(pid) = cat.parent_category_id
+            && !cat.name.trim().is_empty()
+        {
+            children_by_parent.entry(pid).or_default().push(cat);
+        }
+    }
+    for group in children_by_parent.values_mut() {
+        group.sort_by_key(|c| (c.position, -(c.topic_count as isize), c.id));
+    }
+
+    let mut ordered = Vec::with_capacity(categories.len());
+    for parent in parents {
+        let pid = parent.id;
+        ordered.push(OrderedCategory {
+            category: parent.clone(),
+            is_child: false,
+        });
+        if let Some(children) = children_by_parent.remove(&pid) {
+            for child in children {
+                ordered.push(OrderedCategory {
+                    category: child.clone(),
+                    is_child: true,
+                });
+            }
+        }
+    }
+
+    let mut orphan_ids: Vec<u32> = children_by_parent.keys().copied().collect();
+    orphan_ids.sort_unstable();
+    for pid in orphan_ids {
+        if let Some(orphans) = children_by_parent.remove(&pid) {
+            for cat in orphans {
+                ordered.push(OrderedCategory {
+                    category: cat.clone(),
+                    is_child: false,
+                });
+            }
+        }
+    }
+
+    ordered
+}
+
+/// 按当前输入关键词就地过滤已加载话题，返回匹配下标列表。
+fn filter_loaded_topics(topics: &[TopicListItem], query: &str) -> Vec<usize> {
+    let normalized = query.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return (0..topics.len()).collect();
+    }
+    let terms: Vec<&str> = normalized.split_whitespace().collect();
+    topics
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            let title = item.title.to_ascii_lowercase();
+            let author = item.author_username.to_ascii_lowercase();
+            let author_name = item
+                .author_name
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let excerpt = item
+                .excerpt
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let tags_joined = item.tags.join(" ").to_ascii_lowercase();
+
+            let all_match = terms.iter().all(|term| {
+                title.contains(term)
+                    || author.contains(term)
+                    || author_name.contains(term)
+                    || excerpt.contains(term)
+                    || tags_joined.contains(term)
+            });
+            if all_match { Some(idx) } else { None }
+        })
+        .collect()
+}
+
+/// 按 Cookie 名称合并最新抓到的 Cookie（新值覆盖同名旧值，保留其他站内凭据）。
+fn merge_cookies_by_name(
+    existing: Vec<StoredCookie>,
+    incoming: Vec<StoredCookie>,
+) -> Vec<StoredCookie> {
+    let mut by_name: HashMap<String, StoredCookie> = HashMap::new();
+    for cookie in existing {
+        by_name.insert(cookie.name.clone(), cookie);
+    }
+    for cookie in incoming {
+        by_name.insert(cookie.name.clone(), cookie);
+    }
+    let mut merged: Vec<StoredCookie> = by_name.into_values().collect();
+    merged.sort_by(|a, b| a.name.cmp(&b.name));
+    merged
+}
+
+/// 对齐 CFluxDo 桌面形态的主工作区视图控制器。
+pub struct WorkspaceView {
+    tokio_rt: Arc<Runtime>,
+    client: DiscourseClient,
+    pub(crate) dark_mode: bool,
+
+    // 布局与浮层开关
+    pub(crate) rail_expanded: bool,
+    pub(crate) drawer_open: bool,
+    pub(crate) feed_menu_open: bool,
+    pub(crate) search_expanded: bool,
+    pub(crate) account_panel_open: bool,
+    pub(crate) reading_rail_visible: bool,
+
+    // 会话、OAuth 与安全校验状态
+    pub(crate) current_user: Option<CurrentUser>,
+    pub(crate) auth_in_flight: bool,
+    pub(crate) oauth_waiting: bool,
+    pending_oauth_session: Option<BrowserOAuthSession>,
+    pub(crate) pending_oauth_otp: Option<String>,
+    pending_oauth_api_key: Option<String>,
+    pub(crate) cf_challenge_url: Option<String>,
+    pub(crate) status_notice: Option<String>,
+    pub(crate) error_banner: Option<String>,
+    pub(crate) toast_gen: u64,
+
+    // 导航与过滤
+    pub(crate) feed_filter: TopicFeedFilter,
+    pub(crate) ordered_categories: Vec<OrderedCategory>,
+    pub(crate) category_map: HashMap<u32, SiteCategory>,
+    pub(crate) top_level_quick_categories: Vec<SiteCategory>,
+    pub(crate) top_tags: Vec<String>,
+    pub(crate) selected_category_id: Option<u32>,
+    pub(crate) selected_tag: Option<String>,
+    pub(crate) search_input: Entity<InputState>,
+    pub(crate) search_query: String,
+    pub(crate) rail_cat_scroll_handle: ScrollHandle,
+    pub(crate) drawer_scroll_handle: ScrollHandle,
+
+    // 中栏话题列表
+    pub(crate) topics: Vec<TopicListItem>,
+    pub(crate) filtered_indices: Vec<usize>,
+    pub(crate) has_more_topics: bool,
+    next_topics_page: u32,
+    pub(crate) topics_loading: bool,
+    pub(crate) topics_loading_more: bool,
+    pub(crate) topics_load_more_failed: bool,
+    pub(crate) topics_auto_load_queued: bool,
+    topics_req_gen: u64,
+    pub(crate) selected_topic_id: Option<u64>,
+    pub(crate) topic_list_state: ListState,
+
+    // 右栏详情阅读与计时上报
+    pub(crate) detail: Option<ActiveTopicDetail>,
+    pub(crate) detail_loading: bool,
+    pub(crate) loading_more_posts: bool,
+    pub(crate) posts_load_more_failed: bool,
+    pub(crate) posts_auto_load_queued: bool,
+    detail_req_gen: u64,
+    pub(crate) detail_scroll_handle: ScrollHandle,
+    topic_opened_at: Option<(u64, Instant, Vec<u32>)>,
+
+    _subscriptions: Vec<Subscription>,
+}
+
+impl WorkspaceView {
+    /// 初始化主工作区：默认 `72px` 窄图标栏、事件驱动监听深链回调并加载真实数据。
+    pub fn new(
+        tokio_rt: Arc<Runtime>,
+        client: DiscourseClient,
+        deeplink_rx: Option<mpsc::UnboundedReceiver<String>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("过滤已加载话题（支持中文、标题、作者、标签）...")
+        });
+
+        let subscriptions = vec![cx.subscribe_in(
+            &search_input,
+            window,
+            Self::on_search_input_event,
+        )];
+
+        let mut view = Self {
+            tokio_rt,
+            client,
+            dark_mode: false,
+
+            rail_expanded: false,
+            drawer_open: false,
+            feed_menu_open: false,
+            search_expanded: false,
+            account_panel_open: false,
+            reading_rail_visible: true,
+
+            current_user: None,
+            auth_in_flight: false,
+            oauth_waiting: false,
+            pending_oauth_session: None,
+            pending_oauth_otp: None,
+            pending_oauth_api_key: None,
+            cf_challenge_url: None,
+            status_notice: Some("正在加载本地会话与社区动态...".to_string()),
+            error_banner: None,
+            toast_gen: 0,
+
+            feed_filter: TopicFeedFilter::Latest,
+            ordered_categories: Vec::new(),
+            category_map: HashMap::new(),
+            top_level_quick_categories: Vec::new(),
+            top_tags: Vec::new(),
+            selected_category_id: None,
+            selected_tag: None,
+            search_input,
+            search_query: String::new(),
+            rail_cat_scroll_handle: ScrollHandle::new(),
+            drawer_scroll_handle: ScrollHandle::new(),
+
+            topics: Vec::new(),
+            filtered_indices: Vec::new(),
+            has_more_topics: false,
+            next_topics_page: 1,
+            topics_loading: true,
+            topics_loading_more: false,
+            topics_load_more_failed: false,
+            topics_auto_load_queued: false,
+            topics_req_gen: 1,
+            selected_topic_id: None,
+            topic_list_state: ListState::new(0, ListAlignment::Top, px(400.)),
+
+            detail: None,
+            detail_loading: false,
+            loading_more_posts: false,
+            posts_load_more_failed: false,
+            posts_auto_load_queued: false,
+            detail_req_gen: 0,
+            detail_scroll_handle: ScrollHandle::new(),
+            topic_opened_at: None,
+
+            _subscriptions: subscriptions,
+        };
+
+        if let Some(rx) = deeplink_rx {
+            view.listen_deeplink_callbacks(rx, cx);
+        }
+        view.bootstrap(cx);
+        view
+    }
+
+    pub(crate) fn rail_width(&self) -> Pixels {
+        if self.rail_expanded {
+            RAIL_WIDE_WIDTH
+        } else {
+            RAIL_NARROW_WIDTH
+        }
+    }
+
+    pub(crate) fn toggle_rail_expanded(&mut self, cx: &mut Context<Self>) {
+        self.rail_expanded = !self.rail_expanded;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_drawer(&mut self, cx: &mut Context<Self>) {
+        let next = !self.drawer_open;
+        self.close_all_overlays(cx);
+        self.drawer_open = next;
+        cx.notify();
+    }
+
+    pub(crate) fn close_all_overlays(&mut self, cx: &mut Context<Self>) {
+        self.drawer_open = false;
+        self.feed_menu_open = false;
+        self.account_panel_open = false;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_expanded = !self.search_expanded;
+        if self.search_expanded {
+            let handle = self.search_input.read(cx).focus_handle(cx);
+            handle.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_reading_rail(&mut self, cx: &mut Context<Self>) {
+        self.reading_rail_visible = !self.reading_rail_visible;
+        cx.notify();
+    }
+
+    pub(crate) fn scroll_detail_to_top(&mut self, cx: &mut Context<Self>) {
+        self.detail_scroll_handle.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    pub(crate) fn copy_current_topic_url(&mut self, cx: &mut Context<Self>) {
+        let Some(active) = &self.detail else {
+            return;
+        };
+        let url = format!("{SITE_ORIGIN}/t/{}/{}", active.data.slug, active.data.id);
+        cx.write_to_clipboard(ClipboardItem::new_string(url));
+        self.show_notice("已复制当前帖子链接到剪贴板", cx);
+    }
+
+    pub(crate) fn copy_post_url(&mut self, post_number: u32, cx: &mut Context<Self>) {
+        let Some(active) = &self.detail else {
+            return;
+        };
+        let url = format!(
+            "{SITE_ORIGIN}/t/{}/{}/{post_number}",
+            active.data.slug, active.data.id
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string(url));
+        self.show_notice(format!("已复制 #{post_number} 楼链接到剪贴板"), cx);
+    }
+
+    pub(crate) fn show_stage3_hint(&mut self, feature: &str, cx: &mut Context<Self>) {
+        self.show_notice(format!("{feature}将在阶段 3 交互闭环中接入"), cx);
+    }
+
+    /// 展示 3 秒后自动消失的轻量通知 Toast（仅当 `toast_gen` 未被后续提示更新时清除）。
+    pub(crate) fn show_notice(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.status_notice = Some(msg.into());
+        self.toast_gen = self.toast_gen.wrapping_add(1);
+        let ticket = self.toast_gen;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.toast_gen == ticket {
+                    view.status_notice = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 展示常驻状态提示（用于浏览器 OAuth / WebView2 进行中等等待态），同时作废之前的自动关闭计时。
+    pub(crate) fn show_persistent_notice(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.status_notice = Some(msg.into());
+        self.toast_gen = self.toast_gen.wrapping_add(1);
+        cx.notify();
+    }
+
+    /// 展示错误 Toast；`persist == false` 时 6 秒后自动收起，`persist == true` 保留直至人工处理（如 CF 盾）。
+    pub(crate) fn show_error(
+        &mut self,
+        msg: impl Into<String>,
+        persist: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.error_banner = Some(msg.into());
+        self.toast_gen = self.toast_gen.wrapping_add(1);
+        let ticket = self.toast_gen;
+        cx.notify();
+
+        if !persist {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(6)).await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.toast_gen == ticket {
+                        view.error_banner = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// 手动关闭 Toast 提示，并使已挂起的定时关闭失效。
+    pub(crate) fn clear_toast(&mut self, is_error: bool, cx: &mut Context<Self>) {
+        self.toast_gen = self.toast_gen.wrapping_add(1);
+        if is_error {
+            self.error_banner = None;
+        } else {
+            self.status_notice = None;
+        }
+        cx.notify();
+    }
+
+    /// 事件驱动监听系统深链通道（`discourse://auth_redirect?...`），零后台轮询。
+    fn listen_deeplink_callbacks(
+        &self,
+        mut rx: mpsc::UnboundedReceiver<String>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            while let Some(uri) = rx.next().await {
+                let res = this.update(cx, |view, cx| {
+                    view.handle_browser_oauth_callback(uri, cx);
+                });
+                if res.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn bootstrap(&mut self, cx: &mut Context<Self>) {
+        let tokio_rt = self.tokio_rt.clone();
+        let client = self.client.clone();
+        let req_gen = self.topics_req_gen;
+
+        cx.spawn(async move |this, cx| {
+            let loaded_session = spawn_blocking_io(&tokio_rt, load_session).await;
+            let mut restored_notice: Option<String> = None;
+            let mut load_err_msg: Option<String> = None;
+            let mut had_saved_auth = false;
+
+            match loaded_session {
+                Ok(Ok(Some(session))) => {
+                    had_saved_auth = session.cookies.iter().any(|c| c.name == "_t");
+                    client.apply_session(&session);
+                    if let Some(name) = session.username.as_deref() {
+                        restored_notice = Some(format!("已恢复本地会话 @{name}，正在同步数据..."));
+                    }
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(err)) => {
+                    warn!("读取 Windows 凭据管理器会话失败: {err:#}");
+                    load_err_msg = Some(format!("读取 Windows 凭据管理器会话失败: {err:#}"));
+                }
+                Err(err) => {
+                    warn!("后台读取凭据任务异常: {err:#}");
+                    load_err_msg = Some(format!("读取本地凭据任务异常: {err:#}"));
+                }
+            }
+
+            if let Some(msg) = restored_notice {
+                let _ = this.update(cx, |view, cx| {
+                    view.show_persistent_notice(msg, cx);
+                });
+            }
+
+            let c_user = client.clone();
+            let c_site = client.clone();
+            let c_topics = client.clone();
+
+            let (user_res, site_res, topics_res) = spawn_tokio(&tokio_rt, async move {
+                futures::join!(
+                    c_user.fetch_current_user(),
+                    c_site.fetch_site_info(),
+                    c_topics.fetch_topics(TopicFeedFilter::Latest, None, None, 0),
+                )
+            })
+            .await
+            .unwrap_or_else(|e| {
+                (
+                    Err(DiscourseError::Network(e.to_string())),
+                    Err(DiscourseError::Network(e.to_string())),
+                    Err(DiscourseError::Network(e.to_string())),
+                )
+            });
+
+            let _ = this.update(cx, |view, cx| {
+                view.apply_bootstrap_results(
+                    req_gen,
+                    had_saved_auth,
+                    load_err_msg,
+                    user_res,
+                    site_res,
+                    topics_res,
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_bootstrap_results(
+        &mut self,
+        req_gen: u64,
+        had_saved_auth: bool,
+        load_err_msg: Option<String>,
+        user_res: Result<Option<CurrentUser>, DiscourseError>,
+        site_res: Result<SiteInfo, DiscourseError>,
+        topics_res: Result<TopicListPage, DiscourseError>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.topics_req_gen != req_gen {
+            return;
+        }
+        self.topics_loading = false;
+
+        match user_res {
+            Ok(Some(user)) => {
+                self.current_user = Some(user);
+            }
+            Ok(None) => {
+                self.current_user = None;
+                if had_saved_auth {
+                    self.show_notice("本地保存的登录凭据已失效，请重新登录或通过浏览器授权", cx);
+                }
+            }
+            Err(err) => {
+                self.handle_discourse_error(&err, cx);
+            }
+        }
+
+        if let Ok(site) = site_res {
+            self.apply_site_info(site);
+        }
+
+        match topics_res {
+            Ok(page) => {
+                self.cf_challenge_url = None;
+                if self.cf_challenge_url.is_none() {
+                    self.error_banner = None;
+                }
+                self.topics = page.topics;
+                self.has_more_topics = page.has_more;
+                self.next_topics_page = page.next_page;
+                self.recompute_filtered_indices();
+                self.topic_list_state
+                    .reset_with_uniform_height(self.filtered_indices.len(), TOPIC_ROW_HEIGHT_HINT);
+
+                if self.status_notice.as_deref() == Some("正在加载本地会话与社区动态...")
+                    || self
+                        .status_notice
+                        .as_deref()
+                        .is_some_and(|s| s.contains("正在同步数据"))
+                {
+                    self.status_notice = None;
+                }
+                if let Some(msg) = load_err_msg {
+                    self.show_error(msg, false, cx);
+                }
+            }
+            Err(err) => {
+                self.handle_discourse_error(&err, cx);
+                if self.error_banner.is_none()
+                    && let Some(msg) = load_err_msg
+                {
+                    self.show_error(msg, false, cx);
+                }
+            }
+        }
+
+        cx.notify();
+    }
+
+    fn apply_site_info(&mut self, site: SiteInfo) {
+        self.category_map = site
+            .categories
+            .iter()
+            .map(|c| (c.id, c.clone()))
+            .collect();
+        self.ordered_categories = build_ordered_categories(&site.categories);
+        self.top_level_quick_categories = self
+            .ordered_categories
+            .iter()
+            .filter(|entry| !entry.is_child)
+            .map(|entry| entry.category.clone())
+            .take(MAX_RAIL_QUICK_CATEGORIES)
+            .collect();
+        self.top_tags = site
+            .top_tags
+            .into_iter()
+            .filter(|t| !t.trim().is_empty())
+            .take(MAX_VISIBLE_TOP_TAGS)
+            .collect();
+    }
+
+    fn handle_discourse_error(&mut self, err: &DiscourseError, cx: &mut Context<Self>) {
+        match err {
+            DiscourseError::CfChallenge { url, status } => {
+                self.cf_challenge_url = Some(url.clone());
+                self.show_error(
+                    format!("触发 Cloudflare 安全验证（HTTP {status}），请打开 WebView2 过盾后重试"),
+                    true,
+                    cx,
+                );
+            }
+            DiscourseError::Unauthorized => {
+                self.show_error(
+                    "当前接口需要登录 Linux.do 账号，点击左下角头像发起授权",
+                    false,
+                    cx,
+                );
+            }
+            DiscourseError::RateLimited { retry_after_secs } => {
+                let wait = retry_after_secs
+                    .map(|s| format!("，建议 {s} 秒后重试"))
+                    .unwrap_or_default();
+                self.show_error(format!("请求过于频繁（HTTP 429）{wait}"), false, cx);
+            }
+            _ => {
+                self.show_error(format!("{err}"), false, cx);
+            }
+        }
+    }
+
+    fn on_search_input_event(
+        &mut self,
+        state: &Entity<InputState>,
+        event: &InputEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, InputEvent::Change) {
+            let value = state.read(cx).value().to_string();
+            if value != self.search_query {
+                self.search_query = value;
+                self.recompute_filtered_indices();
+                self.topic_list_state
+                    .reset_with_uniform_height(self.filtered_indices.len(), TOPIC_ROW_HEIGHT_HINT);
+                cx.notify();
+            }
+        }
+    }
+
+    fn recompute_filtered_indices(&mut self) {
+        self.filtered_indices = filter_loaded_topics(&self.topics, &self.search_query);
+    }
+
+    fn category_tuple(&self) -> Option<(u32, String, Option<String>)> {
+        let cat_id = self.selected_category_id?;
+        let cat = self.category_map.get(&cat_id)?;
+        let parent_slug = cat
+            .parent_category_id
+            .and_then(|pid| self.category_map.get(&pid))
+            .map(|p| p.slug.clone());
+        Some((cat.id, cat.slug.clone(), parent_slug))
+    }
+
+    pub(crate) fn select_feed_filter(&mut self, filter: TopicFeedFilter, cx: &mut Context<Self>) {
+        if self.feed_filter == filter && !self.topics.is_empty() && self.cf_challenge_url.is_none() {
+            return;
+        }
+        self.feed_filter = filter;
+        self.reload_topics(cx);
+    }
+
+    pub(crate) fn select_category(&mut self, category_id: Option<u32>, cx: &mut Context<Self>) {
+        if self.selected_category_id == category_id
+            && !self.topics.is_empty()
+            && self.cf_challenge_url.is_none()
+        {
+            return;
+        }
+        self.selected_category_id = category_id;
+        self.reload_topics(cx);
+    }
+
+    pub(crate) fn toggle_tag(&mut self, tag: String, cx: &mut Context<Self>) {
+        if self.selected_tag.as_deref() == Some(tag.as_str()) {
+            self.selected_tag = None;
+        } else {
+            self.selected_tag = Some(tag);
+        }
+        self.reload_topics(cx);
+    }
+
+    pub(crate) fn refresh_all(&mut self, cx: &mut Context<Self>) {
+        let tokio_rt = self.tokio_rt.clone();
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let site_res = spawn_tokio(&tokio_rt, async move { client.fetch_site_info().await })
+                .await
+                .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+            if let Ok(site) = site_res {
+                let _ = this.update(cx, |view, cx| {
+                    view.apply_site_info(site);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+
+        self.reload_topics(cx);
+    }
+
+    pub(crate) fn reload_topics(&mut self, cx: &mut Context<Self>) {
+        self.topics_req_gen = self.topics_req_gen.wrapping_add(1);
+        let req_gen = self.topics_req_gen;
+
+        self.topics_loading = true;
+        self.topics_loading_more = false;
+        self.topics_load_more_failed = false;
+        self.topics_auto_load_queued = false;
+        self.has_more_topics = false;
+        self.next_topics_page = 1;
+        self.cf_challenge_url = None;
+        self.error_banner = None;
+        self.topics.clear();
+        self.filtered_indices.clear();
+        self.topic_list_state.reset(0);
+
+        let filter = self.feed_filter;
+        let category = self.category_tuple();
+        let tag = self.selected_tag.clone();
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move {
+                let cat_ref = category
+                    .as_ref()
+                    .map(|(id, slug, pslug)| (*id, slug.as_str(), pslug.as_deref()));
+                client
+                    .fetch_topics(filter, cat_ref, tag.as_deref(), 0)
+                    .await
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| {
+                if view.topics_req_gen != req_gen {
+                    return;
+                }
+                view.topics_loading = false;
+                match res {
+                    Ok(page) => {
+                        view.cf_challenge_url = None;
+                        view.topics = page.topics;
+                        view.has_more_topics = page.has_more;
+                        view.next_topics_page = page.next_page;
+                        view.recompute_filtered_indices();
+                        view.topic_list_state.reset_with_uniform_height(
+                            view.filtered_indices.len(),
+                            TOPIC_ROW_HEIGHT_HINT,
+                        );
+                    }
+                    Err(err) => {
+                        view.handle_discourse_error(&err, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn load_next_topics_page(&mut self, cx: &mut Context<Self>) {
+        if self.topics_loading || self.topics_loading_more || !self.has_more_topics {
+            return;
+        }
+        let req_gen = self.topics_req_gen;
+        let page = self.next_topics_page;
+        self.topics_loading_more = true;
+        self.topics_load_more_failed = false;
+        self.error_banner = None;
+
+        let filter = self.feed_filter;
+        let category = self.category_tuple();
+        let tag = self.selected_tag.clone();
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move {
+                let cat_ref = category
+                    .as_ref()
+                    .map(|(id, slug, pslug)| (*id, slug.as_str(), pslug.as_deref()));
+                client
+                    .fetch_topics(filter, cat_ref, tag.as_deref(), page)
+                    .await
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| {
+                if view.topics_req_gen != req_gen {
+                    return;
+                }
+                view.topics_loading_more = false;
+                match res {
+                    Ok(page_data) => {
+                        let prev_len = view.filtered_indices.len();
+                        let existing_ids: HashSet<u64> =
+                            view.topics.iter().map(|t| t.id).collect();
+                        for topic in page_data.topics {
+                            if !existing_ids.contains(&topic.id) {
+                                view.topics.push(topic);
+                            }
+                        }
+                        view.has_more_topics = page_data.has_more;
+                        view.next_topics_page = page_data.next_page;
+                        view.recompute_filtered_indices();
+                        let new_len = view.filtered_indices.len();
+                        if view.search_query.trim().is_empty() && new_len > prev_len {
+                            view.topic_list_state
+                                .splice(prev_len..prev_len, new_len - prev_len);
+                        } else if new_len != prev_len {
+                            view.topic_list_state
+                                .reset_with_uniform_height(new_len, TOPIC_ROW_HEIGHT_HINT);
+                        }
+                    }
+                    Err(err) => {
+                        view.topics_load_more_failed = true;
+                        view.handle_discourse_error(&err, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn select_topic(
+        &mut self,
+        topic_id: u64,
+        post_number: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        self.flush_reading_timings();
+
+        self.detail_req_gen = self.detail_req_gen.wrapping_add(1);
+        let req_gen = self.detail_req_gen;
+
+        self.selected_topic_id = Some(topic_id);
+        if let Some(topic) = self.topics.iter_mut().find(|t| t.id == topic_id) {
+            topic.unseen = false;
+            topic.unread_posts = 0;
+            topic.new_posts = 0;
+            topic.last_read_post_number = Some(topic.posts_count.max(1));
+        }
+        self.detail_loading = true;
+        self.loading_more_posts = false;
+        self.posts_load_more_failed = false;
+        self.posts_auto_load_queued = false;
+        self.error_banner = None;
+        self.detail_scroll_handle.set_offset(point(px(0.), px(0.)));
+
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move {
+                client.fetch_topic_detail(topic_id, post_number).await
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| {
+                if view.detail_req_gen != req_gen {
+                    return;
+                }
+                view.detail_loading = false;
+                match res {
+                    Ok(data) => {
+                        view.cf_challenge_url = None;
+                        let post_numbers: Vec<u32> =
+                            data.posts.iter().map(|p| p.post_number).collect();
+                        let tid = data.id;
+                        view.detail = Some(ActiveTopicDetail::from_data(data));
+                        view.topic_opened_at = Some((tid, Instant::now(), post_numbers));
+                    }
+                    Err(err) => {
+                        view.handle_discourse_error(&err, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn refresh_current_topic(&mut self, cx: &mut Context<Self>) {
+        if let Some(tid) = self.selected_topic_id {
+            self.select_topic(tid, None, cx);
+        }
+    }
+
+    pub(crate) fn load_more_posts(&mut self, cx: &mut Context<Self>) {
+        if self.detail_loading || self.loading_more_posts {
+            return;
+        }
+        let Some(detail) = self.detail.as_ref() else {
+            return;
+        };
+        let topic_id = detail.data.id;
+        let next_ids = detail.next_missing_post_ids(POSTS_LOAD_BATCH);
+        if next_ids.is_empty() {
+            return;
+        }
+
+        let req_gen = self.detail_req_gen;
+        self.loading_more_posts = true;
+        self.posts_load_more_failed = false;
+        self.error_banner = None;
+
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move {
+                client.fetch_posts_by_ids(topic_id, &next_ids).await
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| {
+                if view.detail_req_gen != req_gen {
+                    return;
+                }
+                view.loading_more_posts = false;
+                match res {
+                    Ok(posts) => {
+                        let new_numbers: Vec<u32> =
+                            posts.iter().map(|p| p.post_number).collect();
+                        if let Some(active) = view.detail.as_mut()
+                            && active.data.id == topic_id
+                        {
+                            active.append_posts(posts);
+                        }
+                        if let Some((opened_tid, _, ref mut recorded)) = view.topic_opened_at
+                            && opened_tid == topic_id
+                        {
+                            for num in new_numbers {
+                                if !recorded.contains(&num) {
+                                    recorded.push(num);
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        view.posts_load_more_failed = true;
+                        view.handle_discourse_error(&err, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn flush_reading_timings(&mut self) {
+        let Some((topic_id, opened_at, post_numbers)) = self.topic_opened_at.take() else {
+            return;
+        };
+        if self.current_user.is_none() || !self.client.has_auth_token() || post_numbers.is_empty()
+        {
+            return;
+        }
+        let elapsed_ms = (opened_at.elapsed().as_millis() as u64).clamp(1000, 300_000);
+        let per_post_ms =
+            (elapsed_ms / (post_numbers.len().min(20) as u64).max(1)).clamp(800, 60_000);
+        let timings: Vec<(u32, u64)> = post_numbers
+            .into_iter()
+            .take(20)
+            .map(|n| (n, per_post_ms))
+            .collect();
+
+        let client = self.client.clone();
+        self.tokio_rt.spawn(async move {
+            if let Err(err) = client.report_timings(topic_id, elapsed_ms, &timings).await {
+                debug!("静默上报阅读进度未成功（忽略）: {err}");
+            }
+        });
+    }
+
+    /// 发起系统默认浏览器 OAuth（User API Key + OTP）一键授权登录。
+    pub(crate) fn start_browser_oauth(&mut self, cx: &mut Context<Self>) {
+        // 若已在等待中且已有待完成会话，允许一键重开当前授权页
+        if self.oauth_waiting
+            && let Some(existing) = &self.pending_oauth_session
+        {
+            if let Err(err) = open_external_url(existing.authorize_url()) {
+                self.show_error(format!("重新拉起系统浏览器失败: {err:#}"), false, cx);
+            } else {
+                self.show_persistent_notice("已重新拉起系统浏览器授权页面", cx);
+            }
+            return;
+        }
+
+        self.oauth_waiting = true;
+        self.error_banner = None;
+        self.show_persistent_notice("正在生成授权密钥并注册 discourse:// 回调协议...", cx);
+
+        let tokio_rt = self.tokio_rt.clone();
+
+        cx.spawn(async move |this, cx| {
+            let prep_res = spawn_blocking_io(&tokio_rt, || {
+                let exe_path = std::env::current_exe().context("获取当前可执行文件路径失败")?;
+                register_discourse_protocol(&exe_path)?;
+                BrowserOAuthSession::begin(SITE_ORIGIN)
+            })
+            .await;
+
+            match prep_res {
+                Ok(Ok(session)) => {
+                    let url = session.authorize_url().to_string();
+                    let open_res = open_external_url(&url);
+                    let _ = this.update(cx, |view, cx| match open_res {
+                        Ok(()) => {
+                            view.pending_oauth_session = Some(session);
+                            view.show_persistent_notice(
+                                "已拉起系统默认浏览器，请在网页点击「授权」完成登录",
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            view.oauth_waiting = false;
+                            view.show_error(format!("打开系统浏览器失败: {err:#}"), false, cx);
+                        }
+                    });
+                }
+                Ok(Err(err)) | Err(err) => {
+                    let _ = this.update(cx, |view, cx| {
+                        view.oauth_waiting = false;
+                        view.show_error(format!("准备浏览器授权失败: {err:#}"), false, cx);
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn cancel_browser_oauth(&mut self, cx: &mut Context<Self>) {
+        self.oauth_waiting = false;
+        self.pending_oauth_session = None;
+        self.show_notice("已取消等待系统浏览器 OAuth 回调", cx);
+    }
+
+    fn handle_browser_oauth_callback(&mut self, raw_uri: String, cx: &mut Context<Self>) {
+        let Some(session) = self.pending_oauth_session.take() else {
+            debug!("收到浏览器深链回调，但当前无等待中的 OAuth 会话，已忽略");
+            return;
+        };
+
+        self.oauth_waiting = false;
+        match session.parse_callback(&raw_uri) {
+            Ok(payload) => {
+                self.pending_oauth_api_key = Some(payload.api_key);
+                let Some(otp) = payload.one_time_password else {
+                    self.show_error(
+                        "授权回调成功但未携带一次性登录口令（oneTimePassword），请改用 WebView2 登录",
+                        false,
+                        cx,
+                    );
+                    return;
+                };
+                self.pending_oauth_otp = Some(otp.clone());
+                self.redeem_oauth_otp(otp, cx);
+            }
+            Err(err) => {
+                self.show_error(format!("浏览器授权回调校验失败: {err:#}"), false, cx);
+            }
+        }
+    }
+
+    pub(crate) fn retry_pending_oauth_otp(&mut self, cx: &mut Context<Self>) {
+        if let Some(otp) = self.pending_oauth_otp.clone() {
+            self.redeem_oauth_otp(otp, cx);
+        }
+    }
+
+    fn redeem_oauth_otp(&mut self, otp: String, cx: &mut Context<Self>) {
+        self.error_banner = None;
+        self.show_persistent_notice("正在使用授权口令兑换 Linux.do 登录会话...", cx);
+
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        let api_key_to_revoke = self.pending_oauth_api_key.clone();
+
+        cx.spawn(async move |this, cx| {
+            let redeem_client = client.clone();
+            let redeem_res =
+                spawn_tokio(&tokio_rt, async move { redeem_client.redeem_otp(&otp).await })
+                    .await
+                    .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            match redeem_res {
+                Ok(()) => {
+                    let revoke_client = client.clone();
+                    let user_client = client.clone();
+                    let csrf_client = client.clone();
+
+                    let (_, user_res, csrf_res) = spawn_tokio(&tokio_rt, async move {
+                        let revoke = async {
+                            if let Some(key) = api_key_to_revoke
+                                && let Err(err) = revoke_client.revoke_user_api_key(&key).await
+                            {
+                                warn!("用完即焚吊销临时 API Key 失败（忽略）: {err}");
+                            }
+                        };
+                        futures::join!(
+                            revoke,
+                            user_client.fetch_current_user(),
+                            csrf_client.refresh_csrf_token(),
+                        )
+                    })
+                    .await
+                    .unwrap_or_else(|e| {
+                        (
+                            (),
+                            Err(DiscourseError::Network(e.to_string())),
+                            Err(DiscourseError::Network(e.to_string())),
+                        )
+                    });
+
+                    if let Err(err) = csrf_res {
+                        debug!("浏览器 OAuth 后刷新 CSRF 忽略异常: {err}");
+                    }
+
+                    let verified_user = match user_res {
+                        Ok(u) => u,
+                        Err(err) => {
+                            warn!("OAuth 兑换后校验 current_user 失败: {err}");
+                            None
+                        }
+                    };
+
+                    let session_to_save = client.export_session(&verified_user);
+                    let save_res =
+                        spawn_blocking_io(&tokio_rt, move || save_session(&session_to_save)).await;
+                    let save_err_msg = match save_res {
+                        Ok(Ok(())) => None,
+                        Ok(Err(err)) => {
+                            warn!("写入 Windows 凭据管理器失败: {err:#}");
+                            Some(format!("{err:#}"))
+                        }
+                        Err(err) => {
+                            warn!("后台写入凭据任务异常: {err:#}");
+                            Some(format!("{err:#}"))
+                        }
+                    };
+
+                    let _ = this.update(cx, |view, cx| {
+                        view.pending_oauth_otp = None;
+                        view.pending_oauth_api_key = None;
+                        view.cf_challenge_url = None;
+                        view.account_panel_open = false;
+
+                        view.refresh_all(cx);
+                        if view.selected_topic_id.is_some() {
+                            view.refresh_current_topic(cx);
+                        }
+
+                        if let Some(ref user) = verified_user {
+                            info!("系统浏览器 OAuth 登录成功: @{}", user.username);
+                            view.current_user = Some(user.clone());
+                            view.show_notice(
+                                if save_err_msg.is_none() {
+                                    format!(
+                                        "已通过系统浏览器 OAuth 登录 @{} 并加密保存会话",
+                                        user.username
+                                    )
+                                } else {
+                                    format!(
+                                        "已通过系统浏览器 OAuth 登录 @{}（本地凭据未保存）",
+                                        user.username
+                                    )
+                                },
+                                cx,
+                            );
+                        } else {
+                            view.show_notice(
+                                "已写入认证会话，正在刷新列表（如仍未生效请尝试刷新）",
+                                cx,
+                            );
+                        }
+
+                        if let Some(msg) = save_err_msg {
+                            view.show_error(
+                                format!(
+                                    "会话已生效，但写入 Windows 凭据管理器失败（重启后需重新登录）: {msg}"
+                                ),
+                                false,
+                                cx,
+                            );
+                        } else {
+                            view.error_banner = None;
+                        }
+                        cx.notify();
+                    });
+                }
+                Err(DiscourseError::CfChallenge { url, status }) => {
+                    let _ = this.update(cx, |view, cx| {
+                        view.cf_challenge_url = Some(url);
+                        view.status_notice = None;
+                        view.show_error(
+                            format!(
+                                "兑换授权口令遇到 Cloudflare 验证（HTTP {status}），请先过 CF 盾，通过后将自动继续登录"
+                            ),
+                            true,
+                            cx,
+                        );
+                    });
+                }
+                Err(err) => {
+                    let msg = format!("{err}");
+                    let clear_otp = matches!(err, DiscourseError::Unauthorized | DiscourseError::Parse(_));
+                    let _ = this.update(cx, |view, cx| {
+                        if clear_otp {
+                            view.pending_oauth_otp = None;
+                            view.pending_oauth_api_key = None;
+                        }
+                        view.status_notice = None;
+                        view.show_error(format!("授权口令兑换失败: {msg}"), false, cx);
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 打开独立 Win32 + WebView2 弹窗完成登录或过 Cloudflare 盾。
+    pub(crate) fn start_webview_auth(&mut self, mode: AuthMode, cx: &mut Context<Self>) {
+        if self.auth_in_flight {
+            self.show_notice("已有 WebView2 窗口打开中，请先完成当前操作", cx);
+            return;
+        }
+
+        let prev_user_id = self.current_user.as_ref().map(|u| u.id);
+        let had_cf_block = self.cf_challenge_url.is_some();
+        let list_was_empty = self.topics.is_empty();
+
+        self.auth_in_flight = true;
+        self.error_banner = None;
+        self.show_persistent_notice(
+            match mode {
+                AuthMode::Login => "已打开 WebView2 登录窗口，请在弹出的窗口中完成登录...",
+                AuthMode::CfChallenge { .. } => {
+                    "已打开 WebView2 安全验证窗口，请在完成 Cloudflare 验证后等待自动完成..."
+                }
+            },
+            cx,
+        );
+
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        let had_user = self.current_user.is_some();
+
+        cx.spawn(async move |this, cx| {
+            let auth_res = spawn_webview_thread(mode.clone()).await;
+
+            match auth_res {
+                Ok(result) => {
+                    let prev_snapshot = client.export_session(&None);
+                    let final_cookies = match mode {
+                        AuthMode::Login => result.cookies,
+                        AuthMode::CfChallenge { .. } => {
+                            merge_cookies_by_name(prev_snapshot.cookies, result.cookies)
+                        }
+                    };
+                    let final_ua = if result.user_agent.trim().is_empty() {
+                        prev_snapshot.user_agent
+                    } else {
+                        result.user_agent
+                    };
+
+                    let temp_session = PersistedSession {
+                        site_origin: SITE_ORIGIN.to_string(),
+                        username: prev_snapshot.username,
+                        user_agent: final_ua,
+                        csrf_token: prev_snapshot.csrf_token,
+                        cookies: final_cookies,
+                    };
+                    client.apply_session(&temp_session);
+
+                    let verify_client = client.clone();
+                    let (user_res, csrf_res) = spawn_tokio(&tokio_rt, async move {
+                        let user = verify_client.fetch_current_user().await;
+                        let csrf = if verify_client.has_auth_token() {
+                            Some(verify_client.refresh_csrf_token().await)
+                        } else {
+                            None
+                        };
+                        (user, csrf)
+                    })
+                    .await
+                    .unwrap_or_else(|e| (Err(DiscourseError::Network(e.to_string())), None));
+
+                    let verified_user = match user_res {
+                        Ok(u) => u,
+                        Err(err) => {
+                            warn!("WebView2 采集后校验用户失败: {err}");
+                            None
+                        }
+                    };
+                    if let Some(Err(err)) = csrf_res {
+                        debug!("刷新 CSRF Token 未成功: {err}");
+                    }
+
+                    let session_to_save = client.export_session(&verified_user);
+                    let save_res =
+                        spawn_blocking_io(&tokio_rt, move || save_session(&session_to_save)).await;
+                    let save_err_msg = match save_res {
+                        Ok(Ok(())) => None,
+                        Ok(Err(err)) => {
+                            warn!("写入 Windows 凭据管理器失败: {err:#}");
+                            Some(format!("{err:#}"))
+                        }
+                        Err(err) => {
+                            warn!("后台写入凭据任务异常: {err:#}");
+                            Some(format!("{err:#}"))
+                        }
+                    };
+
+                    let _ = this.update(cx, |view, cx| {
+                        view.auth_in_flight = false;
+                        view.cf_challenge_url = None;
+
+                        if matches!(mode, AuthMode::CfChallenge { .. })
+                            && verified_user.is_none()
+                            && view.pending_oauth_otp.is_some()
+                        {
+                            if let Some(msg) = save_err_msg {
+                                view.show_error(
+                                    format!(
+                                        "过盾后保存本地 Cookie 失败（重启可能需重登）: {msg}"
+                                    ),
+                                    false,
+                                    cx,
+                                );
+                            } else {
+                                view.error_banner = None;
+                            }
+                            view.show_persistent_notice(
+                                "已完成 Cloudflare 验证，正在自动续兑浏览器 OAuth 口令...",
+                                cx,
+                            );
+                            view.retry_pending_oauth_otp(cx);
+                            return;
+                        }
+
+                        let next_user_id = verified_user.as_ref().map(|u| u.id);
+                        let user_changed = next_user_id != prev_user_id && next_user_id.is_some();
+                        let should_refresh = user_changed || had_cf_block || list_was_empty;
+
+                        if let Some(ref user) = verified_user {
+                            info!("WebView2 会话生效，当前用户: @{}", user.username);
+                            view.current_user = Some(user.clone());
+                            view.pending_oauth_otp = None;
+                            view.pending_oauth_api_key = None;
+                        } else if matches!(mode, AuthMode::CfChallenge { .. }) && !had_user {
+                            view.current_user = None;
+                        }
+
+                        if should_refresh {
+                            view.refresh_all(cx);
+                            if view.selected_topic_id.is_some() && (user_changed || had_cf_block) {
+                                view.refresh_current_topic(cx);
+                            }
+                        }
+
+                        if let Some(ref user) = verified_user {
+                            let notice = if !should_refresh {
+                                "WebView2 已关闭，站点 Cookie 已同步（保持当前页面未刷新）".to_string()
+                            } else if save_err_msg.is_none() {
+                                format!(
+                                    "已成功登录 @{} 并加密保存会话到 Windows 凭据管理器（WebView2 已销毁）",
+                                    user.username
+                                )
+                            } else {
+                                format!(
+                                    "已通过 WebView2 登录 @{}（本地凭据未保存）",
+                                    user.username
+                                )
+                            };
+                            view.show_notice(notice, cx);
+                        } else if had_cf_block || list_was_empty {
+                            view.show_notice(
+                                "已完成 Cloudflare 安全验证（WebView2 已释放），正在刷新列表",
+                                cx,
+                            );
+                        } else {
+                            view.show_notice(
+                                "WebView2 已关闭，站点 Cookie 已同步（保持当前页面未刷新）",
+                                cx,
+                            );
+                        }
+
+                        if let Some(msg) = save_err_msg {
+                            view.show_error(
+                                format!(
+                                    "会话已生效，但写入 Windows 凭据管理器失败（重启后需重新登录）: {msg}"
+                                ),
+                                false,
+                                cx,
+                            );
+                        } else {
+                            view.error_banner = None;
+                        }
+                        cx.notify();
+                    });
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    let _ = this.update(cx, |view, cx| {
+                        view.auth_in_flight = false;
+                        if msg.contains("取消") || msg.contains("用户关闭") {
+                            view.show_notice("已取消 WebView2 弹窗操作", cx);
+                        } else {
+                            view.status_notice = None;
+                            view.show_error(format!("WebView2 操作未完成: {msg}"), false, cx);
+                        }
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn logout(&mut self, cx: &mut Context<Self>) {
+        self.flush_reading_timings();
+        self.client.clear_session();
+        self.current_user = None;
+        self.oauth_waiting = false;
+        self.pending_oauth_session = None;
+        self.pending_oauth_otp = None;
+        self.pending_oauth_api_key = None;
+        self.cf_challenge_url = None;
+        self.error_banner = None;
+        self.show_notice("已退出登录，已清除 Windows 凭据管理器中的会话", cx);
+
+        if matches!(
+            self.feed_filter,
+            TopicFeedFilter::Unread | TopicFeedFilter::New
+        ) {
+            self.feed_filter = TopicFeedFilter::Latest;
+        }
+
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |_, _| {
+            let res = spawn_blocking_io(&tokio_rt, || {
+                let cred_res = clear_session();
+                let _ = std::fs::remove_dir_all(webview2_user_data_dir());
+                cred_res
+            })
+            .await;
+            if let Ok(Err(err)) = res {
+                warn!("清除 Windows 凭据失败: {err:#}");
+            }
+        })
+        .detach();
+
+        self.refresh_all(cx);
+    }
+
+    pub(crate) fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        self.dark_mode = !self.dark_mode;
+        apply_claude_theme(self.dark_mode, cx);
+        cx.notify();
+    }
+}
+
+impl Render for WorkspaceView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = *cx.global::<ClaudePalette>();
+        let text_color = cx.theme().foreground;
+        let font_family = cx.theme().font_family.clone();
+        let bg_color = palette.background;
+
+        v_flex()
+            .size_full()
+            .font_family(font_family)
+            .bg(bg_color)
+            .text_color(text_color)
+            .child(self.render_title_bar(cx))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(
+                        h_flex()
+                            .size_full()
+                            .child(self.render_navigation_rail(cx))
+                            .child(
+                                div().flex_1().min_w_0().h_full().child(
+                                    h_resizable("cfluxdo-master-detail-split")
+                                        .child(
+                                            resizable_panel()
+                                                .size(px(430.))
+                                                .size_range(px(330.)..px(600.))
+                                                .fixed()
+                                                .child(self.render_topic_list_panel(cx)),
+                                        )
+                                        .child(
+                                            resizable_panel()
+                                                .size_range(px(420.)..Pixels::MAX)
+                                                .child(self.render_detail_panel(cx)),
+                                        ),
+                                ),
+                            ),
+                    )
+                    .children(self.render_overlays(cx)),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use linuxdo_core::credentials::StoredCookie;
+    use linuxdo_discourse::{SiteCategory, TopicListItem};
+
+    use super::{build_ordered_categories, filter_loaded_topics, merge_cookies_by_name};
+
+    fn sample_category(
+        id: u32,
+        name: &str,
+        parent: Option<u32>,
+        position: i32,
+        topic_count: usize,
+    ) -> SiteCategory {
+        SiteCategory {
+            id,
+            name: name.to_string(),
+            slug: format!("cat-{id}"),
+            color: "D97757".to_string(),
+            text_color: "FFFFFF".to_string(),
+            topic_count,
+            parent_category_id: parent,
+            position,
+            description_text: None,
+            has_children: parent.is_none(),
+            read_restricted: false,
+            uploaded_logo_url: None,
+            icon: None,
+        }
+    }
+
+    fn sample_topic(id: u64, title: &str, author: &str, tags: &[&str]) -> TopicListItem {
+        TopicListItem {
+            id,
+            title: title.to_string(),
+            slug: "topic".to_string(),
+            category_id: 1,
+            posts_count: 3,
+            reply_count: 2,
+            views: 100,
+            like_count: 5,
+            excerpt: Some("摘要信息".to_string()),
+            created_at: "2026-12-01T00:00:00Z".to_string(),
+            last_posted_at: "2026-12-01T01:00:00Z".to_string(),
+            author_username: author.to_string(),
+            author_name: Some(format!("昵称_{author}")),
+            author_avatar_url: None,
+            last_poster_username: None,
+            pinned: false,
+            closed: false,
+            archived: false,
+            unseen: true,
+            unread_posts: 1,
+            new_posts: 0,
+            last_read_post_number: None,
+            has_accepted_answer: false,
+            tags: tags.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn orders_parent_categories_before_children() {
+        let cats = vec![
+            sample_category(11, "子板块B", Some(1), 2, 10),
+            sample_category(2, "资源共享", None, 2, 50),
+            sample_category(10, "子板块A", Some(1), 1, 20),
+            sample_category(1, "开发调优", None, 1, 100),
+        ];
+        let ordered = build_ordered_categories(&cats);
+        let names: Vec<(&str, bool)> = ordered
+            .iter()
+            .map(|c| (c.category.name.as_str(), c.is_child))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ("开发调优", false),
+                ("子板块A", true),
+                ("子板块B", true),
+                ("资源共享", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn filters_topics_across_title_author_and_tags() {
+        let topics = vec![
+            sample_topic(1, "Rust GPUI 性能调优", "neo", &["rust", "gpui"]),
+            sample_topic(2, "Claude 提示词技巧", "alice", &["ai"]),
+        ];
+        assert_eq!(filter_loaded_topics(&topics, ""), vec![0, 1]);
+        assert_eq!(filter_loaded_topics(&topics, "gpui neo"), vec![0]);
+        assert_eq!(filter_loaded_topics(&topics, "alice"), vec![1]);
+        assert_eq!(filter_loaded_topics(&topics, "昵称_alice"), vec![1]);
+        assert!(filter_loaded_topics(&topics, "不存在").is_empty());
+    }
+
+    #[test]
+    fn merges_cookies_with_incoming_override() {
+        let old = vec![
+            StoredCookie {
+                name: "_t".into(),
+                value: "token_old".into(),
+                domain: "linux.do".into(),
+                path: "/".into(),
+                http_only: true,
+                secure: true,
+            },
+            StoredCookie {
+                name: "cf_clearance".into(),
+                value: "old_cf".into(),
+                domain: "linux.do".into(),
+                path: "/".into(),
+                http_only: true,
+                secure: true,
+            },
+        ];
+        let new = vec![StoredCookie {
+            name: "cf_clearance".into(),
+            value: "fresh_cf".into(),
+            domain: "linux.do".into(),
+            path: "/".into(),
+            http_only: true,
+            secure: true,
+        }];
+        let merged = merge_cookies_by_name(old, new);
+        assert_eq!(merged.len(), 2);
+        let t = merged.iter().find(|c| c.name == "_t").unwrap();
+        let cf = merged.iter().find(|c| c.name == "cf_clearance").unwrap();
+        assert_eq!(t.value, "token_old");
+        assert_eq!(cf.value, "fresh_cf");
+    }
+}

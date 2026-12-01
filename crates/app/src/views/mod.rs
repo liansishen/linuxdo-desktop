@@ -1,0 +1,101 @@
+//! 桌面主工作区各视图子模块（对齐 CFluxDo 三栏 + ReadingRail + 按需浮层结构）。
+
+pub mod components;
+pub mod detail;
+pub mod overlays;
+pub mod rail;
+pub mod topic_list;
+
+use gpui_kit::{
+    Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Styled, div,
+    prelude::FluentBuilder as _, px,
+    component::{Disableable as _, IconName, Sizable as _, StyledExt as _, TitleBar, button::{Button, ButtonVariants as _}, h_flex},
+};
+
+use crate::{theme::ClaudePalette, workspace::WorkspaceView};
+
+impl WorkspaceView {
+    /// 极简窗口标题栏（34px）：左侧品牌与轻量全局状态胶囊，右侧保留快速刷新并防拖拽穿透。
+    pub(crate) fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = *cx.global::<ClaudePalette>();
+
+        let state_badge: Option<(String, bool)> = if self.cf_challenge_url.is_some() {
+            Some(("需过 CF 盾".to_string(), true))
+        } else if self.oauth_waiting {
+            Some(("等待浏览器 OAuth 授权...".to_string(), false))
+        } else if self.auth_in_flight {
+            Some(("WebView2 认证中...".to_string(), false))
+        } else if self.topics_loading {
+            Some(("正在同步列表...".to_string(), false))
+        } else {
+            None
+        };
+
+        TitleBar::new().child(
+            h_flex()
+                .flex_1()
+                .items_center()
+                .justify_between()
+                .pr_2()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w(px(8.))
+                                .h(px(8.))
+                                .rounded_full()
+                                .bg(palette.accent),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_semibold()
+                                .text_color(palette.text_primary)
+                                .child("Linux.do Desktop"),
+                        )
+                        .when_some(state_badge, |row, (label, is_alert)| {
+                            row.child(
+                                div()
+                                    .px_2()
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(if is_alert {
+                                        palette.error.opacity(0.14)
+                                    } else {
+                                        palette.accent_soft
+                                    })
+                                    .text_size(px(12.5))
+                                    .text_color(if is_alert {
+                                        palette.error
+                                    } else {
+                                        palette.accent
+                                    })
+                                    .child(label),
+                            )
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        // 阻止标题栏右侧按钮点击向上冒泡到 TitleBar Drag 区域（防止 Win32 HTCAPTION 吞松开事件）
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            Button::new("titlebar-refresh-btn")
+                                .ghost()
+                                .small()
+                                .disabled(self.topics_loading)
+                                .icon(IconName::RefreshCw)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.refresh_all(cx);
+                                })),
+                        ),
+                ),
+        )
+    }
+}
