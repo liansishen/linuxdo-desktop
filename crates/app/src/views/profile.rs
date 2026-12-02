@@ -118,8 +118,9 @@ impl WorkspaceView {
             .filter(|t| !t.trim().is_empty())
             .map(str::to_string);
 
-        let nav_groups: Vec<(&'static str, Vec<(ProfileTab, &'static str, LucideIcon)>)> =
-            if is_self {
+        type ProfileNavItem = (ProfileTab, &'static str, LucideIcon);
+        type ProfileNavGroup = (&'static str, Vec<ProfileNavItem>);
+        let nav_groups: Vec<ProfileNavGroup> = if is_self {
                 vec![
                     (
                         "内容与互动",

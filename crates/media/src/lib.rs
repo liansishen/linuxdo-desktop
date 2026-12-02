@@ -326,7 +326,8 @@ impl DiskMediaCache {
             let mem_removed: Vec<String> = mem
                 .entries
                 .iter()
-                .filter_map(|(k, v)| pred(&v.url).then(|| k.clone()))
+                .filter(|(_, v)| pred(&v.url))
+                .map(|(k, _)| k.clone())
                 .collect();
             for key in mem_removed {
                 if let Some(item) = mem.entries.remove(&key) {
