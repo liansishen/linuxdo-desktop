@@ -122,11 +122,16 @@ impl WorkspaceView {
 
         let dock_height = self.active_composer_dock_height();
         let dragging = self.composer_resize_drag.is_some();
-        let body_height_px = if matches!(state.mode, ComposerMode::NewTopic) {
-            (dock_height - 256.0).max(88.0)
+        let measured_body_h = self
+            .composer_body_slot_height
+            .get()
+            .map(|slot_h| (slot_h - 16.0).max(72.0));
+        let fallback_body_h = if matches!(state.mode, ComposerMode::NewTopic) {
+            (dock_height - 320.0).max(72.0)
         } else {
-            (dock_height - 148.0).max(96.0)
+            (dock_height - 196.0).max(80.0)
         };
+        let body_height_px = measured_body_h.unwrap_or(fallback_body_h);
         let card = self.render_composer_card(
             true,
             body_height_px,
@@ -218,11 +223,16 @@ impl WorkspaceView {
         }
         let state = self.composer.as_ref()?;
         let (header_title, header_sub, submit_label) = Self::composer_labels(&state.mode);
-        let body_height_px = if matches!(state.mode, ComposerMode::NewTopic) {
-            330.0
+        let measured_body_h = self
+            .composer_body_slot_height
+            .get()
+            .map(|slot_h| (slot_h - 16.0).max(80.0));
+        let fallback_body_h = if matches!(state.mode, ComposerMode::NewTopic) {
+            300.0
         } else {
-            446.0
+            420.0
         };
+        let body_height_px = measured_body_h.unwrap_or(fallback_body_h);
         let card = self.render_composer_card(
             false,
             body_height_px,
@@ -320,15 +330,39 @@ impl WorkspaceView {
         };
         let is_new_topic = matches!(state.mode, ComposerMode::NewTopic);
         let selected_cat = state.selected_category_id;
+        let auto_draft_enabled = self.app_settings.composer_auto_save_draft;
         let weak_view = cx.weak_entity();
+        let slot_cell = self.composer_body_slot_height.clone();
+        let weak_measure = cx.weak_entity();
 
         v_flex()
             .size_full()
             .min_h_0()
             .overflow_hidden()
+            .on_children_prepainted(move |children_bounds, _, app| {
+                // 最后一个子项是底部发送栏，倒数第二个恒定为 flex_1 正文槽位
+                if let Some(slot_idx) = children_bounds.len().checked_sub(2)
+                    && let Some(b) = children_bounds.get(slot_idx)
+                {
+                    let h = f32::from(b.size.height);
+                    if h > 24.0 {
+                        let prev = slot_cell.get();
+                        if prev.is_none_or(|p| (p - h).abs() >= 1.5) {
+                            slot_cell.set(Some(h));
+                            let weak = weak_measure.clone();
+                            app.defer(move |cx| {
+                                let _ = weak.update(cx, |_, cx| {
+                                    cx.notify();
+                                });
+                            });
+                        }
+                    }
+                }
+            })
             // 1. 顶部标题与控制按钮
             .child(
                 h_flex()
+                    .flex_shrink_0()
                     .px_4()
                     .py_2()
                     .items_center()
@@ -421,6 +455,7 @@ impl WorkspaceView {
                     .collect();
                 col.child(
                     v_flex()
+                        .flex_shrink_0()
                         .px_4()
                         .py_2()
                         .gap_1p5()
@@ -497,6 +532,7 @@ impl WorkspaceView {
                 ];
                 col.child(
                     h_flex()
+                        .flex_shrink_0()
                         .px_4()
                         .py_1()
                         .gap_1()
@@ -517,14 +553,14 @@ impl WorkspaceView {
                         )),
                 )
             })
-            // 4. 正文编辑区或实时 Markdown 预览区（高度紧跟外层编辑器实时缩放）
+            // 4. 正文编辑区或实时 Markdown 预览区（高度跟随实测槽位高度动态匹配，不被底栏遮挡）
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .px_4()
-                    .py_2p5()
+                    .py_2()
                     .overflow_hidden()
                     .child(if state.preview_mode {
                         div()
@@ -568,6 +604,7 @@ impl WorkspaceView {
             // 5. 底栏：草稿状态 / 409 冲突确认 + 取消 / 提交按钮
             .child(
                 h_flex()
+                    .flex_shrink_0()
                     .px_4()
                     .py_2()
                     .items_center()
@@ -590,15 +627,13 @@ impl WorkspaceView {
                                     } else {
                                         palette.text_muted
                                     })
-                                    .child(
-                                        state
-                                            .draft_status
-                                            .clone()
-                                            .unwrap_or_else(|| {
-                                                "输入内容后将自动防抖保存云端草稿（上方帖子仍可随时滚动与复制）"
-                                                    .to_string()
-                                            }),
-                                    ),
+                                    .child(state.draft_status.clone().unwrap_or_else(|| {
+                                        if auto_draft_enabled {
+                                            "Ctrl+Enter 发送 · 停顿 8 秒保守同步云端草稿".to_string()
+                                        } else {
+                                            "Ctrl+Enter 发送 · 已关闭自动保存云端草稿".to_string()
+                                        }
+                                    })),
                             )
                             .when(state.draft_conflict, |row| {
                                 row.child(
@@ -614,6 +649,7 @@ impl WorkspaceView {
                     )
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .items_center()
                             .gap_2()
                             .child(
@@ -638,9 +674,9 @@ impl WorkspaceView {
                                         IconName::Check
                                     })
                                     .label(if state.submitting {
-                                        "正在发送..."
+                                        "正在发送...".to_string()
                                     } else {
-                                        submit_label
+                                        format!("{submit_label} (Ctrl+Enter)")
                                     })
                                     .on_click(cx.listener(|view, _, window, cx| {
                                         view.submit_composer(window, cx);

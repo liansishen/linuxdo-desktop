@@ -11,9 +11,11 @@ use tracing::{debug, warn};
 
 use crate::{api_models::MessageBusEvent, client::DiscourseClient, error::DiscourseError};
 
-/// 默认空闲补偿间隔、收到推送后快速续轮间隔、最短限流冷却与最大退避间隔。
-const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(3);
-const QUICK_NEXT_INTERVAL: Duration = Duration::from_millis(200);
+/// 默认空闲补偿间隔、收到推送后快速续轮间隔、切帖防抖窗口、过盾恢复延迟与退避上下限。
+const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(15);
+const QUICK_NEXT_INTERVAL: Duration = Duration::from_secs(2);
+const CHANNEL_CHANGE_DEBOUNCE: Duration = Duration::from_millis(600);
+const RESUME_AFTER_CF_DELAY: Duration = Duration::from_secs(4);
 const MIN_RATE_LIMIT_DELAY: Duration = Duration::from_secs(15);
 const MAX_BACKOFF_DELAY: Duration = Duration::from_secs(180);
 
@@ -166,6 +168,34 @@ fn apply_command(
     }
 }
 
+fn apply_command_with_delay(
+    cmd: MessageBusCommand,
+    channels: &mut HashMap<String, i64>,
+    paused_by_cf: &mut bool,
+    stopped: &mut bool,
+    wait_until: &mut Option<tokio::time::Instant>,
+) {
+    let extra_delay = match &cmd {
+        MessageBusCommand::ResumeAfterCf => Some(RESUME_AFTER_CF_DELAY),
+        MessageBusCommand::SetUser(_)
+        | MessageBusCommand::SetTopic(_)
+        | MessageBusCommand::SetChatChannel(_)
+        | MessageBusCommand::SetAiSummaryTopic(_) => Some(CHANNEL_CHANGE_DEBOUNCE),
+        MessageBusCommand::Stop => None,
+    };
+    apply_command(cmd, channels, paused_by_cf, stopped);
+    if !*stopped
+        && !*paused_by_cf
+        && let Some(d) = extra_delay
+    {
+        let candidate = tokio::time::Instant::now() + d;
+        *wait_until = Some(match *wait_until {
+            Some(prev) if prev > candidate => prev,
+            _ => candidate,
+        });
+    }
+}
+
 async fn run_loop(
     client_id: String,
     client: DiscourseClient,
@@ -177,10 +207,17 @@ async fn run_loop(
     let mut fail_count = 0u32;
     let mut paused_by_cf = false;
     let mut stopped = false;
+    let mut wait_until: Option<tokio::time::Instant> = None;
 
     while !stopped {
         while let Ok(cmd) = cmd_rx.try_recv() {
-            apply_command(cmd, &mut channels, &mut paused_by_cf, &mut stopped);
+            apply_command_with_delay(
+                cmd,
+                &mut channels,
+                &mut paused_by_cf,
+                &mut stopped,
+                &mut wait_until,
+            );
         }
         if stopped {
             break;
@@ -188,10 +225,44 @@ async fn run_loop(
 
         if channels.is_empty() || paused_by_cf {
             match cmd_rx.recv().await {
-                Some(cmd) => apply_command(cmd, &mut channels, &mut paused_by_cf, &mut stopped),
+                Some(cmd) => apply_command_with_delay(
+                    cmd,
+                    &mut channels,
+                    &mut paused_by_cf,
+                    &mut stopped,
+                    &mut wait_until,
+                ),
                 None => break,
             }
             continue;
+        }
+
+        if let Some(target) = wait_until {
+            let now = tokio::time::Instant::now();
+            if target > now {
+                let cmd_fut = pin!(cmd_rx.recv());
+                let sleep_fut = pin!(tokio::time::sleep_until(target));
+                match select(cmd_fut, sleep_fut).await {
+                    Either::Left((cmd, _)) => {
+                        match cmd {
+                            Some(c) => apply_command_with_delay(
+                                c,
+                                &mut channels,
+                                &mut paused_by_cf,
+                                &mut stopped,
+                                &mut wait_until,
+                            ),
+                            None => stopped = true,
+                        }
+                        continue;
+                    }
+                    Either::Right(((), _)) => {
+                        wait_until = None;
+                    }
+                }
+            } else {
+                wait_until = None;
+            }
         }
 
         seq = seq.wrapping_add(1);
@@ -203,9 +274,13 @@ async fn run_loop(
             match select(cmd_fut, poll_fut).await {
                 Either::Left((cmd, _)) => {
                     match cmd {
-                        Some(c) => {
-                            apply_command(c, &mut channels, &mut paused_by_cf, &mut stopped);
-                        }
+                        Some(c) => apply_command_with_delay(
+                            c,
+                            &mut channels,
+                            &mut paused_by_cf,
+                            &mut stopped,
+                            &mut wait_until,
+                        ),
                         None => stopped = true,
                     }
                     continue;
@@ -257,7 +332,13 @@ async fn run_loop(
         let sleep_fut = pin!(tokio::time::sleep(delay));
         if let Either::Left((cmd, _)) = select(cmd_fut, sleep_fut).await {
             match cmd {
-                Some(c) => apply_command(c, &mut channels, &mut paused_by_cf, &mut stopped),
+                Some(c) => apply_command_with_delay(
+                    c,
+                    &mut channels,
+                    &mut paused_by_cf,
+                    &mut stopped,
+                    &mut wait_until,
+                ),
                 None => stopped = true,
             }
         }
@@ -270,9 +351,9 @@ mod tests {
 
     #[test]
     fn computes_spec_compliant_poll_delays() {
-        assert_eq!(compute_poll_delay(true, 0, None), Duration::from_millis(200));
-        assert_eq!(compute_poll_delay(false, 0, None), Duration::from_secs(3));
-        assert_eq!(compute_poll_delay(false, 3, None), Duration::from_secs(9));
+        assert_eq!(compute_poll_delay(true, 0, None), Duration::from_secs(2));
+        assert_eq!(compute_poll_delay(false, 0, None), Duration::from_secs(15));
+        assert_eq!(compute_poll_delay(false, 3, None), Duration::from_secs(45));
         assert_eq!(compute_poll_delay(false, 100, None), Duration::from_secs(180));
         assert_eq!(compute_poll_delay(false, 1, Some(5)), Duration::from_secs(15));
         assert_eq!(compute_poll_delay(false, 1, Some(45)), Duration::from_secs(45));

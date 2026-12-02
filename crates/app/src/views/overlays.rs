@@ -1,21 +1,25 @@
 //! 按需浮层组件：分类/标签侧滑抽屉、频道下拉浮层、登录/账户卡片与右下角轻量 Toast。
 
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    Point, Pixels, StatefulInteractiveElement as _, Styled,
+    AnyElement, Bounds, Context, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Point, Pixels, StatefulInteractiveElement as _, Styled,
     assets::IconName as LucideIcon,
     component::{
         Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
         button::{Button, ButtonVariants as _},
         h_flex,
+        input::Input,
         scroll::ScrollableElement as _,
         v_flex,
     },
     div, prelude::FluentBuilder as _, px, rgba,
 };
-use linuxdo_discourse::TopicFeedFilter;
+use linuxdo_discourse::{DEFAULT_FLAG_REASONS, TopicFeedFilter};
 
-use super::components::render_category_mark_or_square;
+use super::{
+    components::render_category_mark_or_square,
+    detail::{QUICK_REACTIONS, render_reaction_glyph},
+};
 use crate::{
     theme::{ClaudePalette, resolve_category_color},
     workspace::{OrderedCategory, ToastLevel, WorkspaceTabKind, WorkspaceView},
@@ -69,6 +73,29 @@ impl WorkspaceView {
 
         if let Some((cat_id, pos)) = self.rail_cat_context_menu {
             layers.push(self.render_rail_cat_context_menu_overlay(cat_id, pos, &palette, cx));
+        }
+
+        if let Some((post_id, btn_bounds)) = self.hover_reaction_picker {
+            layers.push(self.render_hover_reaction_picker_overlay(
+                post_id,
+                btn_bounds,
+                &palette,
+                cx,
+            ));
+        }
+
+        if let Some((post_id, post_no, pos)) = self.post_more_menu {
+            layers.push(self.render_post_more_menu_overlay(
+                post_id,
+                post_no,
+                pos,
+                &palette,
+                cx,
+            ));
+        }
+
+        if let Some(flag_dialog) = self.render_flag_post_dialog_overlay(&palette, cx) {
+            layers.push(flag_dialog);
         }
 
         if let Some(toast) = self.render_floating_toast(&palette, cx) {
@@ -752,6 +779,433 @@ impl WorkspaceView {
                     )),
             )
             .into_any_element()
+    }
+
+    /// 2×5 悬浮表情面板：鼠标悬停点赞按钮后在按钮正上方弹出，带无断触透明桥接热区，不遮挡下方交互。
+    fn render_hover_reaction_picker_overlay(
+        &self,
+        post_id: u64,
+        btn_bounds: Bounds<Pixels>,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        const TITLE_BAR_OFFSET: f32 = 34.0;
+        const PANEL_W: f32 = 212.0;
+        const PANEL_H: f32 = 90.0;
+        const BRIDGE_H: f32 = 10.0;
+
+        let current_react = self
+            .detail
+            .as_ref()
+            .and_then(|d| d.rendered_posts.iter().find(|r| r.post.id == post_id))
+            .and_then(|r| r.post.current_user_reaction.clone());
+
+        let btn_top = f32::from(btn_bounds.origin.y) - TITLE_BAR_OFFSET;
+        let btn_bottom = f32::from(btn_bounds.bottom()) - TITLE_BAR_OFFSET;
+        let btn_right = f32::from(btn_bounds.right());
+        let place_above = btn_top >= (PANEL_H + 14.0);
+        let left = px((btn_right - PANEL_W).max(16.0));
+        let top = if place_above {
+            px((btn_top - PANEL_H - BRIDGE_H + 2.0).max(6.0))
+        } else {
+            px((btn_bottom - 2.0).max(6.0))
+        };
+
+        let render_row = |items: &[(&'static str, &'static str)], row_offset: usize| {
+            h_flex()
+                .gap_1()
+                .items_center()
+                .children(items.iter().enumerate().map(|(col_idx, &(rid, _label))| {
+                    let active = current_react.as_deref() == Some(rid);
+                    let cell_idx = (post_id as usize) * 20 + row_offset + col_idx;
+                    div()
+                        .id(("hover-react-cell", cell_idx))
+                        .w(px(36.))
+                        .h(px(36.))
+                        .rounded(px(8.))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(if active {
+                            palette.accent_soft
+                        } else {
+                            rgba(0x00000000).into()
+                        })
+                        .border_1()
+                        .border_color(if active {
+                            palette.accent.opacity(0.6)
+                        } else {
+                            rgba(0x00000000).into()
+                        })
+                        .hover(|s| s.bg(palette.surface2))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.toggle_post_reaction(post_id, rid.to_string(), cx);
+                        }))
+                        .child(render_reaction_glyph(rid, px(20.)))
+                }))
+        };
+
+        let card = v_flex()
+            .id("hover-reaction-picker-card")
+            .w(px(PANEL_W))
+            .p_2()
+            .gap_1()
+            .rounded(px(12.))
+            .bg(palette.surface1)
+            .border_1()
+            .border_color(palette.border_strong)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(render_row(&QUICK_REACTIONS[..5], 0))
+            .child(render_row(&QUICK_REACTIONS[5..10], 5));
+
+        let base_wrap = div()
+            .id("hover-reaction-picker-host")
+            .absolute()
+            .left(left)
+            .top(top)
+            .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
+                view.on_reaction_popup_hover(*hovered, cx);
+            }));
+        if place_above {
+            base_wrap.pb(px(BRIDGE_H)).child(card).into_any_element()
+        } else {
+            base_wrap.pt(px(BRIDGE_H)).child(card).into_any_element()
+        }
+    }
+
+    /// 楼层右下角三个点（⋯）弹出的更多操作菜单（引用、复制、附图开关、外链与举报）。
+    fn render_post_more_menu_overlay(
+        &self,
+        post_id: u64,
+        post_no: u32,
+        pos: Point<Pixels>,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let post_meta = self.detail.as_ref().and_then(|d| {
+            d.rendered_posts.iter().find(|rp| rp.post.id == post_id).map(|rp| {
+                (
+                    rp.post.username.clone(),
+                    rp.images.len(),
+                )
+            })
+        });
+        let (post_username, img_count) = post_meta.unwrap_or_default();
+        let is_own_post = self
+            .current_user
+            .as_ref()
+            .is_some_and(|u| u.username == post_username);
+        let can_flag = self.current_user.is_some() && !is_own_post;
+        let imgs_expanded = self.expanded_post_images.contains(&post_id);
+
+        let left = px((f32::from(pos.x) - 188.0).max(16.0));
+        let top = px((f32::from(pos.y) - 34.0 - 16.0).max(8.0));
+
+        let uname_for_quote = post_username.clone();
+        let uname_for_flag = post_username;
+
+        div()
+            .id("post-more-ctx-backdrop")
+            .absolute()
+            .inset_0()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, _, _, cx| {
+                    view.close_post_more_menu(cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|view, _, _, cx| {
+                    view.close_post_more_menu(cx);
+                }),
+            )
+            .child(
+                v_flex()
+                    .id("post-more-ctx-popover")
+                    .absolute()
+                    .left(left)
+                    .top(top)
+                    .w(px(204.))
+                    .p_1p5()
+                    .gap_0p5()
+                    .rounded(px(10.))
+                    .bg(palette.surface1)
+                    .border_1()
+                    .border_color(palette.border_strong)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(Self::render_context_menu_item(
+                        "post-more-quote",
+                        Icon::new(LucideIcon::Reply),
+                        format!("引用回复 #{post_no}"),
+                        false,
+                        palette,
+                        cx.listener(move |view, _, window, cx| {
+                            let uname = uname_for_quote.clone();
+                            view.close_post_more_menu(cx);
+                            view.quote_reply_post(post_id, post_no, uname, window, cx);
+                        }),
+                    ))
+                    .child(Self::render_context_menu_item(
+                        "post-more-copy-link",
+                        Icon::new(LucideIcon::Link2),
+                        "复制楼层链接",
+                        false,
+                        palette,
+                        cx.listener(move |view, _, _, cx| {
+                            view.close_post_more_menu(cx);
+                            view.copy_post_url(post_no, cx);
+                        }),
+                    ))
+                    .child(Self::render_context_menu_item(
+                        "post-more-copy-body",
+                        Icon::new(LucideIcon::Copy),
+                        "复制正文内容",
+                        false,
+                        palette,
+                        cx.listener(move |view, _, _, cx| {
+                            view.close_post_more_menu(cx);
+                            view.copy_post_content(post_id, cx);
+                        }),
+                    ))
+                    .when(img_count > 0, |menu| {
+                        let label = if imgs_expanded {
+                            format!("隐藏附图列表 ({img_count} 张)")
+                        } else {
+                            format!("显示附图列表 ({img_count} 张)")
+                        };
+                        menu.child(Self::render_context_menu_item(
+                            "post-more-toggle-imgs",
+                            Icon::new(LucideIcon::Images),
+                            label,
+                            false,
+                            palette,
+                            cx.listener(move |view, _, _, cx| {
+                                view.close_post_more_menu(cx);
+                                view.toggle_post_images(post_id, cx);
+                            }),
+                        ))
+                    })
+                    .child(Self::render_context_menu_item(
+                        "post-more-open-browser",
+                        Icon::new(IconName::ExternalLink),
+                        "浏览器中打开",
+                        false,
+                        palette,
+                        cx.listener(move |view, _, _, cx| {
+                            view.close_post_more_menu(cx);
+                            view.open_post_in_browser(post_no, cx);
+                        }),
+                    ))
+                    .when(can_flag, |menu| {
+                        menu.child(
+                            div()
+                                .w_full()
+                                .h(px(1.))
+                                .my(px(2.))
+                                .bg(palette.border.opacity(0.6)),
+                        )
+                        .child(Self::render_context_menu_item(
+                            "post-more-flag",
+                            Icon::new(LucideIcon::Flag),
+                            "举报该楼层",
+                            true,
+                            palette,
+                            cx.listener(move |view, _, window, cx| {
+                                let uname = uname_for_flag.clone();
+                                view.close_post_more_menu(cx);
+                                view.open_flag_post_dialog(post_id, post_no, uname, window, cx);
+                            }),
+                        ))
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// 楼层举报对话框（对齐 Discourse / CFluxDo 常见 4 类举报理由与补充说明）。
+    fn render_flag_post_dialog_overlay(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let dialog = self.flag_post_dialog.as_ref()?;
+        let selected_id = dialog.selected_reason_id;
+        let submitting = dialog.submitting;
+        let header_title = format!("举报 #{} 楼 (@{})", dialog.post_number, dialog.username);
+
+        Some(
+            div()
+                .id("flag-post-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x00000072))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_6()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|view, _, _, cx| {
+                        view.close_flag_post_dialog(cx);
+                    }),
+                )
+                .child(
+                    v_flex()
+                        .id("flag-post-dialog-card")
+                        .w(px(480.))
+                        .max_w_full()
+                        .p_5()
+                        .gap_3p5()
+                        .rounded(px(14.))
+                        .bg(palette.surface1)
+                        .border_1()
+                        .border_color(palette.border_strong)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            Icon::new(LucideIcon::Flag)
+                                                .size(px(16.))
+                                                .text_color(palette.error),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(15.5))
+                                                .font_bold()
+                                                .text_color(palette.text_primary)
+                                                .child(header_title),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("flag-close-btn")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Close)
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.close_flag_post_dialog(cx);
+                                        })),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_2()
+                                .children(DEFAULT_FLAG_REASONS.iter().map(|reason| {
+                                    let active = reason.id == selected_id;
+                                    let rid = reason.id;
+                                    v_flex()
+                                        .id(("flag-reason-opt", rid as usize))
+                                        .w_full()
+                                        .p_3()
+                                        .gap_1()
+                                        .rounded(px(10.))
+                                        .cursor_pointer()
+                                        .bg(if active {
+                                            palette.accent_soft
+                                        } else {
+                                            palette.background
+                                        })
+                                        .border_1()
+                                        .border_color(if active {
+                                            palette.accent
+                                        } else {
+                                            palette.border
+                                        })
+                                        .hover(|s| s.border_color(palette.accent.opacity(0.6)))
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.select_flag_reason(rid, cx);
+                                        }))
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(13.5))
+                                                        .font_semibold()
+                                                        .text_color(if active {
+                                                            palette.accent
+                                                        } else {
+                                                            palette.text_primary
+                                                        })
+                                                        .child(reason.label),
+                                                )
+                                                .when(active, |row| {
+                                                    row.child(
+                                                        Icon::new(IconName::Check)
+                                                            .size(px(14.))
+                                                            .text_color(palette.accent),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .text_color(palette.text_muted)
+                                                .child(reason.description),
+                                        )
+                                })),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_medium()
+                                        .text_color(palette.text_secondary)
+                                        .child("补充说明（可选；若选择「其他问题」则需填写具体原因）"),
+                                )
+                                .child(Input::new(&self.flag_reason_input)),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    Button::new("flag-cancel-btn")
+                                        .ghost()
+                                        .small()
+                                        .disabled(submitting)
+                                        .label("取消")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.close_flag_post_dialog(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("flag-submit-btn")
+                                        .danger()
+                                        .small()
+                                        .disabled(submitting)
+                                        .icon(if submitting {
+                                            Icon::new(IconName::LoaderCircle)
+                                        } else {
+                                            Icon::new(LucideIcon::Flag)
+                                        })
+                                        .label(if submitting {
+                                            "正在提交..."
+                                        } else {
+                                            "提交举报"
+                                        })
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.submit_flag_post(cx);
+                                        })),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     /// 窗口顶部居中 CFluxDo 语义胶囊提示：四态徽章、可选过盾直达、不阻断下方正文滚动与输入。

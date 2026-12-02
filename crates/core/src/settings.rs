@@ -74,6 +74,7 @@ pub struct AppSettings {
     pub show_topic_excerpt: bool,
     pub auto_jump_last_read: bool,
     pub docked_composer: bool,
+    pub composer_auto_save_draft: bool,
     pub display_pangu_spacing: bool,
     pub open_external_links_in_webview: bool,
     pub auto_fetch_topic_updates: bool,
@@ -91,6 +92,9 @@ pub struct AppSettings {
     pub proxy_url: String,
     pub auto_cf_verify: bool,
     pub auto_load_on_startup: bool,
+    pub network_max_concurrent: u32,
+    pub network_max_per_window: u32,
+    pub network_window_seconds: u32,
     pub pinned_quick_category_ids: Option<Vec<u32>>,
     pub shortcut_search: String,
     pub shortcut_refresh: String,
@@ -135,6 +139,7 @@ impl Default for AppSettings {
             show_topic_excerpt: false,
             auto_jump_last_read: true,
             docked_composer: true,
+            composer_auto_save_draft: true,
             display_pangu_spacing: false,
             open_external_links_in_webview: false,
             auto_fetch_topic_updates: true,
@@ -152,6 +157,9 @@ impl Default for AppSettings {
             proxy_url: String::new(),
             auto_cf_verify: true,
             auto_load_on_startup: false,
+            network_max_concurrent: 3,
+            network_max_per_window: 6,
+            network_window_seconds: 3,
             pinned_quick_category_ids: None,
             shortcut_search: "Ctrl+K".to_string(),
             shortcut_refresh: "Ctrl+R".to_string(),
@@ -199,6 +207,9 @@ impl AppSettings {
         out.font_scale_percent = out.font_scale_percent.clamp(80, 150);
         out.body_font_scale_percent = out.body_font_scale_percent.clamp(80, 150);
         out.card_title_font_size = out.card_title_font_size.clamp(13, 18);
+        out.network_max_concurrent = out.network_max_concurrent.clamp(1, 10);
+        out.network_max_per_window = out.network_max_per_window.clamp(2, 30);
+        out.network_window_seconds = out.network_window_seconds.clamp(1, 10);
         out.custom_font_family = out.custom_font_family.trim().to_string();
         out.proxy_url = out.proxy_url.trim().to_string();
         out.blocked_keywords = out
@@ -297,6 +308,10 @@ mod extended_settings_tests {
         assert_eq!(norm.card_title_font_size, 18);
         assert!(norm.auto_jump_last_read);
         assert!(norm.docked_composer);
+        assert!(norm.composer_auto_save_draft);
+        assert_eq!(norm.network_max_concurrent, 3);
+        assert_eq!(norm.network_max_per_window, 6);
+        assert_eq!(norm.network_window_seconds, 3);
         assert!(norm.windows_toast_enabled);
         assert!(!norm.auto_load_on_startup);
         assert!(norm.auto_fetch_topic_updates);

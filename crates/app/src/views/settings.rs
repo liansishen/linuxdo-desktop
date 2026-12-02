@@ -113,9 +113,9 @@ impl WorkspaceView {
             CategoryNavMeta {
                 category: SettingsCategory::ReadingComposer,
                 label: "阅读与编辑",
-                desc: "排版 / 外链打开 / 实时拉新",
+                desc: "排版 / 外链打开 / 草稿同步",
                 icon: Icon::new(LucideIcon::BookOpen),
-                keywords: "阅读 盘古 空格 中英文 外链 webview 内置浏览器 自动跳转 上次 续读 停靠 编辑器 实时 更新 messagebus 阅读轨 上报",
+                keywords: "阅读 盘古 空格 中英文 外链 webview 内置浏览器 自动跳转 上次 续读 停靠 编辑器 实时 更新 messagebus 阅读轨 上报 草稿 自动保存 发送 快捷键",
             },
             CategoryNavMeta {
                 category: SettingsCategory::Notifications,
@@ -134,9 +134,9 @@ impl WorkspaceView {
             CategoryNavMeta {
                 category: SettingsCategory::NetworkProxy,
                 label: "网络、过盾与日志",
-                desc: "自动过盾 / 代理 / 日志诊断",
+                desc: "限流 / 自动过盾 / 代理与日志",
                 icon: Icon::new(LucideIcon::Globe),
-                keywords: "代理 网络 http https socks5 端口 热更新 过盾 cloudflare cf 自动 静默 日志 诊断 文件夹",
+                keywords: "代理 网络 http https socks5 端口 热更新 过盾 cloudflare cf 自动 静默 日志 诊断 文件夹 限流 并发 频率 滑动窗口 省心 均衡 极速",
             },
             CategoryNavMeta {
                 category: SettingsCategory::Shortcuts,
@@ -1105,6 +1105,16 @@ impl WorkspaceView {
                     }),
                 ),
                 Self::render_toggle_row(
+                    "set-auto-save-draft-btn",
+                    "自动保存云端草稿（保守频率）",
+                    "开启后输入停顿 8 秒且距上次保存满 15 秒时同步云端，关闭后不自动上传草稿（可用 Ctrl+Enter 直接发送）",
+                    s.composer_auto_save_draft,
+                    palette,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_composer_auto_save_draft(cx);
+                    }),
+                ),
+                Self::render_toggle_row(
                     "set-read-timings-btn",
                     "自动同步阅读时长与已读楼层进度",
                     "向 Discourse 上报阅读进度（/topics/timings）以同步全平台已读徽章",
@@ -1334,7 +1344,7 @@ impl WorkspaceView {
             self.recent_logs_preview.clone()
         };
 
-        Self::render_settings_card(
+        let proxy_and_logs_card = Self::render_settings_card(
             "网络、自动过盾与日志诊断",
             "实时查看站内连通健康态、自动/手动 WebView2 过盾、代理热更新及运行日志诊断",
             palette,
@@ -1508,7 +1518,260 @@ impl WorkspaceView {
                     )
                     .into_any_element(),
             ],
+        );
+
+        let rate_limit_card = self.render_rate_limit_card(palette, cx);
+        v_flex()
+            .w_full()
+            .gap_4()
+            .child(rate_limit_card)
+            .child(proxy_and_logs_card)
+            .into_any_element()
+    }
+
+    /// 对标 CFluxDo `RateLimitCard`：四档预设（省心 / 均衡 / 极速 / 自定义）与高级滑动窗口调节。
+    fn render_rate_limit_card(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let s = &self.app_settings;
+        let conc = s.network_max_concurrent.clamp(1, 10);
+        let max_per_win = s.network_max_per_window.clamp(2, 30);
+        let win_secs = s.network_window_seconds.clamp(1, 10);
+        let img_conc = conc.clamp(2, 6);
+
+        const PRESETS: [(&str, &str, u32, u32, u32); 3] = [
+            ("省心", "弱网环境，最不易触发限流与 Cloudflare 盾", 2, 6, 5),
+            ("均衡", "日常推荐，平衡加载速度与风控稳定", 3, 6, 3),
+            ("极速", "网络稳定时并发更快", 6, 15, 3),
+        ];
+
+        let matched_preset = PRESETS
+            .iter()
+            .position(|&(_, _, c, m, w)| c == conc && m == max_per_win && w == win_secs);
+        let is_custom = matched_preset.is_none();
+        let is_default = conc == 3 && max_per_win == 6 && win_secs == 3;
+        let advanced_open = is_custom || self.rate_limit_advanced_open;
+        let preset_desc = matched_preset
+            .map(|idx| PRESETS[idx].1)
+            .unwrap_or("手动微调下方并发数与滑动窗口参数");
+
+        let mut preset_chips: Vec<AnyElement> = PRESETS
+            .iter()
+            .enumerate()
+            .map(|(idx, &(name, _, p_conc, p_max, p_win))| {
+                Self::render_chip_btn(
+                    ("set-rl-preset", idx),
+                    name,
+                    matched_preset == Some(idx),
+                    palette,
+                    cx.listener(move |view, _, _, cx| {
+                        view.set_network_rate_limit(p_conc, p_max, p_win, cx);
+                    }),
+                )
+            })
+            .collect();
+        preset_chips.push(Self::render_chip_btn(
+            ("set-rl-preset", 3),
+            "自定义",
+            is_custom,
+            palette,
+            cx.listener(|view, _, _, cx| {
+                view.toggle_rate_limit_advanced(Some(true), cx);
+            }),
+        ));
+
+        let mut rows: Vec<AnyElement> = vec![
+            v_flex()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .flex_wrap()
+                        .child(h_flex().gap_1p5().flex_wrap().children(preset_chips))
+                        .child(
+                            Button::new("set-rl-reset-btn")
+                                .ghost()
+                                .small()
+                                .disabled(is_default)
+                                .icon(IconName::RefreshCw)
+                                .label("恢复默认")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.set_network_rate_limit(3, 6, 3, cx);
+                                    view.toggle_rate_limit_advanced(Some(false), cx);
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(palette.text_secondary)
+                        .child(preset_desc),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(palette.text_muted)
+                        .child(format!(
+                            "当前策略：每 {win_secs} 秒最多 {max_per_win} 个接口请求，最多同时进行 {conc} 个；站内图片并发上限 {img_conc} 个（即时生效）"
+                        )),
+                )
+                .into_any_element(),
+            h_flex()
+                .id("set-rl-advanced-toggle")
+                .w_full()
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .px_2()
+                .py_1p5()
+                .rounded(px(8.))
+                .hover(|s| s.bg(palette.surface2.opacity(0.55)))
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.toggle_rate_limit_advanced(None, cx);
+                }))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Icon::new(LucideIcon::Zap)
+                                .size(px(14.))
+                                .text_color(palette.text_secondary),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_medium()
+                                .text_color(palette.text_primary)
+                                .child("高级参数"),
+                        ),
+                )
+                .child(
+                    Icon::new(if advanced_open {
+                        IconName::ChevronUp
+                    } else {
+                        IconName::ChevronDown
+                    })
+                    .size(px(14.))
+                    .text_color(palette.text_muted),
+                )
+                .into_any_element(),
+        ];
+
+        if advanced_open {
+            rows.push(Self::render_rate_limit_stepper(
+                "set-rl-conc",
+                "最大并发请求数",
+                "同一时间最多并行发起的 API 请求数（推荐 2~4）",
+                conc,
+                1,
+                10,
+                1,
+                "个",
+                palette,
+                move |view, next, cx| {
+                    view.set_network_rate_limit(next, max_per_win, win_secs, cx);
+                },
+                cx,
+            ));
+            rows.push(Self::render_rate_limit_stepper(
+                "set-rl-max-win",
+                "滑动窗口内最大请求数",
+                "在单个时间窗口内允许发送的总请求数上限（推荐 6~12）",
+                max_per_win,
+                2,
+                30,
+                2,
+                "次",
+                palette,
+                move |view, next, cx| {
+                    view.set_network_rate_limit(conc, next, win_secs, cx);
+                },
+                cx,
+            ));
+            rows.push(Self::render_rate_limit_stepper(
+                "set-rl-win-secs",
+                "滑动窗口时长",
+                "速率统计时间窗口宽度（秒）",
+                win_secs,
+                1,
+                10,
+                1,
+                "秒",
+                palette,
+                move |view, next, cx| {
+                    view.set_network_rate_limit(conc, max_per_win, next, cx);
+                },
+                cx,
+            ));
+        }
+
+        Self::render_settings_card(
+            "并发与请求频率限制",
+            "对外发请求与站内图片加载进行调度限流，显著减少 429 限流及触发 Cloudflare 盾的频率",
+            palette,
+            rows,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_rate_limit_stepper(
+        id_prefix: &'static str,
+        label: &'static str,
+        desc: &'static str,
+        value: u32,
+        min: u32,
+        max: u32,
+        step: u32,
+        unit: &'static str,
+        palette: &ClaudePalette,
+        apply_fn: impl Fn(&mut WorkspaceView, u32, &mut Context<WorkspaceView>) + Copy + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let dec_val = value.saturating_sub(step).max(min);
+        let inc_val = (value + step).min(max);
+        let ctrl = h_flex()
+            .items_center()
+            .gap_1p5()
+            .child(
+                Button::new((id_prefix, 0usize))
+                    .ghost()
+                    .small()
+                    .disabled(value <= min)
+                    .label(format!("-{step}"))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        apply_fn(view, dec_val, cx);
+                    })),
+            )
+            .child(
+                div()
+                    .min_w(px(64.))
+                    .px_2p5()
+                    .py_1()
+                    .rounded(px(6.))
+                    .bg(palette.background)
+                    .border_1()
+                    .border_color(palette.border)
+                    .text_size(px(12.5))
+                    .font_semibold()
+                    .text_color(palette.accent)
+                    .child(format!("{value} {unit}")),
+            )
+            .child(
+                Button::new((id_prefix, 1usize))
+                    .ghost()
+                    .small()
+                    .disabled(value >= max)
+                    .label(format!("+{step}"))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        apply_fn(view, inc_val, cx);
+                    })),
+            );
+        Self::render_action_row(label, desc, ctrl, palette)
     }
 
     fn render_shortcuts_section(
@@ -1558,8 +1821,8 @@ impl WorkspaceView {
 
         let mut rows: Vec<AnyElement> = vec![
             Self::render_action_row(
-                "快捷键自定义录制（共 15 项）",
-                "点击任意按键徽章进入录制模式后直接按下新组合键（Esc 取消，单键不干扰输入框打字）",
+                "快捷键自定义录制（共 15 项 · 编辑器固定支持 Ctrl+Enter 发送）",
+                "点击任意按键徽章进入录制模式后直接按下新组合键（Esc 取消，单键不干扰输入框打字）；发帖与回复框聚焦时按 Ctrl+Enter 可直接发送",
                 Button::new("set-reset-shortcuts-btn")
                     .ghost()
                     .small()

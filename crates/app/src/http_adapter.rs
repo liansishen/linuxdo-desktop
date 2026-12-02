@@ -2,9 +2,16 @@
 //!
 //! 将 GPUI 内部（包括 `img(...)` 与 `TextView::html` 内联图片）发起的资源请求，
 //! 通过后台 Tokio 运行时委托给 `DiscourseClient`，使站内图片与头像自动携带登录
-//! Cookie、`cf_clearance` 与同源 `User-Agent`，同时严格保持 GPUI 主线程零阻塞。
+//! Cookie、`cf_clearance` 与同源 `User-Agent`，同时具备：
+//! 1. 内存 + 磁盘双层媒体缓存；
+//! 2. 同 URL 在途请求合并（多个相同头像/表情仅发一次 HTTP 请求）；
+//! 3. 同站域名并发上限控制与失败短时冷却（跟随用户设置的网络并发阈值）。
 
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use anyhow::anyhow;
 use futures::future::BoxFuture;
@@ -13,14 +20,122 @@ use gpui_kit::http_client::{
 };
 use linuxdo_discourse::DiscourseClient;
 use linuxdo_media::{DiskMediaCache, MAX_CACHEABLE_MEDIA_BYTES};
-use tokio::{runtime::Runtime, sync::oneshot, task};
+use tokio::{
+    runtime::Runtime,
+    sync::{Notify, broadcast, oneshot},
+    task,
+};
 
-/// 桥接 GPUI 图片/资源加载管线与 `DiscourseClient` 的 HTTP 适配器（支持内存+磁盘双层缓存）。
+type RawFetchPayload = (u16, Vec<(String, String)>, Vec<u8>);
+type SharedFetchResult = Result<RawFetchPayload, String>;
+
+const FAILURE_COOLDOWN_NORMAL: Duration = Duration::from_secs(20);
+const FAILURE_COOLDOWN_CF: Duration = Duration::from_secs(3);
+const MAX_COOLDOWN_ENTRIES: usize = 256;
+
+struct SameOriginLimiter {
+    active: Mutex<usize>,
+    notify: Notify,
+}
+
+impl SameOriginLimiter {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            active: Mutex::new(0),
+            notify: Notify::new(),
+        })
+    }
+
+    async fn acquire(self: &Arc<Self>, limit: usize) -> SameOriginPermit {
+        let cap = limit.max(1);
+        loop {
+            let notified = self.notify.notified();
+            {
+                let mut active = self.active.lock().expect("图片并发锁被污染");
+                if *active < cap {
+                    *active += 1;
+                    return SameOriginPermit {
+                        limiter: Arc::clone(self),
+                    };
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+struct SameOriginPermit {
+    limiter: Arc<SameOriginLimiter>,
+}
+
+impl Drop for SameOriginPermit {
+    fn drop(&mut self) {
+        {
+            let mut active = self.limiter.active.lock().expect("图片并发锁被污染");
+            *active = active.saturating_sub(1);
+        }
+        self.limiter.notify.notify_waiters();
+    }
+}
+
+struct InFlightGuard {
+    map: Arc<Mutex<HashMap<String, broadcast::Sender<SharedFetchResult>>>>,
+    key: String,
+    armed: bool,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut g = self.map.lock().expect("在途图片去重锁被污染");
+            g.remove(&self.key);
+        }
+    }
+}
+
+/// 判断目标 URI 是否指向 Discourse 主站或同根域名资源。
+pub(crate) fn is_same_site_origin(uri_str: &str, site_base_url: &str) -> bool {
+    let Ok(target) = Url::parse(uri_str) else {
+        return uri_str.starts_with(site_base_url);
+    };
+    let Ok(base) = Url::parse(site_base_url) else {
+        return false;
+    };
+    let (Some(th), Some(bh)) = (target.host_str(), base.host_str()) else {
+        return false;
+    };
+    let th_l = th.to_ascii_lowercase();
+    let bh_l = bh.to_ascii_lowercase();
+    th_l == bh_l || th_l.ends_with(&format!(".{bh_l}"))
+}
+
+/// 根据用户配置的 API 并发上限计算同站图片请求的安全并发帽（2..=6）。
+pub(crate) fn image_concurrency_cap(api_max_concurrent: u32) -> usize {
+    usize::try_from(api_max_concurrent.clamp(2, 6)).unwrap_or(3)
+}
+
+/// 桥接 GPUI 图片/资源加载管线与 `DiscourseClient` 的 HTTP 适配器（支持缓存、限流与去重）。
 pub struct DiscourseGpuiHttpClient {
     discourse: DiscourseClient,
     tokio_rt: Arc<Runtime>,
     media_cache: Arc<DiskMediaCache>,
     default_user_agent: HeaderValue,
+    same_origin_limiter: Arc<SameOriginLimiter>,
+    in_flight: Arc<Mutex<HashMap<String, broadcast::Sender<SharedFetchResult>>>>,
+    failed_cooldown: Arc<Mutex<HashMap<String, Instant>>>,
+}
+
+fn record_media_cooldown(
+    cooldown_map: &Mutex<HashMap<String, Instant>>,
+    uri_str: &str,
+    dur: Duration,
+) {
+    let now = Instant::now();
+    let mut g = cooldown_map.lock().expect("图片冷却锁被污染");
+    if g.len() >= MAX_COOLDOWN_ENTRIES {
+        g.retain(|_, until| *until > now);
+    }
+    g.insert(uri_str.to_string(), now + dur);
 }
 
 impl DiscourseGpuiHttpClient {
@@ -38,7 +153,22 @@ impl DiscourseGpuiHttpClient {
             tokio_rt,
             media_cache,
             default_user_agent,
+            same_origin_limiter: SameOriginLimiter::new(),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
+            failed_cooldown: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    fn check_cooldown(&self, uri_str: &str) -> bool {
+        let now = Instant::now();
+        let mut g = self.failed_cooldown.lock().expect("图片冷却锁被污染");
+        if let Some(&until) = g.get(uri_str) {
+            if now < until {
+                return true;
+            }
+            g.remove(uri_str);
+        }
+        false
     }
 }
 
@@ -90,9 +220,6 @@ fn infer_cacheable_mime(uri: &str, headers: &[(String, String)]) -> Option<Strin
 }
 
 /// 过滤不应原样透传给 GPUI 的传输层响应头。
-///
-/// `reqwest` 已经自动完成了压缩流解码并提供了完整解压后的字节切片，
-/// 若保留压缩编码或压缩后长度声明反而会误导调用方。
 fn should_forward_response_header(name: &str) -> bool {
     !matches!(
         name.to_ascii_lowercase().as_str(),
@@ -118,6 +245,11 @@ impl HttpClient for DiscourseGpuiHttpClient {
         let discourse = self.discourse.clone();
         let tokio_rt = self.tokio_rt.clone();
         let media_cache = Arc::clone(&self.media_cache);
+        let limiter = Arc::clone(&self.same_origin_limiter);
+        let in_flight = Arc::clone(&self.in_flight);
+        let failed_cooldown = Arc::clone(&self.failed_cooldown);
+
+        let in_cooldown = self.check_cooldown(&uri_str);
 
         Box::pin(async move {
             if method != Method::GET {
@@ -128,6 +260,7 @@ impl HttpClient for DiscourseGpuiHttpClient {
 
             let (tx, rx) = oneshot::channel();
             tokio_rt.spawn(async move {
+                // 1. 先检查内存 + 磁盘缓存
                 let cache_for_read = Arc::clone(&media_cache);
                 let cache_key = uri_str.clone();
                 if let Ok(Some((mime, cached_bytes))) =
@@ -141,25 +274,98 @@ impl HttpClient for DiscourseGpuiHttpClient {
                     return;
                 }
 
-                let result = discourse.fetch_raw_resource(&uri_str).await;
-                if let Ok((200, ref headers, ref bytes)) = result
-                    && bytes.len() <= MAX_CACHEABLE_MEDIA_BYTES
-                    && let Some(mime) = infer_cacheable_mime(&uri_str, headers)
-                {
-                    let cache_for_write = Arc::clone(&media_cache);
-                    let write_url = uri_str.clone();
-                    let write_bytes = bytes.clone();
-                    task::spawn_blocking(move || {
-                        cache_for_write.put(&write_url, &mime, &write_bytes);
-                    });
+                // 2. 失败短时冷却期内避免密集重刷 404 / 限流资源
+                if in_cooldown {
+                    let _ = tx.send(Err("图片加载处于失败冷却期内，已跳过重复请求".to_string()));
+                    return;
                 }
-                let _ = tx.send(result);
+
+                let same_origin = is_same_site_origin(&uri_str, discourse.base_url());
+                if same_origin && discourse.is_cf_verifying() {
+                    let _ = tx.send(Err("正在等待 Cloudflare 验证，暂停加载同源图片".to_string()));
+                    return;
+                }
+
+                // 3. 同一 URL 在途请求合并（相同头像/反应表情只发一次请求）
+                let existing_rx = {
+                    let mut map = in_flight.lock().expect("在途图片去重锁被污染");
+                    if let Some(sender) = map.get(&uri_str) {
+                        Some(sender.subscribe())
+                    } else {
+                        let (btx, _) = broadcast::channel(4);
+                        map.insert(uri_str.clone(), btx);
+                        None
+                    }
+                };
+
+                if let Some(mut sub) = existing_rx {
+                    let shared = match sub.recv().await {
+                        Ok(res) => res,
+                        Err(_) => Err("同源在途图片请求已取消".to_string()),
+                    };
+                    let _ = tx.send(shared);
+                    return;
+                }
+
+                let mut guard = InFlightGuard {
+                    map: Arc::clone(&in_flight),
+                    key: uri_str.clone(),
+                    armed: true,
+                };
+
+                // 4. 同站域名请求施加并发上限（跟随设置项热变化）
+                let _same_origin_permit = if same_origin {
+                    let cap = image_concurrency_cap(discourse.rate_limit_config().max_concurrent);
+                    Some(limiter.acquire(cap).await)
+                } else {
+                    None
+                };
+
+                let fetch_res = discourse.fetch_raw_resource(&uri_str).await;
+                let shared_res: SharedFetchResult = match fetch_res {
+                    Ok((status, headers, bytes)) => {
+                        if status == 200
+                            && bytes.len() <= MAX_CACHEABLE_MEDIA_BYTES
+                            && let Some(mime) = infer_cacheable_mime(&uri_str, &headers)
+                        {
+                            let cache_for_write = Arc::clone(&media_cache);
+                            let write_url = uri_str.clone();
+                            let write_bytes = bytes.clone();
+                            task::spawn_blocking(move || {
+                                cache_for_write.put(&write_url, &mime, &write_bytes);
+                            });
+                        } else if matches!(status, 403 | 429 | 503) {
+                            record_media_cooldown(&failed_cooldown, &uri_str, FAILURE_COOLDOWN_CF);
+                        } else if !(200..300).contains(&status) {
+                            record_media_cooldown(
+                                &failed_cooldown,
+                                &uri_str,
+                                FAILURE_COOLDOWN_NORMAL,
+                            );
+                        }
+                        Ok((status, headers, bytes))
+                    }
+                    Err(err) => {
+                        record_media_cooldown(&failed_cooldown, &uri_str, FAILURE_COOLDOWN_CF);
+                        Err(err.to_string())
+                    }
+                };
+
+                let sender = {
+                    let mut map = in_flight.lock().expect("在途图片去重锁被污染");
+                    guard.armed = false;
+                    map.remove(&uri_str)
+                };
+                if let Some(btx) = sender {
+                    let _ = btx.send(shared_res.clone());
+                }
+                let _ = tx.send(shared_res);
             });
 
             let (status_u16, headers, bytes) = rx
                 .await
                 .map_err(|_| anyhow!("Tokio 后台资源加载任务异常中止"))?
-                .map_err(|err| anyhow!("{err}"))?;
+                .map_err(|msg| anyhow!("{msg}"))?;
 
             let status = StatusCode::from_u16(status_u16)
                 .map_err(|e| anyhow!("无效 HTTP 状态码 {status_u16}: {e}"))?;
@@ -180,7 +386,10 @@ impl HttpClient for DiscourseGpuiHttpClient {
 
 #[cfg(test)]
 mod tests {
-    use super::{infer_cacheable_mime, should_forward_response_header};
+    use super::{
+        image_concurrency_cap, infer_cacheable_mime, is_same_site_origin,
+        should_forward_response_header,
+    };
 
     #[test]
     fn filters_hop_and_encoding_headers() {
@@ -214,5 +423,24 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn detects_same_origin_and_clamps_image_concurrency() {
+        assert!(is_same_site_origin(
+            "https://linux.do/user_avatar/linux.do/a/96/1.png",
+            "https://linux.do"
+        ));
+        assert!(is_same_site_origin(
+            "https://cdn.linux.do/uploads/original/1.png",
+            "https://linux.do"
+        ));
+        assert!(!is_same_site_origin(
+            "https://example.com/pic.png",
+            "https://linux.do"
+        ));
+        assert_eq!(image_concurrency_cap(1), 2);
+        assert_eq!(image_concurrency_cap(3), 3);
+        assert_eq!(image_concurrency_cap(10), 6);
     }
 }

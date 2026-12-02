@@ -158,6 +158,56 @@ pub struct PostReaction {
     pub count: u32,
 }
 
+/// 被回复人摘要信息（对应 Discourse `reply_to_user`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyToUser {
+    pub username: String,
+    pub name: Option<String>,
+    pub avatar_url: Option<String>,
+}
+
+/// 举报楼层可选理由定义（对应 Discourse `/post_action_types.json`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlagReasonOption {
+    pub id: u32,
+    pub key: &'static str,
+    pub label: &'static str,
+    pub description: &'static str,
+    pub require_message: bool,
+}
+
+/// 默认内置举报类型（免额外请求即可展示，与 Discourse 标准一致）。
+pub const DEFAULT_FLAG_REASONS: [FlagReasonOption; 4] = [
+    FlagReasonOption {
+        id: 3,
+        key: "off_topic",
+        label: "偏离主题",
+        description: "此回复偏离当前话题讨论方向，适合拆分或移动至其他板块。",
+        require_message: false,
+    },
+    FlagReasonOption {
+        id: 4,
+        key: "inappropriate",
+        label: "不当或冒犯内容",
+        description: "包含攻击、歧视、违法或不适宜展示给社区成员的内容。",
+        require_message: false,
+    },
+    FlagReasonOption {
+        id: 8,
+        key: "spam",
+        label: "垃圾广告信息",
+        description: "纯广告推广、刷屏引流或恶意重复内容。",
+        require_message: false,
+    },
+    FlagReasonOption {
+        id: 7,
+        key: "notify_moderators",
+        label: "其他问题（通知版主）",
+        description: "以上原因未涵盖的问题，请向版主补充具体说明。",
+        require_message: true,
+    },
+];
+
 /// 切换表情回应后的权威返回结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReactionToggleResult {
@@ -194,6 +244,8 @@ pub struct TopicPost {
     pub raw: Option<String>,
     pub reply_count: u32,
     pub reply_to_post_number: Option<u32>,
+    #[serde(default)]
+    pub reply_to_user: Option<ReplyToUser>,
     pub moderator: bool,
     pub admin: bool,
     pub accepted_answer: bool,
@@ -635,6 +687,16 @@ struct RawPostReaction {
 }
 
 #[derive(Debug, Deserialize)]
+struct RawReplyToUser {
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    avatar_template: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct RawPostItem {
     id: u64,
     #[serde(default)]
@@ -661,6 +723,8 @@ struct RawPostItem {
     reply_count: u32,
     #[serde(default)]
     reply_to_post_number: Option<u32>,
+    #[serde(default)]
+    reply_to_user: Option<RawReplyToUser>,
     #[serde(default)]
     moderator: bool,
     #[serde(default)]
@@ -1052,6 +1116,23 @@ pub fn parse_single_post_json(
     let post_val = val.get("post").cloned().unwrap_or(val);
     let raw: RawPostItem = serde_json::from_value(post_val)?;
     Ok(convert_raw_post(raw, base_url))
+}
+
+/// 解析楼层子回复列表响应（`GET /posts/{id}/replies.json`，兼容顶层数组或 `replies` 包裹）。
+pub fn parse_post_replies_json(
+    json: &str,
+    base_url: &str,
+) -> Result<Vec<TopicPost>, serde_json::Error> {
+    let val: serde_json::Value = serde_json::from_str(json)?;
+    let items: Vec<RawPostItem> = if let Some(arr) = val.get("replies") {
+        serde_json::from_value(arr.clone())?
+    } else {
+        serde_json::from_value(val)?
+    };
+    Ok(items
+        .into_iter()
+        .map(|raw| convert_raw_post(raw, base_url))
+        .collect())
 }
 
 /// 解析发帖/回帖响应，统一提取新楼层、话题 ID、草稿序列号及审核队列标记。
@@ -1932,6 +2013,15 @@ fn convert_raw_post(raw: RawPostItem, base_url: &str) -> TopicPost {
         .map(|r| r.id)
         .filter(|s| !s.is_empty());
 
+    let reply_to_user = raw
+        .reply_to_user
+        .filter(|u| !u.username.trim().is_empty())
+        .map(|u| ReplyToUser {
+            username: u.username,
+            name: clean_optional_str(u.name),
+            avatar_url: resolve_avatar_url(&u.avatar_template, base_url, 64),
+        });
+
     TopicPost {
         id: raw.id,
         post_number: raw.post_number,
@@ -1952,6 +2042,7 @@ fn convert_raw_post(raw: RawPostItem, base_url: &str) -> TopicPost {
         raw: clean_optional_str(raw.raw),
         reply_count: raw.reply_count,
         reply_to_post_number: raw.reply_to_post_number,
+        reply_to_user,
         moderator: raw.moderator,
         admin: raw.admin,
         accepted_answer: raw.accepted_answer,
@@ -2453,5 +2544,39 @@ mod tests {
         let profile = parse_user_profile_json(profile_json, "https://linux.do").unwrap();
         assert_eq!(profile.id, -1);
         assert_eq!(profile.username, "system");
+    }
+
+    #[test]
+    fn parses_reply_to_user_and_post_replies_array() {
+        let replies_json = r#"[
+            {
+                "id": 9001,
+                "post_number": 5,
+                "post_type": 1,
+                "username": "alice",
+                "name": "Alice",
+                "avatar_template": "/user_avatar/linux.do/alice/{size}/10.png",
+                "cooked": "<p>同意楼上观点</p>",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "reply_count": 0,
+                "reply_to_post_number": 2,
+                "reply_to_user": {
+                    "username": "bob",
+                    "name": "Bob",
+                    "avatar_template": "/user_avatar/linux.do/bob/{size}/20.png"
+                }
+            }
+        ]"#;
+        let parsed = parse_post_replies_json(replies_json, "https://linux.do").unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].reply_to_post_number, Some(2));
+        let target = parsed[0].reply_to_user.as_ref().expect("解析 reply_to_user");
+        assert_eq!(target.username, "bob");
+        assert_eq!(target.name.as_deref(), Some("Bob"));
+        assert_eq!(
+            target.avatar_url.as_deref(),
+            Some("https://linux.do/user_avatar/linux.do/bob/64/20.png")
+        );
     }
 }

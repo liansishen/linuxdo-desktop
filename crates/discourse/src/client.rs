@@ -23,14 +23,16 @@ use crate::{
         TopicAiSummary, TopicDetailData, TopicFeedFilter, TopicListPage, TopicPost, UserProfile,
         UserSummaryStats, parse_chat_messages_json, parse_create_post_response,
         parse_current_session_json, parse_global_search_json, parse_message_bus_events,
-        parse_my_chat_channels_json, parse_notifications_json, parse_post_stream_json,
-        parse_reaction_toggle_json, parse_single_post_json, parse_site_info_json,
-        parse_topic_ai_summary_value, parse_topic_detail_json, parse_topic_list_json,
-        parse_user_bookmarks_json, parse_user_profile_json, parse_user_summary_json,
+        parse_my_chat_channels_json, parse_notifications_json, parse_post_replies_json,
+        parse_post_stream_json, parse_reaction_toggle_json, parse_single_post_json,
+        parse_site_info_json, parse_topic_ai_summary_value, parse_topic_detail_json,
+        parse_topic_list_json, parse_user_bookmarks_json, parse_user_profile_json,
+        parse_user_summary_json,
     },
     cf::is_cf_challenge,
     cookie_store::SharedCookieStore,
     error::DiscourseError,
+    scheduler::{RateLimitConfig, RequestPriority, RequestScheduler},
 };
 
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
@@ -44,6 +46,7 @@ struct ClientInner {
     cookie_store: Arc<SharedCookieStore>,
     user_agent: RwLock<String>,
     csrf_token: RwLock<Option<String>>,
+    scheduler: Arc<RequestScheduler>,
 }
 
 enum RequestPayload {
@@ -117,8 +120,34 @@ impl DiscourseClient {
                 cookie_store,
                 user_agent: RwLock::new(DEFAULT_USER_AGENT.to_string()),
                 csrf_token: RwLock::new(None),
+                scheduler: RequestScheduler::new(RateLimitConfig::default()),
             }),
         })
+    }
+
+    /// 热更新请求并发与滑动窗口速率限制参数。
+    pub fn set_rate_limit(&self, config: RateLimitConfig) {
+        self.inner.scheduler.update_config(config);
+    }
+
+    /// 返回当前生效的请求调度参数。
+    pub fn rate_limit_config(&self) -> RateLimitConfig {
+        self.inner.scheduler.config()
+    }
+
+    /// 标记当前是否正在进行 Cloudflare 校验（过盾中暂停低优先级后台请求）。
+    pub fn set_cf_verifying(&self, verifying: bool) {
+        self.inner.scheduler.set_cf_verifying(verifying);
+    }
+
+    /// 查询当前是否正在进行 Cloudflare 校验。
+    pub fn is_cf_verifying(&self) -> bool {
+        self.inner.scheduler.is_cf_verifying()
+    }
+
+    /// 查询当前是否处于过盾校验或 429 后台限流退避期。
+    pub fn is_cf_or_rate_limited(&self) -> bool {
+        self.inner.scheduler.is_cf_or_rate_limited()
     }
 
     fn http(&self) -> Client {
@@ -234,11 +263,11 @@ impl DiscourseClient {
         parse_current_session_json(&text).map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
-    /// 刷新并缓存 Discourse CSRF Token。
+    /// 刷新并缓存 Discourse CSRF Token（跳过调度队列防止写前死锁）。
     pub async fn refresh_csrf_token(&self) -> Result<String, DiscourseError> {
         let url = format!("{}/session/csrf", self.inner.base_url);
         let (_status, text) = self
-            .send_text_allow_statuses(Method::GET, &url, None, None, &[])
+            .send_text_with_priority(Method::GET, &url, None, None, &[], None)
             .await?;
         let parsed: CsrfResponse =
             serde_json::from_str(&text).map_err(|e| DiscourseError::Parse(e.to_string()))?;
@@ -506,7 +535,14 @@ impl DiscourseClient {
 
         let url = format!("{}/topics/timings", self.inner.base_url);
         let _ = self
-            .send_text_allow_statuses(Method::POST, &url, Some(extra), Some(form), &[])
+            .send_text_with_priority(
+                Method::POST,
+                &url,
+                Some(extra),
+                Some(form),
+                &[],
+                Some(RequestPriority::Low),
+            )
             .await?;
         Ok(())
     }
@@ -579,6 +615,16 @@ impl DiscourseClient {
             .map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
+    /// 按需拉取直接回复指定楼层的子回复列表（`/posts/{post_id}/replies.json`）。
+    pub async fn fetch_post_replies(&self, post_id: u64) -> Result<Vec<TopicPost>, DiscourseError> {
+        let url = format!("{}/posts/{post_id}/replies.json", self.inner.base_url);
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::GET, &url, None, None, &[])
+            .await?;
+        parse_post_replies_json(&text, &self.inner.base_url)
+            .map_err(|e| DiscourseError::Parse(e.to_string()))
+    }
+
     /// 获取帖子原始 Markdown 文本（用于二次编辑）。
     pub async fn fetch_post_raw(&self, post_id: u64) -> Result<String, DiscourseError> {
         let post = self.fetch_post(post_id).await?;
@@ -629,6 +675,31 @@ impl DiscourseClient {
         );
         let _ = self
             .send_text_allow_statuses(Method::DELETE, &url, None, None, &[])
+            .await?;
+        Ok(())
+    }
+
+    /// 举报指定楼层（`POST /post_actions.json`）。
+    pub async fn flag_post(
+        &self,
+        post_id: u64,
+        post_action_type_id: u32,
+        message: Option<&str>,
+    ) -> Result<(), DiscourseError> {
+        self.ensure_csrf_for_write().await?;
+        let url = format!("{}/post_actions.json", self.inner.base_url);
+        let mut form = vec![
+            ("id".to_string(), post_id.to_string()),
+            (
+                "post_action_type_id".to_string(),
+                post_action_type_id.to_string(),
+            ),
+        ];
+        if let Some(msg) = message.map(str::trim).filter(|s| !s.is_empty()) {
+            form.push(("message".to_string(), msg.to_string()));
+        }
+        let _ = self
+            .send_text_allow_statuses(Method::POST, &url, None, Some(form), &[])
             .await?;
         Ok(())
     }
@@ -808,7 +879,14 @@ impl DiscourseClient {
         }
         let url = format!("{}/drafts.json", self.inner.base_url);
         let (status, text) = self
-            .send_text_allow_statuses(Method::POST, &url, None, Some(form), &[409])
+            .send_text_with_priority(
+                Method::POST,
+                &url,
+                None,
+                Some(form),
+                &[409],
+                Some(RequestPriority::Low),
+            )
             .await?;
         if status == 409 {
             return Err(DiscourseError::DraftConflict);
@@ -868,6 +946,7 @@ impl DiscourseClient {
                 Some(extra),
                 Some(RequestPayload::Form(form)),
                 &[],
+                Some(RequestPriority::Low),
             )
             .await?;
         parse_message_bus_events(&text).map_err(|e| DiscourseError::Parse(e.to_string()))
@@ -1018,7 +1097,14 @@ impl DiscourseClient {
     pub async fn fetch_my_chat_channels(&self) -> Result<MyChatChannels, DiscourseError> {
         let url = format!("{}/chat/api/me/channels", self.inner.base_url);
         let (_status, text) = self
-            .send_text_allow_statuses(Method::GET, &url, None, None, &[])
+            .send_text_with_priority(
+                Method::GET,
+                &url,
+                None,
+                None,
+                &[],
+                Some(RequestPriority::Low),
+            )
             .await?;
         parse_my_chat_channels_json(&text, &self.inner.base_url)
             .map_err(|e| DiscourseError::Parse(e.to_string()))
@@ -1080,6 +1166,7 @@ impl DiscourseClient {
                 None,
                 Some(RequestPayload::Json(serde_json::Value::Object(body))),
                 &[],
+                Some(RequestPriority::High),
             )
             .await?;
         let val: serde_json::Value = serde_json::from_str(&text)
@@ -1117,6 +1204,7 @@ impl DiscourseClient {
                 None,
                 Some(RequestPayload::Json(body)),
                 &[],
+                Some(RequestPriority::High),
             )
             .await?;
         Ok(())
@@ -1276,6 +1364,31 @@ impl DiscourseClient {
         form: Option<Vec<(String, String)>>,
         allowed_non_2xx: &[u16],
     ) -> Result<(u16, String), DiscourseError> {
+        let priority = if method == Method::GET || method == Method::HEAD {
+            RequestPriority::Normal
+        } else {
+            RequestPriority::High
+        };
+        self.send_text_with_priority(
+            method,
+            url,
+            extra_headers,
+            form,
+            allowed_non_2xx,
+            Some(priority),
+        )
+        .await
+    }
+
+    async fn send_text_with_priority(
+        &self,
+        method: Method,
+        url: &str,
+        extra_headers: Option<HeaderMap>,
+        form: Option<Vec<(String, String)>>,
+        allowed_non_2xx: &[u16],
+        priority: Option<RequestPriority>,
+    ) -> Result<(u16, String), DiscourseError> {
         let http = self.http();
         self.send_request_with_client(
             &http,
@@ -1284,10 +1397,12 @@ impl DiscourseClient {
             extra_headers,
             form.map(RequestPayload::Form),
             allowed_non_2xx,
+            priority,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_request_with_client(
         &self,
         http_client: &Client,
@@ -1296,7 +1411,12 @@ impl DiscourseClient {
         extra_headers: Option<HeaderMap>,
         payload: Option<RequestPayload>,
         allowed_non_2xx: &[u16],
+        priority: Option<RequestPriority>,
     ) -> Result<(u16, String), DiscourseError> {
+        let _permit = match priority {
+            Some(p) => Some(self.inner.scheduler.acquire(p).await?),
+            None => None,
+        };
         let ua = self
             .inner
             .user_agent
@@ -1387,6 +1507,7 @@ impl DiscourseClient {
             return Err(DiscourseError::Unauthorized);
         }
         if status == 429 {
+            self.inner.scheduler.report_rate_limited(retry_after);
             warn!(method = %method, url = %safe_url, retry_after = ?retry_after, "接口触发 429 速率限制");
             return Err(DiscourseError::RateLimited {
                 retry_after_secs: retry_after,
