@@ -885,13 +885,27 @@ pub fn resolve_site_url(raw: &str, base_url: &str) -> Option<String> {
     }
 }
 
-/// 将 Discourse 的 `avatar_template` 转换为带尺寸的绝对头像 URL。
+/// Discourse 标准头像像素档位，匹配服务端预设裁切尺寸以避开 `302` 重定向。
+pub const STANDARD_AVATAR_SIZES: [u32; 6] = [24, 48, 72, 96, 144, 288];
+
+/// 按 Discourse 标准头像档位向上归一所需像素（超限封顶 288）。
+pub fn select_standard_avatar_size(desired: u32) -> u32 {
+    for &std_size in &STANDARD_AVATAR_SIZES {
+        if std_size >= desired {
+            return std_size;
+        }
+    }
+    288
+}
+
+/// 将 Discourse 的 `avatar_template` 转换为带标准尺寸的绝对头像 URL。
 pub fn resolve_avatar_url(template: &str, base_url: &str, size: u32) -> Option<String> {
     let trimmed = template.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let sized = trimmed.replace("{size}", &size.to_string());
+    let normalized = select_standard_avatar_size(size);
+    let sized = trimmed.replace("{size}", &normalized.to_string());
     resolve_site_url(&sized, base_url)
 }
 
@@ -1520,7 +1534,7 @@ pub fn parse_topic_detail_json(
                     id: p.id,
                     username: p.username,
                     name: clean_optional_str(p.name),
-                    avatar_url: resolve_avatar_url(&p.avatar_template, base_url, 64),
+                    avatar_url: resolve_avatar_url(&p.avatar_template, base_url, 96),
                     post_count: p.post_count,
                 })
                 .collect()
@@ -1788,7 +1802,7 @@ pub fn parse_global_search_json(
                 post_number: p.post_number,
                 username: p.username,
                 name: clean_optional_str(p.name),
-                avatar_url: resolve_avatar_url(&p.avatar_template, base_url, 64),
+                avatar_url: resolve_avatar_url(&p.avatar_template, base_url, 96),
                 blurb: clean_excerpt_text(&p.blurb),
                 created_at: p.created_at,
                 topic_title: topic_info
@@ -1807,7 +1821,7 @@ pub fn parse_global_search_json(
             id: u.id,
             username: u.username,
             name: clean_optional_str(u.name),
-            avatar_url: resolve_avatar_url(&u.avatar_template, base_url, 64),
+            avatar_url: resolve_avatar_url(&u.avatar_template, base_url, 96),
         })
         .collect();
 
@@ -1912,7 +1926,7 @@ pub fn parse_notifications_json(
                 slug: clean_optional_str(n.slug),
                 topic_title,
                 acting_username,
-                avatar_url: resolve_avatar_url(avatar_tmpl, base_url, 64),
+                avatar_url: resolve_avatar_url(avatar_tmpl, base_url, 96),
                 excerpt,
             }
         })
@@ -2000,7 +2014,7 @@ pub fn parse_user_profile_json(
         id: raw.id,
         username: raw.username,
         name: clean_optional_str(raw.name),
-        avatar_url: resolve_avatar_url(&raw.avatar_template, base_url, 120),
+        avatar_url: resolve_avatar_url(&raw.avatar_template, base_url, 144),
         bio_excerpt: bio,
         title: clean_optional_str(raw.title),
         trust_level: raw.trust_level,
@@ -2196,7 +2210,7 @@ fn parse_chat_channel_value(
             if dm_avatar_url.is_none()
                 && let Some(tmpl) = user.get("avatar_template").and_then(|v| v.as_str())
             {
-                dm_avatar_url = resolve_avatar_url(tmpl, base_url, 64);
+                dm_avatar_url = resolve_avatar_url(tmpl, base_url, 96);
             }
         }
     }
@@ -2335,7 +2349,7 @@ pub fn parse_chat_message_value(
     let avatar_url = user
         .and_then(|u| u.get("avatar_template"))
         .and_then(|v| v.as_str())
-        .and_then(|tmpl| resolve_avatar_url(tmpl, base_url, 64));
+        .and_then(|tmpl| resolve_avatar_url(tmpl, base_url, 96));
 
     let message = val
         .get("message")
@@ -2567,7 +2581,7 @@ fn convert_raw_boost(raw: RawPostBoost, base_url: &str) -> PostBoost {
     );
     let avatar_url = avatar_template
         .as_deref()
-        .and_then(|tpl| resolve_avatar_url(tpl, base_url, 48));
+        .and_then(|tpl| resolve_avatar_url(tpl, base_url, 96));
 
     PostBoost {
         id: raw.id,
@@ -2609,7 +2623,7 @@ fn convert_raw_post(raw: RawPostItem, base_url: &str) -> TopicPost {
         .map(|u| ReplyToUser {
             username: u.username,
             name: clean_optional_str(u.name),
-            avatar_url: resolve_avatar_url(&u.avatar_template, base_url, 64),
+            avatar_url: resolve_avatar_url(&u.avatar_template, base_url, 96),
         });
     let boosts = raw
         .boosts
@@ -3079,7 +3093,7 @@ pub fn parse_mention_search_json(
         .map(|u| MentionUserCandidate {
             username: u.username,
             name: clean_optional_str(u.name),
-            avatar_url: resolve_avatar_url(&u.avatar_template, base_url, 48),
+            avatar_url: resolve_avatar_url(&u.avatar_template, base_url, 96),
         })
         .collect();
     let groups = env
@@ -3530,7 +3544,7 @@ pub fn parse_user_actions_json(
                 .get("acting_avatar_template")
                 .or_else(|| item.get("avatar_template"))
                 .and_then(|v| v.as_str())
-                .and_then(|tmpl| resolve_avatar_url(tmpl, base_url, 64));
+                .and_then(|tmpl| resolve_avatar_url(tmpl, base_url, 96));
             let acting_at = item
                 .get("acting_at")
                 .or_else(|| item.get("created_at"))
@@ -3570,7 +3584,7 @@ pub fn parse_user_card_json(json: &str, base_url: &str) -> Result<UserCardInfo, 
     let avatar_url = user
         .get("avatar_template")
         .and_then(|v| v.as_str())
-        .and_then(|tmpl| resolve_avatar_url(tmpl, base_url, 120));
+        .and_then(|tmpl| resolve_avatar_url(tmpl, base_url, 144));
     let card_background_url = user
         .get("card_background_upload_url")
         .and_then(|v| v.as_str())
@@ -3914,7 +3928,7 @@ pub fn parse_post_revision_json(
     let avatar_url = val
         .get("avatar_template")
         .and_then(|v| v.as_str())
-        .and_then(|tmpl| resolve_avatar_url(tmpl, base_url, 64));
+        .and_then(|tmpl| resolve_avatar_url(tmpl, base_url, 96));
     let created_at = val
         .get("created_at")
         .and_then(|v| v.as_str())
@@ -4513,7 +4527,7 @@ mod tests {
         assert_eq!(detail.participants[0].username, "neo");
         assert_eq!(
             detail.participants[0].avatar_url.as_deref(),
-            Some("https://linux.do/user_avatar/linux.do/neo/64/2.png")
+            Some("https://linux.do/user_avatar/linux.do/neo/96/2.png")
         );
         assert_eq!(detail.participants[1].name, None);
         assert_eq!(detail.posts.len(), 1);
@@ -4827,7 +4841,7 @@ mod tests {
         assert_eq!(target.name.as_deref(), Some("Bob"));
         assert_eq!(
             target.avatar_url.as_deref(),
-            Some("https://linux.do/user_avatar/linux.do/bob/64/20.png")
+            Some("https://linux.do/user_avatar/linux.do/bob/96/20.png")
         );
     }
 
@@ -4987,7 +5001,7 @@ mod tests {
         assert!(post.boosts[0].can_delete);
         assert_eq!(
             post.boosts[0].avatar_url.as_deref(),
-            Some("https://linux.do/user_avatar/linux.do/bob/48/12.png")
+            Some("https://linux.do/user_avatar/linux.do/bob/96/12.png")
         );
 
         let img = parse_upload_result_json(
@@ -5165,7 +5179,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(users.len(), 1);
-        assert_eq!(users[0].avatar_url.as_deref(), Some("https://linux.do/a/48.png"));
+        assert_eq!(users[0].avatar_url.as_deref(), Some("https://linux.do/a/96.png"));
         assert_eq!(groups[0].name, "moderators");
 
         let hashtags = parse_hashtags_search_json(
@@ -5348,5 +5362,31 @@ mod tests {
         assert_eq!(null_summary.topics_entered, 0);
         assert_eq!(null_summary.posts_read_count, 15);
         assert_eq!(null_summary.likes_received, 7);
+    }
+
+    #[test]
+    fn normalizes_avatar_sizes_to_discourse_standard_steps() {
+        assert_eq!(select_standard_avatar_size(1), 24);
+        assert_eq!(select_standard_avatar_size(24), 24);
+        assert_eq!(select_standard_avatar_size(40), 48);
+        assert_eq!(select_standard_avatar_size(64), 72);
+        assert_eq!(select_standard_avatar_size(96), 96);
+        assert_eq!(select_standard_avatar_size(120), 144);
+        assert_eq!(select_standard_avatar_size(144), 144);
+        assert_eq!(select_standard_avatar_size(256), 288);
+        assert_eq!(select_standard_avatar_size(512), 288);
+
+        assert_eq!(
+            resolve_avatar_url("/user_avatar/linux.do/neo/{size}/2.png", "https://linux.do", 64).as_deref(),
+            Some("https://linux.do/user_avatar/linux.do/neo/72/2.png")
+        );
+        assert_eq!(
+            resolve_avatar_url("/u/{size}.png", "https://linux.do", 120).as_deref(),
+            Some("https://linux.do/u/144.png")
+        );
+        assert_eq!(
+            resolve_avatar_url("/u/{size}.png", "https://linux.do", 96).as_deref(),
+            Some("https://linux.do/u/96.png")
+        );
     }
 }

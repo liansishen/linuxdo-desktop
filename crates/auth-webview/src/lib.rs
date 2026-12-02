@@ -351,14 +351,40 @@ pub fn run_webview_auth_cancellable_with_proxy(
     proxy_url: Option<&str>,
     cancel: Arc<AtomicBool>,
 ) -> Result<AuthResult> {
+    run_webview_auth_with_cookies(site_origin, mode, user_data_dir, proxy_url, &[], cancel)
+}
+
+/// 支持预注入主站/生态 Cookie、自定义代理与取消信号的 WebView2 会话执行入口。
+pub fn run_webview_auth_with_cookies(
+    site_origin: &str,
+    mode: AuthMode,
+    user_data_dir: &Path,
+    proxy_url: Option<&str>,
+    initial_cookies: &[StoredCookie],
+    cancel: Arc<AtomicBool>,
+) -> Result<AuthResult> {
     #[cfg(target_os = "windows")]
     {
-        windows_webview::run_webview_auth_win32(site_origin, mode, user_data_dir, proxy_url, cancel)
+        windows_webview::run_webview_auth_win32(
+            site_origin,
+            mode,
+            user_data_dir,
+            proxy_url,
+            initial_cookies,
+            cancel,
+        )
     }
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (site_origin, mode, user_data_dir, proxy_url, cancel);
+        let _ = (
+            site_origin,
+            mode,
+            user_data_dir,
+            proxy_url,
+            initial_cookies,
+            cancel,
+        );
         anyhow::bail!("WebView2 认证弹窗仅支持 Windows 平台")
     }
 }

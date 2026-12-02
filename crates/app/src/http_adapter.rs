@@ -31,10 +31,13 @@ type SharedFetchResult = Result<RawFetchPayload, String>;
 
 const FAILURE_COOLDOWN_NORMAL: Duration = Duration::from_secs(20);
 const FAILURE_COOLDOWN_CF: Duration = Duration::from_secs(3);
+const FAILURE_COOLDOWN_RATE_LIMIT: Duration = Duration::from_secs(30);
+const SAME_ORIGIN_MIN_PACING: Duration = Duration::from_millis(60);
 const MAX_COOLDOWN_ENTRIES: usize = 256;
 
 struct SameOriginLimiter {
     active: Mutex<usize>,
+    last_started_at: Mutex<Option<Instant>>,
     notify: Notify,
 }
 
@@ -42,25 +45,44 @@ impl SameOriginLimiter {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             active: Mutex::new(0),
+            last_started_at: Mutex::new(None),
             notify: Notify::new(),
         })
     }
 
     async fn acquire(self: &Arc<Self>, limit: usize) -> SameOriginPermit {
         let cap = limit.max(1);
-        loop {
+        let permit = loop {
             let notified = self.notify.notified();
             {
                 let mut active = self.active.lock().expect("图片并发锁被污染");
                 if *active < cap {
                     *active += 1;
-                    return SameOriginPermit {
+                    break SameOriginPermit {
                         limiter: Arc::clone(self),
                     };
                 }
             }
             notified.await;
+        };
+
+        let wait_dur = {
+            let mut last = self
+                .last_started_at
+                .lock()
+                .expect("同源图片节流时间戳锁被污染");
+            let now = Instant::now();
+            let next_allowed = last
+                .map(|prev| prev + SAME_ORIGIN_MIN_PACING)
+                .unwrap_or(now);
+            let wait = next_allowed.saturating_duration_since(now);
+            *last = Some(now + wait);
+            wait
+        };
+        if !wait_dur.is_zero() {
+            tokio::time::sleep(wait_dur).await;
         }
+        permit
     }
 }
 
@@ -93,6 +115,15 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// 判断响应头中是否包含 `Retry-After` 秒数。
+fn parse_retry_after_secs(headers: &[(String, String)]) -> Option<u64> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+        .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+}
+
 /// 判断目标 URI 是否指向 Discourse 主站或同根域名资源。
 pub(crate) fn is_same_site_origin(uri_str: &str, site_base_url: &str) -> bool {
     let Ok(target) = Url::parse(uri_str) else {
@@ -109,9 +140,9 @@ pub(crate) fn is_same_site_origin(uri_str: &str, site_base_url: &str) -> bool {
     th_l == bh_l || th_l.ends_with(&format!(".{bh_l}"))
 }
 
-/// 根据用户配置的 API 并发上限计算同站图片请求的安全并发帽（2..=6）。
+/// 根据用户配置的 API 并发上限计算同站图片请求的安全并发帽（1..=3），避免图片突发并发拖垮风控预算。
 pub(crate) fn image_concurrency_cap(api_max_concurrent: u32) -> usize {
-    usize::try_from(api_max_concurrent.clamp(2, 6)).unwrap_or(3)
+    usize::try_from(api_max_concurrent.clamp(1, 3)).unwrap_or(2)
 }
 
 /// 桥接 GPUI 图片/资源加载管线与 `DiscourseClient` 的 HTTP 适配器（支持缓存、限流与去重）。
@@ -281,8 +312,9 @@ impl HttpClient for DiscourseGpuiHttpClient {
                 }
 
                 let same_origin = is_same_site_origin(&uri_str, discourse.base_url());
-                if same_origin && discourse.is_cf_verifying() {
-                    let _ = tx.send(Err("正在等待 Cloudflare 验证，暂停加载同源图片".to_string()));
+                if same_origin && (discourse.is_cf_verifying() || discourse.is_cf_or_rate_limited())
+                {
+                    let _ = tx.send(Err("正在等待 Cloudflare 验证或风控退避，暂停加载同源图片".to_string()));
                     return;
                 }
 
@@ -334,7 +366,16 @@ impl HttpClient for DiscourseGpuiHttpClient {
                             task::spawn_blocking(move || {
                                 cache_for_write.put(&write_url, &mime, &write_bytes);
                             });
-                        } else if matches!(status, 403 | 429 | 503) {
+                        } else if status == 429 {
+                            let retry_after = parse_retry_after_secs(&headers);
+                            discourse.report_media_rate_limit(retry_after);
+                            record_media_cooldown(
+                                &failed_cooldown,
+                                &uri_str,
+                                Duration::from_secs(retry_after.unwrap_or(30))
+                                    .max(FAILURE_COOLDOWN_RATE_LIMIT),
+                            );
+                        } else if matches!(status, 403 | 503) {
                             record_media_cooldown(&failed_cooldown, &uri_str, FAILURE_COOLDOWN_CF);
                         } else if !(200..300).contains(&status) {
                             record_media_cooldown(
@@ -439,8 +480,9 @@ mod tests {
             "https://example.com/pic.png",
             "https://linux.do"
         ));
-        assert_eq!(image_concurrency_cap(1), 2);
+        assert_eq!(image_concurrency_cap(0), 1);
+        assert_eq!(image_concurrency_cap(1), 1);
         assert_eq!(image_concurrency_cap(3), 3);
-        assert_eq!(image_concurrency_cap(10), 6);
+        assert_eq!(image_concurrency_cap(10), 3);
     }
 }

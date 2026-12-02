@@ -346,6 +346,7 @@ pub(crate) fn run_webview_auth_win32(
     mode: AuthMode,
     user_data_dir: &Path,
     proxy_url: Option<&str>,
+    injected_cookies: &[StoredCookie],
     cancel: Arc<AtomicBool>,
 ) -> Result<AuthResult> {
     let _com = ComGuard::init_sta()?;
@@ -369,17 +370,48 @@ pub(crate) fn run_webview_auth_win32(
     });
     let accept_language = detect_system_accept_language();
 
-    // 读取初始 Cookie 快照，确保只在登录或过盾取得新凭据后自动关闭
-    let (initial_cookies, initial_t, initial_cf) = if matches!(
-        mode,
-        AuthMode::WebBrowser { .. } | AuthMode::HtmlViewer { .. }
-    ) {
-        (Vec::new(), None, None)
-    } else {
-        let cookies = read_initial_cookies_blocking(&webview, site_origin).unwrap_or_default();
-        let init_t = find_cookie_value(&cookies, "_t").map(str::to_string);
-        let init_cf = find_cookie_value(&cookies, "cf_clearance").map(str::to_string);
-        (cookies, init_t, init_cf)
+    // 过盾模式下先清除 WebView2 内旧 `cf_clearance`，促使 Cloudflare 重新签发新通行凭据；
+    // 随后对过盾/浏览模式预注入当前有效会话与生态 Cookie，让弹窗内天然保持已登录状态。
+    if mode.is_cf_challenge() {
+        let existing = read_initial_cookies_blocking(&webview, site_origin).unwrap_or_default();
+        clear_cf_clearance_cookie(&webview, site_origin, &existing);
+    }
+    if !injected_cookies.is_empty()
+        && matches!(
+            mode,
+            AuthMode::CfChallenge { .. }
+                | AuthMode::CfChallengeSilent { .. }
+                | AuthMode::WebBrowser { .. }
+        )
+    {
+        inject_cookies_into_webview(
+            &webview,
+            site_origin,
+            injected_cookies,
+            mode.is_cf_challenge(),
+        );
+    }
+
+    // 顺序屏障：确保前面清理/注入的 Cookie 已落地后再读取初始基线并触发导航
+    let (_initial_cookies, initial_t, initial_cf) = match &mode {
+        AuthMode::HtmlViewer { .. } => (Vec::new(), None, None),
+        AuthMode::WebBrowser { .. } => {
+            let _ = read_initial_cookies_blocking(&webview, site_origin);
+            (Vec::new(), None, None)
+        }
+        _ => {
+            let cookies = read_initial_cookies_blocking(&webview, site_origin).unwrap_or_default();
+            let init_t = find_cookie_value(&cookies, "_t").map(str::to_string);
+            let init_cf = find_cookie_value(&cookies, "cf_clearance").map(str::to_string);
+            if mode.is_cf_challenge() {
+                debug!(
+                    cleared_cf = init_cf.is_none(),
+                    has_login_token = init_t.is_some(),
+                    "过盾前 WebView2 Cookie 预置与顺序屏障完成"
+                );
+            }
+            (cookies, init_t, init_cf)
+        }
     };
     let silent_timeout = match &mode {
         AuthMode::CfChallengeSilent { timeout_secs, .. } => {
@@ -465,21 +497,6 @@ pub(crate) fn run_webview_auth_win32(
             .context("注册 NewWindowRequested 回调失败")?;
     }
     state.borrow_mut().new_window_token = new_window_token;
-
-    // 过盾模式下仅清除 WebView2 内旧 `cf_clearance`，促使 Cloudflare 触发并签发全新挑战凭据，
-    // 同时完整保留 `_t` 等登录态 Cookie，并在导航前通过 GetCookies 顺序屏障确保删除 IPC 生效。
-    if mode.is_cf_challenge() {
-        let had_initial_cf = find_cookie_value(&initial_cookies, "cf_clearance").is_some();
-        clear_cf_clearance_cookie(&webview, site_origin, &initial_cookies);
-        let after_clear =
-            read_initial_cookies_blocking(&webview, site_origin).unwrap_or_default();
-        let cleared_cf = find_cookie_value(&after_clear, "cf_clearance").is_none();
-        debug!(
-            had_initial_cf,
-            cleared_cf,
-            "过盾前清理 WebView2 旧 cf_clearance 完成"
-        );
-    }
 
     // 启动仅存活于弹窗生命周期的轮询定时器（检测挑战页 JS 自动写 Cookie 与超时/取消控制）
     if !matches!(
@@ -896,6 +913,74 @@ fn clear_cf_clearance_cookie(
             debug!(domain = %domain, path = %path, "清理 WebView2 旧 cf_clearance 忽略返回: {err:?}");
         }
     }
+}
+
+/// 将内存会话中的 Cookie 预注入到 WebView2 CookieManager，确保弹窗（如过盾/生态站/网页视图）启动时带登录态
+fn inject_cookies_into_webview(
+    webview: &ICoreWebView2,
+    site_origin: &str,
+    cookies: &[StoredCookie],
+    skip_cf_clearance: bool,
+) {
+    if cookies.is_empty() {
+        return;
+    }
+    let Ok(webview2) = webview.cast::<ICoreWebView2_2>() else {
+        return;
+    };
+    let Ok(cookie_mgr) = (unsafe { webview2.CookieManager() }) else {
+        return;
+    };
+
+    let fallback_host = extract_host(site_origin);
+    let mut injected = 0_usize;
+    for c in cookies {
+        if c.name.trim().is_empty() || c.value.is_empty() {
+            continue;
+        }
+        if skip_cf_clearance && c.name.eq_ignore_ascii_case("cf_clearance") {
+            continue;
+        }
+        let domain = if c.domain.trim().is_empty() {
+            fallback_host.to_string()
+        } else {
+            c.domain.trim().to_string()
+        };
+        if domain.is_empty() {
+            continue;
+        }
+        let path = if c.path.trim().is_empty() {
+            "/".to_string()
+        } else {
+            c.path.trim().to_string()
+        };
+
+        let name_w = to_wide_null(c.name.trim());
+        let val_w = to_wide_null(&c.value);
+        let dom_w = to_wide_null(&domain);
+        let path_w = to_wide_null(&path);
+
+        let Ok(cookie) = (unsafe {
+            cookie_mgr.CreateCookie(
+                PCWSTR::from_raw(name_w.as_ptr()),
+                PCWSTR::from_raw(val_w.as_ptr()),
+                PCWSTR::from_raw(dom_w.as_ptr()),
+                PCWSTR::from_raw(path_w.as_ptr()),
+            )
+        }) else {
+            continue;
+        };
+        let _ = unsafe { cookie.SetIsSecure(c.secure) };
+        let _ = unsafe { cookie.SetIsHttpOnly(c.http_only) };
+        if unsafe { cookie_mgr.AddOrUpdateCookie(&cookie) }.is_ok() {
+            injected += 1;
+        }
+    }
+    debug!(
+        injected,
+        skip_cf_clearance,
+        "已向 WebView2 CookieManager 预注入会话 Cookie"
+    );
 }
 
 fn read_cookie_list(list: &ICoreWebView2CookieList) -> Vec<StoredCookie> {

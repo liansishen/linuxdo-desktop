@@ -34,7 +34,9 @@ use gpui_kit::{
     },
     div, prelude::FluentBuilder as _, px, rgba,
 };
-use linuxdo_auth_webview::{AuthMode, run_webview_auth_cancellable_with_proxy};
+use linuxdo_auth_webview::{
+    AuthMode, run_webview_auth_cancellable_with_proxy, run_webview_auth_with_cookies,
+};
 use linuxdo_core::{
     credentials::save_eco_cookies,
     local_state::{DownloadRecord, DownloadStatus, now_epoch_secs},
@@ -1366,7 +1368,16 @@ impl WorkspaceView {
                         dlg.error = None;
                     }
                     Err(err) => {
-                        dlg.error = Some(err.to_string());
+                        let friendly = match &err {
+                            DiscourseError::CfChallenge { .. } => format!(
+                                "获取一键授权页触发 Cloudflare 安全验证（{err}）。请点击下方「内置浏览器授权」直接登录完成授权，关闭窗口后会自动同步 Cookie。"
+                            ),
+                            DiscourseError::HttpStatus { status: 403 | 429, .. } => format!(
+                                "连接站或 SSO 接口暂未放行静默授权（{err}）。推荐点击下方「内置浏览器授权」，在已带入主站登录态的浏览器内点击登录并关闭窗口即可。"
+                            ),
+                            _ => err.to_string(),
+                        };
+                        dlg.error = Some(friendly);
                     }
                 }
                 cx.notify();
@@ -1401,12 +1412,23 @@ impl WorkspaceView {
             .await
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
-            if oauth_res.is_ok() {
+            let saved_eco_ver = if oauth_res.is_ok() {
+                let eco_ver = client.eco_cookie_version();
                 let eco_cookies = client.export_eco_cookies();
-                let _ = spawn_blocking_io(&tokio_rt, move || save_eco_cookies(&eco_cookies)).await;
-            }
+                let save_ok = spawn_blocking_io(&tokio_rt, move || save_eco_cookies(&eco_cookies))
+                    .await
+                    .is_ok_and(|r| r.is_ok());
+                save_ok.then_some(eco_ver)
+            } else {
+                None
+            };
 
             let _ = this.update(cx, |view, cx| {
+                if let Some(ver) = saved_eco_ver
+                    && ver > view.last_persisted_eco_cookie_ver
+                {
+                    view.last_persisted_eco_cookie_ver = ver;
+                }
                 match oauth_res {
                     Ok(()) => {
                         view.eco_oauth_dialog = None;
@@ -1469,6 +1491,7 @@ impl WorkspaceView {
         self.show_persistent_notice("已打开内置浏览器，请在页面完成登录后关闭窗口以同步授权", cx);
         let proxy_url = self.app_settings.active_proxy_url().map(str::to_string);
         let client = self.client.clone();
+        let initial_cookies = client.export_cookies_for_webview();
         let tokio_rt = self.tokio_rt.clone();
 
         cx.spawn(async move |this, cx| {
@@ -1479,31 +1502,43 @@ impl WorkspaceView {
             let auth_res = spawn_blocking_io(&tokio_rt, move || {
                 let dir = webview2_user_data_dir();
                 let cancel = Arc::new(AtomicBool::new(false));
-                run_webview_auth_cancellable_with_proxy(
+                run_webview_auth_with_cookies(
                     SITE_ORIGIN,
                     mode,
                     &dir,
                     proxy_url.as_deref(),
+                    &initial_cookies,
                     cancel,
                 )
             })
             .await;
 
-            let cookies_synced = if let Ok(Ok(res)) = &auth_res {
+            let (cookies_synced, saved_eco_ver) = if let Ok(Ok(res)) = &auth_res {
+                let mut eco_ver_saved = None;
                 if !res.cookies.is_empty() {
                     client.merge_cookies(&res.cookies);
+                    let eco_ver = client.eco_cookie_version();
                     let eco_cookies = client.export_eco_cookies();
-                    let _ =
-                        spawn_blocking_io(&tokio_rt, move || save_eco_cookies(&eco_cookies)).await;
+                    if spawn_blocking_io(&tokio_rt, move || save_eco_cookies(&eco_cookies))
+                        .await
+                        .is_ok_and(|r| r.is_ok())
+                    {
+                        eco_ver_saved = Some(eco_ver);
+                    }
                 }
-                true
+                (true, eco_ver_saved)
             } else {
-                false
+                (false, None)
             };
 
             let _ = this.update(cx, |view, cx| {
                 view.auth_in_flight = false;
                 view.clear_loading_toast();
+                if let Some(ver) = saved_eco_ver
+                    && ver > view.last_persisted_eco_cookie_ver
+                {
+                    view.last_persisted_eco_cookie_ver = ver;
+                }
                 if cookies_synced {
                     match eco_kind {
                         Some(EcoServiceKind::Ldc) => {
@@ -1543,10 +1578,16 @@ impl WorkspaceView {
                 async move { c.logout_eco_service(kind).await }
             })
             .await;
+            let eco_ver = client.eco_cookie_version();
             let eco_cookies = client.export_eco_cookies();
-            let _ = spawn_blocking_io(&tokio_rt, move || save_eco_cookies(&eco_cookies)).await;
+            let save_ok = spawn_blocking_io(&tokio_rt, move || save_eco_cookies(&eco_cookies))
+                .await
+                .is_ok_and(|r| r.is_ok());
 
             let _ = this.update(cx, |view, cx| {
+                if save_ok && eco_ver > view.last_persisted_eco_cookie_ver {
+                    view.last_persisted_eco_cookie_ver = eco_ver;
+                }
                 match kind {
                     EcoServiceKind::Ldc => {
                         view.ecosystem_overlay.ldc_info = None;

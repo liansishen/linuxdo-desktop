@@ -270,6 +270,15 @@ impl DiscourseClient {
         self.inner.scheduler.cf_rate_challenge_remaining()
     }
 
+    /// 当图片等静态资源命中 429 时同步通知全局调度器进入限流退避期。
+    pub fn report_media_rate_limit(&self, retry_after_secs: Option<u64>) {
+        if self.has_cf_clearance() {
+            let _ = self.inner.scheduler.report_cf_rate_challenge(retry_after_secs);
+        } else {
+            self.inner.scheduler.report_rate_limited(retry_after_secs);
+        }
+    }
+
     fn http(&self) -> Client {
         self.inner
             .http
@@ -349,6 +358,18 @@ impl DiscourseClient {
 
     pub fn has_cf_clearance(&self) -> bool {
         self.inner.cookie_store.has_cf_clearance()
+    }
+
+    pub fn auth_cookie_version(&self) -> u64 {
+        self.inner.cookie_store.auth_version()
+    }
+
+    pub fn eco_cookie_version(&self) -> u64 {
+        self.inner.cookie_store.eco_version()
+    }
+
+    pub fn export_cookies_for_webview(&self) -> Vec<StoredCookie> {
+        self.inner.cookie_store.export_for_webview()
     }
 
     /// 将持久化会话恢复到当前客户端（覆盖 Cookie、User-Agent、Accept-Language 与 CSRF，并同步 TLS 指纹）。
@@ -2450,11 +2471,37 @@ impl DiscourseClient {
             .unwrap_or_else(|_| DEFAULT_USER_AGENT.to_string());
 
         let accept_lang = self.accept_language();
+        let same_origin = Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+            .zip(
+                Url::parse(&self.inner.base_url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_ascii_lowercase)),
+            )
+            .is_some_and(|(a, b)| a == b);
+
         let http = self.http();
         let mut req = http
             .get(url)
             .header(USER_AGENT, ua)
-            .header(ACCEPT_LANGUAGE, accept_lang);
+            .header(ACCEPT_LANGUAGE, accept_lang)
+            .header(
+                ACCEPT,
+                HeaderValue::from_static(
+                    "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+                ),
+            )
+            .header("Sec-Fetch-Dest", HeaderValue::from_static("image"))
+            .header("Sec-Fetch-Mode", HeaderValue::from_static("no-cors"))
+            .header(
+                "Sec-Fetch-Site",
+                HeaderValue::from_static(if same_origin {
+                    "same-origin"
+                } else {
+                    "cross-site"
+                }),
+            );
 
         if url.starts_with(&self.inner.base_url)
             && let Ok(ref_val) = HeaderValue::from_str(&format!("{}/", self.inner.base_url))
@@ -2848,6 +2895,7 @@ impl DiscourseClient {
         if let Some(body) = json_body {
             builder = builder.json(body);
         }
+        let _permit = self.inner.scheduler.acquire(RequestPriority::Normal).await?;
         let resp = builder
             .send()
             .await
@@ -2913,10 +2961,14 @@ impl DiscourseClient {
             extra.insert(
                 ACCEPT,
                 HeaderValue::from_static(
-                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
                 ),
             );
+            extra.insert("Sec-Fetch-Dest", HeaderValue::from_static("document"));
+            extra.insert("Sec-Fetch-Mode", HeaderValue::from_static("navigate"));
+            extra.insert("Sec-Fetch-User", HeaderValue::from_static("?1"));
             extra.insert("Sec-Fetch-Site", HeaderValue::from_static(sec_fetch_site));
+            extra.insert("Upgrade-Insecure-Requests", HeaderValue::from_static("1"));
             if let Ok(ref_val) = HeaderValue::from_str(&referer) {
                 extra.insert(REFERER, ref_val);
             }

@@ -1,8 +1,13 @@
 //! 线程安全的 `wreq::cookie::CookieStore` 实现，支持与持久化会话双向同步。
 
-use std::sync::RwLock;
+use std::sync::{
+    RwLock,
+    atomic::{AtomicU64, Ordering},
+};
 
-use linuxdo_core::credentials::{StoredCookie, filter_essential_cookies};
+use linuxdo_core::credentials::{
+    StoredCookie, filter_essential_cookies, is_eco_cookie_domain, is_essential_cookie_name,
+};
 use wreq::{
     Uri, Version,
     cookie::{CookieStore, Cookies},
@@ -13,11 +18,21 @@ use wreq::{
 #[derive(Debug, Default)]
 pub struct SharedCookieStore {
     cookies: RwLock<Vec<StoredCookie>>,
+    auth_version: AtomicU64,
+    eco_version: AtomicU64,
 }
 
 impl SharedCookieStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn auth_version(&self) -> u64 {
+        self.auth_version.load(Ordering::Relaxed)
+    }
+
+    pub fn eco_version(&self) -> u64 {
+        self.eco_version.load(Ordering::Relaxed)
     }
 
     /// 整体替换内存中的 Cookie 集合（通常在恢复本地凭据或 WebView2 完成后调用）。
@@ -29,10 +44,25 @@ impl SharedCookieStore {
 
     /// 批量合并导入 Cookie，同名同域覆盖更新。
     pub fn upsert_many(&self, incoming: &[StoredCookie]) {
+        let mut auth_changed = false;
+        let mut eco_changed = false;
         if let Ok(mut guard) = self.cookies.write() {
             for cookie in incoming {
-                upsert_cookie_inner(&mut guard, cookie.clone());
+                if upsert_cookie_inner(&mut guard, cookie.clone()) {
+                    if is_essential_cookie_name(&cookie.name) {
+                        auth_changed = true;
+                    }
+                    if is_eco_cookie_domain(&cookie.domain) {
+                        eco_changed = true;
+                    }
+                }
             }
+        }
+        if auth_changed {
+            self.auth_version.fetch_add(1, Ordering::Relaxed);
+        }
+        if eco_changed {
+            self.eco_version.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -55,6 +85,14 @@ impl SharedCookieStore {
     pub fn export_essential(&self) -> Vec<StoredCookie> {
         let all = self.export_all();
         filter_essential_cookies(&all)
+    }
+
+    /// 导出需要预注入进 WebView2 窗口的有效 Cookie（主站登录/过盾 + 生态子站）。
+    pub fn export_for_webview(&self) -> Vec<StoredCookie> {
+        self.export_all()
+            .into_iter()
+            .filter(|c| !c.name.trim().is_empty() && !c.value.is_empty())
+            .collect()
     }
 
     /// 当前是否持有登录令牌 `_t`。
@@ -82,23 +120,51 @@ impl CookieStore for SharedCookieStore {
         let Some(host) = uri.host() else {
             return;
         };
-        let Ok(mut guard) = self.cookies.write() else {
-            return;
-        };
-
-        for header_val in cookie_headers {
-            let Ok(raw) = header_val.to_str() else {
-                continue;
+        let mut auth_changed = false;
+        let mut eco_changed = false;
+        {
+            let Ok(mut guard) = self.cookies.write() else {
+                return;
             };
-            match parse_set_cookie_line(raw, host) {
-                ParsedSetCookie::Set(cookie) => upsert_cookie_inner(&mut guard, cookie),
-                ParsedSetCookie::Remove { name, domain } => {
-                    guard.retain(|c| {
-                        !(c.name == name && domains_overlap(&c.domain, &domain))
-                    });
+
+            for header_val in cookie_headers {
+                let Ok(raw) = header_val.to_str() else {
+                    continue;
+                };
+                match parse_set_cookie_line(raw, host) {
+                    ParsedSetCookie::Set(cookie) => {
+                        if upsert_cookie_inner(&mut guard, cookie.clone()) {
+                            if is_essential_cookie_name(&cookie.name) {
+                                auth_changed = true;
+                            }
+                            if is_eco_cookie_domain(&cookie.domain) {
+                                eco_changed = true;
+                            }
+                        }
+                    }
+                    ParsedSetCookie::Remove { name, domain } => {
+                        let before = guard.len();
+                        guard.retain(|c| {
+                            !(c.name == name && domains_overlap(&c.domain, &domain))
+                        });
+                        if guard.len() != before {
+                            if is_essential_cookie_name(&name) {
+                                auth_changed = true;
+                            }
+                            if is_eco_cookie_domain(&domain) {
+                                eco_changed = true;
+                            }
+                        }
+                    }
+                    ParsedSetCookie::Ignore => {}
                 }
-                ParsedSetCookie::Ignore => {}
             }
+        }
+        if auth_changed {
+            self.auth_version.fetch_add(1, Ordering::Relaxed);
+        }
+        if eco_changed {
+            self.eco_version.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -230,14 +296,24 @@ fn parse_set_cookie_line(raw: &str, request_host: &str) -> ParsedSetCookie {
     })
 }
 
-fn upsert_cookie_inner(target: &mut Vec<StoredCookie>, cookie: StoredCookie) {
+fn upsert_cookie_inner(target: &mut Vec<StoredCookie>, cookie: StoredCookie) -> bool {
     if let Some(existing) = target
         .iter_mut()
         .find(|c| c.name == cookie.name && domains_overlap(&c.domain, &cookie.domain))
     {
+        if existing.value == cookie.value
+            && existing.domain.eq_ignore_ascii_case(&cookie.domain)
+            && existing.path == cookie.path
+            && existing.secure == cookie.secure
+            && existing.http_only == cookie.http_only
+        {
+            return false;
+        }
         *existing = cookie;
+        true
     } else {
         target.push(cookie);
+        true
     }
 }
 
@@ -319,5 +395,35 @@ mod tests {
         let del = HeaderValue::from_static("_t=; Max-Age=0; Path=/");
         store.set_cookies(&mut [del].iter(), &url);
         assert!(!store.has_auth_token());
+    }
+
+    #[test]
+    fn bumps_auth_and_eco_versions_only_on_actual_changes() {
+        let store = SharedCookieStore::new();
+        assert_eq!(store.auth_version(), 0);
+        assert_eq!(store.eco_version(), 0);
+
+        let url: Uri = "https://linux.do/latest.json".parse().unwrap();
+        let h1 = HeaderValue::from_static("_t=t1; Path=/; HttpOnly; Secure");
+        store.set_cookies(&mut [h1].iter(), &url);
+        assert_eq!(store.auth_version(), 1);
+        assert_eq!(store.eco_version(), 0);
+
+        // 相同值重复写入不应该递增版本
+        let h1_dup = HeaderValue::from_static("_t=t1; Path=/; HttpOnly; Secure");
+        store.set_cookies(&mut [h1_dup].iter(), &url);
+        assert_eq!(store.auth_version(), 1);
+
+        // 服务端轮换新 _t 时递增 auth_version
+        let h2 = HeaderValue::from_static("_t=t2; Path=/; HttpOnly; Secure");
+        store.set_cookies(&mut [h2].iter(), &url);
+        assert_eq!(store.auth_version(), 2);
+
+        // 写入生态域 Cookie 时递增 eco_version
+        let ldc_url: Uri = "https://credit.linux.do/api/v1/oauth/callback".parse().unwrap();
+        let eco_h = HeaderValue::from_static("ldc_sess=abc; Path=/; HttpOnly; Secure");
+        store.set_cookies(&mut [eco_h].iter(), &ldc_url);
+        assert_eq!(store.auth_version(), 2);
+        assert_eq!(store.eco_version(), 1);
     }
 }

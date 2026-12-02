@@ -642,7 +642,7 @@ impl WorkspaceView {
                     let avatar_url = linuxdo_discourse::resolve_avatar_url(
                         &user.avatar_template,
                         SITE_ORIGIN,
-                        64,
+                        96,
                     );
                     let display_name = user
                         .name

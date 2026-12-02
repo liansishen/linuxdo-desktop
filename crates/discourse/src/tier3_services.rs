@@ -951,13 +951,29 @@ impl DiscourseClient {
         let mut curr = auth_url;
         let mut referer = format!("{origin}/");
         for _hop in 0..=10 {
+            let curr_host = Url::parse(&curr)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+            let ref_host = Url::parse(&referer)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+            let sec_fetch_site = if curr_host.is_some() && curr_host == ref_host {
+                "same-origin"
+            } else {
+                "cross-site"
+            };
             let mut extra = HeaderMap::new();
             extra.insert(
                 ACCEPT,
                 HeaderValue::from_static(
-                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
                 ),
             );
+            extra.insert("Sec-Fetch-Dest", HeaderValue::from_static("document"));
+            extra.insert("Sec-Fetch-Mode", HeaderValue::from_static("navigate"));
+            extra.insert("Sec-Fetch-Site", HeaderValue::from_static(sec_fetch_site));
+            extra.insert("Sec-Fetch-User", HeaderValue::from_static("?1"));
+            extra.insert("Upgrade-Insecure-Requests", HeaderValue::from_static("1"));
             if let Ok(ref_val) = HeaderValue::from_str(&referer) {
                 extra.insert(REFERER, ref_val);
             }

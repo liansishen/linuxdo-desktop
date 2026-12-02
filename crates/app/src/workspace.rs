@@ -29,13 +29,13 @@ use gpui_kit::{
 };
 use linuxdo_auth_webview::{
     AuthMode, AuthResult, BrowserOAuthSession, CF_SILENT_CANCELLED_PREFIX, is_cf_silent_cancelled_err,
-    run_webview_auth_cancellable_with_proxy,
+    run_webview_auth_with_cookies,
 };
 use linuxdo_core::{
     credentials::{
         PersistedSession, StoredCookie, clear_session, delete_account_session, delete_eco_cookies,
         delete_named_secret, load_account_session, load_eco_cookies, load_named_secret,
-        load_session, save_account_session, save_named_secret, save_session,
+        load_session, save_account_session, save_eco_cookies, save_named_secret, save_session,
     },
     deeplink::register_discourse_protocol,
     local_state::{
@@ -1323,6 +1323,14 @@ struct SyncedWebviewSession {
     verified_user: Option<CurrentUser>,
     save_err_msg: Option<String>,
     cf_clearance_refreshed: bool,
+    saved_auth_cookie_ver: Option<u64>,
+}
+
+struct CookiePersistenceSnapshot {
+    auth_ver: u64,
+    eco_ver: u64,
+    session_opt: Option<(PersistedSession, Option<String>)>,
+    eco_opt: Option<Vec<StoredCookie>>,
 }
 
 const CF_AUTO_FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
@@ -1435,10 +1443,11 @@ where
     async move { rx.await.map_err(|_| anyhow::anyhow!("后台 IO 任务异常中止")) }
 }
 
-/// 支持取消信号与释放缓冲延时的 WebView2 执行线程包装器（可选注入自定义网络代理）。
+/// 支持取消信号与释放缓冲延时的 WebView2 执行线程包装器（可选注入自定义网络代理与已有 Cookie）。
 fn spawn_webview_thread_cancellable(
     mode: AuthMode,
     proxy_url: Option<String>,
+    initial_cookies: Vec<StoredCookie>,
     cancel: Arc<AtomicBool>,
     cooldown_delay: Duration,
 ) -> impl Future<Output = anyhow::Result<AuthResult>> + 'static {
@@ -1459,11 +1468,12 @@ fn spawn_webview_thread_cancellable(
             let result = if cancel.load(Ordering::Relaxed) {
                 Err(anyhow::anyhow!("{CF_SILENT_CANCELLED_PREFIX} 已被取消"))
             } else {
-                run_webview_auth_cancellable_with_proxy(
+                run_webview_auth_with_cookies(
                     SITE_ORIGIN,
                     mode,
                     &dir,
                     proxy_url.as_deref(),
+                    &initial_cookies,
                     cancel,
                 )
             };
@@ -1701,6 +1711,8 @@ pub struct WorkspaceView {
     pending_oauth_session: Option<BrowserOAuthSession>,
     pub(crate) pending_oauth_otp: Option<String>,
     pending_oauth_api_key: Option<String>,
+    pub(crate) last_persisted_auth_cookie_ver: u64,
+    pub(crate) last_persisted_eco_cookie_ver: u64,
     pub(crate) cf_challenge_url: Option<String>,
     pub(crate) cf_verify_phase: CfVerifyPhase,
     cf_cancel_flag: Option<Arc<AtomicBool>>,
@@ -2119,8 +2131,25 @@ impl WorkspaceView {
                 let clear_cache = view.app_settings.clear_cache_on_exit;
                 let media_cache = Arc::clone(&view.media_cache);
                 let tokio_rt = Arc::clone(&view.tokio_rt);
+                let cookie_flush = view.take_pending_cookie_persistence_snapshot();
                 async move {
                     let _ = spawn_blocking_io(&tokio_rt, move || {
+                        if let Some(snap) = cookie_flush {
+                            if let Some((sess, slot_uname)) = snap.session_opt {
+                                if let Err(err) = save_session(&sess) {
+                                    warn!("退出前兜底保存主站会话失败: {err:#}");
+                                } else if let Some(uname) = slot_uname
+                                    && let Err(err) = save_account_session(&uname, &sess)
+                                {
+                                    warn!("退出前同步多账号槽位会话失败: {err:#}");
+                                }
+                            }
+                            if let Some(eco) = snap.eco_opt
+                                && let Err(err) = save_eco_cookies(&eco)
+                            {
+                                warn!("退出前兜底保存生态站 Cookie 失败: {err:#}");
+                            }
+                        }
                         if let Err(err) = save_local_state(&layout_snapshot) {
                             warn!("退出前持久化窗口布局失败: {err:#}");
                         }
@@ -2228,6 +2257,8 @@ impl WorkspaceView {
             pending_oauth_session: None,
             pending_oauth_otp: None,
             pending_oauth_api_key: None,
+            last_persisted_auth_cookie_ver: 0,
+            last_persisted_eco_cookie_ver: 0,
             cf_challenge_url: None,
             cf_verify_phase: CfVerifyPhase::Idle,
             cf_cancel_flag: None,
@@ -2415,12 +2446,118 @@ impl WorkspaceView {
             view.listen_deeplink_callbacks(rx, cx);
         }
         view.listen_message_bus_events(mb_rx, cx);
+        view.spawn_cookie_rotation_sync_loop(cx);
         view.bootstrap(cx);
         view
     }
 
     pub(crate) fn focus_workspace_root(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.workspace_focus_handle.focus(window, cx);
+    }
+
+    fn take_pending_cookie_persistence_snapshot(&self) -> Option<CookiePersistenceSnapshot> {
+        let auth_ver = self.client.auth_cookie_version();
+        let eco_ver = self.client.eco_cookie_version();
+
+        let session_opt = if auth_ver != self.last_persisted_auth_cookie_ver
+            && self.client.has_auth_token()
+        {
+            let sess = self.client.export_session(&self.current_user);
+            if sess.cookies.iter().any(|c| c.name == "_t") {
+                let slot_uname = self
+                    .current_user
+                    .as_ref()
+                    .map(|u| u.username.clone())
+                    .filter(|s| !s.is_empty());
+                Some((sess, slot_uname))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let eco_opt = if eco_ver != self.last_persisted_eco_cookie_ver {
+            Some(self.client.export_eco_cookies())
+        } else {
+            None
+        };
+
+        if session_opt.is_none() && eco_opt.is_none() {
+            return None;
+        }
+        Some(CookiePersistenceSnapshot {
+            auth_ver,
+            eco_ver,
+            session_opt,
+            eco_opt,
+        })
+    }
+
+    fn spawn_cookie_rotation_sync_loop(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+                let maybe_snap = this
+                    .update(cx, |view, _| {
+                        view.take_pending_cookie_persistence_snapshot()
+                            .map(|snap| (snap, Arc::clone(&view.tokio_rt)))
+                    })
+                    .ok()
+                    .flatten();
+                let Some((snap, tokio_rt)) = maybe_snap else {
+                    continue;
+                };
+                let auth_ver = snap.auth_ver;
+                let eco_ver = snap.eco_ver;
+                let session_opt = snap.session_opt;
+                let eco_opt = snap.eco_opt;
+                let (saved_auth, saved_eco) = spawn_blocking_io(&tokio_rt, move || {
+                    let auth_ok = if let Some((sess, slot_uname)) = session_opt {
+                        match save_session(&sess) {
+                            Ok(()) => {
+                                if let Some(uname) = slot_uname
+                                    && let Err(err) = save_account_session(&uname, &sess)
+                                {
+                                    warn!("后台持久化多账号槽位会话失败: {err:#}");
+                                }
+                                true
+                            }
+                            Err(err) => {
+                                warn!("后台持久化轮换后的主站会话失败: {err:#}");
+                                false
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    let eco_ok = if let Some(eco) = eco_opt {
+                        match save_eco_cookies(&eco) {
+                            Ok(()) => true,
+                            Err(err) => {
+                                warn!("后台持久化生态站 Cookie 失败: {err:#}");
+                                false
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    (auth_ok, eco_ok)
+                })
+                .await
+                .unwrap_or((false, false));
+
+                let _ = this.update(cx, |view, _| {
+                    if saved_auth && auth_ver > view.last_persisted_auth_cookie_ver {
+                        view.last_persisted_auth_cookie_ver = auth_ver;
+                    }
+                    if saved_eco && eco_ver > view.last_persisted_eco_cookie_ver {
+                        view.last_persisted_eco_cookie_ver = eco_ver;
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     fn sync_layout_from_window(&mut self, window: &Window) {
@@ -4704,13 +4841,14 @@ impl WorkspaceView {
         let target_url = trimmed.to_string();
         let window_title = title.into();
         let proxy_url = self.app_settings.active_proxy_url().map(str::to_string);
+        let initial_cookies = self.client.export_cookies_for_webview();
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let url_clone = target_url.clone();
             let res = spawn_blocking_io(&tokio_rt, move || {
                 let dir = webview2_user_data_dir();
                 let cancel = Arc::new(AtomicBool::new(false));
-                run_webview_auth_cancellable_with_proxy(
+                run_webview_auth_with_cookies(
                     SITE_ORIGIN,
                     AuthMode::WebBrowser {
                         url: url_clone,
@@ -4718,6 +4856,7 @@ impl WorkspaceView {
                     },
                     &dir,
                     proxy_url.as_deref(),
+                    &initial_cookies,
                     cancel,
                 )
             })
@@ -5326,12 +5465,15 @@ impl WorkspaceView {
             };
 
             client.apply_session(&session);
+            let applied_auth_ver = client.auth_cookie_version();
+            let applied_eco_ver = client.eco_cookie_version();
             let session_for_main = session.clone();
-            let _ = spawn_blocking_io(&tokio_rt, move || {
+            let save_main_ok = spawn_blocking_io(&tokio_rt, move || {
                 let _ = delete_eco_cookies();
                 save_session(&session_for_main)
             })
-            .await;
+            .await
+            .is_ok_and(|r| r.is_ok());
 
             let user_res = spawn_tokio(&tokio_rt, async move {
                 let _ = client.refresh_csrf_token().await;
@@ -5340,35 +5482,39 @@ impl WorkspaceView {
             .await
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
-            let _ = this.update(cx, |view, cx| match user_res {
-                Ok(Some(user)) => {
-                    view.set_current_user(Some(user.clone()));
-                    view.clear_ecosystem_session_state();
-                    view.sync_self_profile_tab_after_auth(cx);
-                    view.local_state.active_account = Some(user.username.clone());
-                    view.persist_current_account_slot();
-                    view.notifications_panel.items.clear();
-                    view.chat_overlay.channels = MyChatChannels::default();
-                    view.chat_overlay.active_channel_id = None;
-                    view.chat_overlay.messages.clear();
-                    view.refresh_chat_unread_silent(cx);
-                    view.schedule_preloaded_config_fetch(true, cx);
-                    view.refresh_all(cx);
-                    if view.selected_topic_id.is_some() {
-                        view.refresh_current_topic(cx);
+            let _ = this.update(cx, |view, cx| {
+                if save_main_ok && applied_auth_ver > view.last_persisted_auth_cookie_ver {
+                    view.last_persisted_auth_cookie_ver = applied_auth_ver;
+                }
+                if applied_eco_ver > view.last_persisted_eco_cookie_ver {
+                    view.last_persisted_eco_cookie_ver = applied_eco_ver;
+                }
+                match user_res {
+                    Ok(Some(user)) => {
+                        view.set_current_user(Some(user.clone()));
+                        view.clear_ecosystem_session_state();
+                        view.sync_self_profile_tab_after_auth(cx);
+                        view.local_state.active_account = Some(user.username.clone());
+                        view.persist_current_account_slot();
+                        view.notifications_panel.items.clear();
+                        view.chat_overlay.channels = MyChatChannels::default();
+                        view.chat_overlay.active_channel_id = None;
+                        view.chat_overlay.messages.clear();
+                        view.refresh_all(cx);
+                        view.schedule_post_auth_secondary_fetches(true, cx);
+                        view.show_notice(format!("已切换并激活账号 @{}", user.username), cx);
                     }
-                    view.show_notice(format!("已切换并激活账号 @{}", user.username), cx);
-                }
-                Ok(None) => {
-                    view.set_current_user(None);
-                    view.sync_self_profile_tab_after_auth(cx);
-                    view.show_notice(
-                        format!("账号 @{username} 会话已过期，请通过登录面板重新授权"),
-                        cx,
-                    );
-                }
-                Err(err) => {
-                    view.handle_discourse_error(&err, cx);
+                    Ok(None) => {
+                        view.set_current_user(None);
+                        view.sync_self_profile_tab_after_auth(cx);
+                        view.show_notice(
+                            format!("账号 @{username} 会话已过期，请通过登录面板重新授权"),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        view.handle_discourse_error(&err, cx);
+                    }
                 }
             });
         })
@@ -5912,8 +6058,51 @@ impl WorkspaceView {
         self.unread_notifications_count = unread;
         self.current_user = user;
         if uid != prev_uid {
+            // 登录/切号/登出后重置分类缓存时间戳，确保随后 refresh_all 重新拉取最新可见板块
+            self.site_info_fetched_at = None;
             self.message_bus.set_user(uid);
         }
+    }
+
+    /// 登录后错峰调度次级请求，避免瞬时并发导致 Cloudflare 429 出盾。
+    fn schedule_post_auth_secondary_fetches(
+        &mut self,
+        refresh_topic: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if refresh_topic && self.selected_topic_id.is_some() {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(600))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.selected_topic_id.is_some() {
+                        view.refresh_current_topic(cx);
+                    }
+                });
+            })
+            .detach();
+        }
+        if self.current_user.is_some() {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.current_user.is_some() {
+                        view.refresh_chat_unread_silent(cx);
+                    }
+                });
+            })
+            .detach();
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1500))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.schedule_preloaded_config_fetch(true, cx);
+            });
+        })
+        .detach();
     }
 
     fn sync_self_profile_tab_after_auth(&mut self, cx: &mut Context<Self>) {
@@ -9693,6 +9882,8 @@ impl WorkspaceView {
             let c_user = client.clone();
             let c_site = client.clone();
             let c_topics = client.clone();
+            let boot_auth_ver = client.auth_cookie_version();
+            let boot_eco_ver = client.eco_cookie_version();
 
             let (user_res, site_res, topics_res) = spawn_tokio(&tokio_rt, async move {
                 futures::join!(
@@ -9714,6 +9905,7 @@ impl WorkspaceView {
                 view.apply_bootstrap_results(
                     req_gen,
                     had_saved_auth,
+                    (boot_auth_ver, boot_eco_ver),
                     load_err_msg,
                     user_res,
                     site_res,
@@ -9730,6 +9922,7 @@ impl WorkspaceView {
         &mut self,
         req_gen: u64,
         had_saved_auth: bool,
+        boot_cookie_vers: (u64, u64),
         load_err_msg: Option<String>,
         user_res: Result<Option<CurrentUser>, DiscourseError>,
         site_res: Result<SiteInfo, DiscourseError>,
@@ -9740,6 +9933,8 @@ impl WorkspaceView {
             return;
         }
         self.topics_loading = false;
+        self.last_persisted_auth_cookie_ver = boot_cookie_vers.0;
+        self.last_persisted_eco_cookie_ver = boot_cookie_vers.1;
 
         match user_res {
             Ok(Some(user)) => {
@@ -11289,6 +11484,7 @@ impl WorkspaceView {
                         }
                     };
 
+                    let saved_auth_ver = client.auth_cookie_version();
                     let session_to_save = client.export_session(&verified_user);
                     let save_res =
                         spawn_blocking_io(&tokio_rt, move || save_session(&session_to_save)).await;
@@ -11308,10 +11504,10 @@ impl WorkspaceView {
                         view.pending_oauth_otp = None;
                         view.pending_oauth_api_key = None;
                         view.cf_challenge_url = None;
-
-                        view.refresh_all(cx);
-                        if view.selected_topic_id.is_some() {
-                            view.refresh_current_topic(cx);
+                        if save_err_msg.is_none()
+                            && saved_auth_ver > view.last_persisted_auth_cookie_ver
+                        {
+                            view.last_persisted_auth_cookie_ver = saved_auth_ver;
                         }
 
                         if let Some(ref user) = verified_user {
@@ -11319,8 +11515,8 @@ impl WorkspaceView {
                             view.set_current_user(Some(user.clone()));
                             view.sync_self_profile_tab_after_auth(cx);
                             view.persist_current_account_slot();
-                            view.refresh_chat_unread_silent(cx);
-                            view.schedule_preloaded_config_fetch(true, cx);
+                            view.refresh_all(cx);
+                            view.schedule_post_auth_secondary_fetches(true, cx);
                             view.show_notice(
                                 if save_err_msg.is_none() {
                                     format!(
@@ -11336,6 +11532,10 @@ impl WorkspaceView {
                                 cx,
                             );
                         } else {
+                            view.refresh_all(cx);
+                            if view.selected_topic_id.is_some() {
+                                view.refresh_current_topic(cx);
+                            }
                             view.show_notice(
                                 "已写入认证会话，正在刷新列表（如仍未生效请尝试刷新）",
                                 cx,
@@ -11475,11 +11675,18 @@ impl WorkspaceView {
         cx.notify();
 
         let client = self.client.clone();
+        let initial_cookies = client.export_cookies_for_webview();
         let tokio_rt = self.tokio_rt.clone();
         let proxy_url = self.app_settings.active_proxy_url().map(str::to_string);
         cx.spawn(async move |this, cx| {
-            let auth_res =
-                spawn_webview_thread_cancellable(mode.clone(), proxy_url, cancel, delay).await;
+            let auth_res = spawn_webview_thread_cancellable(
+                mode.clone(),
+                proxy_url,
+                initial_cookies,
+                cancel,
+                delay,
+            )
+            .await;
             match auth_res {
                 Ok(result) => {
                     let applied = Self::sync_webview_result_to_session(
@@ -11496,6 +11703,11 @@ impl WorkspaceView {
                         view.cf_auto_last_attempt_at = Some(finished_at);
                         view.cf_cancel_flag = None;
                         view.client.set_cf_verifying(false);
+                        if let Some(ver) = applied.saved_auth_cookie_ver
+                            && ver > view.last_persisted_auth_cookie_ver
+                        {
+                            view.last_persisted_auth_cookie_ver = ver;
+                        }
                         let manual_after = view.pending_manual_cf_after_cancel.take();
 
                         if !applied.cf_clearance_refreshed {
@@ -11646,6 +11858,7 @@ impl WorkspaceView {
             }
         };
 
+        let auth_ver = client.auth_cookie_version();
         let session_to_save = client.export_session(&verified_user);
         let save_res = spawn_blocking_io(tokio_rt, move || save_session(&session_to_save)).await;
         let save_err_msg = match save_res {
@@ -11659,11 +11872,13 @@ impl WorkspaceView {
                 Some(format!("{err:#}"))
             }
         };
+        let saved_auth_cookie_ver = save_err_msg.is_none().then_some(auth_ver);
 
         SyncedWebviewSession {
             verified_user,
             save_err_msg,
             cf_clearance_refreshed,
+            saved_auth_cookie_ver,
         }
     }
 
@@ -11715,9 +11930,6 @@ impl WorkspaceView {
             self.set_current_user(Some(user.clone()));
             self.sync_self_profile_tab_after_auth(cx);
             self.persist_current_account_slot();
-            if user_changed && !is_cf_mode {
-                self.refresh_chat_unread_silent(cx);
-            }
             self.pending_oauth_otp = None;
             self.pending_oauth_api_key = None;
         } else if is_cf_mode && !had_user {
@@ -11732,17 +11944,14 @@ impl WorkspaceView {
         if should_refresh_list {
             self.refresh_all(cx);
         }
-        if !is_cf_mode && verified_user.is_some() {
-            self.schedule_preloaded_config_fetch(true, cx);
-        }
         if !is_cf_mode {
             if let Some((tid, post_no)) = retry_topic {
                 self.select_topic(tid, post_no, cx);
-            } else if !should_refresh_list
-                && self.selected_topic_id.is_some()
-                && (user_changed || had_cf_block)
-            {
-                self.refresh_current_topic(cx);
+            }
+            let need_topic_refresh =
+                retry_topic.is_none() && !should_refresh_list && (user_changed || had_cf_block);
+            if verified_user.is_some() || need_topic_refresh {
+                self.schedule_post_auth_secondary_fetches(need_topic_refresh, cx);
             }
         }
 
@@ -11833,6 +12042,11 @@ impl WorkspaceView {
         );
 
         let client = self.client.clone();
+        let initial_cookies = if matches!(mode, AuthMode::Login) {
+            Vec::new()
+        } else {
+            client.export_cookies_for_webview()
+        };
         let tokio_rt = self.tokio_rt.clone();
         let had_user = self.current_user.is_some();
         let cached_user = self.current_user.clone();
@@ -11840,8 +12054,14 @@ impl WorkspaceView {
         let proxy_url = self.app_settings.active_proxy_url().map(str::to_string);
 
         cx.spawn(async move |this, cx| {
-            let auth_res =
-                spawn_webview_thread_cancellable(mode.clone(), proxy_url, cancel, delay).await;
+            let auth_res = spawn_webview_thread_cancellable(
+                mode.clone(),
+                proxy_url,
+                initial_cookies,
+                cancel,
+                delay,
+            )
+            .await;
 
             match auth_res {
                 Ok(result) => {
@@ -11872,6 +12092,11 @@ impl WorkspaceView {
                         view.webview_last_closed_at = Some(Instant::now());
                         view.auth_in_flight = false;
                         view.client.set_cf_verifying(false);
+                        if let Some(ver) = applied.saved_auth_cookie_ver
+                            && ver > view.last_persisted_auth_cookie_ver
+                        {
+                            view.last_persisted_auth_cookie_ver = ver;
+                        }
                         view.apply_webview_auth_success(
                             &mode,
                             prev_user_id,
@@ -11910,6 +12135,8 @@ impl WorkspaceView {
     pub(crate) fn logout(&mut self, cx: &mut Context<Self>) {
         self.flush_reading_timings();
         self.client.clear_session();
+        self.last_persisted_auth_cookie_ver = self.client.auth_cookie_version();
+        self.last_persisted_eco_cookie_ver = self.client.eco_cookie_version();
         self.clear_ecosystem_session_state();
         self.set_current_user(None);
         self.sync_self_profile_tab_after_auth(cx);
