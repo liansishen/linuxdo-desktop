@@ -208,18 +208,27 @@ impl PopupState {
         };
 
         let state_weak = Rc::downgrade(state_rc);
-        let origin_wide = if is_web_browser {
-            // 空 URI 表示导出当前 WebView2 Profile 下的全部站点 Cookie（含 Connect 与子站 OAuth Cookie）
-            Vec::from([0u16])
+        let origin_wide_opt = if is_web_browser {
+            // 传入 NULL URI 导出当前 WebView2 Profile 下的全部站点 Cookie（含 Connect 与子站 OAuth Cookie）
+            None
         } else {
-            to_wide_null(&site_origin)
+            Some(to_wide_null(&site_origin))
+        };
+        let fallback_domain = {
+            let host = extract_host(&site_origin);
+            if host.is_empty() {
+                ".linux.do".to_string()
+            } else {
+                format!(".{host}")
+            }
         };
         let handler = GetCookiesCompletedHandler::create(Box::new(move |error_code, list| {
             let Some(state_rc) = state_weak.upgrade() else {
                 return Ok(());
             };
             let cookies = if error_code.is_ok() {
-                list.map(|l| read_cookie_list(&l)).unwrap_or_default()
+                list.map(|l| read_cookie_list(&l, &fallback_domain))
+                    .unwrap_or_default()
             } else {
                 Vec::new()
             };
@@ -288,6 +297,12 @@ impl PopupState {
             }
 
             if manual_close || s.closing {
+                if matches!(s.mode, AuthMode::WebBrowser { .. }) {
+                    info!(
+                        cookie_count = cookies.len(),
+                        "内置浏览器已同步全部站点 Cookie"
+                    );
+                }
                 let result = if matches!(s.mode, AuthMode::WebBrowser { .. })
                     || has_usable_manual_cookies(&cookies)
                 {
@@ -314,7 +329,11 @@ impl PopupState {
             Ok(())
         }));
 
-        if let Err(err) = unsafe { cookie_mgr.GetCookies(PCWSTR::from_raw(origin_wide.as_ptr()), &handler) } {
+        let origin_pcwstr = origin_wide_opt
+            .as_ref()
+            .map(|w| PCWSTR::from_raw(w.as_ptr()))
+            .unwrap_or(PCWSTR::null());
+        if let Err(err) = unsafe { cookie_mgr.GetCookies(origin_pcwstr, &handler) } {
             warn!("调用 GetCookies 失败: {err:?}");
             let mut s = state_rc.borrow_mut();
             s.sampling_in_flight = false;
@@ -816,6 +835,14 @@ fn read_initial_cookies_blocking(
     let webview2: ICoreWebView2_2 = webview.cast()?;
     let cookie_mgr = unsafe { webview2.CookieManager() }?;
     let origin_wide = to_wide_null(site_origin);
+    let fallback_domain = {
+        let host = extract_host(site_origin);
+        if host.is_empty() {
+            ".linux.do".to_string()
+        } else {
+            format!(".{host}")
+        }
+    };
     let (tx, rx) = mpsc::channel();
 
     GetCookiesCompletedHandler::wait_for_async_operation(
@@ -826,7 +853,9 @@ fn read_initial_cookies_blocking(
         }),
         Box::new(move |error_code, list| {
             error_code?;
-            let cookies = list.map(|l| read_cookie_list(&l)).unwrap_or_default();
+            let cookies = list
+                .map(|l| read_cookie_list(&l, &fallback_domain))
+                .unwrap_or_default();
             let _ = tx.send(cookies);
             Ok(())
         }),
@@ -978,7 +1007,7 @@ fn inject_cookies_into_webview(
     );
 }
 
-fn read_cookie_list(list: &ICoreWebView2CookieList) -> Vec<StoredCookie> {
+fn read_cookie_list(list: &ICoreWebView2CookieList, fallback_domain: &str) -> Vec<StoredCookie> {
     let mut count = 0_u32;
     if unsafe { list.Count(&mut count) }.is_err() {
         return Vec::new();
@@ -1020,7 +1049,7 @@ fn read_cookie_list(list: &ICoreWebView2CookieList) -> Vec<StoredCookie> {
             name,
             value,
             domain: if domain.is_empty() {
-                ".linux.do".to_string()
+                fallback_domain.to_string()
             } else {
                 domain
             },

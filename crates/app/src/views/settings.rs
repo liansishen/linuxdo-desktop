@@ -13,8 +13,9 @@ use gpui_kit::{
     },
     div, prelude::FluentBuilder as _, px, rgba,
 };
-use linuxdo_core::settings::{
-    AiProviderKind, FontPreset, MojianAccent, ThemeModePreference, ThemeSkin,
+use linuxdo_core::{
+    ForumSite,
+    settings::{AiProviderKind, FontPreset, MojianAccent, ThemeModePreference, ThemeSkin},
 };
 use linuxdo_discourse::{SiteCategory, TopicListItem};
 use linuxdo_richtext::apply_pangu_spacing;
@@ -162,9 +163,9 @@ impl WorkspaceView {
             CategoryNavMeta {
                 category: SettingsCategory::DataAbout,
                 label: "数据、备份与关于",
-                desc: "启动 / 缓存 / 备份与目录",
+                desc: "站点 / 启动 / 缓存 / 备份",
                 icon: Icon::new(IconName::Settings),
-                keywords: "启动 加载 记住 标签 托盘 缓存 媒体 清理 退出 数据目录 历史 备份 导出 导入 json 关于 版本 多账号",
+                keywords: "站点 切换 idc flare linux.do idcflare 启动 加载 记住 标签 托盘 缓存 媒体 清理 退出 数据目录 历史 备份 导出 导入 json 关于 版本 多账号",
             },
         ];
 
@@ -462,9 +463,130 @@ impl WorkspaceView {
                 ];
                 Self::render_settings_card(
                     "数据、缓存、备份与关于",
-                    "管理启动加载策略、分项本地媒体/WebView 缓存、配置 JSON 导入导出与目录快捷访问",
+                    "管理社区站点切换、启动加载策略、分项本地媒体/WebView 缓存、配置 JSON 导入导出与目录快捷访问",
                     palette,
                     vec![
+                        v_flex()
+                            .gap_2()
+                            .p_3()
+                            .rounded(px(10.))
+                            .bg(palette.background)
+                            .border_1()
+                            .border_color(palette.border.opacity(0.75))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_semibold()
+                                            .text_color(palette.text_primary)
+                                            .child("社区站点切换（支持 LINUX DO 与 IDC Flare）"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(palette.accent)
+                                            .child(format!(
+                                                "当前：{} ({})",
+                                                self.active_site.display_name(),
+                                                self.active_site.host()
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(palette.text_muted)
+                                    .child("各站点的登录凭据、浏览历史、稍后再看、快捷板块与 WebView2 缓存空间彼此独立，切换后即刻热更新无需重启。"),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_2p5()
+                                    .flex_wrap()
+                                    .children(ForumSite::ALL.into_iter().enumerate().map(
+                                        |(idx, site)| {
+                                            let active = self.active_site == site;
+                                            h_flex()
+                                                .id(("set-site-switch-card", idx))
+                                                .flex_1()
+                                                .min_w(px(210.))
+                                                .p_2p5()
+                                                .rounded(px(9.))
+                                                .cursor_pointer()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .bg(if active {
+                                                    palette.accent_soft
+                                                } else {
+                                                    palette.surface1
+                                                })
+                                                .border_1()
+                                                .border_color(if active {
+                                                    palette.accent
+                                                } else {
+                                                    palette.border.opacity(0.75)
+                                                })
+                                                .hover(|s| s.border_color(palette.accent))
+                                                .on_click(cx.listener(move |view, _, _, cx| {
+                                                    view.switch_site(site, cx);
+                                                }))
+                                                .child(
+                                                    h_flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .px_2()
+                                                                .py(px(2.))
+                                                                .rounded(px(6.))
+                                                                .bg(if active {
+                                                                    palette.accent
+                                                                } else {
+                                                                    palette.surface2
+                                                                })
+                                                                .text_size(px(11.))
+                                                                .font_bold()
+                                                                .text_color(if active {
+                                                                    palette.on_accent
+                                                                } else {
+                                                                    palette.text_secondary
+                                                                })
+                                                                .child(site.short_badge()),
+                                                        )
+                                                        .child(
+                                                            v_flex()
+                                                                .gap(px(1.))
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(13.))
+                                                                        .font_semibold()
+                                                                        .text_color(palette.text_primary)
+                                                                        .child(site.display_name()),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(11.5))
+                                                                        .text_color(palette.text_muted)
+                                                                        .child(site.host()),
+                                                                ),
+                                                        ),
+                                                )
+                                                .when(active, |card| {
+                                                    card.child(
+                                                        Icon::new(IconName::Check)
+                                                            .size(px(15.))
+                                                            .text_color(palette.accent),
+                                                    )
+                                                })
+                                        },
+                                    )),
+                            )
+                            .into_any_element(),
                         Self::render_toggle_row(
                             "set-auto-load-startup-btn",
                             "启动后自动拉取最新话题流",
@@ -1443,8 +1565,8 @@ impl WorkspaceView {
                 ),
                 Self::render_toggle_row(
                     "set-clipboard-link-btn",
-                    "剪贴板 Linux.do 链接自动检测",
-                    "切回主窗口时自动识别剪贴板中以 https://linux.do/t/ 开头的链接并弹出「打开话题」直达提示",
+                    "剪贴板社区链接自动检测",
+                    "切回主窗口时自动识别剪贴板中当前活跃站点（/t/）的话题链接并弹出「打开话题」直达提示",
                     s.clipboard_link_detection,
                     palette,
                     cx.listener(|view, _, _, cx| {

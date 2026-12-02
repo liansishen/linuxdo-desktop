@@ -8,6 +8,9 @@ pub mod notifications;
 pub mod paths;
 pub mod settings;
 pub mod shell;
+pub mod site;
 pub mod time;
 pub mod tray;
 pub mod updater;
+
+pub use site::ForumSite;

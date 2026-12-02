@@ -38,6 +38,8 @@ pub enum MessageBusCommand {
         long_polling_base_url: Option<String>,
         shared_session_key: Option<String>,
     },
+    /// 切换社区站点时清空全部订阅、轮询光标与退避状态。
+    ResetForSiteSwitch,
     /// 停止后台轮询循环。
     Stop,
 }
@@ -88,6 +90,11 @@ impl MessageBusHandle {
             long_polling_base_url,
             shared_session_key,
         });
+    }
+
+    /// 请求重置所有订阅频道、轮询配置与游标，供无重启切换社区站点使用。
+    pub fn reset_for_site_switch(&self) {
+        let _ = self.cmd_tx.send(MessageBusCommand::ResetForSiteSwitch);
     }
 
     /// 请求安全退出后台推送循环。
@@ -219,6 +226,12 @@ fn apply_command_internal(
                 normalize_non_empty_trimmed(shared_session_key, false);
             false
         }
+        MessageBusCommand::ResetForSiteSwitch => {
+            channels.clear();
+            *paused_by_cf = false;
+            *runtime_config = MessageBusRuntimeConfig::default();
+            true
+        }
         MessageBusCommand::Stop => {
             if !*stopped {
                 *stopped = true;
@@ -268,13 +281,20 @@ fn apply_command_with_delay_and_config(
     wait_until: &mut Option<tokio::time::Instant>,
     runtime_config: &mut MessageBusRuntimeConfig,
 ) {
+    if matches!(cmd, MessageBusCommand::ResetForSiteSwitch) {
+        let _ = apply_command_internal(cmd, channels, paused_by_cf, stopped, runtime_config);
+        *wait_until = None;
+        return;
+    }
     let extra_delay = match &cmd {
         MessageBusCommand::ResumeAfterCf => Some(RESUME_AFTER_CF_DELAY),
         MessageBusCommand::SetUser(_)
         | MessageBusCommand::SetTopic(_)
         | MessageBusCommand::SetChatChannel(_)
         | MessageBusCommand::SetAiSummaryTopic(_) => Some(CHANNEL_CHANGE_DEBOUNCE),
-        MessageBusCommand::Configure { .. } | MessageBusCommand::Stop => None,
+        MessageBusCommand::Configure { .. }
+        | MessageBusCommand::Stop
+        | MessageBusCommand::ResetForSiteSwitch => None,
     };
     let changed = apply_command_internal(cmd, channels, paused_by_cf, stopped, runtime_config);
     if !changed {
@@ -292,8 +312,38 @@ fn apply_command_with_delay_and_config(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn dispatch_loop_command(
+    cmd: MessageBusCommand,
+    channels: &mut HashMap<String, i64>,
+    paused_by_cf: &mut bool,
+    stopped: &mut bool,
+    wait_until: &mut Option<tokio::time::Instant>,
+    runtime_config: &mut MessageBusRuntimeConfig,
+    client_id: &mut String,
+    seq: &mut u64,
+    fail_count: &mut u32,
+    consecutive_404: &mut u32,
+) {
+    let is_reset = matches!(cmd, MessageBusCommand::ResetForSiteSwitch);
+    apply_command_with_delay_and_config(
+        cmd,
+        channels,
+        paused_by_cf,
+        stopped,
+        wait_until,
+        runtime_config,
+    );
+    if is_reset {
+        *client_id = generate_client_id();
+        *seq = 0;
+        *fail_count = 0;
+        *consecutive_404 = 0;
+    }
+}
+
 async fn run_loop(
-    client_id: String,
+    mut client_id: String,
     client: DiscourseClient,
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<MessageBusCommand>,
     event_tx: futures_mpsc::UnboundedSender<MessageBusEvent>,
@@ -309,13 +359,17 @@ async fn run_loop(
 
     while !stopped {
         while let Ok(cmd) = cmd_rx.try_recv() {
-            apply_command_with_delay_and_config(
+            dispatch_loop_command(
                 cmd,
                 &mut channels,
                 &mut paused_by_cf,
                 &mut stopped,
                 &mut wait_until,
                 &mut runtime_config,
+                &mut client_id,
+                &mut seq,
+                &mut fail_count,
+                &mut consecutive_404,
             );
         }
         if stopped {
@@ -324,13 +378,17 @@ async fn run_loop(
 
         if channels.is_empty() || paused_by_cf {
             match cmd_rx.recv().await {
-                Some(cmd) => apply_command_with_delay_and_config(
+                Some(cmd) => dispatch_loop_command(
                     cmd,
                     &mut channels,
                     &mut paused_by_cf,
                     &mut stopped,
                     &mut wait_until,
                     &mut runtime_config,
+                    &mut client_id,
+                    &mut seq,
+                    &mut fail_count,
+                    &mut consecutive_404,
                 ),
                 None => break,
             }
@@ -345,13 +403,17 @@ async fn run_loop(
                 match select(cmd_fut, sleep_fut).await {
                     Either::Left((cmd, _)) => {
                         match cmd {
-                            Some(c) => apply_command_with_delay_and_config(
+                            Some(c) => dispatch_loop_command(
                                 c,
                                 &mut channels,
                                 &mut paused_by_cf,
                                 &mut stopped,
                                 &mut wait_until,
                                 &mut runtime_config,
+                                &mut client_id,
+                                &mut seq,
+                                &mut fail_count,
+                                &mut consecutive_404,
                             ),
                             None => stopped = true,
                         }
@@ -371,7 +433,7 @@ async fn run_loop(
         let poll_base_owned = runtime_config.long_polling_base_url.clone();
         let poll_key_owned = runtime_config.shared_session_key.clone();
 
-        let outcome = {
+        let selected = {
             let cmd_fut = pin!(cmd_rx.recv());
             let poll_fut = pin!(client.poll_message_bus_with_config(
                 &client_id,
@@ -381,22 +443,30 @@ async fn run_loop(
                 poll_key_owned.as_deref(),
             ));
             match select(cmd_fut, poll_fut).await {
-                Either::Left((cmd, _)) => {
-                    match cmd {
-                        Some(c) => apply_command_with_delay_and_config(
-                            c,
-                            &mut channels,
-                            &mut paused_by_cf,
-                            &mut stopped,
-                            &mut wait_until,
-                            &mut runtime_config,
-                        ),
-                        None => stopped = true,
-                    }
-                    continue;
-                }
-                Either::Right((res, _)) => res,
+                Either::Left((cmd, _)) => Err(cmd),
+                Either::Right((res, _)) => Ok(res),
             }
+        };
+        let outcome = match selected {
+            Err(cmd) => {
+                match cmd {
+                    Some(c) => dispatch_loop_command(
+                        c,
+                        &mut channels,
+                        &mut paused_by_cf,
+                        &mut stopped,
+                        &mut wait_until,
+                        &mut runtime_config,
+                        &mut client_id,
+                        &mut seq,
+                        &mut fail_count,
+                        &mut consecutive_404,
+                    ),
+                    None => stopped = true,
+                }
+                continue;
+            }
+            Ok(res) => res,
         };
 
         let delay = match outcome {

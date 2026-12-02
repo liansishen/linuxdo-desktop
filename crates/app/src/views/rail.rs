@@ -11,7 +11,7 @@ use gpui_kit::{
 use super::components::{build_text_tooltip, render_category_icon, render_round_avatar};
 use crate::{
     theme::{ClaudePalette, resolve_category_color},
-    workspace::{CfVerifyPhase, SITE_ORIGIN, WorkspaceTabKind, WorkspaceView},
+    workspace::{CfVerifyPhase, WorkspaceTabKind, WorkspaceView},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +63,79 @@ impl WorkspaceView {
                             view.toggle_rail_expanded(cx);
                         }),
                     ))
+                    .child(
+                        div()
+                            .id("rail-site-switch-btn")
+                            .w_full()
+                            .h(px(36.))
+                            .px_2p5()
+                            .rounded(px(9.))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .when(!expanded, |btn| btn.justify_center())
+                            .when(expanded, |btn| btn.justify_between())
+                            .gap_2()
+                            .bg(if self.site_menu_open {
+                                palette.accent_soft
+                            } else {
+                                palette.background
+                            })
+                            .border_1()
+                            .border_color(if self.site_menu_open {
+                                palette.accent.opacity(0.6)
+                            } else {
+                                palette.border.opacity(0.75)
+                            })
+                            .hover(|s| s.border_color(palette.accent))
+                            .tooltip(build_text_tooltip(if self.active_site.is_linux_do() {
+                                "当前站点：LINUX DO (linux.do)，点击切换站点"
+                            } else {
+                                "当前站点：IDC Flare (idcflare.com)，点击切换站点"
+                            }))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                let next = !view.site_menu_open;
+                                view.close_floating_overlays_only();
+                                view.site_menu_open = next;
+                                cx.notify();
+                            }))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py(px(2.))
+                                            .rounded(px(5.))
+                                            .bg(palette.accent_soft)
+                                            .text_size(px(11.))
+                                            .font_bold()
+                                            .text_color(palette.accent)
+                                            .child(self.active_site.short_badge()),
+                                    )
+                                    .when(expanded, |row| {
+                                        row.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(12.5))
+                                                .font_semibold()
+                                                .text_color(palette.text_primary)
+                                                .child(self.active_site.display_name()),
+                                        )
+                                    }),
+                            )
+                            .when(expanded, |btn| {
+                                btn.child(
+                                    Icon::new(IconName::ChevronDown)
+                                        .size(px(12.))
+                                        .text_color(palette.text_muted),
+                                )
+                            }),
+                    )
                     .child(self.render_rail_action_button(
                         "rail-home-btn",
                         IconName::LayoutDashboard,
@@ -622,7 +695,7 @@ impl WorkspaceView {
                 Some(user) => {
                     let avatar_url = linuxdo_discourse::resolve_avatar_url(
                         &user.avatar_template,
-                        SITE_ORIGIN,
+                        self.site_origin(),
                         96,
                     );
                     let display_name = user

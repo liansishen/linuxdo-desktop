@@ -6,7 +6,8 @@ use std::sync::{
 };
 
 use linuxdo_core::credentials::{
-    StoredCookie, filter_essential_cookies, is_eco_cookie_domain, is_essential_cookie_name,
+    StoredCookie, eco_slot_key_for_cookie, filter_essential_cookies, is_eco_cookie,
+    is_essential_cookie_name,
 };
 use wreq::{
     Uri, Version,
@@ -35,10 +36,39 @@ impl SharedCookieStore {
         self.eco_version.load(Ordering::Relaxed)
     }
 
-    /// 整体替换内存中的 Cookie 集合（通常在恢复本地凭据或 WebView2 完成后调用）。
+    /// 整体替换内存中的 Cookie 集合（通常在跨站重置时调用）。
     pub fn replace_all(&self, new_cookies: Vec<StoredCookie>) {
         if let Ok(mut guard) = self.cookies.write() {
             *guard = new_cookies;
+        }
+    }
+
+    /// 同源刷新或过盾后替换主站等 Cookie，同时保留既有生态子站 Cookie（防止误抹 LDC/CDK/Connect 授权）。
+    pub fn replace_main_preserving_eco(&self, new_cookies: Vec<StoredCookie>) {
+        if let Ok(mut guard) = self.cookies.write() {
+            let mut merged: Vec<StoredCookie> = guard
+                .iter()
+                .filter(|c| is_eco_cookie(c))
+                .cloned()
+                .collect();
+            for cookie in new_cookies {
+                upsert_cookie_inner(&mut merged, cookie);
+            }
+            *guard = merged;
+        }
+    }
+
+    /// 精准清除属于指定生态槽位的 Cookie，并递增生态版本号。
+    pub fn remove_eco_cookies_for_slot(&self, slot_key: &str) {
+        let changed = if let Ok(mut guard) = self.cookies.write() {
+            let before = guard.len();
+            guard.retain(|c| eco_slot_key_for_cookie(&c.name, &c.domain) != Some(slot_key));
+            guard.len() != before
+        } else {
+            false
+        };
+        if changed {
+            self.eco_version.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -52,7 +82,7 @@ impl SharedCookieStore {
                     if is_essential_cookie_name(&cookie.name) {
                         auth_changed = true;
                     }
-                    if is_eco_cookie_domain(&cookie.domain) {
+                    if is_eco_cookie(cookie) {
                         eco_changed = true;
                     }
                 }
@@ -133,11 +163,12 @@ impl CookieStore for SharedCookieStore {
                 };
                 match parse_set_cookie_line(raw, host) {
                     ParsedSetCookie::Set(cookie) => {
+                        let eco_hit = is_eco_cookie(&cookie);
                         if upsert_cookie_inner(&mut guard, cookie.clone()) {
                             if is_essential_cookie_name(&cookie.name) {
                                 auth_changed = true;
                             }
-                            if is_eco_cookie_domain(&cookie.domain) {
+                            if eco_hit {
                                 eco_changed = true;
                             }
                         }
@@ -151,7 +182,7 @@ impl CookieStore for SharedCookieStore {
                             if is_essential_cookie_name(&name) {
                                 auth_changed = true;
                             }
-                            if is_eco_cookie_domain(&domain) {
+                            if eco_slot_key_for_cookie(&name, &domain).is_some() {
                                 eco_changed = true;
                             }
                         }
@@ -425,5 +456,25 @@ mod tests {
         store.set_cookies(&mut [eco_h].iter(), &ldc_url);
         assert_eq!(store.auth_version(), 2);
         assert_eq!(store.eco_version(), 1);
+
+        // 在父域 .linux.do 写入 linux_do_credit_session_id 后，replace_main_preserving_eco 不得丢失它
+        let parent_eco = HeaderValue::from_static(
+            "linux_do_credit_session_id=cred_keep; Domain=.linux.do; Path=/; HttpOnly; Secure",
+        );
+        store.set_cookies(&mut [parent_eco].iter(), &url);
+        assert_eq!(store.eco_version(), 2);
+        store.replace_main_preserving_eco(vec![StoredCookie {
+            name: "_t".to_string(),
+            value: "new_t".to_string(),
+            domain: ".linux.do".to_string(),
+            path: "/".to_string(),
+            secure: true,
+            http_only: true,
+        }]);
+        let all = store.export_all();
+        assert!(all
+            .iter()
+            .any(|c| c.name == "linux_do_credit_session_id" && c.value == "cred_keep"));
+        assert!(all.iter().any(|c| c.name == "_t" && c.value == "new_t"));
     }
 }

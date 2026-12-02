@@ -208,6 +208,21 @@ impl RequestScheduler {
         false
     }
 
+    /// 切换社区站点时清空上一站点的冷却、退避与验证阻塞状态。
+    pub fn reset_rate_limit_state(&self) {
+        self.cf_verifying.store(false, AtomicOrdering::Release);
+        let mut guard = self.inner.lock().expect("调度器锁被污染");
+        guard.bg_backoff_until = None;
+        guard.cf_rate_streak = 0;
+        guard.cf_rate_last_at = None;
+        guard.cf_rate_until = None;
+        guard.cf_rate_recovery_until = None;
+        guard.next_recovery_slot = None;
+        guard.timestamps.clear();
+        guard.next_wake_at = None;
+        guard.next_wake_gen = guard.next_wake_gen.wrapping_add(1);
+    }
+
     /// 记录一次 429 真限流响应，使后续低优先级后台请求进入短暂退避。
     pub fn report_rate_limited(&self, retry_after_secs: Option<u64>) {
         let secs = retry_after_secs

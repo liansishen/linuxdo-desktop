@@ -2711,6 +2711,14 @@ fn clean_excerpt_text(raw: &str) -> String {
         }
     }
     out.replace("&hellip;", "...")
+        .replace("&middot;", "·")
+        .replace("&#183;", "·")
+        .replace("&bull;", "•")
+        .replace("&mdash;", "—")
+        .replace("&ndash;", "–")
+        .replace("&nbsp;", " ")
+        .replace("&ldquo;", "\"")
+        .replace("&rdquo;", "\"")
         .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
@@ -3581,6 +3589,26 @@ pub struct TrustLevelMetric {
     pub met: bool,
 }
 
+/// 信任等级合规配额条目（如“被举报帖子” 1/5、5 个进度槽）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustLevelQuota {
+    pub label: String,
+    pub current: u32,
+    pub limit: u32,
+    pub used_slots: u32,
+    pub total_slots: u32,
+    pub met: bool,
+}
+
+/// 信任等级否决项条目（如“被禁言”、“被封禁”）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustLevelVeto {
+    pub label: String,
+    pub desc: String,
+    pub value: String,
+    pub met: bool,
+}
+
 /// 信任等级升级/保级进度概览（源自 `connect.linux.do` 或本地摘要推算回退）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustLevelProgress {
@@ -3591,6 +3619,26 @@ pub struct TrustLevelProgress {
     pub is_fallback: bool,
     pub metrics: Vec<TrustLevelMetric>,
     pub notes: Vec<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    #[serde(default)]
+    pub badge_text: Option<String>,
+    #[serde(default)]
+    pub all_met: bool,
+    #[serde(default)]
+    pub rings: Vec<TrustLevelMetric>,
+    #[serde(default)]
+    pub bars: Vec<TrustLevelMetric>,
+    #[serde(default)]
+    pub quotas: Vec<TrustLevelQuota>,
+    #[serde(default)]
+    pub vetos: Vec<TrustLevelVeto>,
+    #[serde(default)]
+    pub footer_hint: Option<String>,
+    #[serde(default)]
+    pub status_text: Option<String>,
 }
 
 /// Chat 消息检索分页响应（`/chat/api/search`）。
@@ -4168,6 +4216,45 @@ fn extract_nums_pair(text: &str) -> Option<(u32, u32)> {
     }
 }
 
+/// 检查某处以 `marker` 开头的 HTML 标签头部的 `class="..."` 属性是否包含指定独立类名。
+fn opening_tag_has_class(chunk_after_marker: &str, class_name: &str) -> bool {
+    let head = chunk_after_marker
+        .split('>')
+        .next()
+        .unwrap_or("");
+    head.split(['"', '\'', ' ', '\t', '\r', '\n'])
+        .any(|token| token == class_name)
+}
+
+/// 在区间内查找带指定标记元素的开始属性，判断其是否包含 `class_name`。
+fn marker_element_has_class(scope: &str, marker: &str, class_name: &str) -> bool {
+    let Some(idx) = scope.find(marker) else {
+        return false;
+    };
+    let rest = &scope[idx..];
+    let head = rest.split('>').next().unwrap_or("");
+    head.split(['"', '\'', ' ', '\t', '\r', '\n'])
+        .any(|token| token == class_name)
+}
+
+/// 按起始位置切片到下一个常见模块边界之前，防止跨卡片误读取节点。
+fn slice_until_any_marker<'a>(chunk: &'a str, max_bytes: usize, stop_markers: &[&str]) -> &'a str {
+    let limit = chunk.len().min(max_bytes);
+    let mut end = limit;
+    // 确保不会落在 UTF-8 多字节字符中间
+    while end > 0 && !chunk.is_char_boundary(end) {
+        end -= 1;
+    }
+    let slice = &chunk[..end];
+    let mut cut = slice.len();
+    for m in stop_markers {
+        if let Some(pos) = slice.find(m) {
+            cut = cut.min(pos);
+        }
+    }
+    &slice[..cut]
+}
+
 /// 解析 `https://connect.linux.do/` HTML 中的 TL2/TL3 周期统计卡片。
 pub fn parse_connect_trust_level_html(
     html: &str,
@@ -4176,10 +4263,28 @@ pub fn parse_connect_trust_level_html(
     let card_idx = html
         .find("tl3-ring")
         .or_else(|| html.find("tl3-bar-item"))
+        .or_else(|| html.find("tl3-quota-card"))
         .ok_or_else(|| "页面中未包含信任等级统计卡片".to_string())?;
-    let scope = &html[card_idx.saturating_sub(512)..];
+    let mut card_scope_start = html[..card_idx]
+        .rfind("class=\"card\"")
+        .or_else(|| html[..card_idx].rfind("class=\"card "))
+        .or_else(|| html[..card_idx].rfind("card-header"))
+        .or_else(|| html[..card_idx].rfind("card-title"))
+        .unwrap_or_else(|| card_idx.saturating_sub(1024));
+    while card_scope_start > 0 && !html.is_char_boundary(card_scope_start) {
+        card_scope_start -= 1;
+    }
+    let mut scope_start = card_idx.saturating_sub(512);
+    while scope_start > 0 && !html.is_char_boundary(scope_start) {
+        scope_start -= 1;
+    }
+    let header_scope = &html[card_scope_start..];
+    let scope = &html[scope_start..];
 
-    let period_days = extract_tag_text_by_class_marker(html, "card-subtitle").and_then(|sub| {
+    let title = extract_tag_text_by_class_marker(header_scope, "card-title");
+    let subtitle = extract_tag_text_by_class_marker(header_scope, "card-subtitle");
+
+    let period_days = subtitle.as_deref().and_then(|sub| {
         let mut digits = String::new();
         for ch in sub.chars() {
             if ch.is_ascii_digit() {
@@ -4191,18 +4296,32 @@ pub fn parse_connect_trust_level_html(
         digits.parse::<u32>().ok()
     });
 
-    let mut metrics: Vec<TrustLevelMetric> = Vec::new();
+    let (badge_text, badge_is_success, badge_is_explicit) =
+        if let Some(txt) = extract_tag_text_by_class_marker(header_scope, "badge-success") {
+            (Some(txt), true, true)
+        } else if let Some(txt) = extract_tag_text_by_class_marker(header_scope, "badge-danger") {
+            (Some(txt), false, true)
+        } else if let Some(txt) = extract_tag_text_by_class_marker(header_scope, "badge-warning") {
+            (Some(txt), false, true)
+        } else {
+            (extract_tag_text_by_class_marker(header_scope, "badge"), false, false)
+        };
 
-    for (i, part) in scope.split("tl3-ring\"").skip(1).enumerate() {
-        let _ = i;
-        let window = &part[..part.len().min(600)];
+    let mut rings: Vec<TrustLevelMetric> = Vec::new();
+    for part in scope.split("tl3-ring\"").skip(1) {
+        let window = slice_until_any_marker(
+            part,
+            800,
+            &["tl3-bar-item", "tl3-quota-card", "tl3-veto-item"],
+        );
         let Some(label) = extract_tag_text_by_class_marker(window, "tl3-ring-label") else {
             continue;
         };
         let current = extract_style_css_number(window, "--val").unwrap_or(0);
         let required = extract_style_css_number(window, "--max").unwrap_or(0);
-        let met = required > 0 && current >= required;
-        metrics.push(TrustLevelMetric {
+        let met = marker_element_has_class(window, "tl3-ring-circle", "met")
+            || (required > 0 && current >= required);
+        rings.push(TrustLevelMetric {
             label,
             current,
             required,
@@ -4211,8 +4330,13 @@ pub fn parse_connect_trust_level_html(
         });
     }
 
+    let mut bars: Vec<TrustLevelMetric> = Vec::new();
     for part in scope.split("tl3-bar-item").skip(1) {
-        let window = &part[..part.len().min(700)];
+        let window = slice_until_any_marker(
+            part,
+            900,
+            &["tl3-quota-card", "tl3-veto-item", "tl3-ring\""],
+        );
         let Some(label) = extract_tag_text_by_class_marker(window, "tl3-bar-label") else {
             continue;
         };
@@ -4226,9 +4350,10 @@ pub fn parse_connect_trust_level_html(
                     extract_style_css_number(window, "--max").unwrap_or(0),
                 )
             });
-        let met = required > 0 && current >= required;
-        if !metrics.iter().any(|m| m.label == label) {
-            metrics.push(TrustLevelMetric {
+        let met = marker_element_has_class(window, "tl3-bar-fill", "met")
+            || (required > 0 && current >= required);
+        if !bars.iter().any(|m| m.label == label) && !rings.iter().any(|m| m.label == label) {
+            bars.push(TrustLevelMetric {
                 label,
                 current,
                 required,
@@ -4238,16 +4363,125 @@ pub fn parse_connect_trust_level_html(
         }
     }
 
-    if metrics.is_empty() {
+    let mut quotas: Vec<TrustLevelQuota> = Vec::new();
+    for part in scope.split("tl3-quota-card").skip(1) {
+        let met = !opening_tag_has_class(part, "unmet");
+        let window = slice_until_any_marker(part, 1200, &["tl3-veto-item", "card-footer"]);
+        let Some(label) = extract_tag_text_by_class_marker(window, "tl3-quota-label") else {
+            continue;
+        };
+        let nums_text = extract_tag_text_by_class_marker(window, "tl3-quota-nums");
+        let (current, limit) = nums_text
+            .as_deref()
+            .and_then(extract_nums_pair)
+            .unwrap_or((0, 5));
+
+        let mut total_slots = 0_u32;
+        let mut used_slots = 0_u32;
+        for slot_part in window.split("tl3-slot").skip(1) {
+            // 排除外层容器 `tl3-slots` 等类名误匹配，仅计数独立的 `tl3-slot` 槽位元素
+            if slot_part
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                continue;
+            }
+            total_slots += 1;
+            if opening_tag_has_class(slot_part, "used") {
+                used_slots += 1;
+            }
+        }
+        let total_slots = if total_slots == 0 {
+            limit.clamp(1, 10).max(5)
+        } else {
+            total_slots
+        };
+        if used_slots == 0 && current > 0 {
+            used_slots = current.min(total_slots);
+        }
+
+        quotas.push(TrustLevelQuota {
+            label,
+            current,
+            limit,
+            used_slots,
+            total_slots,
+            met,
+        });
+    }
+
+    let mut vetos: Vec<TrustLevelVeto> = Vec::new();
+    for part in scope.split("tl3-veto-item").skip(1) {
+        let met = !opening_tag_has_class(part, "unmet");
+        let window = slice_until_any_marker(part, 1400, &["card-footer", "status-met", "status-unmet"]);
+        let face_slice = if met {
+            window
+                .find("tl3-veto-front")
+                .map(|i| &window[i..])
+                .unwrap_or(window)
+        } else {
+            window
+                .find("tl3-veto-back")
+                .map(|i| &window[i..])
+                .or_else(|| window.find("tl3-veto-front").map(|i| &window[i..]))
+                .unwrap_or(window)
+        };
+        let Some(label) = extract_tag_text_by_class_marker(face_slice, "tl3-veto-label") else {
+            continue;
+        };
+        let desc = extract_tag_text_by_class_marker(face_slice, "tl3-veto-desc")
+            .unwrap_or_else(|| "过去 6 个月".to_string());
+        let value = extract_tag_text_by_class_marker(face_slice, "tl3-veto-value")
+            .unwrap_or_else(|| "0".to_string());
+        vetos.push(TrustLevelVeto {
+            label,
+            desc,
+            value,
+            met,
+        });
+    }
+
+    let mut metrics = Vec::with_capacity(rings.len() + bars.len());
+    metrics.extend(rings.iter().cloned());
+    metrics.extend(bars.iter().cloned());
+
+    if metrics.is_empty() && quotas.is_empty() {
         return Err("未能从 Connect 页面提取出有效指标".to_string());
     }
 
+    let footer_hint = extract_tag_text_by_class_marker(header_scope, "text-hint");
+    let (status_text, status_is_met) =
+        if let Some(txt) = extract_tag_text_by_class_marker(header_scope, "status-met") {
+            (Some(txt), Some(true))
+        } else if let Some(txt) = extract_tag_text_by_class_marker(header_scope, "status-unmet") {
+            (Some(txt), Some(false))
+        } else {
+            (
+                extract_tag_text_by_class_marker(header_scope, "card-footer"),
+                None,
+            )
+        };
+
+    let all_met = if badge_is_explicit {
+        badge_is_success
+    } else if let Some(sm) = status_is_met {
+        sm
+    } else {
+        metrics.iter().all(|m| m.met)
+            && quotas.iter().all(|q| q.met)
+            && vetos.iter().all(|v| v.met)
+    };
+
     let mut notes = Vec::new();
-    if let Some(subtitle) = extract_tag_text_by_class_marker(html, "card-subtitle") {
-        notes.push(subtitle);
+    if let Some(sub) = subtitle.as_ref() {
+        notes.push(sub.clone());
     }
-    if let Some(status_note) = extract_tag_text_by_class_marker(html, "card-footer") {
-        notes.push(status_note);
+    if let Some(hint) = footer_hint.as_ref() {
+        notes.push(hint.clone());
+    }
+    if let Some(st) = status_text.as_ref() {
+        notes.push(st.clone());
     }
 
     let target_level = if current_level >= 3 {
@@ -4264,6 +4498,16 @@ pub fn parse_connect_trust_level_html(
         is_fallback: false,
         metrics,
         notes,
+        title,
+        subtitle,
+        badge_text,
+        all_met,
+        rings,
+        bars,
+        quotas,
+        vetos,
+        footer_hint,
+        status_text,
     })
 }
 
@@ -4275,7 +4519,7 @@ pub fn build_fallback_trust_level_progress(
 ) -> TrustLevelProgress {
     let s = summary.cloned().unwrap_or_default();
     let minutes_read = (s.time_read_secs / 60) as u32;
-    let (target_level, period_days, metrics) = match current_level {
+    let (target_level, period_days, rings, bars) = match current_level {
         0 => (
             1,
             None,
@@ -4302,34 +4546,37 @@ pub fn build_fallback_trust_level_progress(
                     met: minutes_read >= 10,
                 },
             ],
+            Vec::new(),
         ),
         1 => (
             2,
             None,
             vec![
                 TrustLevelMetric {
-                    label: "累计访问天数".to_string(),
+                    label: "访问天数".to_string(),
                     current: s.days_visited,
                     required: 15,
                     suffix: "天".to_string(),
                     met: s.days_visited >= 15,
                 },
                 TrustLevelMetric {
-                    label: "浏览话题数".to_string(),
+                    label: "浏览话题".to_string(),
                     current: s.topics_entered,
                     required: 20,
                     suffix: "篇".to_string(),
                     met: s.topics_entered >= 20,
                 },
                 TrustLevelMetric {
-                    label: "阅读帖子数".to_string(),
+                    label: "浏览帖子".to_string(),
                     current: s.posts_read_count,
                     required: 100,
                     suffix: "条".to_string(),
                     met: s.posts_read_count >= 100,
                 },
+            ],
+            vec![
                 TrustLevelMetric {
-                    label: "累计阅读时长".to_string(),
+                    label: "累计阅读时长（分钟）".to_string(),
                     current: minutes_read,
                     required: 60,
                     suffix: "分钟".to_string(),
@@ -4356,35 +4603,37 @@ pub fn build_fallback_trust_level_progress(
             Some(100),
             vec![
                 TrustLevelMetric {
-                    label: "累计访问天数（近百日需 50）".to_string(),
+                    label: "访问天数".to_string(),
                     current: s.days_visited,
                     required: 50,
                     suffix: "天".to_string(),
                     met: s.days_visited >= 50,
                 },
                 TrustLevelMetric {
-                    label: "浏览话题数（近百日需 500）".to_string(),
+                    label: "浏览话题".to_string(),
                     current: s.topics_entered,
                     required: 500,
                     suffix: "篇".to_string(),
                     met: s.topics_entered >= 500,
                 },
                 TrustLevelMetric {
-                    label: "阅读帖子数（参考 20000）".to_string(),
+                    label: "浏览帖子".to_string(),
                     current: s.posts_read_count,
                     required: 20_000,
                     suffix: "条".to_string(),
                     met: s.posts_read_count >= 20_000,
                 },
+            ],
+            vec![
                 TrustLevelMetric {
-                    label: "送出点赞（近百日需 30）".to_string(),
+                    label: "送出点赞".to_string(),
                     current: s.likes_given,
                     required: 30,
                     suffix: "次".to_string(),
                     met: s.likes_given >= 30,
                 },
                 TrustLevelMetric {
-                    label: "收到点赞（近百日需 20）".to_string(),
+                    label: "收到点赞".to_string(),
                     current: s.likes_received,
                     required: 20,
                     suffix: "次".to_string(),
@@ -4393,6 +4642,28 @@ pub fn build_fallback_trust_level_progress(
             ],
         ),
     };
+
+    let mut metrics = Vec::with_capacity(rings.len() + bars.len());
+    metrics.extend(rings.iter().cloned());
+    metrics.extend(bars.iter().cloned());
+    let all_met = !metrics.is_empty() && metrics.iter().all(|m| m.met);
+
+    let title = Some(format!("信任级别 {target_level} 的要求"));
+    let subtitle = Some(match period_days {
+        Some(days) => format!("过去 {days} 天内的数据（论坛摘要估算）"),
+        None => "历史统计摘要估算".to_string(),
+    });
+    let badge_text = Some(if all_met {
+        "已达到".to_string()
+    } else {
+        "进行中".to_string()
+    });
+    let footer_hint = Some("以上\"话题\"指主帖，\"帖子\"即传统意义的回复。".to_string());
+    let status_text = Some(if all_met {
+        format!("已达到信任级别 {target_level} 基础活跃指标，请保持。")
+    } else {
+        format!("部分指标尚未达到信任级别 {target_level} 要求。")
+    });
 
     let mut notes = vec![
         "当前展示基于账号历史统计摘要估算的等级进度参考；TL2/TL3 滚动 100 天精准考核指标由 connect.linux.do 提供。".to_string(),
@@ -4409,6 +4680,16 @@ pub fn build_fallback_trust_level_progress(
         is_fallback: true,
         metrics,
         notes,
+        title,
+        subtitle,
+        badge_text,
+        all_met,
+        rings,
+        bars,
+        quotas: Vec::new(),
+        vetos: Vec::new(),
+        footer_hint,
+        status_text,
     }
 }
 
@@ -5432,6 +5713,97 @@ mod tests {
         assert!(progress.metrics[0].met);
         assert_eq!(progress.metrics[1].current, 12000);
         assert!(!progress.metrics[1].met);
+
+        let full_connect_html = r#"
+            <div class="card">
+                <div class="card-header">
+                    <div>
+                        <h2 class="card-title">信任级别 3 的要求</h2>
+                        <p class="card-subtitle">@liansishen &middot; 过去 100 天内的数据</p>
+                    </div>
+                    <span class="badge badge-success">已达到</span>
+                </div>
+                <div class="tl3-rings">
+                    <div class="tl3-ring">
+                        <div class="tl3-ring-circle met" style="--val: 100; --max: 50;"></div>
+                        <span class="tl3-ring-label">访问天数</span>
+                    </div>
+                    <div class="tl3-ring">
+                        <div class="tl3-ring-circle met" style="--val: 20770; --max: 500;"></div>
+                        <span class="tl3-ring-label">浏览话题</span>
+                    </div>
+                    <div class="tl3-ring">
+                        <div class="tl3-ring-circle met" style="--val: 220100; --max: 20000;"></div>
+                        <span class="tl3-ring-label">浏览帖子</span>
+                    </div>
+                </div>
+                <div class="tl3-bars">
+                    <div class="tl3-bar-item">
+                        <span class="tl3-bar-label">回复话题</span>
+                        <span class="tl3-bar-nums">1,570/10</span>
+                        <div class="tl3-bar-fill met" style="--val: 1570; --max: 10;"></div>
+                    </div>
+                </div>
+                <div class="tl3-quotas">
+                    <div class="tl3-quota-card">
+                        <span class="tl3-quota-label">被举报帖子</span>
+                        <span class="tl3-quota-nums">1 / 5</span>
+                        <div class="tl3-slots">
+                            <span class="tl3-slot used"></span>
+                            <span class="tl3-slot"></span>
+                            <span class="tl3-slot"></span>
+                            <span class="tl3-slot"></span>
+                            <span class="tl3-slot"></span>
+                        </div>
+                    </div>
+                    <div class="tl3-quota-card unmet">
+                        <span class="tl3-quota-label">举报用户</span>
+                        <span class="tl3-quota-nums">5 / 5</span>
+                    </div>
+                </div>
+                <div class="tl3-vetos">
+                    <div class="tl3-veto-item">
+                        <div class="tl3-veto-front">
+                            <span class="tl3-veto-label">被禁言</span>
+                            <span class="tl3-veto-desc">过去 6 个月</span>
+                            <span class="tl3-veto-value">0</span>
+                        </div>
+                    </div>
+                    <div class="tl3-veto-item unmet">
+                        <div class="tl3-veto-back">
+                            <span class="tl3-veto-label">被封禁</span>
+                            <span class="tl3-veto-desc">过去 6 个月</span>
+                            <span class="tl3-veto-value">1</span>
+                        </div>
+                    </div>
+                </div>
+                <p class="text-hint">以上&quot;话题&quot;指主帖，&quot;帖子&quot;即传统意义的回复。</p>
+                <div class="status-met">已达到信任级别 3 要求，请保持。</div>
+            </div>
+        "#;
+        let full_tp = parse_connect_trust_level_html(full_connect_html, 3).unwrap();
+        assert_eq!(full_tp.title.as_deref(), Some("信任级别 3 的要求"));
+        assert_eq!(
+            full_tp.subtitle.as_deref(),
+            Some("@liansishen · 过去 100 天内的数据")
+        );
+        assert_eq!(full_tp.badge_text.as_deref(), Some("已达到"));
+        assert!(full_tp.all_met);
+        assert_eq!(full_tp.rings.len(), 3);
+        assert_eq!(full_tp.bars.len(), 1);
+        assert_eq!(full_tp.quotas.len(), 2);
+        assert_eq!(full_tp.quotas[0].used_slots, 1);
+        assert_eq!(full_tp.quotas[0].total_slots, 5);
+        assert!(full_tp.quotas[0].met);
+        assert!(!full_tp.quotas[1].met);
+        assert_eq!(full_tp.vetos.len(), 2);
+        assert!(full_tp.vetos[0].met);
+        assert!(!full_tp.vetos[1].met);
+        assert_eq!(full_tp.vetos[1].value, "1");
+        assert_eq!(
+            full_tp.status_text.as_deref(),
+            Some("已达到信任级别 3 要求，请保持。")
+        );
 
         let fallback = build_fallback_trust_level_progress(1, None, Some("未登录 Connect"));
         assert!(fallback.is_fallback);

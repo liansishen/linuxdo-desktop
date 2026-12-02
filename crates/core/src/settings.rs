@@ -1,11 +1,11 @@
 //! 桌面偏好设置持久化（主题、字体预设、字号缩放、阅读轨与托盘偏好）。
 
-use std::{fs, path::Path};
+use std::{collections::BTreeMap, fs, path::Path};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::paths::settings_file_path;
+use crate::{paths::settings_file_path, site::ForumSite};
 
 /// 界面字体预设选项。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -217,6 +217,8 @@ pub struct AppSettings {
     pub network_max_per_window: u32,
     pub network_window_seconds: u32,
     pub pinned_quick_category_ids: Option<Vec<u32>>,
+    pub active_site: ForumSite,
+    pub site_pinned_quick_category_ids: BTreeMap<String, Vec<u32>>,
     pub shortcut_search: String,
     pub shortcut_refresh: String,
     pub shortcut_new_topic: String,
@@ -290,6 +292,8 @@ impl Default for AppSettings {
             network_max_per_window: 6,
             network_window_seconds: 3,
             pinned_quick_category_ids: None,
+            active_site: ForumSite::LinuxDo,
+            site_pinned_quick_category_ids: BTreeMap::new(),
             shortcut_search: "Ctrl+F".to_string(),
             shortcut_refresh: "Ctrl+R".to_string(),
             shortcut_new_topic: "Ctrl+N".to_string(),
@@ -382,6 +386,15 @@ impl AppSettings {
             }
             *ids = deduped;
         }
+        for ids in out.site_pinned_quick_category_ids.values_mut() {
+            let mut deduped = Vec::with_capacity(ids.len());
+            for id in ids.iter().copied() {
+                if id > 0 && !deduped.contains(&id) {
+                    deduped.push(id);
+                }
+            }
+            *ids = deduped;
+        }
 
         let defaults = Self::default();
         let pairs: [(&mut String, String); 15] = [
@@ -420,6 +433,36 @@ impl AppSettings {
         }
         let url = self.proxy_url.trim();
         if url.is_empty() { None } else { Some(url) }
+    }
+
+    /// 读取指定站点的左侧置顶快捷板块 ID 列表（兼容 LINUX DO 历史字段）。
+    pub fn pinned_quick_categories_for_site(&self, site: ForumSite) -> Option<Vec<u32>> {
+        if site.is_linux_do() {
+            self.pinned_quick_category_ids.clone()
+        } else {
+            self.site_pinned_quick_category_ids.get(site.id()).cloned()
+        }
+    }
+
+    /// 更新指定站点的左侧置顶快捷板块 ID 列表（传 `None` 时恢复该站点默认快捷列表）。
+    pub fn set_pinned_quick_categories_for_site(
+        &mut self,
+        site: ForumSite,
+        ids: Option<Vec<u32>>,
+    ) {
+        if site.is_linux_do() {
+            self.pinned_quick_category_ids = ids;
+        } else {
+            match ids {
+                Some(list) => {
+                    self.site_pinned_quick_category_ids
+                        .insert(site.id().to_string(), list);
+                }
+                None => {
+                    self.site_pinned_quick_category_ids.remove(site.id());
+                }
+            }
+        }
     }
 }
 

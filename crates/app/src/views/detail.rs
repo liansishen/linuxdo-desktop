@@ -958,7 +958,7 @@ impl WorkspaceView {
             format_relative_cn(&detail.last_posted_at)
         };
         let replies_count = detail.posts_count.saturating_sub(1);
-        let topic_web_url = format!("{SITE_ORIGIN}/t/{}/{}", detail.slug, detail.id);
+        let topic_web_url = format!("{}/t/{}/{}", self.site_origin(), detail.slug, detail.id);
 
         let display_detail_title = if self.app_settings.display_pangu_spacing {
             apply_pangu_spacing(&detail.title)
@@ -2034,7 +2034,11 @@ impl WorkspaceView {
                                                     );
                                                 });
                                             })
-                                            .child(render_reaction_glyph(&r.id, px(15.)))
+                                            .child(render_reaction_glyph(
+                                                &r.id,
+                                                px(15.),
+                                                self.site_origin(),
+                                            ))
                                             .child(format_compact_count(r.count))
                                     }))
                                     .children(fallback_reactions.into_iter().enumerate().map(
@@ -2078,7 +2082,11 @@ impl WorkspaceView {
                                                         );
                                                     });
                                                 })
-                                                .child(render_reaction_glyph(rid, px(15.)))
+                                                .child(render_reaction_glyph(
+                                                    rid,
+                                                    px(15.),
+                                                    self.site_origin(),
+                                                ))
                                                 .child(format_compact_count(cnt))
                                         },
                                     )),
@@ -2156,7 +2164,11 @@ impl WorkspaceView {
                                                                 if rid != "heart"
                                                                     && !rid.is_empty() =>
                                                             {
-                                                                render_reaction_glyph(rid, px(15.))
+                                                                render_reaction_glyph(
+                                                                    rid,
+                                                                    px(15.),
+                                                                    self.site_origin(),
+                                                                )
                                                             }
                                                             _ => Icon::new(LucideIcon::Heart)
                                                                 .size(px(15.))
@@ -2706,7 +2718,12 @@ impl WorkspaceView {
         let track_height: f32 = 160.0;
         let thumb_height: f32 = 28.0;
         let thumb_top = (track_height - thumb_height) * effective_ratio;
-        let topic_web_url = format!("{SITE_ORIGIN}/t/{}/{}", active.data.slug, active.data.id);
+        let topic_web_url = format!(
+            "{}/t/{}/{}",
+            self.site_origin(),
+            active.data.slug,
+            active.data.id
+        );
         let bounds_cell = self.timeline_track_bounds.clone();
 
         v_flex()
@@ -3256,6 +3273,7 @@ impl WorkspaceView {
                     current_topic_id,
                     body_font_px,
                     pangu_spacing,
+                    self.site_origin(),
                     palette,
                     weak_view,
                 ),
@@ -4461,6 +4479,7 @@ impl WorkspaceView {
         current_topic_id: u64,
         body_font_px: f32,
         pangu_spacing: bool,
+        site_origin: &str,
         palette: &ClaudePalette,
         weak_view: &WeakEntity<Self>,
     ) -> AnyElement {
@@ -4479,8 +4498,8 @@ impl WorkspaceView {
 
         let target_url = quote.title_href.clone().or_else(|| {
             quote.topic_id.map(|tid| match quote.post_number {
-                Some(pno) => format!("{SITE_ORIGIN}/t/{tid}/{pno}"),
-                None => format!("{SITE_ORIGIN}/t/{tid}"),
+                Some(pno) => format!("{site_origin}/t/{tid}/{pno}"),
+                None => format!("{site_origin}/t/{tid}"),
             })
         });
 
@@ -4682,8 +4701,11 @@ impl WorkspaceView {
         weak_view: &WeakEntity<Self>,
         cx: &mut App,
     ) {
+        let (origin, site_name) = weak_view
+            .read_with(cx, |v, _| (v.site_origin(), v.active_site_name()))
+            .unwrap_or((SITE_ORIGIN, "LINUX DO"));
         if let Some((target_topic_id, target_post_number)) =
-            extract_internal_topic_id(raw_url, SITE_ORIGIN)
+            extract_internal_topic_id(raw_url, origin)
         {
             let _ = weak_view.update(cx, |view, cx| {
                 view.select_topic(target_topic_id, target_post_number, cx);
@@ -4691,8 +4713,8 @@ impl WorkspaceView {
             return;
         }
 
-        let resolved = resolve_post_link_url(raw_url);
-        if let Some(matched_idx) = match_post_image_index(&resolved, post_images) {
+        let resolved = resolve_post_link_url(raw_url, origin);
+        if let Some(matched_idx) = match_post_image_index(&resolved, post_images, origin) {
             let imgs = post_images.to_vec();
             let _ = weak_view.update(cx, |view, cx| {
                 view.open_lightbox(imgs, matched_idx, cx);
@@ -4713,25 +4735,25 @@ impl WorkspaceView {
         }
 
         let _ = weak_view.update(cx, |view, cx| {
-            view.open_external_link(&resolved, "外链浏览 - Linux.do", cx);
+            view.open_external_link(&resolved, format!("外链浏览 - {site_name}"), cx);
         });
     }
 }
 
-fn resolve_post_link_url(raw_url: &str) -> String {
+fn resolve_post_link_url(raw_url: &str, site_origin: &str) -> String {
     let trimmed = raw_url.trim();
     if trimmed.starts_with("//") {
-        let scheme = SITE_ORIGIN.split("://").next().unwrap_or("https");
+        let scheme = site_origin.split("://").next().unwrap_or("https");
         format!("{scheme}:{trimmed}")
     } else if trimmed.starts_with('/') {
-        format!("{SITE_ORIGIN}{trimmed}")
+        format!("{site_origin}{trimmed}")
     } else {
         trimmed.to_string()
     }
 }
 
-fn normalize_url_for_image_match(raw: &str, strip_query: bool) -> String {
-    let resolved = resolve_post_link_url(raw);
+fn normalize_url_for_image_match(raw: &str, strip_query: bool, site_origin: &str) -> String {
+    let resolved = resolve_post_link_url(raw, site_origin);
     let no_frag = resolved.split('#').next().unwrap_or(&resolved);
     let core = if strip_query {
         no_frag.split('?').next().unwrap_or(no_frag)
@@ -4741,30 +4763,38 @@ fn normalize_url_for_image_match(raw: &str, strip_query: bool) -> String {
     core.trim_end_matches('/').to_string()
 }
 
-fn match_post_image_index(resolved_url: &str, post_images: &[PostImage]) -> Option<usize> {
+fn match_post_image_index(
+    resolved_url: &str,
+    post_images: &[PostImage],
+    site_origin: &str,
+) -> Option<usize> {
     if post_images.is_empty() {
         return None;
     }
-    let exact_target = normalize_url_for_image_match(resolved_url, false);
+    let exact_target = normalize_url_for_image_match(resolved_url, false, site_origin);
     if let Some(idx) = post_images.iter().position(|item| {
-        normalize_url_for_image_match(&item.full_url, false).eq_ignore_ascii_case(&exact_target)
-            || normalize_url_for_image_match(&item.src, false).eq_ignore_ascii_case(&exact_target)
+        normalize_url_for_image_match(&item.full_url, false, site_origin)
+            .eq_ignore_ascii_case(&exact_target)
+            || normalize_url_for_image_match(&item.src, false, site_origin)
+                .eq_ignore_ascii_case(&exact_target)
     }) {
         return Some(idx);
     }
-    let path_target = normalize_url_for_image_match(resolved_url, true);
+    let path_target = normalize_url_for_image_match(resolved_url, true, site_origin);
     if path_target.is_empty() {
         return None;
     }
     post_images.iter().position(|item| {
-        normalize_url_for_image_match(&item.full_url, true).eq_ignore_ascii_case(&path_target)
-            || normalize_url_for_image_match(&item.src, true).eq_ignore_ascii_case(&path_target)
+        normalize_url_for_image_match(&item.full_url, true, site_origin)
+            .eq_ignore_ascii_case(&path_target)
+            || normalize_url_for_image_match(&item.src, true, site_origin)
+                .eq_ignore_ascii_case(&path_target)
     })
 }
 
 /// 判断点击的正文链接是否指向可直接打开原生灯箱查看的图片地址。
 pub(crate) fn is_probable_image_url(raw_url: &str) -> bool {
-    let resolved = resolve_post_link_url(raw_url);
+    let resolved = resolve_post_link_url(raw_url, SITE_ORIGIN);
     let lower = resolved.to_ascii_lowercase();
     if !(lower.starts_with("https://") || lower.starts_with("http://")) {
         return false;
@@ -4854,7 +4884,7 @@ fn reaction_unicode_emoji(id: &str) -> Option<&'static str> {
 }
 
 /// 渲染表情回应图形：标准常用 ID 用高精度 Unicode 图标展示，其余表情回退加载站点 Noto Emoji 图像。
-pub(crate) fn render_reaction_glyph(id: &str, glyph_size: Pixels) -> AnyElement {
+pub(crate) fn render_reaction_glyph(id: &str, glyph_size: Pixels, site_origin: &str) -> AnyElement {
     if let Some(ch) = reaction_unicode_emoji(id) {
         return div()
             .text_size(glyph_size)
@@ -4870,7 +4900,7 @@ pub(crate) fn render_reaction_glyph(id: &str, glyph_size: Pixels) -> AnyElement 
     } else {
         clean.to_string()
     };
-    let url = format!("{SITE_ORIGIN}/images/emoji/noto/{path_name}.png?v=16");
+    let url = format!("{site_origin}/images/emoji/noto/{path_name}.png?v=16");
     img(url)
         .w(glyph_size)
         .h(glyph_size)
@@ -4905,15 +4935,23 @@ mod tests {
             },
         ];
         assert_eq!(
-            match_post_image_index("https://cdn3.ldstatic.com/original/4X/b.jpeg", &imgs),
+            match_post_image_index(
+                "https://cdn3.ldstatic.com/original/4X/b.jpeg",
+                &imgs,
+                SITE_ORIGIN,
+            ),
             Some(1)
         );
         assert_eq!(
-            match_post_image_index("https://linux.do/uploads/default/optimized/1X/a_thumb.png?w=800", &imgs),
+            match_post_image_index(
+                "https://linux.do/uploads/default/optimized/1X/a_thumb.png?w=800",
+                &imgs,
+                SITE_ORIGIN,
+            ),
             Some(0)
         );
         assert_eq!(
-            match_post_image_index("https://example.com/other.png", &imgs),
+            match_post_image_index("https://example.com/other.png", &imgs, SITE_ORIGIN),
             None
         );
     }

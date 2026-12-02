@@ -91,7 +91,30 @@ impl WorkspaceView {
                                 .text_size(px(13.5))
                                 .font_semibold()
                                 .text_color(palette.text_primary)
-                                .child("Linux.do Desktop"),
+                                .child(format!("{} Desktop", self.active_site.display_name())),
+                        )
+                        .child(
+                            div()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    Button::new("titlebar-site-switch-btn")
+                                        .ghost()
+                                        .small()
+                                        .label(format!(
+                                            "{} · {}",
+                                            self.active_site.short_badge(),
+                                            self.active_site.host()
+                                        ))
+                                        .tooltip("切换社区站点（LINUX DO / IDC Flare）")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            let next = !view.site_menu_open;
+                                            view.close_floating_overlays_only();
+                                            view.site_menu_open = next;
+                                            cx.notify();
+                                        })),
+                                ),
                         )
                         .when_some(state_badge, |row, (label, is_alert)| {
                             row.child(

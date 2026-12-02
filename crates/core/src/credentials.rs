@@ -5,6 +5,8 @@ use keyring::Entry;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use crate::site::ForumSite;
+
 const KEYRING_SERVICE: &str = "linuxdo-desktop";
 const KEYRING_ACCOUNT: &str = "linux.do";
 
@@ -155,9 +157,26 @@ pub fn decode_session_bytes(bytes: &[u8]) -> Result<Option<PersistedSession>> {
     bail!("解析 Windows 凭据管理器中的会话数据失败（既不是有效 UTF-8 也非有效 UTF-16LE 会话 JSON）")
 }
 
-/// 构建指定用户对应的 Windows 凭据子槽键名（统一规范为小写避免大小写冲突）。
+/// 返回指定社区站在 Windows 凭据管理器中的主会话键名（保持 LINUX DO 默认键 `linux.do` 向后兼容）。
+pub fn site_session_keyring_key(site: ForumSite) -> &'static str {
+    match site {
+        ForumSite::LinuxDo => KEYRING_ACCOUNT,
+        ForumSite::IdcFlare => "idcflare.com",
+    }
+}
+
+/// 构建指定用户与站点对应的 Windows 凭据子槽键名（统一规范为小写避免大小写冲突）。
+pub fn account_keyring_key_for_site(site: ForumSite, username: &str) -> String {
+    let lower = username.trim().to_ascii_lowercase();
+    match site {
+        ForumSite::LinuxDo => format!("account:{lower}"),
+        ForumSite::IdcFlare => format!("site:{}:account:{lower}", site.id()),
+    }
+}
+
+/// 构建默认站点指定用户对应的 Windows 凭据子槽键名。
 pub fn account_keyring_key(username: &str) -> String {
-    format!("account:{}", username.trim().to_ascii_lowercase())
+    account_keyring_key_for_site(ForumSite::LinuxDo, username)
 }
 
 fn load_session_for_key(account_key: &str) -> Result<Option<PersistedSession>> {
@@ -189,37 +208,74 @@ fn clear_session_for_key(account_key: &str) -> Result<()> {
     }
 }
 
+/// 按指定站点从 Windows 凭据管理器读取已保存的主会话；未登录或未存储时返回 `Ok(None)`。
+pub fn load_session_for_site(site: ForumSite) -> Result<Option<PersistedSession>> {
+    load_session_for_key(site_session_keyring_key(site))
+}
+
+/// 按指定站点将主会话核心凭据保存至 Windows 凭据管理器。
+pub fn save_session_for_site(site: ForumSite, session: &PersistedSession) -> Result<()> {
+    save_session_for_key(site_session_keyring_key(site), session)
+}
+
+/// 按指定站点从 Windows 凭据管理器清除主会话；本来无记录时视作成功。
+pub fn clear_session_for_site(site: ForumSite) -> Result<()> {
+    clear_session_for_key(site_session_keyring_key(site))
+}
+
 /// 从 Windows 凭据管理器读取已保存的默认主会话；未登录或未存储时返回 `Ok(None)`。
 pub fn load_session() -> Result<Option<PersistedSession>> {
-    load_session_for_key(KEYRING_ACCOUNT)
+    load_session_for_site(ForumSite::LinuxDo)
 }
 
 /// 将默认会话核心凭据保存至 Windows 凭据管理器（写入原始 UTF-8 字节，避免 UTF-16LE 体积翻倍）。
 pub fn save_session(session: &PersistedSession) -> Result<()> {
-    save_session_for_key(KEYRING_ACCOUNT, session)
+    save_session_for_site(ForumSite::LinuxDo, session)
 }
 
 /// 从 Windows 凭据管理器清除已保存的默认主会话；本来无记录时视作成功。
 pub fn clear_session() -> Result<()> {
-    clear_session_for_key(KEYRING_ACCOUNT)
+    clear_session_for_site(ForumSite::LinuxDo)
+}
+
+/// 按指定站点读取多账号槽位的持久化会话。
+pub fn load_account_session_for_site(
+    site: ForumSite,
+    username: &str,
+) -> Result<Option<PersistedSession>> {
+    let key = account_keyring_key_for_site(site, username);
+    load_session_for_key(&key)
+}
+
+/// 按指定站点保存多账号槽位的持久化会话。
+pub fn save_account_session_for_site(
+    site: ForumSite,
+    username: &str,
+    session: &PersistedSession,
+) -> Result<()> {
+    let key = account_keyring_key_for_site(site, username);
+    save_session_for_key(&key, session)
+}
+
+/// 按指定站点删除多账号槽位在 Windows 凭据管理器中的记录。
+pub fn delete_account_session_for_site(site: ForumSite, username: &str) -> Result<()> {
+    let key = account_keyring_key_for_site(site, username);
+    clear_session_for_key(&key)
 }
 
 /// 读取指定多账号槽位的持久化会话。
 pub fn load_account_session(username: &str) -> Result<Option<PersistedSession>> {
-    let key = account_keyring_key(username);
-    load_session_for_key(&key)
+    load_account_session_for_site(ForumSite::LinuxDo, username)
 }
 
 /// 保存指定多账号槽位的持久化会话。
 pub fn save_account_session(username: &str, session: &PersistedSession) -> Result<()> {
-    let key = account_keyring_key(username);
-    save_session_for_key(&key, session)
+    save_account_session_for_site(ForumSite::LinuxDo, username, session)
 }
 
 /// 删除指定多账号槽位在 Windows 凭据管理器中的记录。
 pub fn delete_account_session(username: &str) -> Result<()> {
-    let key = account_keyring_key(username);
-    clear_session_for_key(&key)
+    delete_account_session_for_site(ForumSite::LinuxDo, username)
 }
 
 /// 将任意命名敏感密钥（如 AI API Key）写入 Windows 凭据管理器。
@@ -272,14 +328,28 @@ pub fn delete_named_secret(account: &str) -> Result<()> {
 }
 
 const ECO_COOKIES_SECRET_KEY: &str = "eco:cookies";
-const ECO_CONNECT_SECRET_KEY: &str = "eco:cookies:connect";
-const ECO_CREDIT_SECRET_KEY: &str = "eco:cookies:credit";
-const ECO_CDK_SECRET_KEY: &str = "eco:cookies:cdk";
+pub const ECO_CONNECT_SECRET_KEY: &str = "eco:cookies:connect";
+pub const ECO_CREDIT_SECRET_KEY: &str = "eco:cookies:credit";
+pub const ECO_CDK_SECRET_KEY: &str = "eco:cookies:cdk";
 const ECO_SLOT_KEYS: [&str; 3] = [
     ECO_CONNECT_SECRET_KEY,
     ECO_CREDIT_SECRET_KEY,
     ECO_CDK_SECRET_KEY,
 ];
+
+fn bare_cookie_name(name: &str) -> String {
+    let mut s = name.trim().to_ascii_lowercase();
+    loop {
+        if let Some(rest) = s.strip_prefix("__secure-") {
+            s = rest.to_string();
+        } else if let Some(rest) = s.strip_prefix("__host-") {
+            s = rest.to_string();
+        } else {
+            break;
+        }
+    }
+    s
+}
 
 /// 判断域是否属于 Linux.do 生态关联站点（`connect.linux.do` / `credit.linux.do` / `cdk.linux.do`）。
 pub fn is_eco_cookie_domain(domain: &str) -> bool {
@@ -299,6 +369,35 @@ fn eco_slot_key_for_domain(domain: &str) -> Option<&'static str> {
     }
 }
 
+/// 按「知名生态会话 Cookie 名称 + 子站域名」双重归类生态槽位，防止父域 `.linux.do` 上签发的生态 Cookie 重启丢失。
+pub fn eco_slot_key_for_cookie(name: &str, domain: &str) -> Option<&'static str> {
+    let dom = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    if dom == "linux.do" || dom.ends_with(".linux.do") {
+        let bare = bare_cookie_name(name);
+        if bare == "linux_do_credit_session_id"
+            || bare.contains("credit_session")
+            || bare.contains("ldc_session")
+        {
+            return Some(ECO_CREDIT_SECRET_KEY);
+        }
+        if bare == "linux_do_cdk_session_id" || bare.contains("cdk_session") {
+            return Some(ECO_CDK_SECRET_KEY);
+        }
+        if bare == "auth.session-token"
+            || bare == "next-auth.session-token"
+            || bare.contains("connect_session")
+        {
+            return Some(ECO_CONNECT_SECRET_KEY);
+        }
+    }
+    eco_slot_key_for_domain(domain)
+}
+
+/// 判断单条 Cookie 是否属于需要保留并跨重启持久化的生态子站凭据。
+pub fn is_eco_cookie(cookie: &StoredCookie) -> bool {
+    eco_slot_key_for_cookie(&cookie.name, &cookie.domain).is_some()
+}
+
 fn is_tracking_cookie_name(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     lower.starts_with("_ga")
@@ -312,7 +411,24 @@ fn is_tracking_cookie_name(name: &str) -> bool {
 
 fn eco_cookie_priority(cookie: &StoredCookie) -> u8 {
     let lower = cookie.name.trim().to_ascii_lowercase();
-    if matches!(lower.as_str(), "cf_clearance" | "_t" | "_forum_session") {
+    let bare = bare_cookie_name(&cookie.name);
+    if matches!(
+        lower.as_str(),
+        "cf_clearance"
+            | "_t"
+            | "_forum_session"
+            | "linux_do_credit_session_id"
+            | "linux_do_cdk_session_id"
+            | "auth.session-token"
+            | "__secure-auth.session-token"
+            | "next-auth.session-token"
+    ) || matches!(
+        bare.as_str(),
+        "linux_do_credit_session_id"
+            | "linux_do_cdk_session_id"
+            | "auth.session-token"
+            | "next-auth.session-token"
+    ) {
         return 0;
     }
     let has_auth_kw = lower.contains("session")
@@ -417,7 +533,7 @@ pub fn compact_eco_cookies_for_slot(cookies: &[StoredCookie]) -> Result<Option<S
     Ok(Some(compact_json))
 }
 
-/// 将 Linux.do 生态关联子站 Cookie 按子站独立槽位裁剪并存入 Windows 凭据管理器。
+/// 将 Linux.do 生态关联子站 Cookie 按子站独立槽位裁剪并存入 Windows 凭据管理器（仅写入本次非空槽位，避免误删其余子站）。
 pub fn save_eco_cookies(cookies: &[StoredCookie]) -> Result<()> {
     let mut connect_cookies = Vec::new();
     let mut credit_cookies = Vec::new();
@@ -427,7 +543,7 @@ pub fn save_eco_cookies(cookies: &[StoredCookie]) -> Result<()> {
         if c.value.trim().is_empty() {
             continue;
         }
-        match eco_slot_key_for_domain(&c.domain) {
+        match eco_slot_key_for_cookie(&c.name, &c.domain) {
             Some(ECO_CONNECT_SECRET_KEY) => connect_cookies.push(c.clone()),
             Some(ECO_CREDIT_SECRET_KEY) => credit_cookies.push(c.clone()),
             Some(ECO_CDK_SECRET_KEY) => cdk_cookies.push(c.clone()),
@@ -440,15 +556,22 @@ pub fn save_eco_cookies(cookies: &[StoredCookie]) -> Result<()> {
         (ECO_CREDIT_SECRET_KEY, credit_cookies),
         (ECO_CDK_SECRET_KEY, cdk_cookies),
     ] {
-        match compact_eco_cookies_for_slot(&group)? {
-            Some(json) => save_named_secret(slot_key, &json)?,
-            None => delete_named_secret(slot_key)?,
+        if group.is_empty() {
+            continue;
+        }
+        if let Some(json) = compact_eco_cookies_for_slot(&group)? {
+            save_named_secret(slot_key, &json)?;
         }
     }
 
     // 迁移成功后清理旧版合并单槽，避免遗留过时超长凭据
     let _ = delete_named_secret(ECO_COOKIES_SECRET_KEY);
     Ok(())
+}
+
+/// 显式删除单个生态子站槽位的持久化凭据（供手动退出单服务时使用）。
+pub fn delete_eco_cookie_slot(slot_key: &str) -> Result<()> {
+    delete_named_secret(slot_key)
 }
 
 fn load_eco_slot_raw(slot_key: &str) -> Result<Vec<StoredCookie>> {
@@ -459,7 +582,7 @@ fn load_eco_slot_raw(slot_key: &str) -> Result<Vec<StoredCookie>> {
         .with_context(|| format!("解析本地保存的生态子站槽位 {slot_key} Cookie 失败"))?;
     Ok(parsed
         .into_iter()
-        .filter(|c| !c.value.trim().is_empty() && is_eco_cookie_domain(&c.domain))
+        .filter(|c| !c.value.trim().is_empty() && is_eco_cookie(c))
         .collect())
 }
 
@@ -647,5 +770,49 @@ mod tests {
         assert!(!kept.iter().any(|c| c.name == "_ga"));
         assert!(kept.iter().any(|c| c.name == "cf_clearance"));
         assert!(kept.iter().any(|c| c.name == "ldc_session"));
+    }
+
+    #[test]
+    fn classifies_parent_domain_eco_cookies_and_isolates_site_keys() {
+        let mk_dom = |domain: &str, name: &str, value: &str, http_only: bool| StoredCookie {
+            name: name.to_string(),
+            value: value.to_string(),
+            domain: domain.to_string(),
+            path: "/".to_string(),
+            secure: true,
+            http_only,
+        };
+
+        assert_eq!(
+            eco_slot_key_for_cookie("linux_do_credit_session_id", ".linux.do"),
+            Some(ECO_CREDIT_SECRET_KEY)
+        );
+        assert_eq!(
+            eco_slot_key_for_cookie("linux_do_cdk_session_id", ".linux.do"),
+            Some(ECO_CDK_SECRET_KEY)
+        );
+        assert_eq!(
+            eco_slot_key_for_cookie("__Secure-auth.session-token", ".linux.do"),
+            Some(ECO_CONNECT_SECRET_KEY)
+        );
+        assert_eq!(eco_slot_key_for_cookie("_t", ".linux.do"), None);
+
+        let parent_credit = mk_dom(".linux.do", "linux_do_credit_session_id", "cred_tok", true);
+        let parent_connect =
+            mk_dom(".linux.do", "__Secure-auth.session-token", "conn_tok", true);
+        assert!(is_eco_cookie(&parent_credit));
+        assert!(is_eco_cookie(&parent_connect));
+        assert_eq!(eco_cookie_priority(&parent_credit), 0);
+        assert_eq!(eco_cookie_priority(&parent_connect), 0);
+
+        assert_eq!(site_session_keyring_key(ForumSite::LinuxDo), "linux.do");
+        assert_eq!(
+            site_session_keyring_key(ForumSite::IdcFlare),
+            "idcflare.com"
+        );
+        assert_ne!(
+            account_keyring_key_for_site(ForumSite::LinuxDo, "neo"),
+            account_keyring_key_for_site(ForumSite::IdcFlare, "neo")
+        );
     }
 }

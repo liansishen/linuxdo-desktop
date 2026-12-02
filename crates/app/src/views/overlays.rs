@@ -14,6 +14,7 @@ use gpui_kit::{
     },
     div, prelude::FluentBuilder as _, px, rgba,
 };
+use linuxdo_core::ForumSite;
 use linuxdo_discourse::{DEFAULT_FLAG_REASONS, TopicFeedFilter};
 
 use super::{
@@ -70,6 +71,10 @@ impl WorkspaceView {
 
         if self.feed_menu_open {
             layers.push(self.render_feed_menu_overlay(&palette, cx));
+        }
+
+        if self.site_menu_open {
+            layers.push(self.render_site_menu_overlay(&palette, cx));
         }
 
         if self.drawer_open {
@@ -202,6 +207,137 @@ impl WorkspaceView {
         }
 
         layers
+    }
+
+    fn render_site_menu_overlay(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let left_offset = self.rail_width() + px(8.);
+        div()
+            .id("site-menu-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, _, _, cx| {
+                    view.site_menu_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                v_flex()
+                    .id("site-menu-popover")
+                    .occlude()
+                    .absolute()
+                    .left(left_offset)
+                    .top(px(46.))
+                    .w(px(248.))
+                    .p_1p5()
+                    .gap_1()
+                    .rounded(px(10.))
+                    .bg(palette.surface1)
+                    .border_1()
+                    .border_color(palette.border_strong)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .text_size(px(11.5))
+                            .font_semibold()
+                            .text_color(palette.text_muted)
+                            .child("切换活跃社区站点（会话与数据相互独立）"),
+                    )
+                    .children(ForumSite::ALL.into_iter().enumerate().map(|(idx, site)| {
+                        let active = self.active_site == site;
+                        h_flex()
+                            .id(("site-menu-item", idx))
+                            .w_full()
+                            .px_2p5()
+                            .py_2()
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .items_center()
+                            .justify_between()
+                            .gap_2p5()
+                            .bg(if active {
+                                palette.accent_soft
+                            } else {
+                                rgba(0x00000000).into()
+                            })
+                            .hover(|s| s.bg(palette.surface2))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.switch_site(site, cx);
+                            }))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .w(px(28.))
+                                            .h(px(28.))
+                                            .flex_shrink_0()
+                                            .rounded(px(7.))
+                                            .bg(if active {
+                                                palette.accent
+                                            } else {
+                                                palette.surface2
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(11.))
+                                            .font_bold()
+                                            .text_color(if active {
+                                                palette.on_accent
+                                            } else {
+                                                palette.text_secondary
+                                            })
+                                            .child(site.short_badge()),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .min_w_0()
+                                            .gap(px(1.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.))
+                                                    .font_semibold()
+                                                    .text_color(if active {
+                                                        palette.accent
+                                                    } else {
+                                                        palette.text_primary
+                                                    })
+                                                    .child(site.display_name()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(palette.text_muted)
+                                                    .child(if site.supports_ld_ecosystem() {
+                                                        format!("{} · 含 LD 生态", site.host())
+                                                    } else {
+                                                        format!("{} · Discourse 论坛", site.host())
+                                                    }),
+                                            ),
+                                    ),
+                            )
+                            .when(active, |row| {
+                                row.child(
+                                    Icon::new(IconName::Check)
+                                        .size(px(14.))
+                                        .text_color(palette.accent),
+                                )
+                            })
+                    })),
+            )
+            .into_any_element()
     }
 
     fn render_feed_menu_overlay(
@@ -985,7 +1121,7 @@ impl WorkspaceView {
                         .on_click(cx.listener(move |view, _, _, cx| {
                             view.toggle_post_reaction(post_id, rid.to_string(), cx);
                         }))
-                        .child(render_reaction_glyph(rid, px(20.)))
+                        .child(render_reaction_glyph(rid, px(20.), self.site_origin()))
                 }))
         };
 

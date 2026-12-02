@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 use linuxdo_core::{
     deeplink::{is_discourse_auth_callback, start_deeplink_listener, try_forward_deeplink},
-    local_state::{WindowLayoutState, WindowStateMode, load_local_state},
+    local_state::{WindowLayoutState, WindowStateMode, load_local_state_for_site},
     paths::media_cache_dir,
     settings::{ThemeModePreference, load_settings},
 };
@@ -28,7 +28,7 @@ use linuxdo_media::DiskMediaCache;
 use crate::{
     http_adapter::DiscourseGpuiHttpClient,
     theme::{apply_appearance_settings, init_ui_fonts, is_window_appearance_dark},
-    workspace::{SITE_ORIGIN, WorkspaceView},
+    workspace::WorkspaceView,
 };
 
 fn bounds_visible_on_any_display(candidate: Bounds<Pixels>, cx: &App) -> bool {
@@ -91,7 +91,8 @@ fn main() {
     }
 
     let initial_settings = load_settings().unwrap_or_default().normalized();
-    let initial_local_state = load_local_state().unwrap_or_default();
+    let initial_site = initial_settings.active_site;
+    let initial_local_state = load_local_state_for_site(initial_site).unwrap_or_default();
 
     let tokio_rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -113,7 +114,8 @@ fn main() {
         }
     };
 
-    let discourse = DiscourseClient::new(SITE_ORIGIN).expect("初始化 Discourse 客户端失败");
+    let discourse =
+        DiscourseClient::new(initial_site.base_url()).expect("初始化 Discourse 客户端失败");
     let media_cache = Arc::new(DiskMediaCache::default_limits(media_cache_dir()));
     media_cache.set_max_disk_bytes(u64::from(initial_settings.media_cache_max_mb.clamp(50, 2048)) * 1024 * 1024);
     let http_adapter = Arc::new(DiscourseGpuiHttpClient::new(

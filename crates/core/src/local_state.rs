@@ -9,7 +9,10 @@ use std::{
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::paths::local_state_file_path;
+use crate::{
+    paths::{local_state_file_path, local_state_file_path_for_site},
+    site::ForumSite,
+};
 
 /// 本地浏览历史和稍后阅读默认最大保留条目数。
 pub const MAX_LOCAL_ENTRIES: usize = 100;
@@ -285,6 +288,16 @@ pub fn save_local_state_to(path: &Path, state: &LocalAppState) -> Result<()> {
     fs::rename(&tmp, path)
         .with_context(|| format!("替换本地状态文件失败: {}", path.display()))?;
     Ok(())
+}
+
+/// 按指定站点读取本地状态。
+pub fn load_local_state_for_site(site: ForumSite) -> Result<LocalAppState> {
+    load_local_state_from(&local_state_file_path_for_site(site))
+}
+
+/// 按指定站点原子保存本地状态。
+pub fn save_local_state_for_site(site: ForumSite, state: &LocalAppState) -> Result<()> {
+    save_local_state_to(&local_state_file_path_for_site(site), state)
 }
 
 /// 读取默认路径的本地状态。

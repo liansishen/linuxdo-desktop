@@ -344,6 +344,14 @@ impl EcoServiceKind {
             Self::Cdk => "CDK",
         }
     }
+
+    /// 返回该生态服务在 Windows 凭据管理器与内存 Cookie 隔离中对应的槽位键名。
+    pub fn cookie_slot_key(self) -> &'static str {
+        match self {
+            Self::Ldc => linuxdo_core::credentials::ECO_CREDIT_SECRET_KEY,
+            Self::Cdk => linuxdo_core::credentials::ECO_CDK_SECRET_KEY,
+        }
+    }
 }
 
 /// 生态 OAuth 预准备结果：包含待用户点击确认的授权地址，或免确认直出授权码。
@@ -1188,6 +1196,7 @@ impl DiscourseClient {
             .send_no_redirect_for_tier3(Method::GET, &url, Some(headers), None)
             .await?;
         if (200..400).contains(&status) || status == 401 || status == 404 {
+            self.clear_eco_cookies_for_service(kind);
             return Ok(());
         }
         Err(http_status_err(
@@ -1378,7 +1387,8 @@ impl DiscourseClient {
         on_progress: impl Fn(u64, Option<u64>) + Send + 'static,
     ) -> Result<u64, DiscourseError> {
         let parsed = Url::parse(url.trim()).map_err(|e| DiscourseError::Parse(e.to_string()))?;
-        let base_host = Url::parse(self.base_url())
+        let base_url_now = self.base_url();
+        let base_host = Url::parse(&base_url_now)
             .ok()
             .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
         let url_host = parsed.host_str().map(str::to_ascii_lowercase);

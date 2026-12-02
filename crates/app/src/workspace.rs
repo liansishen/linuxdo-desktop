@@ -32,17 +32,20 @@ use linuxdo_auth_webview::{
     run_webview_auth_with_cookies,
 };
 use linuxdo_core::{
+    ForumSite,
     credentials::{
-        PersistedSession, StoredCookie, clear_session, delete_account_session, delete_eco_cookies,
-        delete_named_secret, load_account_session, load_eco_cookies, load_named_secret,
-        load_session, save_account_session, save_eco_cookies, save_named_secret, save_session,
+        PersistedSession, StoredCookie, clear_session_for_site, delete_account_session_for_site,
+        delete_eco_cookies, delete_named_secret, load_account_session_for_site, load_eco_cookies,
+        load_named_secret, load_session_for_site, save_account_session_for_site, save_eco_cookies,
+        save_named_secret, save_session_for_site,
     },
     deeplink::register_discourse_protocol,
     local_state::{
-        AccountProfileSlot, LocalAppState, WindowStateMode, save_local_state,
+        AccountProfileSlot, LocalAppState, WindowStateMode, load_local_state_for_site,
+        save_local_state_for_site,
     },
     logging::read_recent_log_lines,
-    paths::{app_data_dir, logs_dir, webview2_user_data_dir},
+    paths::{app_data_dir, logs_dir, webview2_user_data_dir_for_site},
     settings::{
         AiProviderKind, AppSettings, FontPreset, MojianAccent, ThemeModePreference, ThemeSkin,
         export_settings_backup_json, import_settings_backup_json, save_settings,
@@ -116,11 +119,11 @@ pub(crate) struct RenderedPost {
     pub code_blocks: Vec<CodeBlock>,
 }
 
-fn build_rendered_post(post: TopicPost) -> RenderedPost {
-    let clean_html: SharedString = preprocess_discourse_html(&post.cooked, SITE_ORIGIN).into();
-    let content_blocks = parse_discourse_content_blocks(&post.cooked, SITE_ORIGIN);
+fn build_rendered_post(post: TopicPost, site_origin: &str) -> RenderedPost {
+    let clean_html: SharedString = preprocess_discourse_html(&post.cooked, site_origin).into();
+    let content_blocks = parse_discourse_content_blocks(&post.cooked, site_origin);
     let toc_entries = extract_html_toc(&post.cooked);
-    let images = extract_post_images(&post.cooked, SITE_ORIGIN);
+    let images = extract_post_images(&post.cooked, site_origin);
     let code_blocks = extract_code_blocks(&post.cooked);
     RenderedPost {
         post,
@@ -804,7 +807,7 @@ pub(crate) struct ActiveTopicDetail {
 }
 
 impl ActiveTopicDetail {
-    fn from_data(mut data: TopicDetailData) -> Self {
+    fn from_data(mut data: TopicDetailData, site_origin: &str) -> Self {
         let mut loaded_post_ids = HashSet::with_capacity(data.posts.len());
         data.posts.sort_by_key(|p| p.post_number);
         let rendered_posts = data
@@ -812,7 +815,7 @@ impl ActiveTopicDetail {
             .iter()
             .map(|p| {
                 loaded_post_ids.insert(p.id);
-                build_rendered_post(p.clone())
+                build_rendered_post(p.clone(), site_origin)
             })
             .collect();
         let mut reported_read_posts = HashSet::new();
@@ -833,11 +836,12 @@ impl ActiveTopicDetail {
         }
     }
 
-    fn append_posts(&mut self, new_posts: Vec<TopicPost>) {
+    fn append_posts(&mut self, new_posts: Vec<TopicPost>, site_origin: &str) {
         let mut added = false;
         for post in new_posts {
             if self.loaded_post_ids.insert(post.id) {
-                self.rendered_posts.push(build_rendered_post(post.clone()));
+                self.rendered_posts
+                    .push(build_rendered_post(post.clone(), site_origin));
                 self.data.posts.push(post);
                 added = true;
             }
@@ -848,9 +852,9 @@ impl ActiveTopicDetail {
         }
     }
 
-    fn upsert_post(&mut self, post: TopicPost) {
+    fn upsert_post(&mut self, post: TopicPost, site_origin: &str) {
         let post_id = post.id;
-        let new_rendered = build_rendered_post(post.clone());
+        let new_rendered = build_rendered_post(post.clone(), site_origin);
 
         if let Some(pos) = self.rendered_posts.iter().position(|r| r.post.id == post_id) {
             self.rendered_posts[pos] = new_rendered;
@@ -1343,6 +1347,7 @@ struct SyncedWebviewSession {
 }
 
 struct CookiePersistenceSnapshot {
+    site: ForumSite,
     auth_ver: u64,
     eco_ver: u64,
     session_opt: Option<(PersistedSession, Option<String>)>,
@@ -1461,6 +1466,7 @@ where
 
 /// 支持取消信号与释放缓冲延时的 WebView2 执行线程包装器（可选注入自定义网络代理与已有 Cookie）。
 fn spawn_webview_thread_cancellable(
+    site: ForumSite,
     mode: AuthMode,
     proxy_url: Option<String>,
     initial_cookies: Vec<StoredCookie>,
@@ -1480,12 +1486,12 @@ fn spawn_webview_thread_cancellable(
                 )));
                 return;
             }
-            let dir = webview2_user_data_dir();
+            let dir = webview2_user_data_dir_for_site(site);
             let result = if cancel.load(Ordering::Relaxed) {
                 Err(anyhow::anyhow!("{CF_SILENT_CANCELLED_PREFIX} 已被取消"))
             } else {
                 run_webview_auth_with_cookies(
-                    SITE_ORIGIN,
+                    site.base_url(),
                     mode,
                     &dir,
                     proxy_url.as_deref(),
@@ -1673,10 +1679,14 @@ pub struct WorkspaceView {
     pub(crate) dark_mode: bool,
 
     // 布局与浮层开关
+    pub(crate) active_site: ForumSite,
+    pub(crate) site_menu_open: bool,
+    site_switch_gen: u64,
     pub(crate) rail_expanded: bool,
     pub(crate) drawer_open: bool,
     pub(crate) feed_menu_open: bool,
     pub(crate) search_expanded: bool,
+    pub(crate) last_viewport_width: f32,
     pub(crate) reading_rail_visible: bool,
     pub(crate) lightbox: Option<LightboxState>,
     pub(crate) quoted_post_preview: Option<QuotedPostPreview>,
@@ -2150,6 +2160,7 @@ impl WorkspaceView {
             cx.observe_window_appearance(window, Self::on_window_appearance_changed),
             cx.observe_window_activation(window, Self::on_window_activation_changed),
             cx.on_app_quit(|view, _cx| {
+                let site = view.active_site;
                 let mut layout_snapshot = view.local_state.clone();
                 layout_snapshot.layout = view.local_state.layout.normalized();
                 let clear_cache = view.app_settings.clear_cache_on_exit;
@@ -2160,21 +2171,23 @@ impl WorkspaceView {
                     let _ = spawn_blocking_io(&tokio_rt, move || {
                         if let Some(snap) = cookie_flush {
                             if let Some((sess, slot_uname)) = snap.session_opt {
-                                if let Err(err) = save_session(&sess) {
+                                if let Err(err) = save_session_for_site(snap.site, &sess) {
                                     warn!("退出前兜底保存主站会话失败: {err:#}");
                                 } else if let Some(uname) = slot_uname
-                                    && let Err(err) = save_account_session(&uname, &sess)
+                                    && let Err(err) =
+                                        save_account_session_for_site(snap.site, &uname, &sess)
                                 {
                                     warn!("退出前同步多账号槽位会话失败: {err:#}");
                                 }
                             }
-                            if let Some(eco) = snap.eco_opt
+                            if snap.site.supports_ld_ecosystem()
+                                && let Some(eco) = snap.eco_opt
                                 && let Err(err) = save_eco_cookies(&eco)
                             {
                                 warn!("退出前兜底保存生态站 Cookie 失败: {err:#}");
                             }
                         }
-                        if let Err(err) = save_local_state(&layout_snapshot) {
+                        if let Err(err) = save_local_state_for_site(site, &layout_snapshot) {
                             warn!("退出前持久化窗口布局失败: {err:#}");
                         }
                         if clear_cache {
@@ -2228,10 +2241,14 @@ impl WorkspaceView {
             app_settings: initial_settings.clone(),
             local_state: initial_local_state,
 
+            active_site: initial_settings.active_site,
+            site_menu_open: false,
+            site_switch_gen: 0,
             rail_expanded: norm_layout.rail_expanded,
             drawer_open: false,
             feed_menu_open: false,
             search_expanded: false,
+            last_viewport_width: norm_layout.window_width as f32,
             reading_rail_visible: initial_settings.show_reading_rail,
             lightbox: None,
             quoted_post_preview: None,
@@ -2483,6 +2500,14 @@ impl WorkspaceView {
         view
     }
 
+    pub(crate) fn site_origin(&self) -> &'static str {
+        self.active_site.base_url()
+    }
+
+    pub(crate) fn active_site_name(&self) -> &'static str {
+        self.active_site.display_name()
+    }
+
     pub(crate) fn focus_workspace_root(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.workspace_focus_handle.focus(window, cx);
     }
@@ -2509,7 +2534,8 @@ impl WorkspaceView {
             None
         };
 
-        let eco_opt = if eco_ver != self.last_persisted_eco_cookie_ver
+        let eco_opt = if self.active_site.supports_ld_ecosystem()
+            && eco_ver != self.last_persisted_eco_cookie_ver
             && eco_ver != self.last_failed_eco_cookie_ver
         {
             Some(self.client.export_eco_cookies())
@@ -2521,6 +2547,7 @@ impl WorkspaceView {
             return None;
         }
         Some(CookiePersistenceSnapshot {
+            site: self.active_site,
             auth_ver,
             eco_ver,
             session_opt,
@@ -2542,6 +2569,7 @@ impl WorkspaceView {
                 let Some((snap, tokio_rt)) = maybe_snap else {
                     continue;
                 };
+                let site = snap.site;
                 let auth_ver = snap.auth_ver;
                 let eco_ver = snap.eco_ver;
                 let session_opt = snap.session_opt;
@@ -2549,10 +2577,10 @@ impl WorkspaceView {
                 let attempted_eco = eco_opt.is_some();
                 let (saved_auth, saved_eco) = spawn_blocking_io(&tokio_rt, move || {
                     let auth_ok = if let Some((sess, slot_uname)) = session_opt {
-                        match save_session(&sess) {
+                        match save_session_for_site(site, &sess) {
                             Ok(()) => {
                                 if let Some(uname) = slot_uname
-                                    && let Err(err) = save_account_session(&uname, &sess)
+                                    && let Err(err) = save_account_session_for_site(site, &uname, &sess)
                                 {
                                     warn!("后台持久化多账号槽位会话失败: {err:#}");
                                 }
@@ -2566,7 +2594,9 @@ impl WorkspaceView {
                     } else {
                         false
                     };
-                    let eco_ok = if let Some(eco) = eco_opt {
+                    let eco_ok = if site.supports_ld_ecosystem()
+                        && let Some(eco) = eco_opt
+                    {
                         match save_eco_cookies(&eco) {
                             Ok(()) => true,
                             Err(err) => {
@@ -2675,16 +2705,19 @@ impl WorkspaceView {
         if self.last_detected_clipboard_text.as_deref() == Some(text.as_str()) {
             return;
         }
-        let Some((topic_id, post_number)) = extract_internal_topic_id(&text, SITE_ORIGIN) else {
+        let Some((topic_id, post_number)) =
+            extract_internal_topic_id(&text, self.site_origin())
+        else {
             return;
         };
         self.last_detected_clipboard_text = Some(text);
         if self.selected_topic_id == Some(topic_id) {
             return;
         }
+        let site_name = self.active_site_name();
         let label = match post_number {
-            Some(p) => format!("检测到剪贴板中的 Linux.do 话题链接（#{topic_id} · {p} 楼）"),
-            None => format!("检测到剪贴板中的 Linux.do 话题链接（#{topic_id}）"),
+            Some(p) => format!("检测到剪贴板中的 {site_name} 话题链接（#{topic_id} · {p} 楼）"),
+            None => format!("检测到剪贴板中的 {site_name} 话题链接（#{topic_id}）"),
         };
         self.push_clipboard_topic_toast(topic_id, post_number, label, cx);
     }
@@ -2738,6 +2771,7 @@ impl WorkspaceView {
 
     /// 仅收起临时弹出悬浮层，保留停靠编辑器与右侧标签页上下文。
     pub(crate) fn close_floating_overlays_only(&mut self) {
+        self.site_menu_open = false;
         self.drawer_open = false;
         self.feed_menu_open = false;
         self.lightbox = None;
@@ -3342,9 +3376,10 @@ impl WorkspaceView {
                             .or_else(|| data.posts.first())
                             .cloned();
                         if let Some(post) = target_post {
+                            let origin = view.site_origin();
                             let content_blocks =
-                                parse_discourse_content_blocks(&post.cooked, SITE_ORIGIN);
-                            let images = extract_post_images(&post.cooked, SITE_ORIGIN);
+                                parse_discourse_content_blocks(&post.cooked, origin);
+                            let images = extract_post_images(&post.cooked, origin);
                             view.quoted_post_preview = Some(QuotedPostPreview {
                                 topic_id,
                                 post,
@@ -3452,11 +3487,12 @@ impl WorkspaceView {
                         view.clear_loading_toast();
                         let mut found_notice: Option<String> = None;
                         let mut snapshot_to_cache: Option<ActiveTopicDetail> = None;
+                        let origin = view.site_origin();
                         if let Some(active) = view.detail.as_mut()
                             && active.data.id == topic_id
                         {
                             let posts = data.posts;
-                            active.append_posts(posts);
+                            active.append_posts(posts, origin);
                             let op_user = active
                                 .rendered_posts
                                 .iter()
@@ -3961,6 +3997,9 @@ impl WorkspaceView {
     }
 
     fn refresh_connected_eco_cards_if_needed(&mut self, cx: &mut Context<Self>) {
+        if !self.active_site.supports_ld_ecosystem() {
+            return;
+        }
         if self.ecosystem_overlay.ldc_info.is_none()
             && !self.ecosystem_overlay.ldc_loading
             && self.client.has_eco_cookies(EcoServiceKind::Ldc)
@@ -4054,10 +4093,68 @@ impl WorkspaceView {
         cx.notify();
 
         self.spawn_profile_header_fetch(uname, header_req_gen, cx);
-        if is_self {
+        if is_self && self.active_site.supports_ld_ecosystem() {
             self.refresh_connected_eco_cards_if_needed(cx);
         }
         self.load_profile_tab_data(cx);
+    }
+
+    pub(crate) fn refresh_profile_center(&mut self, cx: &mut Context<Self>) {
+        let uname = if !self.profile_panel.target_username.trim().is_empty() {
+            self.profile_panel.target_username.clone()
+        } else if let Some(u) = self.current_user.as_ref() {
+            u.username.clone()
+        } else {
+            return;
+        };
+        let is_self_target = self
+            .current_user
+            .as_ref()
+            .is_some_and(|u| u.username.eq_ignore_ascii_case(&uname));
+        let hgen = self.profile_panel.header_req_gen.wrapping_add(1);
+        self.profile_panel.header_req_gen = hgen;
+        self.profile_panel.loading_header = true;
+        self.spawn_profile_header_fetch(uname, hgen, cx);
+
+        if is_self_target && self.active_site.supports_ld_ecosystem() {
+            if self.client.has_eco_cookies(EcoServiceKind::Ldc) {
+                self.refresh_ldc_account_force(cx);
+            }
+            if self.client.has_eco_cookies(EcoServiceKind::Cdk) {
+                self.refresh_cdk_data_force(cx);
+            }
+        }
+
+        match self.profile_panel.active_tab {
+            ProfileTab::ReadLater | ProfileTab::LocalHistory | ProfileTab::AccountSecurity => {
+                cx.notify();
+            }
+            ProfileTab::EcoLdc => {
+                if self.active_site.supports_ld_ecosystem() {
+                    self.refresh_ldc_account_force(cx);
+                }
+            }
+            ProfileTab::EcoCdk => {
+                if self.active_site.supports_ld_ecosystem() {
+                    self.refresh_cdk_data_force(cx);
+                }
+            }
+            _ => {
+                self.load_profile_tab_data(cx);
+            }
+        }
+        self.show_notice("正在刷新个人中心数据...", cx);
+    }
+
+    pub(crate) fn refresh_active_profile_tab(&mut self, cx: &mut Context<Self>) {
+        match self.profile_panel.active_tab {
+            ProfileTab::ReadLater | ProfileTab::LocalHistory | ProfileTab::AccountSecurity => {
+                cx.notify();
+            }
+            ProfileTab::EcoLdc => self.refresh_ldc_account_force(cx),
+            ProfileTab::EcoCdk => self.refresh_cdk_data_force(cx),
+            _ => self.load_profile_tab_data(cx),
+        }
     }
 
     pub(crate) fn switch_profile_tab(&mut self, tab: ProfileTab, cx: &mut Context<Self>) {
@@ -4149,6 +4246,7 @@ impl WorkspaceView {
 
         let client = self.client.clone();
         let tokio_rt = self.tokio_rt.clone();
+        let site_supports_eco = self.active_site.supports_ld_ecosystem();
         cx.spawn(async move |this, cx| {
             enum TabRes {
                 Topics(Vec<TopicListItem>),
@@ -4160,7 +4258,7 @@ impl WorkspaceView {
                     has_more: bool,
                 },
                 TrustLevel {
-                    progress: TrustLevelProgress,
+                    progress: Box<TrustLevelProgress>,
                     err_note: Option<String>,
                     fetched_summary: Option<UserSummaryStats>,
                 },
@@ -4212,6 +4310,18 @@ impl WorkspaceView {
                             None
                         };
 
+                        if !site_supports_eco {
+                            let progress = build_fallback_trust_level_progress(
+                                known_tl,
+                                effective_summary.as_ref(),
+                                Some("当前站点基于论坛公开统计展示信任等级参考指标"),
+                            );
+                            return Ok(TabRes::TrustLevel {
+                                progress: Box::new(progress),
+                                err_note: None,
+                                fetched_summary,
+                            });
+                        }
                         if !is_self_user {
                             let progress = build_fallback_trust_level_progress(
                                 known_tl,
@@ -4219,14 +4329,14 @@ impl WorkspaceView {
                                 Some("connect.linux.do 仅展示当前登录账号的精确升级明细，以下为公开统计估算"),
                             );
                             return Ok(TabRes::TrustLevel {
-                                progress,
+                                progress: Box::new(progress),
                                 err_note: None,
                                 fetched_summary,
                             });
                         }
                         match client.fetch_connect_trust_level(known_tl).await {
                             Ok(progress) => Ok(TabRes::TrustLevel {
-                                progress,
+                                progress: Box::new(progress),
                                 err_note: None,
                                 fetched_summary,
                             }),
@@ -4238,7 +4348,7 @@ impl WorkspaceView {
                                     Some(&format!("连接站拉取受限（{msg}），已自动回退到论坛公开统计估算")),
                                 );
                                 Ok(TabRes::TrustLevel {
-                                    progress,
+                                    progress: Box::new(progress),
                                     err_note: Some(msg),
                                     fetched_summary,
                                 })
@@ -4293,7 +4403,7 @@ impl WorkspaceView {
                         if let Some(sum) = fetched_summary {
                             view.profile_panel.summary = Some(sum);
                         }
-                        view.profile_panel.trust_progress = Some(progress);
+                        view.profile_panel.trust_progress = Some(*progress);
                         view.profile_panel.trust_error = err_note;
                     }
                     Err(err) => {
@@ -4423,9 +4533,10 @@ impl WorkspaceView {
     }
 
     pub(crate) fn persist_local_state_async(&self) {
+        let site = self.active_site;
         let snapshot = self.local_state.clone();
         self.tokio_rt.spawn_blocking(move || {
-            if let Err(err) = save_local_state(&snapshot) {
+            if let Err(err) = save_local_state_for_site(site, &snapshot) {
                 warn!("保存本地状态失败: {err:#}");
             }
         });
@@ -4934,15 +5045,16 @@ impl WorkspaceView {
         let target_url = trimmed.to_string();
         let window_title = title.into();
         let proxy_url = self.app_settings.active_proxy_url().map(str::to_string);
+        let site = self.active_site;
         let initial_cookies = self.client.export_cookies_for_webview();
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let url_clone = target_url.clone();
             let res = spawn_blocking_io(&tokio_rt, move || {
-                let dir = webview2_user_data_dir();
+                let dir = webview2_user_data_dir_for_site(site);
                 let cancel = Arc::new(AtomicBool::new(false));
                 run_webview_auth_with_cookies(
-                    SITE_ORIGIN,
+                    site.base_url(),
                     AuthMode::WebBrowser {
                         url: url_clone,
                         title: window_title,
@@ -5561,10 +5673,13 @@ impl WorkspaceView {
     }
 
     pub(crate) fn clear_webview_http_cache_now(&mut self, cx: &mut Context<Self>) {
+        let site = self.active_site;
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
-            let res = spawn_blocking_io(&tokio_rt, || clear_webview2_http_caches(&webview2_user_data_dir()))
-                .await;
+            let res = spawn_blocking_io(&tokio_rt, move || {
+                clear_webview2_http_caches(&webview2_user_data_dir_for_site(site))
+            })
+            .await;
             let _ = this.update(cx, |view, cx| match res {
                 Ok((removed_files, freed_bytes)) => {
                     let freed_mb = (freed_bytes as f64) / (1024.0 * 1024.0);
@@ -5597,19 +5712,20 @@ impl WorkspaceView {
         if !session.cookies.iter().any(|c| c.name == "_t") {
             return;
         }
+        let site = self.active_site;
         let uname = user.username.clone();
         let slot = AccountProfileSlot {
             username: uname.clone(),
             name: user.name.clone(),
-            avatar_url: resolve_avatar_url(&user.avatar_template, SITE_ORIGIN, 96),
+            avatar_url: resolve_avatar_url(&user.avatar_template, site.base_url(), 96),
         };
         self.local_state.upsert_account(slot);
         let state_snap = self.local_state.clone();
         self.tokio_rt.spawn_blocking(move || {
-            if let Err(err) = save_account_session(&uname, &session) {
+            if let Err(err) = save_account_session_for_site(site, &uname, &session) {
                 warn!("写入多账号槽位失败: {err:#}");
             }
-            if let Err(err) = save_local_state(&state_snap) {
+            if let Err(err) = save_local_state_for_site(site, &state_snap) {
                 warn!("写入多账号索引失败: {err:#}");
             }
         });
@@ -5617,13 +5733,16 @@ impl WorkspaceView {
 
     pub(crate) fn switch_account(&mut self, username: String, cx: &mut Context<Self>) {
         self.show_persistent_notice(format!("正在切换至账号 @{username}..."), cx);
+        let site = self.active_site;
+        let switch_gen = self.site_switch_gen;
         let client = self.client.clone();
         let tokio_rt = self.tokio_rt.clone();
         let target = username.clone();
 
         cx.spawn(async move |this, cx| {
             let load_res =
-                spawn_blocking_io(&tokio_rt, move || load_account_session(&target)).await;
+                spawn_blocking_io(&tokio_rt, move || load_account_session_for_site(site, &target))
+                    .await;
             let loaded_opt = match load_res {
                 Ok(Ok(opt)) => opt,
                 Ok(Err(err)) | Err(err) => {
@@ -5647,8 +5766,10 @@ impl WorkspaceView {
             let applied_eco_ver = client.eco_cookie_version();
             let session_for_main = session.clone();
             let save_main_ok = spawn_blocking_io(&tokio_rt, move || {
-                let _ = delete_eco_cookies();
-                save_session(&session_for_main)
+                if site.supports_ld_ecosystem() {
+                    let _ = delete_eco_cookies();
+                }
+                save_session_for_site(site, &session_for_main)
             })
             .await
             .is_ok_and(|r| r.is_ok());
@@ -5661,6 +5782,9 @@ impl WorkspaceView {
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
+                if view.site_switch_gen != switch_gen || view.active_site != site {
+                    return;
+                }
                 if save_main_ok && applied_auth_ver > view.last_persisted_auth_cookie_ver {
                     view.last_persisted_auth_cookie_ver = applied_auth_ver;
                 }
@@ -5700,11 +5824,12 @@ impl WorkspaceView {
     }
 
     pub(crate) fn remove_saved_account(&mut self, username: String, cx: &mut Context<Self>) {
+        let site = self.active_site;
         self.local_state.remove_account(&username);
         self.persist_local_state_async();
         let target = username.clone();
         self.tokio_rt.spawn_blocking(move || {
-            let _ = delete_account_session(&target);
+            let _ = delete_account_session_for_site(site, &target);
         });
         self.show_notice(format!("已移除已存档账号 @{username}"), cx);
     }
@@ -5999,6 +6124,10 @@ impl WorkspaceView {
     }
 
     pub(crate) fn open_ld_store_tab(&mut self, cx: &mut Context<Self>) {
+        if !self.active_site.supports_ld_ecosystem() {
+            self.show_notice("LD 士多仅支持 LINUX DO 社区站点", cx);
+            return;
+        }
         if !self.nav_restoring && self.active_tab.as_ref() != Some(&WorkspaceTabKind::LdStore) {
             self.record_nav_snapshot();
         }
@@ -6192,8 +6321,10 @@ impl WorkspaceView {
             return;
         };
         let url = self.format_share_url(format!(
-            "{SITE_ORIGIN}/t/{}/{}",
-            active.data.slug, active.data.id
+            "{}/t/{}/{}",
+            self.site_origin(),
+            active.data.slug,
+            active.data.id
         ));
         cx.write_to_clipboard(ClipboardItem::new_string(url));
         let label = if self.app_settings.anonymous_share_links {
@@ -6209,8 +6340,10 @@ impl WorkspaceView {
             return;
         };
         let url = self.format_share_url(format!(
-            "{SITE_ORIGIN}/t/{}/{}/{post_number}",
-            active.data.slug, active.data.id
+            "{}/t/{}/{}/{post_number}",
+            self.site_origin(),
+            active.data.slug,
+            active.data.id
         ));
         cx.write_to_clipboard(ClipboardItem::new_string(url));
         let label = if self.app_settings.anonymous_share_links {
@@ -6502,11 +6635,12 @@ impl WorkspaceView {
 
                         if let Ok(posts) = res {
                             let _ = this.update(cx, |view, cx| {
+                                let origin = view.site_origin();
                                 if let Some(active) = view.detail.as_mut()
                                     && active.data.id == tid
                                 {
                                     for post in posts {
-                                        active.upsert_post(post);
+                                        active.upsert_post(post, origin);
                                     }
                                     if is_new_post {
                                         active.data.posts_count = active
@@ -8247,11 +8381,12 @@ impl WorkspaceView {
                         } else if let Some(new_post) = out.post {
                             let target_tid = out.topic_id;
                             let new_no = new_post.post_number;
+                            let origin = view.site_origin();
                             if let Some(tid) = target_tid
                                 && view.selected_topic_id == Some(tid)
                                 && let Some(active) = view.detail.as_mut()
                             {
-                                active.upsert_post(new_post);
+                                active.upsert_post(new_post, origin);
                                 active.last_read_divider_post = None;
                                 active.reported_read_posts.insert(new_no);
                                 active.data.posts_count =
@@ -8286,10 +8421,11 @@ impl WorkspaceView {
                         view.composer = None;
                         view.composer_minimized = false;
                         view.reset_composer_draft_tracking();
+                        let origin = view.site_origin();
                         if let Some(active) = view.detail.as_mut()
                             && active.data.id == target_tid
                         {
-                            active.upsert_post(post);
+                            active.upsert_post(post, origin);
                             let snapshot = active.clone();
                             view.cache_topic_detail(&snapshot);
                         }
@@ -8681,8 +8817,10 @@ impl WorkspaceView {
             return;
         };
         let url = format!(
-            "{SITE_ORIGIN}/t/{}/{}/{post_number}",
-            active.data.slug, active.data.id
+            "{}/t/{}/{}/{post_number}",
+            self.site_origin(),
+            active.data.slug,
+            active.data.id
         );
         self.open_external_link(&url, format!("{} (#{post_number})", active.data.title), cx);
     }
@@ -10157,13 +10295,140 @@ impl WorkspaceView {
         .detach();
     }
 
+    /// 热切换活跃社区站点（保存旧站状态 -> 重置网络/内存状态 -> 加载目标站点会话与本地状态）。
+    pub(crate) fn switch_site(&mut self, target: ForumSite, cx: &mut Context<Self>) {
+        self.site_menu_open = false;
+        if target == self.active_site {
+            cx.notify();
+            return;
+        }
+
+        let prev_site = self.active_site;
+        self.flush_reading_timings();
+        let mut prev_state = self.local_state.clone();
+        prev_state.layout = prev_state.layout.normalized();
+        let prev_layout = prev_state.layout.clone();
+        self.tokio_rt.spawn_blocking(move || {
+            if let Err(err) = save_local_state_for_site(prev_site, &prev_state) {
+                warn!("切换站点前保存旧站本地状态失败: {err:#}");
+            }
+        });
+
+        self.active_site = target;
+        self.app_settings.active_site = target;
+        self.persist_settings_async();
+
+        self.site_switch_gen = self.site_switch_gen.wrapping_add(1);
+        let switch_gen = self.site_switch_gen;
+        self.topics_req_gen = self.topics_req_gen.wrapping_add(1);
+        self.detail_req_gen = self.detail_req_gen.wrapping_add(1);
+        self.profile_panel.header_req_gen = self.profile_panel.header_req_gen.wrapping_add(1);
+        self.profile_panel.tab_req_gen = self.profile_panel.tab_req_gen.wrapping_add(1);
+
+        self.message_bus.reset_for_site_switch();
+        self.client.switch_site_origin(target.base_url());
+        self.last_persisted_auth_cookie_ver = self.client.auth_cookie_version();
+        self.last_persisted_eco_cookie_ver = self.client.eco_cookie_version();
+        self.last_failed_eco_cookie_ver = 0;
+
+        self.close_floating_overlays_only();
+        self.set_current_user(None);
+        self.unread_notifications_count = 0;
+        self.chat_unread_total = 0;
+        self.notifications_panel.open = false;
+        self.notifications_panel.items.clear();
+        self.chat_overlay = ChatOverlayState::default();
+        self.composer = None;
+        self.composer_minimized = false;
+        self.topics.clear();
+        self.filtered_indices.clear();
+        self.blocked_filtered_count = 0;
+        self.has_more_topics = false;
+        self.next_topics_page = 0;
+        self.topics_loading = true;
+        self.topics_loading_more = false;
+        self.topics_load_more_failed = false;
+        self.topics_auto_load_queued = false;
+        self.selected_topic_id = None;
+        self.topic_list_state.reset(0);
+        self.detail = None;
+        self.detail_loading = false;
+        self.loading_earlier_posts = false;
+        self.loading_more_posts = false;
+        self.posts_load_more_failed = false;
+        self.posts_auto_load_queued = false;
+        self.topic_detail_cache.clear();
+        self.open_tabs.clear();
+        self.active_tab = None;
+        self.nav_back_stack.clear();
+        self.nav_forward_stack.clear();
+        self.ordered_categories.clear();
+        self.category_map.clear();
+        self.top_level_quick_categories.clear();
+        self.top_tags.clear();
+        self.selected_category_id = None;
+        self.selected_tag = None;
+        self.feed_filter = TopicFeedFilter::Latest;
+        self.following_before_cursor = None;
+        self.site_info_fetched_at = None;
+        self.preloaded_config_fetched_at = None;
+        self.user_card_cache.clear();
+        self.profile_panel = ProfilePanelState::default();
+        self.clear_ecosystem_session_state();
+        self.cf_challenge_url = None;
+        self.cf_verify_phase = CfVerifyPhase::Idle;
+        if let Some(flag) = &self.cf_cancel_flag {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.cf_cancel_flag = None;
+        self.pending_cf_retry_topics = false;
+        self.pending_cf_retry_topic = None;
+        self.pending_manual_cf_after_cancel = None;
+        self.oauth_waiting = false;
+        self.pending_oauth_session = None;
+        self.pending_oauth_otp = None;
+        self.pending_oauth_api_key = None;
+        self.clear_error_toast();
+
+        self.show_notice(
+            format!(
+                "已切换至 {}（{}），正在加载数据...",
+                target.display_name(),
+                target.host()
+            ),
+            cx,
+        );
+
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let mut loaded = spawn_blocking_io(&tokio_rt, move || {
+                load_local_state_for_site(target).unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+            loaded.layout = prev_layout;
+            let _ = this.update(cx, |view, cx| {
+                if view.site_switch_gen != switch_gen || view.active_site != target {
+                    return;
+                }
+                view.local_state = loaded;
+                view.bootstrap(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn bootstrap(&mut self, cx: &mut Context<Self>) {
         let tokio_rt = self.tokio_rt.clone();
         let client = self.client.clone();
+        let boot_site = self.active_site;
+        let switch_gen = self.site_switch_gen;
         let req_gen = self.topics_req_gen;
 
         cx.spawn(async move |this, cx| {
-            let loaded_session = spawn_blocking_io(&tokio_rt, load_session).await;
+            let loaded_session =
+                spawn_blocking_io(&tokio_rt, move || load_session_for_site(boot_site)).await;
 
             let mut restored_notice: Option<String> = None;
             let mut load_err_msg: Option<String> = None;
@@ -10173,13 +10438,18 @@ impl WorkspaceView {
                 Ok(Ok(Some(session))) => {
                     had_saved_auth = session.cookies.iter().any(|c| c.name == "_t");
                     client.apply_session(&session);
-                    if let Ok(Ok(eco_cookies)) = spawn_blocking_io(&tokio_rt, load_eco_cookies).await
+                    if boot_site.supports_ld_ecosystem()
+                        && let Ok(Ok(eco_cookies)) =
+                            spawn_blocking_io(&tokio_rt, load_eco_cookies).await
                         && !eco_cookies.is_empty()
                     {
                         client.merge_cookies(&eco_cookies);
                     }
                     if let Some(name) = session.username.as_deref() {
-                        restored_notice = Some(format!("已恢复本地会话 @{name}，正在同步数据..."));
+                        restored_notice = Some(format!(
+                            "已恢复 {} 会话 @{name}，正在同步数据...",
+                            boot_site.display_name()
+                        ));
                     }
                 }
                 Ok(Ok(None)) => {}
@@ -10195,6 +10465,9 @@ impl WorkspaceView {
 
             if let Some(msg) = restored_notice {
                 let _ = this.update(cx, |view, cx| {
+                    if view.site_switch_gen != switch_gen || view.active_site != boot_site {
+                        return;
+                    }
                     view.show_persistent_notice(msg, cx);
                 });
             }
@@ -10348,6 +10621,8 @@ impl WorkspaceView {
 
             let _ = this.update(cx, |view, cx| {
                 view.apply_bootstrap_results(
+                    boot_site,
+                    switch_gen,
                     req_gen,
                     had_saved_auth,
                     (boot_auth_ver, boot_eco_ver),
@@ -10366,6 +10641,8 @@ impl WorkspaceView {
     #[allow(clippy::too_many_arguments)]
     fn apply_bootstrap_results(
         &mut self,
+        boot_site: ForumSite,
+        switch_gen: u64,
         req_gen: u64,
         had_saved_auth: bool,
         boot_cookie_vers: (u64, u64),
@@ -10376,7 +10653,10 @@ impl WorkspaceView {
         preloaded_cfg: Option<PreloadedSiteConfig>,
         cx: &mut Context<Self>,
     ) {
-        if self.topics_req_gen != req_gen {
+        if self.site_switch_gen != switch_gen
+            || self.active_site != boot_site
+            || self.topics_req_gen != req_gen
+        {
             return;
         }
         self.topics_loading = false;
@@ -10512,7 +10792,10 @@ impl WorkspaceView {
     }
 
     fn recompute_quick_categories(&mut self) {
-        if let Some(pinned) = &self.app_settings.pinned_quick_category_ids {
+        if let Some(pinned) = self
+            .app_settings
+            .pinned_quick_categories_for_site(self.active_site)
+        {
             self.top_level_quick_categories = pinned
                 .iter()
                 .filter_map(|id| self.category_map.get(id).cloned())
@@ -10533,8 +10816,11 @@ impl WorkspaceView {
     }
 
     fn ensure_mutable_pinned_ids(&mut self) -> Vec<u32> {
-        match &self.app_settings.pinned_quick_category_ids {
-            Some(ids) => ids.clone(),
+        match self
+            .app_settings
+            .pinned_quick_categories_for_site(self.active_site)
+        {
+            Some(ids) => ids.to_vec(),
             None => self.default_quick_category_ids(),
         }
     }
@@ -10554,7 +10840,8 @@ impl WorkspaceView {
             .map(|c| c.name.as_str())
             .unwrap_or("板块")
             .to_string();
-        self.app_settings.pinned_quick_category_ids = Some(ids);
+        self.app_settings
+            .set_pinned_quick_categories_for_site(self.active_site, Some(ids));
         self.recompute_quick_categories();
         self.persist_settings_async();
         self.show_notice(
@@ -10584,14 +10871,16 @@ impl WorkspaceView {
         }
         let item = ids.remove(pos);
         ids.insert(target, item);
-        self.app_settings.pinned_quick_category_ids = Some(ids);
+        self.app_settings
+            .set_pinned_quick_categories_for_site(self.active_site, Some(ids));
         self.recompute_quick_categories();
         self.persist_settings_async();
         cx.notify();
     }
 
     pub(crate) fn reset_quick_categories(&mut self, cx: &mut Context<Self>) {
-        self.app_settings.pinned_quick_category_ids = None;
+        self.app_settings
+            .set_pinned_quick_categories_for_site(self.active_site, None);
         self.recompute_quick_categories();
         self.persist_settings_async();
         self.show_notice("已恢复左侧默认快捷板块", cx);
@@ -10995,6 +11284,7 @@ impl WorkspaceView {
                 let fresh_posts = fresh.posts;
 
                 let mut added_count = 0usize;
+                let origin = view.site_origin();
                 let apply_sync = |target: &mut ActiveTopicDetail| -> usize {
                     let before_len = target.rendered_posts.len();
                     target.data.posts_count = target.data.posts_count.max(fresh_posts_count);
@@ -11003,7 +11293,7 @@ impl WorkspaceView {
                     if fresh_stream.len() >= target.data.stream_post_ids.len() {
                         target.data.stream_post_ids = fresh_stream.clone();
                     }
-                    target.append_posts(fresh_posts.clone());
+                    target.append_posts(fresh_posts.clone(), origin);
                     target.last_synced_at = Instant::now();
                     target.rendered_posts.len().saturating_sub(before_len)
                 };
@@ -11465,7 +11755,7 @@ impl WorkspaceView {
                         );
                         view.close_orphaned_topic_composer(None, cx);
                         view.record_topic_visit(tid, &data.title, &data.slug, data.category_id);
-                        let mut active = ActiveTopicDetail::from_data(data);
+                        let mut active = ActiveTopicDetail::from_data(data, view.site_origin());
                         if allow_last_read_divider {
                             active.last_read_divider_post = active
                                 .data
@@ -11535,10 +11825,11 @@ impl WorkspaceView {
                 match res {
                     Ok(posts) => {
                         let loaded_count = posts.len();
+                        let origin = view.site_origin();
                         if let Some(active) = view.detail.as_mut()
                             && active.data.id == topic_id
                         {
-                            active.append_posts(posts);
+                            active.append_posts(posts, origin);
                             let snapshot = active.clone();
                             view.cache_topic_detail(&snapshot);
                             if let Some(anchor) = anchor_post_no {
@@ -11598,10 +11889,11 @@ impl WorkspaceView {
                     Ok(posts) => {
                         let new_numbers: Vec<u32> =
                             posts.iter().map(|p| p.post_number).collect();
+                        let origin = view.site_origin();
                         if let Some(active) = view.detail.as_mut()
                             && active.data.id == topic_id
                         {
-                            active.append_posts(posts);
+                            active.append_posts(posts, origin);
                             let snapshot = active.clone();
                             view.cache_topic_detail(&snapshot);
                         }
@@ -11845,13 +12137,15 @@ impl WorkspaceView {
         self.clear_error_toast();
         self.show_persistent_notice("正在生成授权密钥并注册 discourse:// 回调协议...", cx);
 
+        let site = self.active_site;
+        let switch_gen = self.site_switch_gen;
         let tokio_rt = self.tokio_rt.clone();
 
         cx.spawn(async move |this, cx| {
-            let prep_res = spawn_blocking_io(&tokio_rt, || {
+            let prep_res = spawn_blocking_io(&tokio_rt, move || {
                 let exe_path = std::env::current_exe().context("获取当前可执行文件路径失败")?;
                 register_discourse_protocol(&exe_path)?;
-                BrowserOAuthSession::begin(SITE_ORIGIN)
+                BrowserOAuthSession::begin(site.base_url())
             })
             .await;
 
@@ -11862,22 +12156,30 @@ impl WorkspaceView {
                     let open_res =
                         spawn_blocking_io(&tokio_rt, move || open_external_url(&url_for_shell))
                             .await;
-                    let _ = this.update(cx, |view, cx| match open_res {
-                        Ok(Ok(())) => {
-                            view.pending_oauth_session = Some(session);
-                            view.show_persistent_notice(
-                                "已拉起系统默认浏览器，请在网页点击「授权」完成登录",
-                                cx,
-                            );
+                    let _ = this.update(cx, |view, cx| {
+                        if view.site_switch_gen != switch_gen || view.active_site != site {
+                            return;
                         }
-                        Ok(Err(err)) | Err(err) => {
-                            view.oauth_waiting = false;
-                            view.show_error(format!("打开系统浏览器失败: {err:#}"), false, cx);
+                        match open_res {
+                            Ok(Ok(())) => {
+                                view.pending_oauth_session = Some(session);
+                                view.show_persistent_notice(
+                                    "已拉起系统默认浏览器，请在网页点击「授权」完成登录",
+                                    cx,
+                                );
+                            }
+                            Ok(Err(err)) | Err(err) => {
+                                view.oauth_waiting = false;
+                                view.show_error(format!("打开系统浏览器失败: {err:#}"), false, cx);
+                            }
                         }
                     });
                 }
                 Ok(Err(err)) | Err(err) => {
                     let _ = this.update(cx, |view, cx| {
+                        if view.site_switch_gen != switch_gen || view.active_site != site {
+                            return;
+                        }
                         view.oauth_waiting = false;
                         view.show_error(format!("准备浏览器授权失败: {err:#}"), false, cx);
                     });
@@ -11928,7 +12230,15 @@ impl WorkspaceView {
 
     fn redeem_oauth_otp(&mut self, otp: String, cx: &mut Context<Self>) {
         self.clear_error_toast();
-        self.show_persistent_notice("正在使用授权口令兑换 Linux.do 登录会话...", cx);
+        let site = self.active_site;
+        let switch_gen = self.site_switch_gen;
+        self.show_persistent_notice(
+            format!(
+                "正在使用授权口令兑换 {} 登录会话...",
+                site.display_name()
+            ),
+            cx,
+        );
 
         let client = self.client.clone();
         let tokio_rt = self.tokio_rt.clone();
@@ -11968,8 +12278,10 @@ impl WorkspaceView {
 
                     let saved_auth_ver = client.auth_cookie_version();
                     let session_to_save = client.export_session(&verified_user);
-                    let save_res =
-                        spawn_blocking_io(&tokio_rt, move || save_session(&session_to_save)).await;
+                    let save_res = spawn_blocking_io(&tokio_rt, move || {
+                        save_session_for_site(site, &session_to_save)
+                    })
+                    .await;
                     let save_err_msg = match save_res {
                         Ok(Ok(())) => None,
                         Ok(Err(err)) => {
@@ -11983,6 +12295,9 @@ impl WorkspaceView {
                     };
 
                     let _ = this.update(cx, |view, cx| {
+                        if view.site_switch_gen != switch_gen || view.active_site != site {
+                            return;
+                        }
                         view.pending_oauth_otp = None;
                         view.pending_oauth_api_key = None;
                         view.cf_challenge_url = None;
@@ -12104,7 +12419,7 @@ impl WorkspaceView {
     /// 左侧盾牌按钮统一响应入口：若正在后台自动过盾则中断并转为手动可见窗口，否则直接弹出过盾窗。
     pub(crate) fn trigger_cf_shield_click(&mut self, cx: &mut Context<Self>) {
         self.close_floating_overlays_only();
-        let target = format!("{SITE_ORIGIN}/challenge");
+        let target = format!("{}{}", self.site_origin(), self.active_site.cf_verification_path());
         if matches!(self.cf_verify_phase, CfVerifyPhase::AutoVerifying) {
             if let Some(flag) = &self.cf_cancel_flag {
                 flag.store(true, Ordering::Relaxed);
@@ -12156,12 +12471,15 @@ impl WorkspaceView {
         self.spawn_cf_anim_loop(cx);
         cx.notify();
 
+        let site = self.active_site;
+        let switch_gen = self.site_switch_gen;
         let client = self.client.clone();
         let initial_cookies = client.export_cookies_for_webview();
         let tokio_rt = self.tokio_rt.clone();
         let proxy_url = self.app_settings.active_proxy_url().map(str::to_string);
         cx.spawn(async move |this, cx| {
             let auth_res = spawn_webview_thread_cancellable(
+                site,
                 mode.clone(),
                 proxy_url,
                 initial_cookies,
@@ -12172,6 +12490,7 @@ impl WorkspaceView {
             match auth_res {
                 Ok(result) => {
                     let applied = Self::sync_webview_result_to_session(
+                        site,
                         &client,
                         &tokio_rt,
                         &mode,
@@ -12185,6 +12504,9 @@ impl WorkspaceView {
                         view.cf_auto_last_attempt_at = Some(finished_at);
                         view.cf_cancel_flag = None;
                         view.client.set_cf_verifying(false);
+                        if view.site_switch_gen != switch_gen || view.active_site != site {
+                            return;
+                        }
                         if let Some(ver) = applied.saved_auth_cookie_ver
                             && ver > view.last_persisted_auth_cookie_ver
                         {
@@ -12271,6 +12593,7 @@ impl WorkspaceView {
     }
 
     async fn sync_webview_result_to_session(
+        site: ForumSite,
         client: &DiscourseClient,
         tokio_rt: &Arc<Runtime>,
         mode: &AuthMode,
@@ -12301,7 +12624,7 @@ impl WorkspaceView {
             .filter(|s| !s.trim().is_empty())
             .or(prev_snapshot.accept_language);
         let temp_session = PersistedSession {
-            site_origin: SITE_ORIGIN.to_string(),
+            site_origin: site.base_url().to_string(),
             username: prev_snapshot.username,
             user_agent: final_ua,
             csrf_token: prev_snapshot.csrf_token,
@@ -12342,7 +12665,9 @@ impl WorkspaceView {
 
         let auth_ver = client.auth_cookie_version();
         let session_to_save = client.export_session(&verified_user);
-        let save_res = spawn_blocking_io(tokio_rt, move || save_session(&session_to_save)).await;
+        let save_res =
+            spawn_blocking_io(tokio_rt, move || save_session_for_site(site, &session_to_save))
+                .await;
         let save_err_msg = match save_res {
             Ok(Ok(())) => None,
             Ok(Err(err)) => {
@@ -12523,6 +12848,8 @@ impl WorkspaceView {
             cx,
         );
 
+        let site = self.active_site;
+        let switch_gen = self.site_switch_gen;
         let client = self.client.clone();
         let initial_cookies = if matches!(mode, AuthMode::Login) {
             Vec::new()
@@ -12537,6 +12864,7 @@ impl WorkspaceView {
 
         cx.spawn(async move |this, cx| {
             let auth_res = spawn_webview_thread_cancellable(
+                site,
                 mode.clone(),
                 proxy_url,
                 initial_cookies,
@@ -12562,6 +12890,7 @@ impl WorkspaceView {
                     }
 
                     let applied = Self::sync_webview_result_to_session(
+                        site,
                         &client,
                         &tokio_rt,
                         &mode,
@@ -12574,6 +12903,9 @@ impl WorkspaceView {
                         view.webview_last_closed_at = Some(Instant::now());
                         view.auth_in_flight = false;
                         view.client.set_cf_verifying(false);
+                        if view.site_switch_gen != switch_gen || view.active_site != site {
+                            return;
+                        }
                         if let Some(ver) = applied.saved_auth_cookie_ver
                             && ver > view.last_persisted_auth_cookie_ver
                         {
@@ -12644,12 +12976,15 @@ impl WorkspaceView {
             self.feed_filter = TopicFeedFilter::Latest;
         }
 
+        let site = self.active_site;
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |_, _| {
-            let res = spawn_blocking_io(&tokio_rt, || {
-                let cred_res = clear_session();
-                let _ = delete_eco_cookies();
-                let _ = std::fs::remove_dir_all(webview2_user_data_dir());
+            let res = spawn_blocking_io(&tokio_rt, move || {
+                let cred_res = clear_session_for_site(site);
+                if site.supports_ld_ecosystem() {
+                    let _ = delete_eco_cookies();
+                }
+                let _ = std::fs::remove_dir_all(webview2_user_data_dir_for_site(site));
                 cred_res
             })
             .await;
@@ -12793,6 +13128,7 @@ impl WorkspaceView {
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.last_viewport_width = f32::from(window.viewport_size().width);
         if self.pending_settings_inputs_sync {
             self.pending_settings_inputs_sync = false;
             self.sync_settings_inputs(window, cx);
@@ -13512,38 +13848,41 @@ mod tests {
         use linuxdo_discourse::TopicPost;
 
         let make_rendered = |id: u64, post_number: u32| {
-            super::build_rendered_post(TopicPost {
-                id,
-                post_number,
-                post_type: 1,
-                username: "u".into(),
-                name: None,
-                avatar_url: None,
-                cooked: "<p>hello</p>".into(),
-                created_at: "2026-01-01T00:00:00Z".into(),
-                updated_at: "2026-01-01T00:00:00Z".into(),
-                like_count: 0,
-                liked: false,
-                bookmarked: false,
-                bookmark_id: None,
-                reactions: vec![],
-                current_user_reaction: None,
-                can_edit: false,
-                version: 1,
-                raw: None,
-                reply_count: 0,
-                reply_to_post_number: None,
-                reply_to_user: None,
-                moderator: false,
-                admin: false,
-                accepted_answer: false,
-                read: true,
-                ios_device_name: None,
-                boosts: vec![],
-                can_boost: false,
-                polls: vec![],
-                polls_votes: std::collections::HashMap::new(),
-            })
+            super::build_rendered_post(
+                TopicPost {
+                    id,
+                    post_number,
+                    post_type: 1,
+                    username: "u".into(),
+                    name: None,
+                    avatar_url: None,
+                    cooked: "<p>hello</p>".into(),
+                    created_at: "2026-01-01T00:00:00Z".into(),
+                    updated_at: "2026-01-01T00:00:00Z".into(),
+                    like_count: 0,
+                    liked: false,
+                    bookmarked: false,
+                    bookmark_id: None,
+                    reactions: vec![],
+                    current_user_reaction: None,
+                    can_edit: false,
+                    version: 1,
+                    raw: None,
+                    reply_count: 0,
+                    reply_to_post_number: None,
+                    reply_to_user: None,
+                    moderator: false,
+                    admin: false,
+                    accepted_answer: false,
+                    read: true,
+                    ios_device_name: None,
+                    boosts: vec![],
+                    can_boost: false,
+                    polls: vec![],
+                    polls_votes: std::collections::HashMap::new(),
+                },
+                super::SITE_ORIGIN,
+            )
         };
 
         // 共 5 楼（stream = 101..=105），当前仅加载第 2、4 楼（存在已删/跳跃空洞第 3 楼，且第 1、5 楼未加载）

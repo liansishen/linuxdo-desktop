@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use crate::site::ForumSite;
+
 /// 返回应用在本地 AppData 下的根目录。
 pub fn app_data_dir() -> PathBuf {
     dirs::data_local_dir()
@@ -9,9 +11,17 @@ pub fn app_data_dir() -> PathBuf {
         .join("linuxdo-desktop")
 }
 
-/// 返回 WebView2 用户数据目录（用于保留指纹与减少重复 Cloudflare 挑战）。
+/// 返回指定站点的 WebView2 用户数据目录（各站点独立隔离，保留 LinuxDo 默认路径兼容性）。
+pub fn webview2_user_data_dir_for_site(site: ForumSite) -> PathBuf {
+    match site {
+        ForumSite::LinuxDo => app_data_dir().join("webview2"),
+        ForumSite::IdcFlare => app_data_dir().join("webview2_idcflare"),
+    }
+}
+
+/// 返回默认站点 WebView2 用户数据目录。
 pub fn webview2_user_data_dir() -> PathBuf {
-    app_data_dir().join("webview2")
+    webview2_user_data_dir_for_site(ForumSite::LinuxDo)
 }
 
 /// 返回媒体与图片磁盘缓存目录。
@@ -29,9 +39,17 @@ pub fn settings_file_path() -> PathBuf {
     app_data_dir().join("settings.json")
 }
 
-/// 返回本地历史、稍后阅读与多账号索引状态 JSON 路径。
+/// 返回指定站点的本地状态（历史、稍后阅读与多账号索引）JSON 路径。
+pub fn local_state_file_path_for_site(site: ForumSite) -> PathBuf {
+    match site {
+        ForumSite::LinuxDo => app_data_dir().join("local_state.json"),
+        ForumSite::IdcFlare => app_data_dir().join("local_state_idcflare.json"),
+    }
+}
+
+/// 返回默认站点本地历史、稍后阅读与多账号索引状态 JSON 路径。
 pub fn local_state_file_path() -> PathBuf {
-    app_data_dir().join("local_state.json")
+    local_state_file_path_for_site(ForumSite::LinuxDo)
 }
 
 /// 返回「霞鹜文楷 屏幕阅读版」字体文件路径探测列表（按优先级顺序）。
@@ -82,6 +100,14 @@ mod tests {
         assert!(lg.ends_with("logs"));
         assert!(sp.starts_with(&root));
         assert!(lp.starts_with(&root));
+        assert_eq!(
+            webview2_user_data_dir_for_site(ForumSite::IdcFlare),
+            root.join("webview2_idcflare")
+        );
+        assert_eq!(
+            local_state_file_path_for_site(ForumSite::IdcFlare),
+            root.join("local_state_idcflare.json")
+        );
     }
 
     #[test]

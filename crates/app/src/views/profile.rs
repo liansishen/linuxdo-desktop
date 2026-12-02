@@ -11,7 +11,8 @@ use gpui_kit::{
         input::{Input, Textarea},
         v_flex,
     },
-    Hsla, div, img, prelude::FluentBuilder as _, px, rgb,
+    Hsla, Bounds, PathBuilder, Pixels, canvas, div, img, point, prelude::FluentBuilder as _, px,
+    rgb,
 };
 use linuxdo_auth_webview::AuthMode;
 use linuxdo_core::time::format_relative_cn;
@@ -25,7 +26,7 @@ use super::components::{
 };
 use crate::{
     theme::{ClaudePalette, resolve_category_color},
-    workspace::{ProfileTab, SITE_ORIGIN, WorkspaceView},
+    workspace::{ProfileTab, WorkspaceView},
 };
 
 impl WorkspaceView {
@@ -80,7 +81,7 @@ impl WorkspaceView {
                 if is_self {
                     self.current_user
                         .as_ref()
-                        .and_then(|u| resolve_avatar_url(&u.avatar_template, SITE_ORIGIN, 96))
+                        .and_then(|u| resolve_avatar_url(&u.avatar_template, self.site_origin(), 96))
                 } else {
                     None
                 }
@@ -426,11 +427,23 @@ impl WorkspaceView {
                                                             .text_color(palette.text_primary)
                                                             .child(val),
                                                     )
-                                            })),
+                                            }))
+                                            .child(
+                                                Button::new("profile-center-refresh-all-btn")
+                                                    .ghost()
+                                                    .small()
+                                                    .disabled(st.loading_header && st.loading_list)
+                                                    .icon(IconName::RefreshCw)
+                                                    .label("刷新")
+                                                    .tooltip("刷新个人资料、积分及当前页签数据")
+                                                    .on_click(cx.listener(|view, _, _, cx| {
+                                                        view.refresh_profile_center(cx);
+                                                    })),
+                                            ),
                                     ),
                             )
-                            // Row 2: 个人视角下的 LD 生态快捷卡栏（LDC / CDK / LD 士多）
-                            .when(is_self, |col| {
+                            // Row 2: 个人视角且仅 Linux.do 站点下的 LD 生态快捷卡栏（LDC / CDK / LD 士多）
+                            .when(is_self && self.active_site.supports_ld_ecosystem(), |col| {
                                 col.child(self.render_profile_eco_banner(palette, cx))
                             }),
                     )
@@ -587,28 +600,69 @@ impl WorkspaceView {
                                                     .text_color(palette.text_primary)
                                                     .child(active_section_title),
                                             )
-                                            .when(
-                                                matches!(
-                                                    st.active_tab,
-                                                    ProfileTab::EcoLdc | ProfileTab::EcoCdk
-                                                ),
-                                                |row| {
-                                                    row.child(
-                                                        Button::new("profile-eco-back-btn")
-                                                            .ghost()
-                                                            .small()
-                                                            .icon(IconName::ChevronLeft)
-                                                            .label("返回发帖记录")
-                                                            .on_click(cx.listener(
-                                                                |view, _, _, cx| {
-                                                                    view.switch_profile_tab(
-                                                                        ProfileTab::CreatedTopics,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            )),
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .when(
+                                                        !matches!(
+                                                            st.active_tab,
+                                                            ProfileTab::ReadLater
+                                                                | ProfileTab::LocalHistory
+                                                                | ProfileTab::AccountSecurity
+                                                        ),
+                                                        |row| {
+                                                            let is_refreshing = match st.active_tab {
+                                                                ProfileTab::EcoLdc => {
+                                                                    self.ecosystem_overlay.ldc_loading
+                                                                }
+                                                                ProfileTab::EcoCdk => {
+                                                                    self.ecosystem_overlay.cdk_loading
+                                                                }
+                                                                _ => st.loading_list,
+                                                            };
+                                                            row.child(
+                                                                Button::new(
+                                                                    "profile-section-refresh-btn",
+                                                                )
+                                                                .ghost()
+                                                                .small()
+                                                                .disabled(is_refreshing)
+                                                                .icon(IconName::RefreshCw)
+                                                                .tooltip("刷新当前页签数据")
+                                                                .on_click(cx.listener(
+                                                                    |view, _, _, cx| {
+                                                                        view.refresh_active_profile_tab(
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                            )
+                                                        },
                                                     )
-                                                },
+                                                    .when(
+                                                        matches!(
+                                                            st.active_tab,
+                                                            ProfileTab::EcoLdc | ProfileTab::EcoCdk
+                                                        ),
+                                                        |row| {
+                                                            row.child(
+                                                                Button::new("profile-eco-back-btn")
+                                                                    .ghost()
+                                                                    .small()
+                                                                    .icon(IconName::ChevronLeft)
+                                                                    .label("返回发帖记录")
+                                                                    .on_click(cx.listener(
+                                                                        |view, _, _, cx| {
+                                                                            view.switch_profile_tab(
+                                                                                ProfileTab::CreatedTopics,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                            )
+                                                        },
+                                                    ),
                                             ),
                                     )
                                     .child(
@@ -1976,12 +2030,13 @@ impl WorkspaceView {
                 .into_any_element();
         }
 
+        let origin = self.site_origin();
         let normalize_badge_image_url = |raw: &str| -> String {
             let trimmed = raw.trim();
             if trimmed.starts_with("//") {
                 format!("https:{trimmed}")
             } else if trimmed.starts_with('/') {
-                format!("{SITE_ORIGIN}{trimmed}")
+                format!("{origin}{trimmed}")
             } else {
                 trimmed.to_string()
             }
@@ -2426,20 +2481,77 @@ impl WorkspaceView {
                 .into_any_element();
         };
 
-        let met_count = tp.metrics.iter().filter(|m| m.met).count();
-        let total_count = tp.metrics.len();
+        let active_uname = if !self.profile_panel.target_username.trim().is_empty() {
+            self.profile_panel.target_username.clone()
+        } else {
+            self.current_user
+                .as_ref()
+                .map(|u| u.username.clone())
+                .unwrap_or_default()
+        };
+        let is_self = self
+            .current_user
+            .as_ref()
+            .is_some_and(|u| u.username.eq_ignore_ascii_case(&active_uname));
+
+        let card_title = tp
+            .title
+            .clone()
+            .unwrap_or_else(|| format!("信任级别 {} 的要求", tp.target_level));
+        let card_subtitle = tp.subtitle.clone().unwrap_or_else(|| {
+            match (active_uname.is_empty(), tp.period_days) {
+                (false, Some(days)) => format!("@{active_uname} · 过去 {days} 天内的数据"),
+                (false, None) => format!("@{active_uname} · {}", tp.source_label),
+                (true, Some(days)) => format!("{}（最近 {days} 天）", tp.source_label),
+                (true, None) => tp.source_label.clone(),
+            }
+        });
+        let badge_label = tp
+            .badge_text
+            .clone()
+            .unwrap_or_else(|| if tp.all_met { "已达到" } else { "未达到" }.to_string());
+
+        let (rings_slice, bars_slice): (
+            Vec<linuxdo_discourse::TrustLevelMetric>,
+            Vec<linuxdo_discourse::TrustLevelMetric>,
+        ) = if !tp.rings.is_empty() || !tp.bars.is_empty() {
+            (tp.rings.clone(), tp.bars.clone())
+        } else {
+            let split_idx = tp.metrics.len().min(3);
+            (
+                tp.metrics[..split_idx].to_vec(),
+                tp.metrics[split_idx..].to_vec(),
+            )
+        };
+
+        let footer_hint_text = tp.footer_hint.clone().or_else(|| {
+            (!tp.is_fallback)
+                .then(|| "以上\"话题\"指主帖，\"帖子\"即传统意义的回复。".to_string())
+        });
+        let status_summary_text = tp.status_text.clone().unwrap_or_else(|| {
+            if tp.all_met {
+                format!("已达到信任级别 {} 要求，请保持。", tp.target_level)
+            } else {
+                format!("尚未达到信任级别 {} 全部要求，请继续保持活跃。", tp.target_level)
+            }
+        });
+        let show_connect_btn = is_self
+            && self.active_site.supports_ld_ecosystem()
+            && (tp.is_fallback || self.profile_panel.trust_error.is_some());
 
         v_flex()
             .w_full()
-            .gap_3()
+            .p_6()
+            .gap_5()
+            .rounded(px(14.))
+            .bg(palette.background)
+            .border_1()
+            .border_color(palette.border.opacity(0.75))
+            // 顶部：标题、副标题 + 右侧（必要时展示 登录 Connect 按钮 + 已达到/未达到 胶囊徽章）
             .child(
                 h_flex()
-                    .p_3p5()
-                    .rounded(px(10.))
-                    .bg(palette.background)
-                    .border_1()
-                    .border_color(palette.border.opacity(0.75))
-                    .items_center()
+                    .w_full()
+                    .items_start()
                     .justify_between()
                     .gap_3()
                     .flex_wrap()
@@ -2447,189 +2559,408 @@ impl WorkspaceView {
                         v_flex()
                             .gap_1()
                             .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        Icon::new(LucideIcon::Shield)
-                                            .size(px(16.))
-                                            .text_color(palette.accent),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(15.))
-                                            .font_bold()
-                                            .text_color(palette.text_primary)
-                                            .child(if tp.current_level >= 3 {
-                                                format!(
-                                                    "信任等级 TL{} 活跃与保级进度",
-                                                    tp.current_level
-                                                )
-                                            } else {
-                                                format!(
-                                                    "信任等级 TL{} → TL{} 达标进度",
-                                                    tp.current_level, tp.target_level
-                                                )
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .px_2()
-                                            .py(px(1.5))
-                                            .rounded_full()
-                                            .bg(palette.accent_soft)
-                                            .text_size(px(11.5))
-                                            .font_semibold()
-                                            .text_color(palette.accent)
-                                            .child(format!("{met_count} / {total_count} 项已达标")),
-                                    ),
+                                div()
+                                    .text_size(px(17.))
+                                    .font_bold()
+                                    .text_color(palette.text_primary)
+                                    .child(card_title),
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(px(12.5))
                                     .text_color(palette.text_muted)
-                                    .child(match tp.period_days {
-                                        Some(days) => {
-                                            format!("数据源：{}（最近 {days} 天统计窗口）", tp.source_label)
-                                        }
-                                        None => format!("数据源：{}", tp.source_label),
-                                    }),
+                                    .child(card_subtitle),
                             ),
                     )
                     .child(
                         h_flex()
                             .items_center()
                             .gap_2()
+                            .when(show_connect_btn, |row| {
+                                row.child(
+                                    Button::new("profile-tl-connect-webview-btn")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::ExternalLink)
+                                        .label("登录 Connect")
+                                        .tooltip("打开内置浏览器完成 connect.linux.do 授权，关窗后自动更新精确统计")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.open_connect_webview_auth(cx);
+                                        })),
+                                )
+                            })
                             .child(
-                                Button::new("profile-tl-refresh-btn")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::RefreshCw)
-                                    .label("重新检查")
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.load_profile_tab_data(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("profile-tl-connect-webview-btn")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::ExternalLink)
-                                    .label("内置浏览器登录 Connect")
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.open_connect_webview_auth(cx);
-                                    })),
+                                div()
+                                    .px_3()
+                                    .py(px(3.))
+                                    .rounded_full()
+                                    .bg(if tp.all_met {
+                                        palette.success.opacity(0.14)
+                                    } else {
+                                        palette.error.opacity(0.14)
+                                    })
+                                    .text_size(px(12.))
+                                    .font_semibold()
+                                    .text_color(if tp.all_met {
+                                        palette.success
+                                    } else {
+                                        palette.error
+                                    })
+                                    .child(badge_label),
                             ),
                     ),
             )
-            .when_some(
-                self.profile_panel
-                    .trust_error
-                    .as_ref()
-                    .filter(|_| tp.is_fallback),
-                |col, err| {
-                    col.child(
-                        div()
-                            .px_3()
-                            .py_2()
-                            .rounded(px(8.))
-                            .bg(palette.warning.opacity(0.12))
-                            .border_1()
-                            .border_color(palette.warning.opacity(0.35))
-                            .text_size(px(12.))
-                            .text_color(palette.warning)
-                            .child(format!("连接站直连提示：{err}")),
-                    )
-                },
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .flex_wrap()
-                    .gap_2p5()
-                    .children(tp.metrics.iter().enumerate().map(|(idx, m)| {
-                        let ratio = if m.required == 0 {
-                            1.0
-                        } else {
-                            (m.current as f32 / m.required as f32).clamp(0.0, 1.0)
-                        };
-                        let bar_color = if m.met { palette.success } else { palette.accent };
-                        v_flex()
-                            .id(("profile-tl-metric", idx))
-                            .w(px(266.))
-                            .p_3()
-                            .gap_1p5()
-                            .rounded(px(10.))
-                            .bg(palette.background)
-                            .border_1()
-                            .border_color(if m.met {
-                                palette.success.opacity(0.45)
-                            } else {
-                                palette.border.opacity(0.65)
-                            })
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_size(px(13.))
-                                            .font_semibold()
-                                            .text_color(palette.text_primary)
-                                            .child(m.label.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .font_semibold()
-                                            .text_color(bar_color)
-                                            .child(if m.met { "已达标" } else { "待提升" }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h(px(6.))
-                                    .rounded_full()
-                                    .bg(palette.surface2)
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .rounded_full()
-                                            .w(gpui_kit::relative(ratio))
-                                            .bg(bar_color),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(palette.text_muted)
-                                    .child(format!(
-                                        "{} / {}{}",
-                                        m.current, m.required, m.suffix
-                                    )),
-                            )
-                    })),
-            )
-            .when(!tp.notes.is_empty(), |col| {
+            // 区块一：活跃程度（3 个圆环指标）
+            .when(!rings_slice.is_empty(), |col| {
                 col.child(
                     v_flex()
-                        .p_3()
-                        .gap_1()
-                        .rounded(px(9.))
-                        .bg(palette.background)
-                        .border_1()
-                        .border_color(palette.border.opacity(0.6))
-                        .children(tp.notes.iter().map(|n| {
+                        .w_full()
+                        .gap_3()
+                        .child(
                             div()
-                                .text_size(px(12.))
+                                .text_size(px(13.))
+                                .font_semibold()
                                 .text_color(palette.text_secondary)
-                                .child(format!("• {n}"))
-                        })),
+                                .child("活跃程度"),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_around()
+                                .items_start()
+                                .gap_4()
+                                .py_1()
+                                .flex_wrap()
+                                .children(rings_slice.iter().enumerate().map(|(idx, m)| {
+                                    let ratio = if m.required == 0 {
+                                        1.0
+                                    } else {
+                                        (m.current as f32 / m.required as f32).clamp(0.0, 1.0)
+                                    };
+                                    let ring_color = if m.met {
+                                        palette.success
+                                    } else {
+                                        palette.accent
+                                    };
+                                    let track_color = palette.surface2;
+                                    v_flex()
+                                        .id(("profile-tl-ring", idx))
+                                        .flex_1()
+                                        .min_w(px(120.))
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .relative()
+                                                .w(px(96.))
+                                                .h(px(96.))
+                                                .child(render_tl_ring_canvas(
+                                                    ratio,
+                                                    ring_color,
+                                                    track_color,
+                                                ))
+                                                .child(
+                                                    v_flex()
+                                                        .absolute()
+                                                        .inset_0()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(14.5))
+                                                                .font_bold()
+                                                                .text_color(ring_color)
+                                                                .child(m.current.to_string()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.))
+                                                                .text_color(palette.text_muted)
+                                                                .child(format!("/ {}", m.required)),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .text_color(palette.text_secondary)
+                                                .child(m.label.clone()),
+                                        )
+                                })),
+                        ),
                 )
             })
+            // 区块二：互动参与（全宽横向进度条 + 千分位数字）
+            .when(!bars_slice.is_empty(), |col| {
+                col.child(
+                    v_flex()
+                        .w_full()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_semibold()
+                                .text_color(palette.text_secondary)
+                                .child("互动参与"),
+                        )
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .gap_3()
+                                .children(bars_slice.iter().enumerate().map(|(idx, m)| {
+                                    let ratio = if m.required == 0 {
+                                        1.0
+                                    } else {
+                                        (m.current as f32 / m.required as f32).clamp(0.0, 1.0)
+                                    };
+                                    let bar_color = if m.met {
+                                        palette.success
+                                    } else {
+                                        palette.accent
+                                    };
+                                    v_flex()
+                                        .id(("profile-tl-bar", idx))
+                                        .w_full()
+                                        .gap_1p5()
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(13.))
+                                                        .text_color(palette.text_primary)
+                                                        .child(m.label.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(13.))
+                                                        .font_semibold()
+                                                        .text_color(bar_color)
+                                                        .child(format!(
+                                                            "{}/{}",
+                                                            format_with_commas(m.current),
+                                                            format_with_commas(m.required)
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .h(px(7.))
+                                                .rounded_full()
+                                                .bg(palette.surface2)
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .rounded_full()
+                                                        .w(gpui_kit::relative(ratio))
+                                                        .bg(bar_color),
+                                                ),
+                                        )
+                                })),
+                        ),
+                )
+            })
+            // 区块三：合规记录（2 列配额分段槽 + 2 列禁言/封禁状态卡）
+            .when(!tp.quotas.is_empty() || !tp.vetos.is_empty(), |col| {
+                col.child(
+                    v_flex()
+                        .w_full()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_semibold()
+                                .text_color(palette.text_secondary)
+                                .child("合规记录"),
+                        )
+                        .when(!tp.quotas.is_empty(), |sec| {
+                            sec.child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_3()
+                                    .flex_wrap()
+                                    .children(tp.quotas.iter().enumerate().map(|(idx, q)| {
+                                        let slot_total = q.total_slots.clamp(1, 10) as usize;
+                                        let used_count = q.used_slots.min(slot_total as u32) as usize;
+                                        v_flex()
+                                            .id(("profile-tl-quota", idx))
+                                            .flex_1()
+                                            .min_w(px(240.))
+                                            .p_3p5()
+                                            .gap_2p5()
+                                            .rounded(px(10.))
+                                            .bg(palette.surface1)
+                                            .border_1()
+                                            .border_color(if q.met {
+                                                palette.border.opacity(0.65)
+                                            } else {
+                                                palette.error.opacity(0.45)
+                                            })
+                                            .child(
+                                                h_flex()
+                                                    .w_full()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.))
+                                                            .text_color(palette.text_primary)
+                                                            .child(q.label.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.))
+                                                            .text_color(palette.text_secondary)
+                                                            .child(format!("{} / {}", q.current, q.limit)),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex().w_full().gap_1p5().children(
+                                                    (0..slot_total).map(|slot_idx| {
+                                                        let is_used =
+                                                            !q.met || slot_idx < used_count;
+                                                        div()
+                                                            .flex_1()
+                                                            .h(px(6.))
+                                                            .rounded_full()
+                                                            .bg(if is_used {
+                                                                palette.error.opacity(0.85)
+                                                            } else {
+                                                                palette.success.opacity(0.32)
+                                                            })
+                                                    }),
+                                                ),
+                                            )
+                                    })),
+                            )
+                        })
+                        .when(!tp.vetos.is_empty(), |sec| {
+                            sec.child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_3()
+                                    .flex_wrap()
+                                    .children(tp.vetos.iter().enumerate().map(|(idx, v)| {
+                                        let tone = if v.met {
+                                            palette.success
+                                        } else {
+                                            palette.error
+                                        };
+                                        h_flex()
+                                            .id(("profile-tl-veto", idx))
+                                            .flex_1()
+                                            .min_w(px(240.))
+                                            .px_3p5()
+                                            .py_3()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_3()
+                                            .rounded(px(10.))
+                                            .bg(tone.opacity(0.08))
+                                            .border_1()
+                                            .border_color(tone.opacity(0.28))
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_2p5()
+                                                    .child(
+                                                        div()
+                                                            .w(px(28.))
+                                                            .h(px(28.))
+                                                            .flex_shrink_0()
+                                                            .rounded_full()
+                                                            .bg(tone.opacity(0.18))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .child(
+                                                                Icon::new(if v.met {
+                                                                    IconName::Check
+                                                                } else {
+                                                                    IconName::TriangleAlert
+                                                                })
+                                                                .size(px(14.))
+                                                                .text_color(tone),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        v_flex()
+                                                            .gap(px(1.))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(13.))
+                                                                    .font_semibold()
+                                                                    .text_color(palette.text_primary)
+                                                                    .child(v.label.clone()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.5))
+                                                                    .text_color(palette.text_muted)
+                                                                    .child(v.desc.clone()),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(16.))
+                                                    .font_bold()
+                                                    .text_color(tone)
+                                                    .child(v.value.clone()),
+                                            )
+                                    })),
+                            )
+                        }),
+                )
+            })
+            // 底部说明与达标总结页脚
+            .child(
+                v_flex()
+                    .w_full()
+                    .pt_3p5()
+                    .gap_1p5()
+                    .border_t_1()
+                    .border_color(palette.border.opacity(0.6))
+                    .when_some(footer_hint_text, |col, hint| {
+                        col.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(palette.text_muted)
+                                .child(hint),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_bold()
+                            .text_color(if tp.all_met {
+                                palette.success
+                            } else {
+                                palette.error
+                            })
+                            .child(status_summary_text),
+                    )
+                    .when(tp.is_fallback, |col| {
+                        col.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(palette.text_muted)
+                                .child(
+                                    if let Some(err) = self.profile_panel.trust_error.as_ref() {
+                                        format!("连接站直连提示：{err}")
+                                    } else {
+                                        "说明：当前基于论坛公开统计推算；登录 Connect 后可查看精确 100 天考核指标。"
+                                            .to_string()
+                                    },
+                                ),
+                        )
+                    }),
+            )
             .into_any_element()
     }
 
@@ -2713,4 +3044,75 @@ impl WorkspaceView {
             }))
             .into_any_element()
     }
+}
+
+/// 将无符号整数格式化为带英文千分位逗号的字符串（如 `1570` -> `"1,570"`）。
+fn format_with_commas(v: u32) -> String {
+    let s = v.to_string();
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    if len <= 3 {
+        return s;
+    }
+    let mut out = String::with_capacity(len + len / 3);
+    for (idx, &b) in bytes.iter().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+/// 绘制信任等级活跃度矢量圆环（`96x96` px，从正上方 `-PI/2` 起顺时针绘制）。
+fn render_tl_ring_canvas(ratio: f32, ring_color: Hsla, track_color: Hsla) -> AnyElement {
+    let clamped = ratio.clamp(0.0, 1.0);
+    canvas(
+        |_, _, _| (),
+        move |bounds: Bounds<Pixels>, _, window, _| {
+            let bw = f32::from(bounds.size.width);
+            let bh = f32::from(bounds.size.height);
+            let r = (bw.min(bh) * 0.5 - 5.5).max(8.0);
+            let cx_f = f32::from(bounds.origin.x) + bw * 0.5;
+            let cy_f = f32::from(bounds.origin.y) + bh * 0.5;
+            let stroke_w = px(7.5);
+            let top = point(px(cx_f), px(cy_f - r));
+            let bottom = point(px(cx_f), px(cy_f + r));
+            let radii = point(px(r), px(r));
+
+            // 背景轨道必须拆分为两段 180° 半圆弧，防止起终点重合导致路径退化
+            let mut track_pb = PathBuilder::stroke(stroke_w);
+            track_pb.move_to(top);
+            track_pb.arc_to(radii, px(0.), false, true, bottom);
+            track_pb.arc_to(radii, px(0.), false, true, top);
+            if let Ok(path) = track_pb.build() {
+                window.paint_path(path, track_color);
+            }
+
+            if clamped >= 0.999 {
+                let mut ring_pb = PathBuilder::stroke(stroke_w);
+                ring_pb.move_to(top);
+                ring_pb.arc_to(radii, px(0.), false, true, bottom);
+                ring_pb.arc_to(radii, px(0.), false, true, top);
+                if let Ok(path) = ring_pb.build() {
+                    window.paint_path(path, ring_color);
+                }
+            } else if clamped > 0.001 {
+                let end_angle = -std::f32::consts::FRAC_PI_2
+                    + clamped * std::f32::consts::TAU;
+                let end_pt = point(
+                    px(cx_f + r * end_angle.cos()),
+                    px(cy_f + r * end_angle.sin()),
+                );
+                let mut ring_pb = PathBuilder::stroke(stroke_w);
+                ring_pb.move_to(top);
+                ring_pb.arc_to(radii, px(0.), clamped > 0.5, true, end_pt);
+                if let Ok(path) = ring_pb.build() {
+                    window.paint_path(path, ring_color);
+                }
+            }
+        },
+    )
+    .size_full()
+    .into_any_element()
 }

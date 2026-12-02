@@ -21,8 +21,8 @@ use std::{
 use futures::{StreamExt as _, channel::mpsc};
 use gpui_kit::{
     AnyElement, AppContext as _, ClipboardItem, Context, Focusable as _, InteractiveElement as _,
-    IntoElement, MouseButton, MouseDownEvent, ParentElement as _, StatefulInteractiveElement as _,
-    Styled, Window,
+    IntoElement, MouseButton, MouseDownEvent, ObjectFit, ParentElement as _,
+    StatefulInteractiveElement as _, Styled, StyledImage as _, Window,
     assets::IconName as LucideIcon,
     component::{
         Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
@@ -32,15 +32,15 @@ use gpui_kit::{
         text::TextView,
         v_flex,
     },
-    div, prelude::FluentBuilder as _, px, rgba,
+    div, img, prelude::FluentBuilder as _, px, rgba,
 };
 use linuxdo_auth_webview::{
     AuthMode, run_webview_auth_cancellable_with_proxy, run_webview_auth_with_cookies,
 };
 use linuxdo_core::{
-    credentials::save_eco_cookies,
+    credentials::{delete_eco_cookie_slot, save_eco_cookies},
     local_state::{DownloadRecord, DownloadStatus, now_epoch_secs},
-    paths::{app_data_dir, webview2_user_data_dir},
+    paths::{app_data_dir, webview2_user_data_dir_for_site},
     shell::{open_local_directory, render_ai_reply_card_rgba},
     updater::{apply_github_mirror, is_newer_version},
 };
@@ -53,7 +53,7 @@ use super::components::style_rich_text_view;
 use crate::{
     theme::ClaudePalette,
     workspace::{
-        ActiveTopicDetail, EcoOAuthDialogState, RenderedPost, SITE_ORIGIN, SettingsCategory,
+        ActiveTopicDetail, EcoOAuthDialogState, RenderedPost, SettingsCategory,
         WorkspaceTabKind, WorkspaceView, spawn_blocking_io, spawn_tokio, strip_html_plain_text,
     },
 };
@@ -715,14 +715,16 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let proxy_url = self.app_settings.active_proxy_url().map(str::to_string);
+        let site = self.active_site;
+        let site_origin = self.site_origin();
         let tokio_rt = self.tokio_rt.clone();
         self.show_notice(format!("正在打开预览窗口：{title}"), cx);
         cx.spawn(async move |this, cx| {
             let res = spawn_blocking_io(&tokio_rt, move || {
-                let dir = webview2_user_data_dir();
+                let dir = webview2_user_data_dir_for_site(site);
                 let cancel = Arc::new(AtomicBool::new(false));
                 run_webview_auth_cancellable_with_proxy(
-                    SITE_ORIGIN,
+                    site_origin,
                     AuthMode::HtmlViewer { html, title },
                     &dir,
                     proxy_url.as_deref(),
@@ -1415,9 +1417,22 @@ impl WorkspaceView {
             let saved_eco_ver = if oauth_res.is_ok() {
                 let eco_ver = client.eco_cookie_version();
                 let eco_cookies = client.export_eco_cookies();
-                let save_ok = spawn_blocking_io(&tokio_rt, move || save_eco_cookies(&eco_cookies))
-                    .await
-                    .is_ok_and(|r| r.is_ok());
+                let cookie_cnt = eco_cookies.len();
+                let save_res = spawn_blocking_io(&tokio_rt, move || save_eco_cookies(&eco_cookies)).await;
+                let save_ok = match save_res {
+                    Ok(Ok(())) => {
+                        tracing::info!(cookie_cnt, eco_ver, "已完成 {} OAuth 并保存生态 Cookie", kind.short_name());
+                        true
+                    }
+                    Ok(Err(err)) => {
+                        tracing::warn!("保存 {} 生态 Cookie 到凭据管理器失败: {err:#}", kind.short_name());
+                        false
+                    }
+                    Err(err) => {
+                        tracing::warn!("保存 {} 生态 Cookie 后台任务异常: {err:#}", kind.short_name());
+                        false
+                    }
+                };
                 save_ok.then_some(eco_ver)
             } else {
                 None
@@ -1437,8 +1452,27 @@ impl WorkspaceView {
                             cx,
                         );
                         match kind {
-                            EcoServiceKind::Ldc => view.refresh_ldc_account(cx),
-                            EcoServiceKind::Cdk => view.refresh_cdk_data(cx),
+                            EcoServiceKind::Ldc => {
+                                view.refresh_ldc_account_force(cx);
+                                if view.ecosystem_overlay.cdk_info.is_none()
+                                    && view.client.has_eco_cookies(EcoServiceKind::Cdk)
+                                {
+                                    view.refresh_cdk_data(cx);
+                                }
+                            }
+                            EcoServiceKind::Cdk => {
+                                view.refresh_cdk_data_force(cx);
+                                if view.ecosystem_overlay.ldc_info.is_none()
+                                    && view.client.has_eco_cookies(EcoServiceKind::Ldc)
+                                {
+                                    view.refresh_ldc_account(cx);
+                                }
+                            }
+                        }
+                        if view.profile_panel.active_tab
+                            == crate::workspace::ProfileTab::TrustLevel
+                        {
+                            view.load_profile_tab_data(cx);
                         }
                     }
                     Err(err) => {
@@ -1490,6 +1524,8 @@ impl WorkspaceView {
         self.auth_in_flight = true;
         self.show_persistent_notice("已打开内置浏览器，请在页面完成登录后关闭窗口以同步授权", cx);
         let proxy_url = self.app_settings.active_proxy_url().map(str::to_string);
+        let site = self.active_site;
+        let site_origin = self.site_origin();
         let client = self.client.clone();
         let initial_cookies = client.export_cookies_for_webview();
         let tokio_rt = self.tokio_rt.clone();
@@ -1500,10 +1536,10 @@ impl WorkspaceView {
                 title,
             };
             let auth_res = spawn_blocking_io(&tokio_rt, move || {
-                let dir = webview2_user_data_dir();
+                let dir = webview2_user_data_dir_for_site(site);
                 let cancel = Arc::new(AtomicBool::new(false));
                 run_webview_auth_with_cookies(
-                    SITE_ORIGIN,
+                    site_origin,
                     mode,
                     &dir,
                     proxy_url.as_deref(),
@@ -1519,11 +1555,23 @@ impl WorkspaceView {
                     client.merge_cookies(&res.cookies);
                     let eco_ver = client.eco_cookie_version();
                     let eco_cookies = client.export_eco_cookies();
-                    if spawn_blocking_io(&tokio_rt, move || save_eco_cookies(&eco_cookies))
-                        .await
-                        .is_ok_and(|r| r.is_ok())
-                    {
-                        eco_ver_saved = Some(eco_ver);
+                    let eco_cnt = eco_cookies.len();
+                    match spawn_blocking_io(&tokio_rt, move || save_eco_cookies(&eco_cookies)).await {
+                        Ok(Ok(())) => {
+                            tracing::info!(
+                                captured = res.cookies.len(),
+                                eco_cnt,
+                                eco_ver,
+                                "WebView2 捕获并持久化生态 Cookie 成功"
+                            );
+                            eco_ver_saved = Some(eco_ver);
+                        }
+                        Ok(Err(err)) => {
+                            tracing::warn!("WebView2 持久化生态 Cookie 失败: {err:#}");
+                        }
+                        Err(err) => {
+                            tracing::warn!("WebView2 持久化生态 Cookie 后台任务异常: {err:#}");
+                        }
                     }
                 }
                 (true, eco_ver_saved)
@@ -1543,20 +1591,49 @@ impl WorkspaceView {
                     match eco_kind {
                         Some(EcoServiceKind::Ldc) => {
                             view.ecosystem_overlay.ldc_error = None;
-                            view.refresh_ldc_account(cx);
+                            view.refresh_ldc_account_force(cx);
+                            if view.ecosystem_overlay.cdk_info.is_none()
+                                && view.client.has_eco_cookies(EcoServiceKind::Cdk)
+                            {
+                                view.refresh_cdk_data(cx);
+                            }
+                            if view.profile_panel.active_tab
+                                == crate::workspace::ProfileTab::TrustLevel
+                            {
+                                view.load_profile_tab_data(cx);
+                            }
                         }
                         Some(EcoServiceKind::Cdk) => {
                             view.ecosystem_overlay.cdk_error = None;
-                            view.refresh_cdk_data(cx);
+                            view.refresh_cdk_data_force(cx);
+                            if view.ecosystem_overlay.ldc_info.is_none()
+                                && view.client.has_eco_cookies(EcoServiceKind::Ldc)
+                            {
+                                view.refresh_ldc_account(cx);
+                            }
+                            if view.profile_panel.active_tab
+                                == crate::workspace::ProfileTab::TrustLevel
+                            {
+                                view.load_profile_tab_data(cx);
+                            }
                         }
                         None => {
                             if view.profile_panel.active_tab
                                 == crate::workspace::ProfileTab::TrustLevel
                             {
                                 view.load_profile_tab_data(cx);
-                            } else {
-                                cx.notify();
                             }
+                            if view.ecosystem_overlay.ldc_info.is_none()
+                                && view.client.has_eco_cookies(EcoServiceKind::Ldc)
+                            {
+                                view.refresh_ldc_account(cx);
+                            }
+                            if view.ecosystem_overlay.cdk_info.is_none()
+                                && view.client.has_eco_cookies(EcoServiceKind::Cdk)
+                            {
+                                view.refresh_cdk_data(cx);
+                            }
+                            cx.notify();
                         }
                     }
                     view.show_notice("已从内置浏览器同步站点授权 Cookie", cx);
@@ -1580,9 +1657,29 @@ impl WorkspaceView {
             .await;
             let eco_ver = client.eco_cookie_version();
             let eco_cookies = client.export_eco_cookies();
-            let save_ok = spawn_blocking_io(&tokio_rt, move || save_eco_cookies(&eco_cookies))
-                .await
-                .is_ok_and(|r| r.is_ok());
+            let slot_key = kind.cookie_slot_key();
+            let save_res = spawn_blocking_io(&tokio_rt, move || {
+                if let Err(err) = delete_eco_cookie_slot(slot_key) {
+                    tracing::warn!("删除 {} 生态凭据槽位失败: {err:#}", kind.short_name());
+                }
+                if eco_cookies.is_empty() {
+                    Ok(())
+                } else {
+                    save_eco_cookies(&eco_cookies)
+                }
+            })
+            .await;
+            let save_ok = match save_res {
+                Ok(Ok(())) => true,
+                Ok(Err(err)) => {
+                    tracing::warn!("更新剩余生态 Cookie 凭据失败: {err:#}");
+                    false
+                }
+                Err(err) => {
+                    tracing::warn!("清理生态 Cookie 凭据后台任务异常: {err:#}");
+                    false
+                }
+            };
 
             let _ = this.update(cx, |view, cx| {
                 if save_ok && eco_ver > view.last_persisted_eco_cookie_ver {
@@ -1608,10 +1705,21 @@ impl WorkspaceView {
     }
 
     pub(crate) fn refresh_ldc_account(&mut self, cx: &mut Context<Self>) {
+        self.refresh_ldc_account_inner(false, cx);
+    }
+
+    pub(crate) fn refresh_ldc_account_force(&mut self, cx: &mut Context<Self>) {
+        self.refresh_ldc_account_inner(true, cx);
+    }
+
+    fn refresh_ldc_account_inner(&mut self, force: bool, cx: &mut Context<Self>) {
+        if !self.active_site.supports_ld_ecosystem() {
+            return;
+        }
         if self.ecosystem_overlay.ldc_loading {
             return;
         }
-        if !self.client.has_eco_cookies(EcoServiceKind::Ldc) {
+        if !force && !self.client.has_eco_cookies(EcoServiceKind::Ldc) {
             self.ecosystem_overlay.ldc_info = None;
             self.ecosystem_overlay.ldc_error = None;
             cx.notify();
@@ -1651,10 +1759,21 @@ impl WorkspaceView {
     }
 
     pub(crate) fn refresh_cdk_data(&mut self, cx: &mut Context<Self>) {
+        self.refresh_cdk_data_inner(false, cx);
+    }
+
+    pub(crate) fn refresh_cdk_data_force(&mut self, cx: &mut Context<Self>) {
+        self.refresh_cdk_data_inner(true, cx);
+    }
+
+    fn refresh_cdk_data_inner(&mut self, force: bool, cx: &mut Context<Self>) {
+        if !self.active_site.supports_ld_ecosystem() {
+            return;
+        }
         if self.ecosystem_overlay.cdk_loading {
             return;
         }
-        if !self.client.has_eco_cookies(EcoServiceKind::Cdk) {
+        if !force && !self.client.has_eco_cookies(EcoServiceKind::Cdk) {
             self.ecosystem_overlay.cdk_info = None;
             self.ecosystem_overlay.cdk_received.clear();
             self.ecosystem_overlay.cdk_error = None;
@@ -3115,7 +3234,7 @@ impl WorkspaceView {
                     .py_5()
                     .child(
                         v_flex()
-                            .max_w(px(960.))
+                            .max_w(px(1240.))
                             .mx_auto()
                             .w_full()
                             .gap_3p5()
@@ -3206,80 +3325,445 @@ impl WorkspaceView {
                                     .child(Icon::new(IconName::LoaderCircle))
                                     .child("正在加载 LD 士多商品...")
                                     .into_any_element()
-                            } else {
+                            } else if eco.store_products.is_empty() {
                                 v_flex()
+                                    .py_12()
+                                    .items_center()
                                     .gap_2()
-                                    .children(eco.store_products.iter().enumerate().map(
-                                        |(idx, item)| {
-                                            let url = item.product_url.clone();
-                                            let title = item.name.clone();
-                                            h_flex()
-                                                .p_3p5()
-                                                .justify_between()
-                                                .items_center()
-                                                .gap_3()
-                                                .rounded(px(10.))
-                                                .bg(palette.surface1)
-                                                .border_1()
-                                                .border_color(palette.border)
-                                                .hover(|s| s.border_color(palette.accent))
-                                                .child(
-                                                    v_flex()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .gap_1()
-                                                        .child(
+                                    .rounded(px(12.))
+                                    .bg(palette.surface1)
+                                    .border_1()
+                                    .border_color(palette.border.opacity(0.65))
+                                    .child(
+                                        Icon::new(LucideIcon::ShoppingBag)
+                                            .size(px(28.))
+                                            .text_color(palette.text_muted),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .text_color(palette.text_muted)
+                                            .child("暂无符合条件的 LD 士多商品，可尝试切换分类或清空搜索词"),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                // 按工作区可用宽度计算 2~4 列，使用贪心最短预估高度算法构造错落瀑布流
+                                let avail_w = if self.focus_reading_mode {
+                                    self.last_viewport_width - 96.0
+                                } else {
+                                    self.last_viewport_width
+                                        - f32::from(self.rail_width())
+                                        - self.topic_list_width
+                                        - 96.0
+                                };
+                                let col_count: usize = if avail_w >= 960.0 {
+                                    4
+                                } else if avail_w >= 660.0 {
+                                    3
+                                } else {
+                                    2
+                                };
+
+                                let mut columns: Vec<Vec<(usize, &LdStoreProduct)>> =
+                                    vec![Vec::new(); col_count];
+                                let mut col_heights: Vec<f32> = vec![0.0; col_count];
+
+                                for (idx, item) in eco.store_products.iter().enumerate() {
+                                    let target_col = col_heights
+                                        .iter()
+                                        .enumerate()
+                                        .min_by(|a, b| a.1.total_cmp(b.1))
+                                        .map(|(i, _)| i)
+                                        .unwrap_or(0);
+
+                                    let img_h = if item
+                                        .image_url
+                                        .as_deref()
+                                        .is_some_and(|u| !u.trim().is_empty())
+                                    {
+                                        155.0
+                                    } else {
+                                        0.0
+                                    };
+                                    let title_lines =
+                                        (item.name.chars().count() as f32 / 14.0).ceil().clamp(1.0, 3.0);
+                                    let desc_chars = item.description.trim().chars().count().min(90);
+                                    let desc_lines = if desc_chars == 0 {
+                                        0.0
+                                    } else {
+                                        (desc_chars as f32 / 18.0).ceil().clamp(1.0, 4.0)
+                                    };
+                                    let seller_h = if item
+                                        .seller_name
+                                        .as_deref()
+                                        .is_some_and(|s| !s.trim().is_empty())
+                                    {
+                                        22.0
+                                    } else {
+                                        0.0
+                                    };
+                                    let est_h = 132.0
+                                        + img_h
+                                        + title_lines * 20.0
+                                        + desc_lines * 18.0
+                                        + seller_h;
+
+                                    columns[target_col].push((idx, item));
+                                    col_heights[target_col] += est_h;
+                                }
+
+                                h_flex()
+                                    .w_full()
+                                    .items_start()
+                                    .gap_3p5()
+                                    .children(columns.into_iter().map(|col_items| {
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_3p5()
+                                            .children(col_items.into_iter().map(|(idx, item)| {
+                                                let url = item.product_url.clone();
+                                                let url_btn = item.product_url.clone();
+                                                let title_card = item.name.clone();
+                                                let title_btn = item.name.clone();
+                                                let cover_url = item
+                                                    .image_url
+                                                    .as_deref()
+                                                    .map(str::trim)
+                                                    .filter(|u| !u.is_empty())
+                                                    .map(str::to_string);
+                                                let has_cover = cover_url.is_some();
+                                                let desc_raw = item.description.trim();
+                                                let desc_text = if desc_raw.chars().count() > 90 {
+                                                    let clipped: String =
+                                                        desc_raw.chars().take(88).collect();
+                                                    format!("{clipped}…")
+                                                } else {
+                                                    desc_raw.to_string()
+                                                };
+                                                let show_orig_price = item
+                                                    .original_price
+                                                    .as_deref()
+                                                    .map(str::trim)
+                                                    .filter(|orig| {
+                                                        !orig.is_empty() && *orig != item.price.trim()
+                                                    })
+                                                    .map(str::to_string);
+                                                let cat_label = item
+                                                    .category_name
+                                                    .as_deref()
+                                                    .map(str::trim)
+                                                    .filter(|c| !c.is_empty())
+                                                    .map(str::to_string);
+                                                let stock_text = if item.stock == 0 {
+                                                    Some(("已售罄".to_string(), true))
+                                                } else if item.stock > 0 {
+                                                    Some((format!("余 {}", item.stock), false))
+                                                } else {
+                                                    None
+                                                };
+                                                let seller_text = item
+                                                    .seller_name
+                                                    .as_deref()
+                                                    .map(str::trim)
+                                                    .filter(|s| !s.is_empty())
+                                                    .map(str::to_string);
+
+                                                v_flex()
+                                                    .id(("eco-store-card", idx))
+                                                    .w_full()
+                                                    .rounded(px(12.))
+                                                    .overflow_hidden()
+                                                    .cursor_pointer()
+                                                    .bg(palette.surface1)
+                                                    .border_1()
+                                                    .border_color(palette.border.opacity(0.85))
+                                                    .hover(|s| s.border_color(palette.accent))
+                                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                                        view.open_external_link(
+                                                            &url,
+                                                            title_card.clone(),
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .when_some(cover_url, |card, img_url| {
+                                                        card.child(
                                                             div()
-                                                                .truncate()
-                                                                .text_size(px(14.))
-                                                                .font_semibold()
-                                                                .text_color(palette.text_primary)
-                                                                .child(item.name.clone()),
+                                                                .relative()
+                                                                .w_full()
+                                                                .h(px(148.))
+                                                                .bg(palette.surface2)
+                                                                .overflow_hidden()
+                                                                .child(
+                                                                    img(img_url)
+                                                                        .size_full()
+                                                                        .object_fit(ObjectFit::Cover),
+                                                                )
+                                                                .when_some(
+                                                                    cat_label.clone(),
+                                                                    |wrap, cat| {
+                                                                        wrap.child(
+                                                                            div()
+                                                                                .absolute()
+                                                                                .top(px(8.))
+                                                                                .left(px(8.))
+                                                                                .px_2()
+                                                                                .py(px(2.))
+                                                                                .rounded_full()
+                                                                                .bg(rgba(0x00000099))
+                                                                                .text_size(px(10.5))
+                                                                                .font_semibold()
+                                                                                .text_color(rgba(
+                                                                                    0xffffffff,
+                                                                                ))
+                                                                                .child(cat),
+                                                                        )
+                                                                    },
+                                                                )
+                                                                .when_some(
+                                                                    stock_text.clone(),
+                                                                    |wrap, (st, sold_out)| {
+                                                                        wrap.child(
+                                                                            div()
+                                                                                .absolute()
+                                                                                .top(px(8.))
+                                                                                .right(px(8.))
+                                                                                .px_2()
+                                                                                .py(px(2.))
+                                                                                .rounded_full()
+                                                                                .bg(if sold_out {
+                                                                                    palette
+                                                                                        .error
+                                                                                        .opacity(0.9)
+                                                                                } else {
+                                                                                    rgba(0x00000099)
+                                                                                        .into()
+                                                                                })
+                                                                                .text_size(px(10.5))
+                                                                                .font_semibold()
+                                                                                .text_color(rgba(
+                                                                                    0xffffffff,
+                                                                                ))
+                                                                                .child(st),
+                                                                        )
+                                                                    },
+                                                                ),
                                                         )
-                                                        .child(
-                                                            div()
-                                                                .truncate()
-                                                                .text_size(px(12.5))
-                                                                .text_color(palette.text_muted)
-                                                                .child(item.description.clone()),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(12.))
-                                                                .text_color(palette.accent)
-                                                                .child(format!(
-                                                                    "价格 {} · 库存 {} · 已售 {}{}",
-                                                                    item.price,
-                                                                    item.stock,
-                                                                    item.sold_count,
-                                                                    item.seller_name
-                                                                        .as_deref()
-                                                                        .map(|s| format!(
-                                                                            " · 卖家 {s}"
-                                                                        ))
-                                                                        .unwrap_or_default()
-                                                                )),
-                                                        ),
-                                                )
-                                                .child(
-                                                    Button::new(("eco-store-open", idx))
-                                                        .ghost()
-                                                        .small()
-                                                        .icon(LucideIcon::Link2)
-                                                        .label("查看")
-                                                        .tooltip("打开商品详情页面")
-                                                        .on_click(cx.listener(
-                                                            move |view, _, _, cx| {
-                                                                view.open_external_link(
-                                                                    &url,
-                                                                    title.clone(),
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                )
-                                        },
-                                    ))
+                                                    })
+                                                    .child(
+                                                        v_flex()
+                                                            .w_full()
+                                                            .p_3p5()
+                                                            .gap_2()
+                                                            .when(
+                                                                !has_cover
+                                                                    && (cat_label.is_some()
+                                                                        || stock_text.is_some()),
+                                                                |body| {
+                                                                    body.child(
+                                                                        h_flex()
+                                                                            .w_full()
+                                                                            .items_center()
+                                                                            .justify_between()
+                                                                            .gap_2()
+                                                                            .child(
+                                                                                div().when_some(
+                                                                                    cat_label
+                                                                                        .clone(),
+                                                                                    |slot, cat| {
+                                                                                        slot.child(
+                                                                                            div()
+                                                                                                .px_2()
+                                                                                                .py(px(1.5))
+                                                                                                .rounded_full()
+                                                                                                .bg(palette.accent_soft)
+                                                                                                .text_size(px(10.5))
+                                                                                                .font_semibold()
+                                                                                                .text_color(palette.accent)
+                                                                                                .child(cat),
+                                                                                        )
+                                                                                    },
+                                                                                ),
+                                                                            )
+                                                                            .when_some(
+                                                                                stock_text.clone(),
+                                                                                |row, (st, sold_out)| {
+                                                                                    row.child(
+                                                                                        div()
+                                                                                            .px_2()
+                                                                                            .py(px(1.5))
+                                                                                            .rounded_full()
+                                                                                            .bg(if sold_out {
+                                                                                                palette.error.opacity(0.14)
+                                                                                            } else {
+                                                                                                palette.surface2
+                                                                                            })
+                                                                                            .text_size(px(10.5))
+                                                                                            .font_semibold()
+                                                                                            .text_color(if sold_out {
+                                                                                                palette.error
+                                                                                            } else {
+                                                                                                palette.text_muted
+                                                                                            })
+                                                                                            .child(st),
+                                                                                    )
+                                                                                },
+                                                                            ),
+                                                                    )
+                                                                },
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .w_full()
+                                                                    .text_size(px(14.))
+                                                                    .font_semibold()
+                                                                    .text_color(palette.text_primary)
+                                                                    .child(item.name.clone()),
+                                                            )
+                                                            .when(
+                                                                !desc_text.is_empty(),
+                                                                |body| {
+                                                                    body.child(
+                                                                        div()
+                                                                            .w_full()
+                                                                            .text_size(px(12.))
+                                                                            .text_color(
+                                                                                palette.text_muted,
+                                                                            )
+                                                                            .child(desc_text),
+                                                                    )
+                                                                },
+                                                            )
+                                                            .child(
+                                                                h_flex()
+                                                                    .w_full()
+                                                                    .items_baseline()
+                                                                    .justify_between()
+                                                                    .gap_2()
+                                                                    .pt_1()
+                                                                    .child(
+                                                                        h_flex()
+                                                                            .items_baseline()
+                                                                            .gap_1p5()
+                                                                            .child(
+                                                                                div()
+                                                                                    .text_size(px(
+                                                                                        16.,
+                                                                                    ))
+                                                                                    .font_bold()
+                                                                                    .text_color(
+                                                                                        palette
+                                                                                            .accent,
+                                                                                    )
+                                                                                    .child(
+                                                                                        item.price
+                                                                                            .clone(),
+                                                                                    ),
+                                                                            )
+                                                                            .when_some(
+                                                                                show_orig_price,
+                                                                                |row, orig| {
+                                                                                    row.child(
+                                                                                        div()
+                                                                                            .text_size(px(11.5))
+                                                                                            .line_through()
+                                                                                            .text_color(palette.text_muted)
+                                                                                            .child(orig),
+                                                                                    )
+                                                                                },
+                                                                            ),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(px(11.5))
+                                                                            .text_color(
+                                                                                palette.text_muted,
+                                                                            )
+                                                                            .child(format!(
+                                                                                "已售 {}",
+                                                                                item.sold_count
+                                                                            )),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                h_flex()
+                                                                    .w_full()
+                                                                    .pt_2()
+                                                                    .border_t_1()
+                                                                    .border_color(
+                                                                        palette.border.opacity(0.5),
+                                                                    )
+                                                                    .items_center()
+                                                                    .justify_between()
+                                                                    .gap_2()
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_1()
+                                                                            .min_w_0()
+                                                                            .truncate()
+                                                                            .text_size(px(11.5))
+                                                                            .text_color(
+                                                                                palette.text_muted,
+                                                                            )
+                                                                            .child(
+                                                                                seller_text
+                                                                                    .map(|s| {
+                                                                                        format!(
+                                                                                            "卖家 {s}"
+                                                                                        )
+                                                                                    })
+                                                                                    .unwrap_or_else(
+                                                                                        || {
+                                                                                            if item.stock < 0 {
+                                                                                                "库存充足".to_string()
+                                                                                            } else {
+                                                                                                format!(
+                                                                                                    "库存 {}",
+                                                                                                    item.stock
+                                                                                                )
+                                                                                            }
+                                                                                        },
+                                                                                    ),
+                                                                            ),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .on_mouse_down(
+                                                                                MouseButton::Left,
+                                                                                |_, _, cx| {
+                                                                                    cx.stop_propagation();
+                                                                                },
+                                                                            )
+                                                                            .child(
+                                                                                Button::new((
+                                                                                    "eco-store-open",
+                                                                                    idx,
+                                                                                ))
+                                                                                .ghost()
+                                                                                .small()
+                                                                                .icon(LucideIcon::Link2)
+                                                                                .label("查看")
+                                                                                .tooltip("打开商品详情页面")
+                                                                                .on_click(
+                                                                                    cx.listener(
+                                                                                        move |view,
+                                                                                              _,
+                                                                                              _,
+                                                                                              cx| {
+                                                                                            view.open_external_link(
+                                                                                                &url_btn,
+                                                                                                title_btn.clone(),
+                                                                                                cx,
+                                                                                            );
+                                                                                        },
+                                                                                    ),
+                                                                                ),
+                                                                            ),
+                                                                    ),
+                                                            ),
+                                                    )
+                                            }))
+                                    }))
                                     .into_any_element()
                             })
                             .child(

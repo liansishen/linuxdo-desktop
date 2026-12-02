@@ -355,7 +355,10 @@ impl WorkspaceView {
                     .text_size(px(14.5))
                     .text_color(palette.text_muted)
                     .child(Icon::new(IconName::LoaderCircle))
-                    .child("正在从 linux.do 拉取真实话题列表...")
+                    .child(format!(
+                        "正在从 {} 拉取真实话题列表...",
+                        self.active_site.host()
+                    ))
                     .into_any_element()
             } else if filtered_len == 0 {
                 v_flex()

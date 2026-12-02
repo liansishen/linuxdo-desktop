@@ -27,7 +27,7 @@ use linuxdo_richtext::PostImage;
 use super::components::{build_text_tooltip, render_round_avatar};
 use crate::{
     theme::{ClaudePalette, resolve_category_color},
-    workspace::{SITE_ORIGIN, WorkspaceView, guess_mime_and_image_flag, spawn_blocking_io, spawn_tokio},
+    workspace::{WorkspaceView, guess_mime_and_image_flag, spawn_blocking_io, spawn_tokio},
 };
 
 const CHAT_QUICK_EMOJIS: [(&str, &str); 3] = [("heart", "❤️"), ("+1", "👍"), ("laughing", "😄")];
@@ -515,7 +515,7 @@ impl WorkspaceView {
             && let Some(msg) = linuxdo_discourse::parse_chat_message_value(
                 raw_msg,
                 channel_id,
-                crate::workspace::SITE_ORIGIN,
+                self.site_origin(),
             )
         {
             let is_other_user = self
@@ -533,7 +533,7 @@ impl WorkspaceView {
                     }
                     self.maybe_send_windows_toast(
                         true,
-                        format!("Linux.do 聊天 · @{}", msg.username),
+                        format!("{} 聊天 · @{}", self.active_site.display_name(), msg.username),
                         preview,
                     );
                     cx.notify();
@@ -2088,14 +2088,19 @@ impl WorkspaceView {
                                         .child("当前频道暂时还没有聊天记录，来发第一条吧"),
                                 )
                             })
-                            .children(chat.messages.iter().map(|msg| {
-                                Self::render_chat_message_row(
-                                    msg,
-                                    allow_thread,
-                                    false,
-                                    palette,
-                                    weak_view.clone(),
-                                )
+                            .children(chat.messages.iter().map({
+                                let origin = self.site_origin();
+                                let weak_row = weak_view.clone();
+                                move |msg| {
+                                    Self::render_chat_message_row(
+                                        msg,
+                                        allow_thread,
+                                        false,
+                                        origin,
+                                        palette,
+                                        weak_row.clone(),
+                                    )
+                                }
                             }))
                             .into_any_element()
                     })
@@ -2331,14 +2336,19 @@ impl WorkspaceView {
                     } else {
                         v_flex()
                             .gap_1p5()
-                            .children(chat.thread_messages.iter().map(|msg| {
-                                Self::render_chat_message_row(
-                                    msg,
-                                    false,
-                                    true,
-                                    palette,
-                                    weak_view.clone(),
-                                )
+                            .children(chat.thread_messages.iter().map({
+                                let origin = self.site_origin();
+                                let weak_row = weak_view.clone();
+                                move |msg| {
+                                    Self::render_chat_message_row(
+                                        msg,
+                                        false,
+                                        true,
+                                        origin,
+                                        palette,
+                                        weak_row.clone(),
+                                    )
+                                }
                             }))
                             .into_any_element()
                     }),
@@ -2594,6 +2604,7 @@ impl WorkspaceView {
         msg: &ChatMessageItem,
         allow_thread: bool,
         is_inside_thread: bool,
+        site_origin: &str,
         palette: &ClaudePalette,
         weak_view: WeakEntity<Self>,
     ) -> impl IntoElement {
@@ -2649,7 +2660,7 @@ impl WorkspaceView {
             })
             .map(|u| {
                 let full_url = if u.url.starts_with('/') {
-                    format!("{SITE_ORIGIN}{}", u.url)
+                    format!("{site_origin}{}", u.url)
                 } else {
                     u.url.clone()
                 };

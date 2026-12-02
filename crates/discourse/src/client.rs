@@ -5,7 +5,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use linuxdo_core::credentials::{PersistedSession, StoredCookie, is_eco_cookie_domain};
+use linuxdo_core::credentials::{
+    PersistedSession, StoredCookie, eco_slot_key_for_cookie, is_eco_cookie,
+};
 use serde::Deserialize;
 use tracing::{debug, error, info, warn};
 use url::Url;
@@ -61,7 +63,7 @@ struct MediaCdnConfig {
 }
 
 struct ClientInner {
-    base_url: String,
+    base_url: RwLock<String>,
     http: RwLock<Client>,
     http_no_redirect: RwLock<Client>,
     http_long_poll: RwLock<Client>,
@@ -430,7 +432,7 @@ impl DiscourseClient {
 
         Ok(Self {
             inner: Arc::new(ClientInner {
-                base_url,
+                base_url: RwLock::new(base_url),
                 http: RwLock::new(http),
                 http_no_redirect: RwLock::new(http_no_redirect),
                 http_long_poll: RwLock::new(http_long_poll),
@@ -540,8 +542,8 @@ impl DiscourseClient {
             .read()
             .map(|g| g.clone())
             .unwrap_or_default();
-        let (target_url, _) = rewrite_media_url_with_cdn(url, &self.inner.base_url, &cdn_cfg);
-        is_exact_main_host(&target_url, &self.inner.base_url)
+        let (target_url, _) = rewrite_media_url_with_cdn(url, &self.base_url(), &cdn_cfg);
+        is_exact_main_host(&target_url, &self.base_url())
     }
 
     /// 为必须直连主站的媒体请求申请与主站 API 共享的调度许可。
@@ -627,8 +629,28 @@ impl DiscourseClient {
             .unwrap_or_else(|_| DEFAULT_ACCEPT_LANGUAGE.to_string())
     }
 
-    pub fn base_url(&self) -> &str {
-        &self.inner.base_url
+    pub fn base_url(&self) -> String {
+        self.inner
+            .base_url
+            .read()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| "https://linux.do".to_string())
+    }
+
+    /// 无重启热切换当前连接的社区站点根 URL，并清空上一站点的 Cookie、CSRF、CDN 与限流状态。
+    pub fn switch_site_origin(&self, new_base_url: &str) {
+        let normalized = new_base_url.trim().trim_end_matches('/').to_string();
+        if normalized.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.inner.base_url.write() {
+            *guard = normalized;
+        }
+        self.clear_session();
+        if let Ok(mut cdn) = self.inner.media_cdn.write() {
+            *cdn = MediaCdnConfig::default();
+        }
+        self.inner.scheduler.reset_rate_limit_state();
     }
 
     pub fn has_auth_token(&self) -> bool {
@@ -652,10 +674,22 @@ impl DiscourseClient {
     }
 
     /// 将持久化会话恢复到当前客户端（覆盖 Cookie、User-Agent、Accept-Language 与 CSRF，并同步 TLS 指纹）。
+    ///
+    /// 若会谈与当前站点同源则保留内存中已有生态子站 Cookie，避免主站过盾或刷新会话时误抹 LDC/CDK 授权。
     pub fn apply_session(&self, session: &PersistedSession) {
-        self.inner
-            .cookie_store
-            .replace_all(session.cookies.clone());
+        let cur_base = self.base_url();
+        let sess_base = session.site_origin.trim().trim_end_matches('/');
+        let same_origin =
+            !sess_base.is_empty() && sess_base.eq_ignore_ascii_case(cur_base.trim_end_matches('/'));
+        if same_origin {
+            self.inner
+                .cookie_store
+                .replace_main_preserving_eco(session.cookies.clone());
+        } else {
+            self.inner
+                .cookie_store
+                .replace_all(session.cookies.clone());
+        }
         if let Some(ref lang) = session.accept_language {
             self.set_accept_language(lang);
         }
@@ -757,7 +791,7 @@ impl DiscourseClient {
             .map(|s| s.clone())
             .filter(|s| !s.is_empty());
         PersistedSession {
-            site_origin: self.inner.base_url.clone(),
+            site_origin: self.base_url(),
             username: current_user.as_ref().map(|u| u.username.clone()),
             user_agent,
             csrf_token,
@@ -779,7 +813,7 @@ impl DiscourseClient {
 
     /// 获取当前登录用户（未登录返回 `Ok(None)`）。
     pub async fn fetch_current_user(&self) -> Result<Option<CurrentUser>, DiscourseError> {
-        let url = format!("{}/session/current.json", self.inner.base_url);
+        let url = format!("{}/session/current.json", self.base_url());
         let (status, text) = self
             .send_text_allow_statuses(Method::GET, &url, None, None, &[404])
             .await?;
@@ -816,7 +850,7 @@ impl DiscourseClient {
         }
 
         self.inner.scheduler.record_direct_request();
-        let url = format!("{}/session/csrf", self.inner.base_url);
+        let url = format!("{}/session/csrf", self.base_url());
         let http = self.http();
         let res = self
             .send_request_once_with_client(&http, Method::GET, &url, None, None, &[])
@@ -863,7 +897,7 @@ impl DiscourseClient {
         }
 
         let csrf = self.refresh_csrf_token().await?;
-        let url = format!("{}/session/otp/{trimmed}", self.inner.base_url);
+        let url = format!("{}/session/otp/{trimmed}", self.base_url());
         let ua = self
             .inner
             .user_agent
@@ -887,10 +921,10 @@ impl DiscourseClient {
         .header("X-Requested-With", "XMLHttpRequest")
         .header("X-CSRF-Token", csrf);
 
-        if let Ok(ref_val) = HeaderValue::from_str(&format!("{}/", self.inner.base_url)) {
+        if let Ok(ref_val) = HeaderValue::from_str(&format!("{}/", self.base_url())) {
             builder = builder.header(REFERER, ref_val);
         }
-        if let Ok(origin_val) = HeaderValue::from_str(&self.inner.base_url) {
+        if let Ok(origin_val) = HeaderValue::from_str(&self.base_url()) {
             builder = builder.header(ORIGIN, origin_val);
         }
 
@@ -962,7 +996,7 @@ impl DiscourseClient {
         if let Ok(key_val) = HeaderValue::from_str(trimmed) {
             extra.insert("User-Api-Key", key_val);
         }
-        let url = format!("{}/user-api-key/revoke", self.inner.base_url);
+        let url = format!("{}/user-api-key/revoke", self.base_url());
         let _ = self
             .send_text_allow_statuses(Method::POST, &url, Some(extra), None, &[])
             .await?;
@@ -971,11 +1005,11 @@ impl DiscourseClient {
 
     /// 拉取站点分类与热门标签配置（`/site.json`）。
     pub async fn fetch_site_info(&self) -> Result<SiteInfo, DiscourseError> {
-        let url = format!("{}/site.json", self.inner.base_url);
+        let url = format!("{}/site.json", self.base_url());
         let (_status, text) = self
             .send_text_allow_statuses(Method::GET, &url, None, None, &[])
             .await?;
-        parse_site_info_json(&text, &self.inner.base_url).map_err(|e| {
+        parse_site_info_json(&text, &self.base_url()).map_err(|e| {
             let preview: String = text.chars().take(120).collect();
             warn!(url = %sanitize_url_for_log(&url), body_preview = %preview, "解析 /site.json 失败: {e}");
             DiscourseError::Parse(e.to_string())
@@ -1008,7 +1042,7 @@ impl DiscourseClient {
             Some((cat_id, cat_slug, Some(parent_slug))) => {
                 let mut u = Url::parse(&format!(
                     "{}/c/{parent_slug}/{cat_slug}/{cat_id}/l/{seg}.json",
-                    self.inner.base_url
+                    self.base_url()
                 ))
                 .map_err(|e| DiscourseError::Parse(e.to_string()))?;
                 if let Some(tag_name) = tag.filter(|t| !t.trim().is_empty()) {
@@ -1019,7 +1053,7 @@ impl DiscourseClient {
             Some((cat_id, cat_slug, None)) => {
                 let mut u = Url::parse(&format!(
                     "{}/c/{cat_slug}/{cat_id}/l/{seg}.json",
-                    self.inner.base_url
+                    self.base_url()
                 ))
                 .map_err(|e| DiscourseError::Parse(e.to_string()))?;
                 if let Some(tag_name) = tag.filter(|t| !t.trim().is_empty()) {
@@ -1029,7 +1063,7 @@ impl DiscourseClient {
             }
             None => {
                 if let Some(tag_name) = tag.filter(|t| !t.trim().is_empty()) {
-                    let mut encoded = Url::parse(&format!("{}/tag/", self.inner.base_url))
+                    let mut encoded = Url::parse(&format!("{}/tag/", self.base_url()))
                         .map_err(|e| DiscourseError::Parse(e.to_string()))?;
                     encoded
                         .path_segments_mut()
@@ -1039,7 +1073,7 @@ impl DiscourseClient {
                         .push(&format!("{seg}.json"));
                     encoded
                 } else {
-                    Url::parse(&format!("{}/{seg}.json", self.inner.base_url))
+                    Url::parse(&format!("{}/{seg}.json", self.base_url()))
                         .map_err(|e| DiscourseError::Parse(e.to_string()))?
                 }
             }
@@ -1060,7 +1094,7 @@ impl DiscourseClient {
         let (_status, text) = self
             .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
             .await?;
-        parse_topic_list_json(&text, &self.inner.base_url, page).map_err(|e| {
+        parse_topic_list_json(&text, &self.base_url(), page).map_err(|e| {
             let preview: String = text.chars().take(120).collect();
             warn!(url = %sanitize_url_for_log(url.as_str()), page, body_preview = %preview, "解析话题列表 JSON 失败: {e}");
             DiscourseError::Parse(e.to_string())
@@ -1073,7 +1107,7 @@ impl DiscourseClient {
         username: &str,
         created_before: Option<&str>,
     ) -> Result<FollowingFeedPage, DiscourseError> {
-        let mut url = Url::parse(&format!("{}/follow/posts/", self.inner.base_url))
+        let mut url = Url::parse(&format!("{}/follow/posts/", self.base_url()))
             .map_err(|e| DiscourseError::Parse(e.to_string()))?;
         url.path_segments_mut()
             .map_err(|_| DiscourseError::Parse("构造关注动态路径失败".to_string()))?
@@ -1088,7 +1122,7 @@ impl DiscourseClient {
         let (_status, text) = self
             .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
             .await?;
-        parse_following_feed_json(&text, &self.inner.base_url)
+        parse_following_feed_json(&text, &self.base_url())
             .map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
@@ -1110,8 +1144,8 @@ impl DiscourseClient {
         priority: RequestPriority,
     ) -> Result<TopicDetailData, DiscourseError> {
         let mut url = match post_number {
-            Some(no) => format!("{}/t/{topic_id}/{no}.json", self.inner.base_url),
-            None => format!("{}/t/{topic_id}.json", self.inner.base_url),
+            Some(no) => format!("{}/t/{topic_id}/{no}.json", self.base_url()),
+            None => format!("{}/t/{topic_id}.json", self.base_url()),
         };
         url.push_str("?track_visit=true");
 
@@ -1124,7 +1158,7 @@ impl DiscourseClient {
         let (_status, text) = self
             .send_text_with_priority(Method::GET, &url, Some(extra), None, &[], Some(priority))
             .await?;
-        parse_topic_detail_json(&text, &self.inner.base_url).map_err(|e| {
+        parse_topic_detail_json(&text, &self.base_url()).map_err(|e| {
             let preview: String = text.chars().take(120).collect();
             warn!(topic_id, body_preview = %preview, "解析话题详情 JSON 失败: {e}");
             DiscourseError::Parse(e.to_string())
@@ -1140,7 +1174,7 @@ impl DiscourseClient {
         if post_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut url = Url::parse(&format!("{}/t/{topic_id}/posts.json", self.inner.base_url))
+        let mut url = Url::parse(&format!("{}/t/{topic_id}/posts.json", self.base_url()))
             .map_err(|e| DiscourseError::Parse(e.to_string()))?;
         {
             let mut pairs = url.query_pairs_mut();
@@ -1151,7 +1185,7 @@ impl DiscourseClient {
         let (_status, text) = self
             .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
             .await?;
-        parse_post_stream_json(&text, &self.inner.base_url).map_err(|e| {
+        parse_post_stream_json(&text, &self.base_url()).map_err(|e| {
             let preview: String = text.chars().take(120).collect();
             warn!(topic_id, body_preview = %preview, "解析楼层流 JSON 失败: {e}");
             DiscourseError::Parse(e.to_string())
@@ -1181,7 +1215,7 @@ impl DiscourseClient {
         extra.insert("X-SILENCE-LOGGER", HeaderValue::from_static("true"));
         extra.insert("Discourse-Background", HeaderValue::from_static("true"));
 
-        let url = format!("{}/topics/timings", self.inner.base_url);
+        let url = format!("{}/topics/timings", self.base_url());
         let _ = self
             .send_text_with_priority(
                 Method::POST,
@@ -1214,11 +1248,11 @@ impl DiscourseClient {
         if let Some(dk) = draft_key.filter(|s| !s.trim().is_empty()) {
             form.push(("draft_key".to_string(), dk.to_string()));
         }
-        let url = format!("{}/posts.json", self.inner.base_url);
+        let url = format!("{}/posts.json", self.base_url());
         let (_status, text) = self
             .send_text_allow_statuses(Method::POST, &url, None, Some(form), &[])
             .await?;
-        parse_create_post_response(&text, &self.inner.base_url).map_err(DiscourseError::Parse)
+        parse_create_post_response(&text, &self.base_url()).map_err(DiscourseError::Parse)
     }
 
     /// 发布新话题。
@@ -1246,30 +1280,30 @@ impl DiscourseClient {
         if let Some(dk) = draft_key.filter(|s| !s.trim().is_empty()) {
             form.push(("draft_key".to_string(), dk.to_string()));
         }
-        let url = format!("{}/posts.json", self.inner.base_url);
+        let url = format!("{}/posts.json", self.base_url());
         let (_status, text) = self
             .send_text_allow_statuses(Method::POST, &url, None, Some(form), &[])
             .await?;
-        parse_create_post_response(&text, &self.inner.base_url).map_err(DiscourseError::Parse)
+        parse_create_post_response(&text, &self.base_url()).map_err(DiscourseError::Parse)
     }
 
     /// 拉取单个帖子完整数据（包含 `raw` 源码与最新互动态）。
     pub async fn fetch_post(&self, post_id: u64) -> Result<TopicPost, DiscourseError> {
-        let url = format!("{}/posts/{post_id}.json", self.inner.base_url);
+        let url = format!("{}/posts/{post_id}.json", self.base_url());
         let (_status, text) = self
             .send_text_allow_statuses(Method::GET, &url, None, None, &[])
             .await?;
-        parse_single_post_json(&text, &self.inner.base_url)
+        parse_single_post_json(&text, &self.base_url())
             .map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
     /// 按需拉取直接回复指定楼层的子回复列表（`/posts/{post_id}/replies.json`）。
     pub async fn fetch_post_replies(&self, post_id: u64) -> Result<Vec<TopicPost>, DiscourseError> {
-        let url = format!("{}/posts/{post_id}/replies.json", self.inner.base_url);
+        let url = format!("{}/posts/{post_id}/replies.json", self.base_url());
         let (_status, text) = self
             .send_text_allow_statuses(Method::GET, &url, None, None, &[])
             .await?;
-        parse_post_replies_json(&text, &self.inner.base_url)
+        parse_post_replies_json(&text, &self.base_url())
             .map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
@@ -1292,18 +1326,18 @@ impl DiscourseClient {
         if let Some(reason) = edit_reason.map(str::trim).filter(|s| !s.is_empty()) {
             form.push(("post[edit_reason]".to_string(), reason.to_string()));
         }
-        let url = format!("{}/posts/{post_id}.json", self.inner.base_url);
+        let url = format!("{}/posts/{post_id}.json", self.base_url());
         let (_status, text) = self
             .send_text_allow_statuses(Method::PUT, &url, None, Some(form), &[])
             .await?;
-        parse_single_post_json(&text, &self.inner.base_url)
+        parse_single_post_json(&text, &self.base_url())
             .map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
     /// 点赞楼层（`post_action_type_id = 2`）。
     pub async fn like_post(&self, post_id: u64) -> Result<(), DiscourseError> {
         self.ensure_csrf_for_write().await?;
-        let url = format!("{}/post_actions", self.inner.base_url);
+        let url = format!("{}/post_actions", self.base_url());
         let form = vec![
             ("id".to_string(), post_id.to_string()),
             ("post_action_type_id".to_string(), "2".to_string()),
@@ -1319,7 +1353,7 @@ impl DiscourseClient {
         self.ensure_csrf_for_write().await?;
         let url = format!(
             "{}/post_actions/{post_id}?post_action_type_id=2",
-            self.inner.base_url
+            self.base_url()
         );
         let _ = self
             .send_text_allow_statuses(Method::DELETE, &url, None, None, &[])
@@ -1335,7 +1369,7 @@ impl DiscourseClient {
         message: Option<&str>,
     ) -> Result<(), DiscourseError> {
         self.ensure_csrf_for_write().await?;
-        let url = format!("{}/post_actions.json", self.inner.base_url);
+        let url = format!("{}/post_actions.json", self.base_url());
         let mut form = vec![
             ("id".to_string(), post_id.to_string()),
             (
@@ -1361,7 +1395,7 @@ impl DiscourseClient {
         self.ensure_csrf_for_write().await?;
         let mut url = Url::parse(&format!(
             "{}/discourse-reactions/posts/{post_id}/custom-reactions",
-            self.inner.base_url
+            self.base_url()
         ))
         .map_err(|e| DiscourseError::Parse(e.to_string()))?;
         url.path_segments_mut()
@@ -1392,7 +1426,7 @@ impl DiscourseClient {
         if let Some(note) = name.map(str::trim).filter(|s| !s.is_empty()) {
             form.push(("name".to_string(), note.to_string()));
         }
-        let url = format!("{}/bookmarks.json", self.inner.base_url);
+        let url = format!("{}/bookmarks.json", self.base_url());
         let (_status, text) = self
             .send_text_allow_statuses(Method::POST, &url, None, Some(form), &[])
             .await?;
@@ -1424,7 +1458,7 @@ impl DiscourseClient {
     /// 删除指定书签。
     pub async fn delete_bookmark(&self, bookmark_id: u64) -> Result<(), DiscourseError> {
         self.ensure_csrf_for_write().await?;
-        let url = format!("{}/bookmarks/{bookmark_id}.json", self.inner.base_url);
+        let url = format!("{}/bookmarks/{bookmark_id}.json", self.base_url());
         let _ = self
             .send_text_allow_statuses(Method::DELETE, &url, None, None, &[404])
             .await?;
@@ -1453,7 +1487,7 @@ impl DiscourseClient {
         if let Some(rem) = reminder_at.map(str::trim).filter(|s| !s.is_empty()) {
             form.push(("reminder_at".to_string(), rem.to_string()));
         }
-        let url = format!("{}/bookmarks.json", self.inner.base_url);
+        let url = format!("{}/bookmarks.json", self.base_url());
         let (_status, text) = self
             .send_text_allow_statuses(Method::POST, &url, None, Some(form), &[])
             .await?;
@@ -1488,7 +1522,7 @@ impl DiscourseClient {
                 serde_json::Value::String(rem.to_string()),
             );
         }
-        let url = format!("{}/bookmarks/{bookmark_id}.json", self.inner.base_url);
+        let url = format!("{}/bookmarks/{bookmark_id}.json", self.base_url());
         let http = self.http();
         let (_status, _text) = self
             .send_request_with_client(
@@ -1513,17 +1547,17 @@ impl DiscourseClient {
         let url = match revision {
             Some(rev) => format!(
                 "{}/posts/{post_id}/revisions/{rev}.json",
-                self.inner.base_url
+                self.base_url()
             ),
             None => format!(
                 "{}/posts/{post_id}/revisions/latest.json",
-                self.inner.base_url
+                self.base_url()
             ),
         };
         let (_status, text) = self
             .send_text_allow_statuses(Method::GET, &url, None, None, &[])
             .await?;
-        parse_post_revision_json(&text, post_id, &self.inner.base_url)
+        parse_post_revision_json(&text, post_id, &self.base_url())
             .map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
@@ -1534,7 +1568,7 @@ impl DiscourseClient {
         level: u8,
     ) -> Result<(), DiscourseError> {
         self.ensure_csrf_for_write().await?;
-        let url = format!("{}/t/{topic_id}/notifications", self.inner.base_url);
+        let url = format!("{}/t/{topic_id}/notifications", self.base_url());
         let form = vec![("notification_level".to_string(), level.min(3).to_string())];
         let _ = self
             .send_text_allow_statuses(Method::POST, &url, None, Some(form), &[])
@@ -1549,7 +1583,7 @@ impl DiscourseClient {
         page: u32,
         type_filter: Option<&str>,
     ) -> Result<GlobalSearchResult, DiscourseError> {
-        let mut url = Url::parse(&format!("{}/search.json", self.inner.base_url))
+        let mut url = Url::parse(&format!("{}/search.json", self.base_url()))
             .map_err(|e| DiscourseError::Parse(e.to_string()))?;
         {
             let mut pairs = url.query_pairs_mut();
@@ -1564,7 +1598,7 @@ impl DiscourseClient {
         let (_status, text) = self
             .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
             .await?;
-        parse_global_search_json(&text, &self.inner.base_url)
+        parse_global_search_json(&text, &self.base_url())
             .map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
@@ -1574,7 +1608,7 @@ impl DiscourseClient {
         unread_only: bool,
         offset: u32,
     ) -> Result<NotificationListData, DiscourseError> {
-        let mut url = Url::parse(&format!("{}/notifications.json", self.inner.base_url))
+        let mut url = Url::parse(&format!("{}/notifications.json", self.base_url()))
             .map_err(|e| DiscourseError::Parse(e.to_string()))?;
         {
             let mut pairs = url.query_pairs_mut();
@@ -1589,14 +1623,14 @@ impl DiscourseClient {
         let (_status, text) = self
             .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
             .await?;
-        parse_notifications_json(&text, &self.inner.base_url)
+        parse_notifications_json(&text, &self.base_url())
             .map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
     /// 标记单条通知为已读（若 `id == None` 则标记全部为已读）。
     pub async fn mark_notifications_read(&self, id: Option<u64>) -> Result<(), DiscourseError> {
         self.ensure_csrf_for_write().await?;
-        let url = format!("{}/notifications/mark-read", self.inner.base_url);
+        let url = format!("{}/notifications/mark-read", self.base_url());
         let form = id.map(|nid| vec![("id".to_string(), nid.to_string())]);
         let _ = self
             .send_text_allow_statuses(Method::PUT, &url, None, form, &[])
@@ -1621,7 +1655,7 @@ impl DiscourseClient {
         if force_save {
             form.push(("force_save".to_string(), "true".to_string()));
         }
-        let url = format!("{}/drafts.json", self.inner.base_url);
+        let url = format!("{}/drafts.json", self.base_url());
         let (status, text) = self
             .send_text_with_priority(
                 Method::POST,
@@ -1647,7 +1681,7 @@ impl DiscourseClient {
     /// 删除服务端草稿（若草稿已被清理则返回 `Ok(())`）。
     pub async fn delete_draft(&self, draft_key: &str, sequence: u32) -> Result<(), DiscourseError> {
         self.ensure_csrf_for_write().await?;
-        let mut url = Url::parse(&format!("{}/drafts", self.inner.base_url))
+        let mut url = Url::parse(&format!("{}/drafts", self.base_url()))
             .map_err(|e| DiscourseError::Parse(e.to_string()))?;
         url.path_segments_mut()
             .map_err(|_| DiscourseError::Parse("构造草稿路径失败".to_string()))?
@@ -1683,11 +1717,12 @@ impl DiscourseClient {
         if channels.is_empty() {
             return Ok(Vec::new());
         }
-        let poll_base = long_polling_base_url
+        let poll_base_owned = long_polling_base_url
             .map(|s| s.trim().trim_end_matches('/'))
             .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
-            .unwrap_or(self.inner.base_url.as_str());
-        let url = format!("{poll_base}/message-bus/{client_id}/poll");
+            .map(str::to_string)
+            .unwrap_or_else(|| self.base_url());
+        let url = format!("{poll_base_owned}/message-bus/{client_id}/poll");
         let mut form: Vec<(String, String)> = Vec::with_capacity(channels.len() + 1);
         for (channel, last_id) in channels {
             form.push((channel.clone(), last_id.to_string()));
@@ -1720,7 +1755,7 @@ impl DiscourseClient {
 
     /// 获取用户公开档案卡片（`/u/{username}.json`）。
     pub async fn fetch_user_profile(&self, username: &str) -> Result<UserProfile, DiscourseError> {
-        let mut url = Url::parse(&format!("{}/u", self.inner.base_url))
+        let mut url = Url::parse(&format!("{}/u", self.base_url()))
             .map_err(|e| DiscourseError::Parse(e.to_string()))?;
         url.path_segments_mut()
             .map_err(|_| DiscourseError::Parse("构造用户主页路径失败".to_string()))?
@@ -1728,7 +1763,7 @@ impl DiscourseClient {
         let (_status, text) = self
             .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
             .await?;
-        parse_user_profile_json(&text, &self.inner.base_url)
+        parse_user_profile_json(&text, &self.base_url())
             .map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
@@ -1737,7 +1772,7 @@ impl DiscourseClient {
         &self,
         username: &str,
     ) -> Result<UserSummaryStats, DiscourseError> {
-        let mut url = Url::parse(&format!("{}/u", self.inner.base_url))
+        let mut url = Url::parse(&format!("{}/u", self.base_url()))
             .map_err(|e| DiscourseError::Parse(e.to_string()))?;
         url.path_segments_mut()
             .map_err(|_| DiscourseError::Parse("构造用户统计路径失败".to_string()))?
@@ -1755,7 +1790,7 @@ impl DiscourseClient {
         username: &str,
         include_post_count_for: Option<u64>,
     ) -> Result<UserCardInfo, DiscourseError> {
-        let mut url = Url::parse(&format!("{}/u", self.inner.base_url))
+        let mut url = Url::parse(&format!("{}/u", self.base_url()))
             .map_err(|e| DiscourseError::Parse(e.to_string()))?;
         url.path_segments_mut()
             .map_err(|_| DiscourseError::Parse("构造用户卡片路径失败".to_string()))?
@@ -1768,14 +1803,14 @@ impl DiscourseClient {
         let (_status, text) = self
             .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
             .await?;
-        parse_user_card_json(&text, &self.inner.base_url)
+        parse_user_card_json(&text, &self.base_url())
             .map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
     /// 关注指定用户（`PUT /follow/{username}`）。
     pub async fn follow_user(&self, username: &str) -> Result<(), DiscourseError> {
         self.ensure_csrf_for_write().await?;
-        let mut url = Url::parse(&format!("{}/follow", self.inner.base_url))
+        let mut url = Url::parse(&format!("{}/follow", self.base_url()))
             .map_err(|e| DiscourseError::Parse(e.to_string()))?;
         url.path_segments_mut()
             .map_err(|_| DiscourseError::Parse("构造关注路径失败".to_string()))?
@@ -1789,7 +1824,7 @@ impl DiscourseClient {
     /// 取消关注指定用户（`DELETE /follow/{username}`）。
     pub async fn unfollow_user(&self, username: &str) -> Result<(), DiscourseError> {
         self.ensure_csrf_for_write().await?;
-        let mut url = Url::parse(&format!("{}/follow", self.inner.base_url))
+        let mut url = Url::parse(&format!("{}/follow", self.base_url()))
             .map_err(|e| DiscourseError::Parse(e.to_string()))?;
         url.path_segments_mut()
             .map_err(|_| DiscourseError::Parse("构造取消关注路径失败".to_string()))?
@@ -1807,7 +1842,7 @@ impl DiscourseClient {
         filter: &str,
         offset: u32,
     ) -> Result<Vec<UserActionItem>, DiscourseError> {
-        let mut url = Url::parse(&format!("{}/user_actions.json", self.inner.base_url))
+        let mut url = Url::parse(&format!("{}/user_actions.json", self.base_url()))
             .map_err(|e| DiscourseError::Parse(e.to_string()))?;
         {
             let mut pairs = url.query_pairs_mut();
@@ -1820,7 +1855,7 @@ impl DiscourseClient {
         let (_status, text) = self
             .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
             .await?;
-        parse_user_actions_json(&text, &self.inner.base_url)
+        parse_user_actions_json(&text, &self.base_url())
             .map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
@@ -1829,7 +1864,7 @@ impl DiscourseClient {
         &self,
         username: &str,
     ) -> Result<Vec<UserBadgeItem>, DiscourseError> {
-        let mut url = Url::parse(&format!("{}/user-badges", self.inner.base_url))
+        let mut url = Url::parse(&format!("{}/user-badges", self.base_url()))
             .map_err(|e| DiscourseError::Parse(e.to_string()))?;
         url.path_segments_mut()
             .map_err(|_| DiscourseError::Parse("构造用户徽章路径失败".to_string()))?
@@ -1838,7 +1873,7 @@ impl DiscourseClient {
         let (_status, text) = self
             .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
             .await?;
-        parse_user_badges_json(&text, &self.inner.base_url)
+        parse_user_badges_json(&text, &self.base_url())
             .map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
@@ -1847,7 +1882,7 @@ impl DiscourseClient {
         self.ensure_csrf_for_write().await?;
         let url = format!(
             "{}/user_badges/{user_badge_id}/toggle_favorite",
-            self.inner.base_url
+            self.base_url()
         );
         let _ = self
             .send_text_allow_statuses(Method::PUT, &url, None, None, &[])
@@ -1862,7 +1897,7 @@ impl DiscourseClient {
         group_type: Option<&str>,
         page: u32,
     ) -> Result<GroupDirectoryPage, DiscourseError> {
-        let mut url = Url::parse(&format!("{}/groups.json", self.inner.base_url))
+        let mut url = Url::parse(&format!("{}/groups.json", self.base_url()))
             .map_err(|e| DiscourseError::Parse(e.to_string()))?;
         {
             let mut pairs = url.query_pairs_mut();
@@ -1877,14 +1912,14 @@ impl DiscourseClient {
         let (_status, text) = self
             .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
             .await?;
-        parse_groups_json(&text, &self.inner.base_url)
+        parse_groups_json(&text, &self.base_url())
             .map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
     /// 加入公开群组（`PUT /groups/{group_id}/join.json`）。
     pub async fn join_group(&self, group_id: u64) -> Result<(), DiscourseError> {
         self.ensure_csrf_for_write().await?;
-        let url = format!("{}/groups/{group_id}/join.json", self.inner.base_url);
+        let url = format!("{}/groups/{group_id}/join.json", self.base_url());
         let _ = self
             .send_text_allow_statuses(Method::PUT, &url, None, None, &[])
             .await?;
@@ -1894,7 +1929,7 @@ impl DiscourseClient {
     /// 退出群组（`DELETE /groups/{group_id}/leave.json`）。
     pub async fn leave_group(&self, group_id: u64) -> Result<(), DiscourseError> {
         self.ensure_csrf_for_write().await?;
-        let url = format!("{}/groups/{group_id}/leave.json", self.inner.base_url);
+        let url = format!("{}/groups/{group_id}/leave.json", self.base_url());
         let _ = self
             .send_text_allow_statuses(Method::DELETE, &url, None, None, &[])
             .await?;
@@ -1921,7 +1956,7 @@ impl DiscourseClient {
         segments: &[&str],
         page: u32,
     ) -> Result<TopicListPage, DiscourseError> {
-        let mut url = Url::parse(&self.inner.base_url)
+        let mut url = Url::parse(&self.base_url())
             .map_err(|e| DiscourseError::Parse(e.to_string()))?;
         {
             let mut path = url
@@ -1937,7 +1972,7 @@ impl DiscourseClient {
         let (_status, text) = self
             .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
             .await?;
-        parse_topic_list_json(&text, &self.inner.base_url, page).map_err(|e| {
+        parse_topic_list_json(&text, &self.base_url(), page).map_err(|e| {
             let preview: String = text.chars().take(120).collect();
             warn!(url = %sanitize_url_for_log(url.as_str()), page, body_preview = %preview, "解析话题列表 JSON 失败: {e}");
             DiscourseError::Parse(e.to_string())
@@ -1983,7 +2018,7 @@ impl DiscourseClient {
         username: &str,
         page: u32,
     ) -> Result<Vec<BookmarkEntry>, DiscourseError> {
-        let mut url = Url::parse(&format!("{}/u", self.inner.base_url))
+        let mut url = Url::parse(&format!("{}/u", self.base_url()))
             .map_err(|e| DiscourseError::Parse(e.to_string()))?;
         url.path_segments_mut()
             .map_err(|_| DiscourseError::Parse("构造用户书签路径失败".to_string()))?
@@ -2018,16 +2053,16 @@ impl DiscourseClient {
             ("archetype".to_string(), "private_message".to_string()),
             ("target_recipients".to_string(), target_recipients),
         ];
-        let url = format!("{}/posts.json", self.inner.base_url);
+        let url = format!("{}/posts.json", self.base_url());
         let (_status, text) = self
             .send_text_allow_statuses(Method::POST, &url, None, Some(form), &[])
             .await?;
-        parse_create_post_response(&text, &self.inner.base_url).map_err(DiscourseError::Parse)
+        parse_create_post_response(&text, &self.base_url()).map_err(DiscourseError::Parse)
     }
 
     /// 拉取当前用户的 Discourse Chat 频道列表及未读统计（`/chat/api/me/channels`）。
     pub async fn fetch_my_chat_channels(&self) -> Result<MyChatChannels, DiscourseError> {
-        let url = format!("{}/chat/api/me/channels", self.inner.base_url);
+        let url = format!("{}/chat/api/me/channels", self.base_url());
         let (_status, text) = self
             .send_text_with_priority(
                 Method::GET,
@@ -2038,7 +2073,7 @@ impl DiscourseClient {
                 Some(RequestPriority::Low),
             )
             .await?;
-        parse_my_chat_channels_json(&text, &self.inner.base_url)
+        parse_my_chat_channels_json(&text, &self.base_url())
             .map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
@@ -2051,7 +2086,7 @@ impl DiscourseClient {
     ) -> Result<ChatMessagesPage, DiscourseError> {
         let mut url = Url::parse(&format!(
             "{}/chat/api/channels/{channel_id}/messages",
-            self.inner.base_url
+            self.base_url()
         ))
         .map_err(|e| DiscourseError::Parse(e.to_string()))?;
         {
@@ -2065,7 +2100,7 @@ impl DiscourseClient {
         let (_status, text) = self
             .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
             .await?;
-        parse_chat_messages_json(&text, channel_id, &self.inner.base_url)
+        parse_chat_messages_json(&text, channel_id, &self.base_url())
             .map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
@@ -2090,7 +2125,7 @@ impl DiscourseClient {
         upload_ids: &[u64],
     ) -> Result<Option<u64>, DiscourseError> {
         self.ensure_csrf_for_write().await?;
-        let url = format!("{}/chat/{channel_id}", self.inner.base_url);
+        let url = format!("{}/chat/{channel_id}", self.base_url());
         let mut body = serde_json::Map::new();
         body.insert(
             "message".to_string(),
@@ -2152,7 +2187,7 @@ impl DiscourseClient {
         add: bool,
     ) -> Result<(), DiscourseError> {
         self.ensure_csrf_for_write().await?;
-        let url = format!("{}/chat/{channel_id}/react/{message_id}", self.inner.base_url);
+        let url = format!("{}/chat/{channel_id}/react/{message_id}", self.base_url());
         let body = serde_json::json!({
             "emoji": emoji,
             "react_action": if add { "add" } else { "remove" },
@@ -2181,7 +2216,7 @@ impl DiscourseClient {
         self.ensure_csrf_for_write().await?;
         let mut url = Url::parse(&format!(
             "{}/chat/api/channels/{channel_id}/read",
-            self.inner.base_url
+            self.base_url()
         ))
         .map_err(|e| DiscourseError::Parse(e.to_string()))?;
         if let Some(mid) = message_id {
@@ -2201,7 +2236,7 @@ impl DiscourseClient {
         offset: u32,
         limit: u32,
     ) -> Result<Vec<ChatChannelItem>, DiscourseError> {
-        let mut url = Url::parse(&format!("{}/chat/api/channels", self.inner.base_url))
+        let mut url = Url::parse(&format!("{}/chat/api/channels", self.base_url()))
             .map_err(|e| DiscourseError::Parse(e.to_string()))?;
         {
             let mut pairs = url.query_pairs_mut();
@@ -2215,7 +2250,7 @@ impl DiscourseClient {
         let (_status, text) = self
             .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
             .await?;
-        parse_browse_chat_channels_json(&text, &self.inner.base_url)
+        parse_browse_chat_channels_json(&text, &self.base_url())
             .map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
@@ -2224,7 +2259,7 @@ impl DiscourseClient {
         self.ensure_csrf_for_write().await?;
         let url = format!(
             "{}/chat/api/channels/{channel_id}/memberships/me",
-            self.inner.base_url
+            self.base_url()
         );
         let _ = self
             .send_text_allow_statuses(Method::POST, &url, None, None, &[])
@@ -2237,7 +2272,7 @@ impl DiscourseClient {
         self.ensure_csrf_for_write().await?;
         let url = format!(
             "{}/chat/api/channels/{channel_id}/memberships/me/follows",
-            self.inner.base_url
+            self.base_url()
         );
         let _ = self
             .send_text_allow_statuses(Method::DELETE, &url, None, None, &[])
@@ -2255,7 +2290,7 @@ impl DiscourseClient {
     ) -> Result<ChatMessagesPage, DiscourseError> {
         let mut url = Url::parse(&format!(
             "{}/chat/api/channels/{channel_id}/threads/{thread_id}/messages",
-            self.inner.base_url
+            self.base_url()
         ))
         .map_err(|e| DiscourseError::Parse(e.to_string()))?;
         {
@@ -2269,7 +2304,7 @@ impl DiscourseClient {
         let (_status, text) = self
             .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
             .await?;
-        parse_chat_messages_json(&text, channel_id, &self.inner.base_url)
+        parse_chat_messages_json(&text, channel_id, &self.base_url())
             .map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
@@ -2282,7 +2317,7 @@ impl DiscourseClient {
         self.ensure_csrf_for_write().await?;
         let url = format!(
             "{}/chat/api/channels/{channel_id}/threads",
-            self.inner.base_url
+            self.base_url()
         );
         let http = self.http();
         let (_status, text) = self
@@ -2309,7 +2344,7 @@ impl DiscourseClient {
         offset: u32,
         limit: u32,
     ) -> Result<ChatSearchPage, DiscourseError> {
-        let mut url = Url::parse(&format!("{}/chat/api/search", self.inner.base_url))
+        let mut url = Url::parse(&format!("{}/chat/api/search", self.base_url()))
             .map_err(|e| DiscourseError::Parse(e.to_string()))?;
         {
             let mut pairs = url.query_pairs_mut();
@@ -2323,7 +2358,7 @@ impl DiscourseClient {
         let (_status, text) = self
             .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
             .await?;
-        parse_chat_search_json(&text, &self.inner.base_url)
+        parse_chat_search_json(&text, &self.base_url())
             .map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
@@ -2333,7 +2368,7 @@ impl DiscourseClient {
         topic_id: u64,
         skip_age_check: bool,
     ) -> Result<Option<TopicAiSummary>, DiscourseError> {
-        let endpoint = format!("{}/discourse-ai/summarization/t/{topic_id}", self.inner.base_url);
+        let endpoint = format!("{}/discourse-ai/summarization/t/{topic_id}", self.base_url());
         let mut get_url = Url::parse(&endpoint).map_err(|e| DiscourseError::Parse(e.to_string()))?;
         {
             let mut pairs = get_url.query_pairs_mut();
@@ -2388,7 +2423,7 @@ impl DiscourseClient {
 
     /// 拉取首页 HTML 并提取 `data-preloaded` 站点限制与 MessageBus 配置。
     pub async fn fetch_preloaded_site_config(&self) -> Result<PreloadedSiteConfig, DiscourseError> {
-        let url = format!("{}/", self.inner.base_url);
+        let url = format!("{}/", self.base_url());
         let mut extra = HeaderMap::new();
         extra.insert(
             ACCEPT,
@@ -2413,7 +2448,7 @@ impl DiscourseClient {
 
     /// 一次首页 HTML 请求提取首屏所需的用户、板块、话题与 CDN/CSRF 配置，避免冷启动多路并发。
     pub async fn fetch_preloaded_home_snapshot(&self) -> Result<PreloadedHomeSnapshot, DiscourseError> {
-        let url = format!("{}/", self.inner.base_url);
+        let url = format!("{}/", self.base_url());
         let mut extra = HeaderMap::new();
         extra.insert(
             ACCEPT,
@@ -2433,7 +2468,7 @@ impl DiscourseClient {
             )
             .await?;
         let snap =
-            parse_preloaded_home_html(&html, &self.inner.base_url).map_err(DiscourseError::Parse)?;
+            parse_preloaded_home_html(&html, &self.base_url()).map_err(DiscourseError::Parse)?;
         self.apply_preloaded_config(&snap.config);
         info!(
             cdn_url = ?snap.config.cdn_url,
@@ -2461,13 +2496,13 @@ impl DiscourseClient {
         }
         let url = format!(
             "{}/discourse-boosts/posts/{post_id}/boosts.json",
-            self.inner.base_url
+            self.base_url()
         );
         let form = vec![("raw".to_string(), trimmed.to_string())];
         let (_status, text) = self
             .send_text_allow_statuses(Method::POST, &url, None, Some(form), &[])
             .await?;
-        parse_post_boost_json(&text, &self.inner.base_url)
+        parse_post_boost_json(&text, &self.base_url())
             .map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
@@ -2476,7 +2511,7 @@ impl DiscourseClient {
         self.ensure_csrf_for_write().await?;
         let url = format!(
             "{}/discourse-boosts/boosts/{boost_id}.json",
-            self.inner.base_url
+            self.base_url()
         );
         let _ = self
             .send_text_allow_statuses(Method::DELETE, &url, None, None, &[])
@@ -2492,7 +2527,7 @@ impl DiscourseClient {
         options: &[String],
     ) -> Result<(PostPoll, Vec<String>), DiscourseError> {
         self.ensure_csrf_for_write().await?;
-        let url = format!("{}/polls/vote", self.inner.base_url);
+        let url = format!("{}/polls/vote", self.base_url());
         let mut form = vec![
             ("post_id".to_string(), post_id.to_string()),
             ("poll_name".to_string(), poll_name.trim().to_string()),
@@ -2514,7 +2549,7 @@ impl DiscourseClient {
         poll_name: &str,
     ) -> Result<PostPoll, DiscourseError> {
         self.ensure_csrf_for_write().await?;
-        let url = format!("{}/polls/vote", self.inner.base_url);
+        let url = format!("{}/polls/vote", self.base_url());
         let form = vec![
             ("post_id".to_string(), post_id.to_string()),
             ("poll_name".to_string(), poll_name.trim().to_string()),
@@ -2533,7 +2568,7 @@ impl DiscourseClient {
         category_id: Option<u32>,
         limit: u32,
     ) -> Result<(Vec<MentionUserCandidate>, Vec<MentionGroupCandidate>), DiscourseError> {
-        let mut url = Url::parse(&format!("{}/u/search/users.json", self.inner.base_url))
+        let mut url = Url::parse(&format!("{}/u/search/users.json", self.base_url()))
             .map_err(|e| DiscourseError::Parse(e.to_string()))?;
         {
             let mut pairs = url.query_pairs_mut();
@@ -2550,7 +2585,7 @@ impl DiscourseClient {
         let (_status, text) = self
             .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
             .await?;
-        parse_mention_search_json(&text, &self.inner.base_url)
+        parse_mention_search_json(&text, &self.base_url())
             .map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
@@ -2559,7 +2594,7 @@ impl DiscourseClient {
         &self,
         term: &str,
     ) -> Result<Vec<HashtagCandidate>, DiscourseError> {
-        let mut url = Url::parse(&format!("{}/hashtags/search.json", self.inner.base_url))
+        let mut url = Url::parse(&format!("{}/hashtags/search.json", self.base_url()))
             .map_err(|e| DiscourseError::Parse(e.to_string()))?;
         {
             let mut pairs = url.query_pairs_mut();
@@ -2589,7 +2624,7 @@ impl DiscourseClient {
         let upload_client_id = uuid::Uuid::new_v4().simple().to_string();
         let url = format!(
             "{}/uploads.json?client_id={upload_client_id}",
-            self.inner.base_url
+            self.base_url()
         );
 
         let http = self.http();
@@ -2615,7 +2650,7 @@ impl DiscourseClient {
             .await;
 
         match standard_res {
-            Ok((_status, text)) => parse_upload_result_json(&text, clean_name, &self.inner.base_url)
+            Ok((_status, text)) => parse_upload_result_json(&text, clean_name, &self.base_url())
                 .map_err(|e| DiscourseError::Parse(e.to_string())),
             Err(err @ DiscourseError::HttpStatus { status: 404 | 422, .. }) => {
                 debug!(
@@ -2642,7 +2677,7 @@ impl DiscourseClient {
         action: &str,
         body: serde_json::Value,
     ) -> Result<serde_json::Value, DiscourseError> {
-        let url = format!("{}/uploads/{action}.json", self.inner.base_url);
+        let url = format!("{}/uploads/{action}.json", self.base_url());
         let http = self.http();
         let (_status, text) = self
             .send_request_with_client(
@@ -2765,7 +2800,7 @@ impl DiscourseClient {
                 .await?;
             let text = serde_json::to_string(&completed)
                 .map_err(|e| DiscourseError::Parse(e.to_string()))?;
-            return parse_upload_result_json(&text, filename, &self.inner.base_url)
+            return parse_upload_result_json(&text, filename, &self.base_url())
                 .map_err(|e| DiscourseError::Parse(e.to_string()));
         }
 
@@ -2857,7 +2892,7 @@ impl DiscourseClient {
             Ok(completed) => {
                 let text = serde_json::to_string(&completed)
                     .map_err(|e| DiscourseError::Parse(e.to_string()))?;
-                parse_upload_result_json(&text, filename, &self.inner.base_url)
+                parse_upload_result_json(&text, filename, &self.base_url())
                     .map_err(|e| DiscourseError::Parse(e.to_string()))
             }
             Err(err) => {
@@ -2885,8 +2920,8 @@ impl DiscourseClient {
             .read()
             .map(|g| g.clone())
             .unwrap_or_default();
-        let (target_url, used_cdn) = rewrite_media_url_with_cdn(url, &self.inner.base_url, &cdn_cfg);
-        let use_cookies = is_exact_main_host(&target_url, &self.inner.base_url);
+        let (target_url, used_cdn) = rewrite_media_url_with_cdn(url, &self.base_url(), &cdn_cfg);
+        let use_cookies = is_exact_main_host(&target_url, &self.base_url());
 
         let first_res = self
             .fetch_raw_resource_once(&target_url, use_cookies, &cdn_cfg)
@@ -2905,7 +2940,7 @@ impl DiscourseClient {
                 origin_url = %sanitize_url_for_log(url),
                 "CDN 媒体拉取未成功，已获调度许可并回退原地址重试一次"
             );
-            let fallback_cookies = is_exact_main_host(url, &self.inner.base_url);
+            let fallback_cookies = is_exact_main_host(url, &self.base_url());
             return self
                 .fetch_raw_resource_once(url, fallback_cookies, &cdn_cfg)
                 .await;
@@ -2927,7 +2962,7 @@ impl DiscourseClient {
             .unwrap_or_else(|_| DEFAULT_USER_AGENT.to_string());
 
         let accept_lang = self.accept_language();
-        let same_origin = is_exact_main_host(target_url, &self.inner.base_url);
+        let same_origin = is_exact_main_host(target_url, &self.base_url());
 
         let http = if use_cookies {
             self.http()
@@ -2957,8 +2992,8 @@ impl DiscourseClient {
             }),
         );
 
-        if is_site_or_configured_cdn(target_url, &self.inner.base_url, cdn_cfg)
-            && let Ok(ref_val) = HeaderValue::from_str(&format!("{}/", self.inner.base_url))
+        if is_site_or_configured_cdn(target_url, &self.base_url(), cdn_cfg)
+            && let Ok(ref_val) = HeaderValue::from_str(&format!("{}/", self.base_url()))
         {
             req = req.header(REFERER, ref_val);
         }
@@ -3213,7 +3248,7 @@ impl DiscourseClient {
         if extra_site.is_none() {
             builder = builder.header(
                 "Sec-Fetch-Site",
-                compute_sec_fetch_site(url, &self.inner.base_url),
+                compute_sec_fetch_site(url, &self.base_url()),
             );
         }
 
@@ -3247,14 +3282,14 @@ impl DiscourseClient {
 
         if !has_extra_referer
             && extra_site != Some("none")
-            && let Ok(ref_val) = HeaderValue::from_str(&format!("{}/", self.inner.base_url))
+            && let Ok(ref_val) = HeaderValue::from_str(&format!("{}/", self.base_url()))
         {
             builder = builder.header(REFERER, ref_val);
         }
 
         if method != Method::GET && method != Method::HEAD {
             if !has_extra_origin
-                && let Ok(origin_val) = HeaderValue::from_str(&self.inner.base_url)
+                && let Ok(origin_val) = HeaderValue::from_str(&self.base_url())
             {
                 builder = builder.header(ORIGIN, origin_val);
             }
@@ -3426,27 +3461,30 @@ impl DiscourseClient {
         })
     }
 
-    /// 导出当前 CookieStore 中属于 Linux.do 生态关联子站及 Connect 的 Cookie。
+    /// 导出当前 CookieStore 中属于 Linux.do 生态关联子站及 Connect 的 Cookie（含父域 `.linux.do` 上的生态会话）。
     pub fn export_eco_cookies(&self) -> Vec<StoredCookie> {
         self.inner
             .cookie_store
             .export_all()
             .into_iter()
-            .filter(|c| is_eco_cookie_domain(&c.domain))
+            .filter(is_eco_cookie)
             .collect()
     }
 
     /// 检查本地 CookieStore 是否已存在指定生态子站（LDC / CDK）的非空授权 Cookie。
     pub fn has_eco_cookies(&self, kind: crate::tier3_services::EcoServiceKind) -> bool {
-        let target_host = match kind {
-            crate::tier3_services::EcoServiceKind::Ldc => "credit.linux.do",
-            crate::tier3_services::EcoServiceKind::Cdk => "cdk.linux.do",
-        };
-        let suffix = format!(".{target_host}");
+        let target_slot = kind.cookie_slot_key();
         self.inner.cookie_store.export_all().into_iter().any(|c| {
-            let dom = c.domain.trim().trim_start_matches('.').to_ascii_lowercase();
-            (dom == target_host || dom.ends_with(&suffix)) && !c.value.trim().is_empty()
+            !c.value.trim().is_empty()
+                && eco_slot_key_for_cookie(&c.name, &c.domain) == Some(target_slot)
         })
+    }
+
+    /// 精准清除内存中指定生态服务对应的全部授权 Cookie。
+    pub fn clear_eco_cookies_for_service(&self, kind: crate::tier3_services::EcoServiceKind) {
+        self.inner
+            .cookie_store
+            .remove_eco_cookies_for_slot(kind.cookie_slot_key());
     }
 
     /// 增量合并一组 Cookie（如内置浏览器或生态 OAuth 授权产生的子站会话）而不重置主站 Cookie。
@@ -4062,5 +4100,46 @@ mod tests {
             ),
             "cross-site"
         );
+    }
+
+    #[test]
+    fn preserves_parent_domain_eco_cookies_and_switches_site_origin() {
+        let client = DiscourseClient::new("https://linux.do").unwrap();
+        assert_eq!(client.base_url(), "https://linux.do");
+
+        client.merge_cookies(&[StoredCookie {
+            name: "linux_do_credit_session_id".to_string(),
+            value: "ldc_123".to_string(),
+            domain: ".linux.do".to_string(),
+            path: "/".to_string(),
+            secure: true,
+            http_only: true,
+        }]);
+        assert!(client.has_eco_cookies(crate::tier3_services::EcoServiceKind::Ldc));
+        assert_eq!(client.export_eco_cookies().len(), 1);
+
+        // 同源刷新主会话 Cookie 时，不能把内存里的生态子站授权 Cookie 抹掉
+        client.apply_session(&PersistedSession {
+            site_origin: "https://linux.do".to_string(),
+            username: Some("tester".to_string()),
+            user_agent: DEFAULT_USER_AGENT.to_string(),
+            csrf_token: Some("csrf".to_string()),
+            accept_language: None,
+            cookies: vec![StoredCookie {
+                name: "_t".to_string(),
+                value: "main_t".to_string(),
+                domain: ".linux.do".to_string(),
+                path: "/".to_string(),
+                secure: true,
+                http_only: true,
+            }],
+        });
+        assert!(client.has_auth_token());
+        assert!(client.has_eco_cookies(crate::tier3_services::EcoServiceKind::Ldc));
+
+        client.switch_site_origin("https://idcflare.com");
+        assert_eq!(client.base_url(), "https://idcflare.com");
+        assert!(!client.has_auth_token());
+        assert!(!client.has_eco_cookies(crate::tier3_services::EcoServiceKind::Ldc));
     }
 }

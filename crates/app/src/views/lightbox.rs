@@ -17,7 +17,7 @@ use linuxdo_core::time::format_relative_cn;
 use super::components::render_round_avatar;
 use crate::{
     theme::ClaudePalette,
-    workspace::{SITE_ORIGIN, WorkspaceView},
+    workspace::WorkspaceView,
 };
 
 impl WorkspaceView {
@@ -603,10 +603,5 @@ impl WorkspaceView {
                 )
                 .into_any_element(),
         )
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn site_origin() -> &'static str {
-        SITE_ORIGIN
     }
 }
