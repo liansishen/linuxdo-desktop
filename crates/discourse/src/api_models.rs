@@ -205,7 +205,7 @@ pub struct TopicPost {
 /// 话题参与者概要信息（来自 `details.participants`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TopicParticipant {
-    pub id: u64,
+    pub id: i64,
     pub username: String,
     pub name: Option<String>,
     pub avatar_url: Option<String>,
@@ -270,7 +270,7 @@ pub struct SearchPostHit {
 /// 全站搜索命中的用户条目。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchUserHit {
-    pub id: u64,
+    pub id: i64,
     pub username: String,
     pub name: Option<String>,
     pub avatar_url: Option<String>,
@@ -310,7 +310,7 @@ pub struct NotificationListData {
 /// 用户详细档案卡片（来自 `/u/{username}.json`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserProfile {
-    pub id: u64,
+    pub id: i64,
     pub username: String,
     pub name: Option<String>,
     pub avatar_url: Option<String>,
@@ -399,7 +399,7 @@ pub struct ChatReactionItem {
 pub struct ChatMessageItem {
     pub id: u64,
     pub channel_id: u64,
-    pub user_id: Option<u64>,
+    pub user_id: Option<i64>,
     pub username: String,
     pub name: Option<String>,
     pub avatar_url: Option<String>,
@@ -533,7 +533,7 @@ struct SiteJsonEnvelope {
 
 #[derive(Debug, Deserialize)]
 struct RawTopicUser {
-    id: u64,
+    id: i64,
     #[serde(default)]
     username: String,
     #[serde(default)]
@@ -547,7 +547,7 @@ struct RawTopicPoster {
     #[serde(default)]
     description: String,
     #[serde(default)]
-    user_id: Option<u64>,
+    user_id: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -700,7 +700,7 @@ struct RawPostStream {
 #[derive(Debug, Deserialize)]
 struct RawTopicParticipant {
     #[serde(default)]
-    id: u64,
+    id: i64,
     #[serde(default)]
     username: String,
     #[serde(default)]
@@ -842,7 +842,7 @@ pub fn parse_topic_list_json(
     requested_page: u32,
 ) -> Result<TopicListPage, serde_json::Error> {
     let raw: RawTopicListResponse = serde_json::from_str(json)?;
-    let user_map: HashMap<u64, RawTopicUser> =
+    let user_map: HashMap<i64, RawTopicUser> =
         raw.users.into_iter().map(|u| (u.id, u)).collect();
 
     let Some(list_body) = raw.topic_list else {
@@ -1194,7 +1194,7 @@ pub fn parse_global_search_json(
     }
     #[derive(Debug, Deserialize)]
     struct RawSearchUser {
-        id: u64,
+        id: i64,
         #[serde(default)]
         username: String,
         #[serde(default)]
@@ -1390,7 +1390,7 @@ pub fn parse_user_profile_json(
     #[derive(Debug, Deserialize)]
     struct RawUserObj {
         #[serde(default)]
-        id: u64,
+        id: i64,
         #[serde(default)]
         username: String,
         #[serde(default)]
@@ -1738,7 +1738,7 @@ pub fn parse_chat_message_value(
         .unwrap_or(fallback_channel_id);
 
     let user = val.get("user");
-    let user_id = user.and_then(|u| u.get("id")).and_then(|v| v.as_u64());
+    let user_id = user.and_then(|u| u.get("id")).and_then(|v| v.as_i64());
     let username = user
         .and_then(|u| u.get("username"))
         .and_then(|v| v.as_str())
@@ -1962,7 +1962,7 @@ fn convert_raw_post(raw: RawPostItem, base_url: &str) -> TopicPost {
 
 fn resolve_original_poster<'a>(
     posters: &[RawTopicPoster],
-    user_map: &'a HashMap<u64, RawTopicUser>,
+    user_map: &'a HashMap<i64, RawTopicUser>,
 ) -> Option<&'a RawTopicUser> {
     let op = posters
         .iter()
@@ -2388,5 +2388,70 @@ mod tests {
         assert!(!summary.done);
         assert_eq!(summary.summarized_text, "要点一：Rust + GPUI。");
         assert!(summary.can_regenerate);
+    }
+
+    #[test]
+    fn parses_negative_system_user_ids_across_endpoints() {
+        let latest_json = r#"{
+            "users": [
+                {"id": -1, "username": "system", "name": "system", "avatar_template": "/user_avatar/linux.do/system/{size}/1.png"}
+            ],
+            "topic_list": {
+                "topics": [
+                    {
+                        "id": 1001,
+                        "title": "关于论坛维护通知",
+                        "slug": "maintenance-notice",
+                        "category_id": 1,
+                        "posts_count": 3,
+                        "posters": [
+                            {"description": "Original Poster, Most Recent Poster", "user_id": -1}
+                        ]
+                    }
+                ]
+            }
+        }"#;
+        let list = parse_topic_list_json(latest_json, "https://linux.do", 0).unwrap();
+        assert_eq!(list.topics.len(), 1);
+        assert_eq!(list.topics[0].author_username, "system");
+        assert!(list.topics[0].author_avatar_url.is_some());
+
+        let detail_json = r#"{
+            "id": 1001,
+            "title": "关于论坛维护通知",
+            "slug": "maintenance-notice",
+            "details": {
+                "participants": [
+                    {"id": -1, "username": "system", "post_count": 2},
+                    {"id": -2, "username": "discobot", "post_count": 1}
+                ]
+            },
+            "post_stream": {"stream": [10], "posts": []}
+        }"#;
+        let detail = parse_topic_detail_json(detail_json, "https://linux.do").unwrap();
+        assert_eq!(detail.participants.len(), 2);
+        assert_eq!(detail.participants[0].id, -1);
+        assert_eq!(detail.participants[1].id, -2);
+
+        let search_json = r#"{
+            "users": [
+                {"id": -1, "username": "system", "name": "系统账号", "avatar_template": "/user_avatar/linux.do/system/{size}/1.png"}
+            ]
+        }"#;
+        let search = parse_global_search_json(search_json, "https://linux.do").unwrap();
+        assert_eq!(search.users.len(), 1);
+        assert_eq!(search.users[0].id, -1);
+
+        let profile_json = r#"{
+            "user": {
+                "id": -1,
+                "username": "system",
+                "name": "系统账号",
+                "avatar_template": "/user_avatar/linux.do/system/{size}/1.png"
+            }
+        }"#;
+        let profile = parse_user_profile_json(profile_json, "https://linux.do").unwrap();
+        assert_eq!(profile.id, -1);
+        assert_eq!(profile.username, "system");
     }
 }
