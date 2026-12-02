@@ -51,6 +51,7 @@ impl WorkspaceView {
                 .justify_center()
                 .pt(px(56.))
                 .px_6()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|view, _, _, cx| {
@@ -68,6 +69,7 @@ impl WorkspaceView {
                         .border_1()
                         .border_color(palette.border_strong)
                         .overflow_hidden()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         // 1. 顶部搜索框
                         .child(

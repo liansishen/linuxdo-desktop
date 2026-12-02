@@ -10,19 +10,62 @@ mod windows_webview;
 
 pub use browser_oauth::{BrowserOAuthPayload, BrowserOAuthSession};
 
-use std::path::Path;
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::AtomicBool,
+    },
+};
 
 use anyhow::Result;
 use linuxdo_core::credentials::{StoredCookie, is_essential_cookie_name};
 use serde::{Deserialize, Serialize};
 
-/// 弹窗认证模式。
+/// 后台静默过盾超时错误前缀，供上层准确识别并转为手动验证提示。
+pub const CF_SILENT_TIMEOUT_PREFIX: &str = "CF_SILENT_TIMEOUT:";
+/// 后台静默过盾被外部取消错误前缀。
+pub const CF_SILENT_CANCELLED_PREFIX: &str = "CF_SILENT_CANCELLED:";
+
+/// 弹窗认证/浏览模式。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuthMode {
     /// 打开登录页完成账号登录并采集会话。
     Login,
-    /// 打开目标地址完成 Cloudflare 人机或 JS 挑战并采集 `cf_clearance`。
+    /// 打开目标地址完成 Cloudflare 人机或 JS 挑战并采集 `cf_clearance`（可见窗口）。
     CfChallenge { target_url: String },
+    /// 后台隐藏离屏 WebView2 静默尝试过盾（仅非交互验证，超时自动销毁）。
+    CfChallengeSilent {
+        target_url: String,
+        timeout_secs: u64,
+    },
+    /// 内置 WebView2 轻量网页浏览窗口（不自动关闭，用户关窗后返回）。
+    WebBrowser { url: String, title: String },
+}
+
+impl AuthMode {
+    /// 是否属于过 CF 盾挑战模式（包含手动可见和后台静默）。
+    pub fn is_cf_challenge(&self) -> bool {
+        matches!(
+            self,
+            Self::CfChallenge { .. } | Self::CfChallengeSilent { .. }
+        )
+    }
+
+    /// 是否为隐藏静默运行模式（不显示窗口、不抢占焦点）。
+    pub fn is_silent_hidden(&self) -> bool {
+        matches!(self, Self::CfChallengeSilent { .. })
+    }
+}
+
+/// 判断错误是否源于静默过盾超时未通过。
+pub fn is_cf_silent_timeout_err(err: &anyhow::Error) -> bool {
+    err.to_string().contains(CF_SILENT_TIMEOUT_PREFIX)
+}
+
+/// 判断错误是否源于静默过盾被主动取消。
+pub fn is_cf_silent_cancelled_err(err: &anyhow::Error) -> bool {
+    err.to_string().contains(CF_SILENT_CANCELLED_PREFIX)
 }
 
 /// 认证窗口返回的结果快照。
@@ -55,27 +98,41 @@ pub fn target_url_for_mode(site_origin: &str, mode: &AuthMode) -> String {
     let origin = site_origin.trim_end_matches('/');
     match mode {
         AuthMode::Login => format!("{origin}/login"),
-        AuthMode::CfChallenge { target_url } => {
-            let trimmed = target_url.trim();
-            if trimmed.is_empty() || is_json_endpoint_url(trimmed) {
-                return default_cf_challenge_url(origin);
-            }
+        AuthMode::CfChallenge { target_url } | AuthMode::CfChallengeSilent { target_url, .. } => {
+            normalize_cf_challenge_url(origin, target_url)
+        }
+        AuthMode::WebBrowser { url, .. } => {
+            let trimmed = url.trim();
             if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-                let same_origin = trimmed == origin
-                    || trimmed
-                        .strip_prefix(origin)
-                        .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('?'));
-                if same_origin {
-                    trimmed.to_string()
-                } else {
-                    default_cf_challenge_url(origin)
-                }
+                trimmed.to_string()
             } else if trimmed.starts_with('/') && !trimmed.starts_with("//") {
                 format!("{origin}{trimmed}")
             } else {
-                default_cf_challenge_url(origin)
+                origin.to_string()
             }
         }
+    }
+}
+
+fn normalize_cf_challenge_url(origin: &str, target_url: &str) -> String {
+    let trimmed = target_url.trim();
+    if trimmed.is_empty() || is_json_endpoint_url(trimmed) {
+        return default_cf_challenge_url(origin);
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let same_origin = trimmed == origin
+            || trimmed
+                .strip_prefix(origin)
+                .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('?'));
+        if same_origin {
+            trimmed.to_string()
+        } else {
+            default_cf_challenge_url(origin)
+        }
+    } else if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+        format!("{origin}{trimmed}")
+    } else {
+        default_cf_challenge_url(origin)
     }
 }
 
@@ -219,15 +276,25 @@ pub fn run_webview_auth(
     mode: AuthMode,
     user_data_dir: &Path,
 ) -> Result<AuthResult> {
+    run_webview_auth_cancellable(site_origin, mode, user_data_dir, Arc::new(AtomicBool::new(false)))
+}
+
+/// 支持外部通过原子标志随时取消的 WebView2 会话执行入口（主要用于后台静默过盾）。
+pub fn run_webview_auth_cancellable(
+    site_origin: &str,
+    mode: AuthMode,
+    user_data_dir: &Path,
+    cancel: Arc<AtomicBool>,
+) -> Result<AuthResult> {
     #[cfg(target_os = "windows")]
     {
-        windows_webview::run_webview_auth_win32(site_origin, mode, user_data_dir)
+        windows_webview::run_webview_auth_win32(site_origin, mode, user_data_dir, cancel)
     }
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (site_origin, mode, user_data_dir);
-        bail!("WebView2 认证弹窗仅支持 Windows 平台")
+        let _ = (site_origin, mode, user_data_dir, cancel);
+        anyhow::bail!("WebView2 认证弹窗仅支持 Windows 平台")
     }
 }
 
@@ -358,5 +425,31 @@ mod tests {
             ),
             "https://linux.do/"
         );
+        assert_eq!(
+            target_url_for_mode(
+                "https://linux.do",
+                &AuthMode::CfChallengeSilent {
+                    target_url: "/latest.json".to_string(),
+                    timeout_secs: 12,
+                }
+            ),
+            "https://linux.do/challenge"
+        );
+        assert_eq!(
+            target_url_for_mode(
+                "https://linux.do",
+                &AuthMode::WebBrowser {
+                    url: "https://github.com/rust-lang/rust".to_string(),
+                    title: "Rust".to_string(),
+                }
+            ),
+            "https://github.com/rust-lang/rust"
+        );
+        assert!(is_cf_silent_timeout_err(&anyhow::anyhow!(
+            "{CF_SILENT_TIMEOUT_PREFIX} 12s"
+        )));
+        assert!(is_cf_silent_cancelled_err(&anyhow::anyhow!(
+            "{CF_SILENT_CANCELLED_PREFIX} user"
+        )));
     }
 }

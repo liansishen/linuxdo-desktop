@@ -3,10 +3,14 @@ name = "linuxdo-desktop"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+build = "build.rs"
 
 [features]
 default = []
 gpui-fast = ["gpui-kit/gpui-fast"]
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+embed-resource = "3.0.12"
 
 [dependencies]
 anyhow.workspace = true

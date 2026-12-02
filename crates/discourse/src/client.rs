@@ -13,7 +13,7 @@ use reqwest::{
     },
 };
 use serde::Deserialize;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 use url::Url;
 
 use crate::{
@@ -349,8 +349,11 @@ impl DiscourseClient {
         let (_status, text) = self
             .send_text_allow_statuses(Method::GET, &url, None, None, &[])
             .await?;
-        parse_site_info_json(&text, &self.inner.base_url)
-            .map_err(|e| DiscourseError::Parse(e.to_string()))
+        parse_site_info_json(&text, &self.inner.base_url).map_err(|e| {
+            let preview: String = text.chars().take(120).collect();
+            warn!(url = %sanitize_url_for_log(&url), body_preview = %preview, "解析 /site.json 失败: {e}");
+            DiscourseError::Parse(e.to_string())
+        })
     }
 
     /// 按频道、分类或标签分页获取话题列表。
@@ -416,8 +419,11 @@ impl DiscourseClient {
         let (_status, text) = self
             .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
             .await?;
-        parse_topic_list_json(&text, &self.inner.base_url, page)
-            .map_err(|e| DiscourseError::Parse(e.to_string()))
+        parse_topic_list_json(&text, &self.inner.base_url, page).map_err(|e| {
+            let preview: String = text.chars().take(120).collect();
+            warn!(url = %sanitize_url_for_log(url.as_str()), page, body_preview = %preview, "解析话题列表 JSON 失败: {e}");
+            DiscourseError::Parse(e.to_string())
+        })
     }
 
     /// 拉取指定话题详情（可选指定目标楼层号）。
@@ -441,8 +447,11 @@ impl DiscourseClient {
         let (_status, text) = self
             .send_text_allow_statuses(Method::GET, &url, Some(extra), None, &[])
             .await?;
-        parse_topic_detail_json(&text, &self.inner.base_url)
-            .map_err(|e| DiscourseError::Parse(e.to_string()))
+        parse_topic_detail_json(&text, &self.inner.base_url).map_err(|e| {
+            let preview: String = text.chars().take(120).collect();
+            warn!(topic_id, body_preview = %preview, "解析话题详情 JSON 失败: {e}");
+            DiscourseError::Parse(e.to_string())
+        })
     }
 
     /// 批量拉取后续楼层内容（每次最多 20 条 ID）。
@@ -465,8 +474,11 @@ impl DiscourseClient {
         let (_status, text) = self
             .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
             .await?;
-        parse_post_stream_json(&text, &self.inner.base_url)
-            .map_err(|e| DiscourseError::Parse(e.to_string()))
+        parse_post_stream_json(&text, &self.inner.base_url).map_err(|e| {
+            let preview: String = text.chars().take(120).collect();
+            warn!(topic_id, body_preview = %preview, "解析楼层流 JSON 失败: {e}");
+            DiscourseError::Parse(e.to_string())
+        })
     }
 
     /// 上报帖子阅读进度与停留时长（未登录时静默跳过）。
@@ -914,8 +926,11 @@ impl DiscourseClient {
         let (_status, text) = self
             .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
             .await?;
-        parse_topic_list_json(&text, &self.inner.base_url, page)
-            .map_err(|e| DiscourseError::Parse(e.to_string()))
+        parse_topic_list_json(&text, &self.inner.base_url, page).map_err(|e| {
+            let preview: String = text.chars().take(120).collect();
+            warn!(url = %sanitize_url_for_log(url.as_str()), page, body_preview = %preview, "解析话题列表 JSON 失败: {e}");
+            DiscourseError::Parse(e.to_string())
+        })
     }
 
     /// 拉取指定用户发布过的话题列表。
@@ -1212,10 +1227,13 @@ impl DiscourseClient {
             req = req.header(REFERER, ref_val);
         }
 
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| DiscourseError::Network(e.to_string()))?;
+        let resp = match req.send().await {
+            Ok(resp) => resp,
+            Err(err) => {
+                warn!(url = %sanitize_url_for_log(url), "二进制资源请求失败: {err}");
+                return Err(DiscourseError::Network(err.to_string()));
+            }
+        };
         let status = resp.status().as_u16();
         let headers: Vec<(String, String)> = resp
             .headers()
@@ -1226,11 +1244,13 @@ impl DiscourseClient {
                     .map(|vs| (k.as_str().to_string(), vs.to_string()))
             })
             .collect();
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| DiscourseError::Network(e.to_string()))?
-            .to_vec();
+        let bytes = match resp.bytes().await {
+            Ok(b) => b.to_vec(),
+            Err(err) => {
+                warn!(url = %sanitize_url_for_log(url), status, "读取二进制资源失败: {err}");
+                return Err(DiscourseError::Network(err.to_string()));
+            }
+        };
 
         Ok((status, headers, bytes))
     }
@@ -1324,18 +1344,25 @@ impl DiscourseClient {
             None => {}
         }
 
-        let resp = builder
-            .send()
-            .await
-            .map_err(|e| DiscourseError::Network(e.to_string()))?;
+        let safe_url = sanitize_url_for_log(url);
+        let resp = match builder.send().await {
+            Ok(resp) => resp,
+            Err(err) => {
+                error!(method = %method, url = %safe_url, timeout = err.is_timeout(), "HTTP 请求发送失败: {err}");
+                return Err(DiscourseError::Network(err.to_string()));
+            }
+        };
 
         let status = resp.status().as_u16();
         let (cf_mitigated, content_type, retry_after) = extract_response_meta(&resp);
 
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| DiscourseError::Network(e.to_string()))?;
+        let text = match resp.text().await {
+            Ok(text) => text,
+            Err(err) => {
+                error!(method = %method, url = %safe_url, status, "读取响应正文失败: {err}");
+                return Err(DiscourseError::Network(err.to_string()));
+            }
+        };
 
         if is_cf_challenge(
             status,
@@ -1343,7 +1370,7 @@ impl DiscourseClient {
             content_type.as_deref(),
             &text,
         ) {
-            warn!(url = %url, status, "请求命中 Cloudflare 挑战");
+            warn!(method = %method, url = %safe_url, status, "请求命中 Cloudflare 挑战");
             return Err(DiscourseError::CfChallenge {
                 url: url.to_string(),
                 status,
@@ -1351,24 +1378,34 @@ impl DiscourseClient {
         }
 
         if (200..300).contains(&status) || allowed_non_2xx.contains(&status) {
-            debug!(url = %url, status, "Discourse 请求完成");
+            debug!(method = %method, url = %safe_url, status, "Discourse 请求完成");
             return Ok((status, text));
         }
 
         if status == 401 {
+            warn!(method = %method, url = %safe_url, "接口返回 401 Unauthorized");
             return Err(DiscourseError::Unauthorized);
         }
         if status == 429 {
+            warn!(method = %method, url = %safe_url, retry_after = ?retry_after, "接口触发 429 速率限制");
             return Err(DiscourseError::RateLimited {
                 retry_after_secs: retry_after,
             });
         }
 
         let preview: String = text.chars().take(180).collect();
+        warn!(method = %method, url = %safe_url, status, body_preview = %preview, "Discourse 返回非 2xx HTTP 状态");
         Err(DiscourseError::HttpStatus {
             status,
             body_preview: preview,
         })
+    }
+}
+
+fn sanitize_url_for_log(raw: &str) -> String {
+    match Url::parse(raw) {
+        Ok(u) => format!("{}://{}{}", u.scheme(), u.host_str().unwrap_or(""), u.path()),
+        Err(_) => raw.split('?').next().unwrap_or(raw).to_string(),
     }
 }
 

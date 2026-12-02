@@ -5,7 +5,12 @@ use std::{
     mem,
     path::Path,
     rc::Rc,
-    sync::{Once, mpsc},
+    sync::{
+        Arc, Once,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result};
@@ -30,10 +35,11 @@ use windows::{
             WindowsAndMessaging::{
                 CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
                 GWLP_USERDATA, GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
-                IDC_ARROW, KillTimer, LoadCursorW, MSG, PostQuitMessage, RegisterClassW,
-                SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SetTimer, SetWindowLongPtrW, SetWindowTextW,
-                ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_SIZE, WM_TIMER, WNDCLASSW,
-                WS_OVERLAPPEDWINDOW,
+                HICON, IDC_ARROW, IMAGE_ICON, KillTimer, LR_DEFAULTSIZE, LR_SHARED, LoadCursorW,
+                LoadImageW, MSG, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN,
+                SW_SHOW, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage,
+                WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_SIZE, WM_TIMER, WNDCLASSW,
+                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP,
             },
         },
     },
@@ -41,13 +47,15 @@ use windows::{
 use windows_core::{Interface as _, PCWSTR, PWSTR, w};
 
 use crate::{
-    AuthMode, AuthResult, find_cookie_value, has_usable_manual_cookies,
-    should_finish_cf_challenge, should_finish_login, target_url_for_mode,
+    AuthMode, AuthResult, CF_SILENT_CANCELLED_PREFIX, CF_SILENT_TIMEOUT_PREFIX, find_cookie_value,
+    has_usable_manual_cookies, should_finish_cf_challenge, should_finish_login,
+    target_url_for_mode,
 };
 
 const WINDOW_CLASS_NAME: PCWSTR = w!("LinuxdoWebView2AuthWindow");
 const AUTH_POLL_TIMER_ID: usize = 1;
 const AUTH_POLL_INTERVAL_MS: u32 = 1200;
+const CF_SILENT_POLL_INTERVAL_MS: u32 = 800;
 
 static REGISTER_CLASS: Once = Once::new();
 
@@ -84,15 +92,54 @@ struct PopupState {
     sampling_in_flight: bool,
     closing: bool,
     finished: Option<Result<AuthResult>>,
+    cancel: Arc<AtomicBool>,
+    started_at: Instant,
+    silent_timeout: Option<Duration>,
     nav_token: i64,
     new_window_token: i64,
 }
 
 impl PopupState {
+    fn maybe_abort_silent(state_rc: &Rc<RefCell<Self>>) -> bool {
+        let mut s = state_rc.borrow_mut();
+        if s.finished.is_some() {
+            return true;
+        }
+        if !s.mode.is_silent_hidden() {
+            return false;
+        }
+        let err_opt = if s.cancel.load(Ordering::Relaxed) {
+            Some(anyhow::anyhow!("{CF_SILENT_CANCELLED_PREFIX} 用户已中断自动过盾"))
+        } else if s
+            .silent_timeout
+            .is_some_and(|limit| s.started_at.elapsed() >= limit)
+        {
+            Some(anyhow::anyhow!(
+                "{CF_SILENT_TIMEOUT_PREFIX} 后台静默过盾超时，需要手动人机验证"
+            ))
+        } else {
+            None
+        };
+        let Some(err) = err_opt else {
+            return false;
+        };
+        s.finished = Some(Err(err));
+        let hwnd = s.hwnd;
+        drop(s);
+        unsafe {
+            let _ = KillTimer(Some(hwnd), AUTH_POLL_TIMER_ID);
+            let _ = DestroyWindow(hwnd);
+        }
+        true
+    }
+
     fn inspect_and_maybe_finish(state_rc: &Rc<RefCell<Self>>, manual_close: bool) {
+        if Self::maybe_abort_silent(state_rc) {
+            return;
+        }
         let (webview, site_origin) = {
             let mut s = state_rc.borrow_mut();
-            if s.finished.is_some() {
+            if s.finished.is_some() || matches!(s.mode, AuthMode::WebBrowser { .. }) {
                 return;
             }
             if s.sampling_in_flight {
@@ -160,14 +207,17 @@ impl PopupState {
                     &s.site_origin,
                     s.navigations_completed,
                 ),
-                AuthMode::CfChallenge { .. } => should_finish_cf_challenge(
-                    s.initial_cf.as_deref(),
-                    &cookies,
-                    &curr_url,
-                    &curr_title,
-                    &s.site_origin,
-                    s.navigations_completed,
-                ),
+                AuthMode::CfChallenge { .. } | AuthMode::CfChallengeSilent { .. } => {
+                    should_finish_cf_challenge(
+                        s.initial_cf.as_deref(),
+                        &cookies,
+                        &curr_url,
+                        &curr_title,
+                        &s.site_origin,
+                        s.navigations_completed,
+                    )
+                }
+                AuthMode::WebBrowser { .. } => false,
             };
 
             if auto_done {
@@ -235,6 +285,7 @@ pub(crate) fn run_webview_auth_win32(
     site_origin: &str,
     mode: AuthMode,
     user_data_dir: &Path,
+    cancel: Arc<AtomicBool>,
 ) -> Result<AuthResult> {
     let _com = ComGuard::init_sta()?;
     std::fs::create_dir_all(user_data_dir).context("创建 WebView2 用户数据目录失败")?;
@@ -257,9 +308,22 @@ pub(crate) fn run_webview_auth_win32(
     });
 
     // 读取初始 Cookie 快照，确保只在登录或过盾取得新凭据/完成导航后自动关闭
-    let initial_cookies = read_initial_cookies_blocking(&webview, site_origin).unwrap_or_default();
-    let initial_t = find_cookie_value(&initial_cookies, "_t").map(str::to_string);
-    let initial_cf = find_cookie_value(&initial_cookies, "cf_clearance").map(str::to_string);
+    let (initial_t, initial_cf) = if matches!(mode, AuthMode::WebBrowser { .. }) {
+        (None, None)
+    } else {
+        let initial_cookies =
+            read_initial_cookies_blocking(&webview, site_origin).unwrap_or_default();
+        (
+            find_cookie_value(&initial_cookies, "_t").map(str::to_string),
+            find_cookie_value(&initial_cookies, "cf_clearance").map(str::to_string),
+        )
+    };
+    let silent_timeout = match &mode {
+        AuthMode::CfChallengeSilent { timeout_secs, .. } => {
+            Some(Duration::from_secs((*timeout_secs).clamp(4, 30)))
+        }
+        _ => None,
+    };
 
     let state = Rc::new(RefCell::new(PopupState {
         hwnd,
@@ -274,6 +338,9 @@ pub(crate) fn run_webview_auth_win32(
         sampling_in_flight: false,
         closing: false,
         finished: None,
+        cancel,
+        started_at: Instant::now(),
+        silent_timeout,
         nav_token: 0,
         new_window_token: 0,
     }));
@@ -288,6 +355,9 @@ pub(crate) fn run_webview_auth_win32(
     let nav_weak = Rc::downgrade(&state);
     let nav_handler = NavigationCompletedEventHandler::create(Box::new(move |_sender, _args| {
         if let Some(state_rc) = nav_weak.upgrade() {
+            if PopupState::maybe_abort_silent(&state_rc) {
+                return Ok(());
+            }
             {
                 let mut s = state_rc.borrow_mut();
                 s.navigations_completed = s.navigations_completed.saturating_add(1);
@@ -334,13 +404,20 @@ pub(crate) fn run_webview_auth_win32(
 
     // 过盾模式下仅清除 WebView2 内旧 `cf_clearance`，促使 Cloudflare 触发并签发全新挑战凭据，
     // 同时完整保留 `_t` 等登录态 Cookie。
-    if matches!(mode, AuthMode::CfChallenge { .. }) {
+    if mode.is_cf_challenge() {
         clear_cf_clearance_cookie(&webview, site_origin);
     }
 
-    // 启动仅存活于弹窗生命周期的轮询定时器（检测挑战页 JS 自动写 Cookie）
-    unsafe {
-        let _ = SetTimer(Some(hwnd), AUTH_POLL_TIMER_ID, AUTH_POLL_INTERVAL_MS, None);
+    // 启动仅存活于弹窗生命周期的轮询定时器（检测挑战页 JS 自动写 Cookie 与超时/取消控制）
+    if !matches!(mode, AuthMode::WebBrowser { .. }) {
+        let poll_ms = if mode.is_silent_hidden() {
+            CF_SILENT_POLL_INTERVAL_MS
+        } else {
+            AUTH_POLL_INTERVAL_MS
+        };
+        unsafe {
+            let _ = SetTimer(Some(hwnd), AUTH_POLL_TIMER_ID, poll_ms, None);
+        }
     }
 
     let target_url = target_url_for_mode(site_origin, &mode);
@@ -348,10 +425,12 @@ pub(crate) fn run_webview_auth_win32(
     unsafe {
         webview
             .Navigate(PCWSTR::from_raw(url_wide.as_ptr()))
-            .context("导航至目标认证页面失败")?;
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = UpdateWindow(hwnd);
-        let _ = SetFocus(Some(hwnd));
+            .context("导航至目标页面失败")?;
+        if !mode.is_silent_hidden() {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = UpdateWindow(hwnd);
+            let _ = SetFocus(Some(hwnd));
+        }
     }
 
     let mut msg = MSG::default();
@@ -376,6 +455,21 @@ pub(crate) fn run_webview_auth_win32(
     result.unwrap_or_else(|| Err(anyhow::anyhow!("WebView2 认证窗口已退出")))
 }
 
+fn load_exe_icon(hinstance: HINSTANCE) -> HICON {
+    unsafe {
+        LoadImageW(
+            Some(hinstance),
+            PCWSTR(1 as _),
+            IMAGE_ICON,
+            0,
+            0,
+            LR_DEFAULTSIZE | LR_SHARED,
+        )
+    }
+    .map(|handle| HICON(handle.0))
+    .unwrap_or_default()
+}
+
 fn register_window_class() {
     REGISTER_CLASS.call_once(|| {
         let hinstance = unsafe { GetModuleHandleW(None) }
@@ -383,9 +477,11 @@ fn register_window_class() {
             .map(|m| HINSTANCE(m.0))
             .unwrap_or_default();
         let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+        let icon = load_exe_icon(hinstance);
         let wc = WNDCLASSW {
             lpfnWndProc: Some(auth_window_proc),
             hInstance: hinstance,
+            hIcon: icon,
             hCursor: cursor,
             lpszClassName: WINDOW_CLASS_NAME,
             ..Default::default()
@@ -400,18 +496,37 @@ fn create_auth_window(mode: &AuthMode) -> Result<HWND> {
     let hinstance = unsafe { GetModuleHandleW(None) }
         .ok()
         .map(|m| HINSTANCE(m.0));
-    let title = match mode {
-        AuthMode::Login => "Linux.do 登录验证（完成后自动关闭）",
-        AuthMode::CfChallenge { .. } => "Linux.do Cloudflare 安全校验（通过后自动关闭）",
+    let title: String = match mode {
+        AuthMode::Login => "Linux.do 登录验证（完成后自动关闭）".to_string(),
+        AuthMode::CfChallenge { .. } => "Linux.do Cloudflare 安全校验（通过后自动关闭）".to_string(),
+        AuthMode::CfChallengeSilent { .. } => "Linux.do 安全检测中...".to_string(),
+        AuthMode::WebBrowser { title, .. } => {
+            if title.trim().is_empty() {
+                "内置浏览器 - Linux.do Desktop".to_string()
+            } else {
+                format!("{title} - 内置浏览器")
+            }
+        }
     };
-    let title_wide = to_wide_null(title);
+    let title_wide = to_wide_null(&title);
+    let silent = mode.is_silent_hidden();
+    let ex_style: WINDOW_EX_STYLE = if silent {
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+    } else {
+        Default::default()
+    };
+    let style = if silent {
+        WS_POPUP
+    } else {
+        WS_OVERLAPPEDWINDOW
+    };
 
     let hwnd = unsafe {
         CreateWindowExW(
-            Default::default(),
+            ex_style,
             WINDOW_CLASS_NAME,
             PCWSTR::from_raw(title_wide.as_ptr()),
-            WS_OVERLAPPEDWINDOW,
+            style,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             1080,
@@ -424,14 +539,17 @@ fn create_auth_window(mode: &AuthMode) -> Result<HWND> {
     }
     .context("创建 Win32 WebView2 容器窗口失败")?;
 
-    // 按当前显示器 DPI 缩放并居中窗口
+    // 按当前显示器 DPI 缩放并定位窗口（静默过盾放置于离屏坐标避免闪烁和遮挡）
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
     let width = ((1080_u32 * dpi) / 96) as i32;
     let height = ((760_u32 * dpi) / 96) as i32;
-    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(width);
-    let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(height);
-    let x = (screen_w - width) / 2;
-    let y = (screen_h - height) / 2;
+    let (x, y) = if silent {
+        (-32000, -32000)
+    } else {
+        let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(width);
+        let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(height);
+        ((screen_w - width) / 2, (screen_h - height) / 2)
+    };
 
     unsafe {
         let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
@@ -719,6 +837,25 @@ extern "system" fn auth_window_proc(
         }
         WM_CLOSE => {
             if let Some(state_rc) = borrow_window_state(hwnd) {
+                let is_browser = matches!(state_rc.borrow().mode, AuthMode::WebBrowser { .. });
+                if is_browser {
+                    {
+                        let mut s = state_rc.borrow_mut();
+                        if s.finished.is_none() {
+                            s.finished = Some(Ok(AuthResult {
+                                site_origin: s.site_origin.clone(),
+                                user_agent: s.user_agent.clone(),
+                                cookies: Vec::new(),
+                                completed_automatically: false,
+                            }));
+                        }
+                    }
+                    unsafe {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    return LRESULT(0);
+                }
+
                 let should_trigger_capture = {
                     let mut s = state_rc.borrow_mut();
                     if s.finished.is_some() {

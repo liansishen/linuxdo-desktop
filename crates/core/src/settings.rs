@@ -54,7 +54,9 @@ pub struct AppSettings {
     pub blocked_usernames: Vec<String>,
     pub proxy_enabled: bool,
     pub proxy_url: String,
+    pub auto_cf_verify: bool,
     pub auto_load_on_startup: bool,
+    pub pinned_quick_category_ids: Option<Vec<u32>>,
     pub shortcut_search: String,
     pub shortcut_refresh: String,
     pub shortcut_new_topic: String,
@@ -91,7 +93,9 @@ impl Default for AppSettings {
             blocked_usernames: Vec::new(),
             proxy_enabled: false,
             proxy_url: String::new(),
+            auto_cf_verify: true,
             auto_load_on_startup: false,
+            pinned_quick_category_ids: None,
             shortcut_search: "Ctrl+K".to_string(),
             shortcut_refresh: "Ctrl+R".to_string(),
             shortcut_new_topic: "Ctrl+N".to_string(),
@@ -135,6 +139,15 @@ impl AppSettings {
             .map(|s| s.trim().trim_start_matches('@').to_string())
             .filter(|s| !s.is_empty())
             .collect();
+        if let Some(ids) = out.pinned_quick_category_ids.as_mut() {
+            let mut deduped = Vec::with_capacity(ids.len());
+            for id in ids.iter().copied() {
+                if id > 0 && !deduped.contains(&id) {
+                    deduped.push(id);
+                }
+            }
+            *ids = deduped;
+        }
 
         let defaults = Self::default();
         if out.shortcut_search.trim().is_empty() {

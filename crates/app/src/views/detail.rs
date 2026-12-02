@@ -1,9 +1,9 @@
 //! 右栏帖子阅读面板（对齐图 2 通透无框画布 + 发丝线楼层 + 右侧悬浮时间轴 `TopicReadingRail`）。
 
 use gpui_kit::{
-    AnyElement, App, Context, InteractiveElement as _, IntoElement, MouseButton, ObjectFit,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled, StyledImage as _,
-    WeakEntity,
+    AnyElement, App, ClickEvent, Context, InteractiveElement as _, IntoElement, MouseButton,
+    MouseDownEvent, ObjectFit, ParentElement as _, SharedString, StatefulInteractiveElement as _,
+    Styled, StyledImage as _, WeakEntity,
     assets::IconName as LucideIcon,
     component::{
         Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
@@ -194,6 +194,12 @@ impl WorkspaceView {
                                                     .size_full()
                                                     .overflow_y_scroll()
                                                     .track_scroll(&self.detail_scroll_handle)
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|view, _, window, cx| {
+                                                            view.focus_workspace_root(window, cx);
+                                                        }),
+                                                    )
                                                     .child(
                                                         // 居中限宽 800px，通透统一暖色画布
                                                         div()
@@ -368,12 +374,21 @@ impl WorkspaceView {
                     .items_center()
                     .children(self.open_tabs.iter().map(|tab| {
                         let kind_switch = tab.kind.clone();
+                        let kind_double = tab.kind.clone();
+                        let kind_middle = tab.kind.clone();
+                        let kind_right = tab.kind.clone();
                         let kind_close = tab.kind.clone();
                         let dom_key = tab.kind.dom_key();
                         let active = self.active_tab.as_ref() == Some(&tab.kind);
+                        let is_topic = matches!(tab.kind, WorkspaceTabKind::Topic(_));
+                        let is_pinned = tab.pinned;
                         let type_icon: Icon = match &tab.kind {
                             WorkspaceTabKind::Topic(_) => {
-                                Icon::new(LucideIcon::FileText).size(px(12.5))
+                                if is_pinned {
+                                    Icon::new(LucideIcon::Pin).size(px(12.5))
+                                } else {
+                                    Icon::new(LucideIcon::FileText).size(px(12.5))
+                                }
                             }
                             WorkspaceTabKind::Profile(_) => {
                                 Icon::new(LucideIcon::User).size(px(12.5))
@@ -401,14 +416,42 @@ impl WorkspaceView {
                             .border_1()
                             .border_color(if active {
                                 palette.border_strong
+                            } else if is_pinned {
+                                palette.accent.opacity(0.35)
                             } else {
                                 rgba(0x00000000).into()
                             })
                             .hover(|s| s.bg(palette.surface2))
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.switch_workspace_tab(kind_switch.clone(), cx);
+                            .on_mouse_down(
+                                MouseButton::Middle,
+                                cx.listener(move |view, _, window, cx| {
+                                    cx.stop_propagation();
+                                    view.close_tab_context_menu(cx);
+                                    view.close_workspace_tab(kind_middle.clone(), cx);
+                                    view.focus_workspace_root(window, cx);
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |view, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    view.open_tab_context_menu(
+                                        kind_right.clone(),
+                                        ev.position,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .on_click(cx.listener(move |view, ev: &ClickEvent, window, cx| {
+                                view.focus_workspace_root(window, cx);
+                                view.close_tab_context_menu(cx);
+                                if ev.click_count() >= 2 && is_topic {
+                                    view.toggle_pin_workspace_tab(&kind_double, cx);
+                                } else {
+                                    view.switch_workspace_tab(kind_switch.clone(), cx);
+                                }
                             }))
-                            .child(type_icon.text_color(if active {
+                            .child(type_icon.text_color(if is_pinned || active {
                                 palette.accent
                             } else {
                                 palette.text_muted
@@ -440,6 +483,7 @@ impl WorkspaceView {
                                     })
                                     .on_click(cx.listener(move |view, _, _, cx| {
                                         cx.stop_propagation();
+                                        view.close_tab_context_menu(cx);
                                         view.close_workspace_tab(kind_close.clone(), cx);
                                     }))
                                     .child(Icon::new(IconName::Close).size(px(11.))),
@@ -1173,7 +1217,7 @@ impl WorkspaceView {
                     .border_1()
                     .border_color(palette.accent.opacity(0.55))
             })
-            // 1. 头部：左（38px 圆形头像 + 两行昵称/@username+设备），右（两行右对齐时间 + 浅灰 #楼号）
+            // 1. 头部：左（紧包裹的圆形头像 + 昵称/@username 可点击跳转资料，右侧徽章与空白均不误触），右（时间 + #楼号）
             .child(
                 h_flex()
                     .items_start()
@@ -1181,37 +1225,39 @@ impl WorkspaceView {
                     .gap_3()
                     .child(
                         h_flex()
-                            .id(("post-author-link", post_id_usize))
                             .items_center()
                             .gap_2p5()
                             .min_w_0()
                             .flex_1()
-                            .cursor_pointer()
-                            .on_click(move |_, _, cx| {
-                                let uname = profile_uname.clone();
-                                let _ = weak_profile.update(cx, |view, cx| {
-                                    view.open_profile_panel(Some(uname), cx);
-                                });
-                            })
-                            .child(render_round_avatar(
-                                post.avatar_url.as_deref(),
-                                author_display_name,
-                                px(38.),
-                                palette,
-                                None,
-                                false,
-                            ))
+                            .flex_wrap()
                             .child(
-                                v_flex()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .gap(px(2.))
+                                h_flex()
+                                    .id(("post-author-link", post_id_usize))
+                                    .items_center()
+                                    .gap_2p5()
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .rounded(px(8.))
+                                    .px(px(2.))
+                                    .py(px(1.))
+                                    .hover(|s| s.bg(palette.surface2.opacity(0.65)))
+                                    .on_click(move |_, _, cx| {
+                                        let uname = profile_uname.clone();
+                                        let _ = weak_profile.update(cx, |view, cx| {
+                                            view.open_profile_panel(Some(uname), cx);
+                                        });
+                                    })
+                                    .child(render_round_avatar(
+                                        post.avatar_url.as_deref(),
+                                        author_display_name,
+                                        px(38.),
+                                        palette,
+                                        None,
+                                        false,
+                                    ))
                                     .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .min_w_0()
-                                            .flex_wrap()
+                                        v_flex()
+                                            .gap(px(2.))
                                             .child(
                                                 div()
                                                     .text_size(px(15.))
@@ -1219,92 +1265,86 @@ impl WorkspaceView {
                                                     .text_color(palette.text_primary)
                                                     .child(author_display_name.to_string()),
                                             )
-                                            .when(post.admin || post.moderator, |this| {
-                                                this.child(
-                                                    div()
-                                                        .px_1p5()
-                                                        .py(px(1.))
-                                                        .rounded(px(4.))
-                                                        .bg(palette.accent_soft)
-                                                        .text_size(px(11.5))
-                                                        .text_color(palette.accent)
-                                                        .child(if post.admin {
-                                                            "管理员"
-                                                        } else {
-                                                            "版主"
-                                                        }),
-                                                )
-                                            })
-                                            .when(post.accepted_answer, |this| {
-                                                this.child(
-                                                    div()
-                                                        .px_1p5()
-                                                        .py(px(1.))
-                                                        .rounded(px(4.))
-                                                        .bg(palette.success.opacity(0.14))
-                                                        .text_size(px(11.5))
-                                                        .text_color(palette.success)
-                                                        .child("解决方案"),
-                                                )
-                                            })
-                                            .when_some(post.reply_to_post_number, |this, target_no| {
-                                                let weak_ref = weak_view.clone();
-                                                this.child(
-                                                    div()
-                                                        .id(("post-reply-ref", post_id_usize))
-                                                        .px_1p5()
-                                                        .py(px(1.))
-                                                        .rounded(px(4.))
-                                                        .cursor_pointer()
-                                                        .bg(palette.surface1)
-                                                        .hover(|s| {
-                                                            s.bg(palette.accent_soft)
-                                                                .text_color(palette.accent)
-                                                        })
-                                                        .text_size(px(11.5))
-                                                        .text_color(palette.text_muted)
-                                                        .on_click(move |_, _, cx| {
-                                                            let _ = weak_ref.update(cx, |view, cx| {
-                                                                view.open_quoted_post_preview(
-                                                                    target_no, cx,
-                                                                );
-                                                            });
-                                                        })
-                                                        .child(format!("回复 #{target_no}")),
-                                                )
-                                            }),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .min_w_0()
                                             .child(
                                                 div()
                                                     .text_size(px(12.5))
                                                     .text_color(palette.text_muted)
                                                     .child(format!("@{}", post.username)),
-                                            )
-                                            .when_some(post.ios_device_name.as_ref(), |row, dev| {
-                                                row.child(
-                                                    h_flex()
-                                                        .items_center()
-                                                        .gap_1()
-                                                        .px_1p5()
-                                                        .py(px(1.))
-                                                        .rounded(px(4.))
-                                                        .bg(palette.surface1)
-                                                        .text_size(px(11.5))
-                                                        .text_color(palette.text_muted)
-                                                        .child(
-                                                            Icon::new(LucideIcon::Smartphone)
-                                                                .size(px(11.5)),
-                                                        )
-                                                        .child(dev.clone()),
-                                                )
-                                            }),
+                                            ),
                                     ),
-                            ),
+                            )
+                            .when(post.admin || post.moderator, |this| {
+                                this.child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(palette.accent_soft)
+                                        .text_size(px(11.5))
+                                        .text_color(palette.accent)
+                                        .child(if post.admin {
+                                            "管理员"
+                                        } else {
+                                            "版主"
+                                        }),
+                                )
+                            })
+                            .when(post.accepted_answer, |this| {
+                                this.child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(palette.success.opacity(0.14))
+                                        .text_size(px(11.5))
+                                        .text_color(palette.success)
+                                        .child("解决方案"),
+                                )
+                            })
+                            .when_some(post.reply_to_post_number, |this, target_no| {
+                                let weak_ref = weak_view.clone();
+                                this.child(
+                                    div()
+                                        .id(("post-reply-ref", post_id_usize))
+                                        .px_1p5()
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .cursor_pointer()
+                                        .bg(palette.surface1)
+                                        .hover(|s| {
+                                            s.bg(palette.accent_soft)
+                                                .text_color(palette.accent)
+                                        })
+                                        .text_size(px(11.5))
+                                        .text_color(palette.text_muted)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = weak_ref.update(cx, |view, cx| {
+                                                view.open_quoted_post_preview(
+                                                    target_no, cx,
+                                                );
+                                            });
+                                        })
+                                        .child(format!("回复 #{target_no}")),
+                                )
+                            })
+                            .when_some(post.ios_device_name.as_ref(), |row, dev| {
+                                row.child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .px_1p5()
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(palette.surface1)
+                                        .text_size(px(11.5))
+                                        .text_color(palette.text_muted)
+                                        .child(
+                                            Icon::new(LucideIcon::Smartphone)
+                                                .size(px(11.5)),
+                                        )
+                                        .child(dev.clone()),
+                                )
+                            }),
                     )
                     .child(
                         v_flex()

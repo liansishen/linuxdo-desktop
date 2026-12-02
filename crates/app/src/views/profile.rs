@@ -260,14 +260,7 @@ impl WorkspaceView {
                                                         .icon(LucideIcon::Shield)
                                                         .label("过 CF 盾")
                                                         .on_click(cx.listener(|view, _, _, cx| {
-                                                            view.start_webview_auth(
-                                                                AuthMode::CfChallenge {
-                                                                    target_url: format!(
-                                                                        "{SITE_ORIGIN}/challenge"
-                                                                    ),
-                                                                },
-                                                                cx,
-                                                            );
+                                                            view.trigger_cf_shield_click(cx);
                                                         })),
                                                 )
                                                 .child(
@@ -555,14 +548,7 @@ impl WorkspaceView {
                                             .icon(LucideIcon::Shield)
                                             .label("手动过 CF 盾")
                                             .on_click(cx.listener(|view, _, _, cx| {
-                                                view.start_webview_auth(
-                                                    AuthMode::CfChallenge {
-                                                        target_url: format!(
-                                                            "{SITE_ORIGIN}/challenge"
-                                                        ),
-                                                    },
-                                                    cx,
-                                                );
+                                                view.trigger_cf_shield_click(cx);
                                             })),
                                     ),
                             )
@@ -625,14 +611,7 @@ impl WorkspaceView {
                                                         .small()
                                                         .label("先过 CF 盾")
                                                         .on_click(cx.listener(|view, _, _, cx| {
-                                                            view.start_webview_auth(
-                                                                AuthMode::CfChallenge {
-                                                                    target_url: format!(
-                                                                        "{SITE_ORIGIN}/challenge"
-                                                                    ),
-                                                                },
-                                                                cx,
-                                                            );
+                                                            view.trigger_cf_shield_click(cx);
                                                         })),
                                                 ),
                                         ),

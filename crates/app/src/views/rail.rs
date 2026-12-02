@@ -1,23 +1,22 @@
 //! 最左侧固定/可展开 `NavigationRail`（对齐 CFluxDo `AdaptiveNavigationRail`）。
 
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled,
+    AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement as _, StatefulInteractiveElement as _, Styled,
     assets::IconName as LucideIcon,
     component::{Icon, IconName, StyledExt as _, h_flex, scroll::ScrollableElement as _, v_flex},
-    div, prelude::FluentBuilder as _, px,
+    div, prelude::FluentBuilder as _, px, rgba,
 };
 
 use super::components::{render_category_icon, render_round_avatar};
 use crate::{
     theme::{ClaudePalette, resolve_category_color},
-    workspace::{SITE_ORIGIN, WorkspaceTabKind, WorkspaceView},
+    workspace::{CfVerifyPhase, SITE_ORIGIN, WorkspaceTabKind, WorkspaceView},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RailBadge {
     None,
-    Dot,
     Count(u32),
 }
 
@@ -29,7 +28,9 @@ impl WorkspaceView {
         let width = self.rail_width();
         let home_active =
             self.selected_category_id.is_none() && self.selected_tag.is_none() && !self.drawer_open;
-        let has_cf_alert = self.cf_challenge_url.is_some();
+        let is_auto_verifying = matches!(self.cf_verify_phase, CfVerifyPhase::AutoVerifying);
+        let has_cf_alert = matches!(self.cf_verify_phase, CfVerifyPhase::ManualRequired)
+            || self.cf_challenge_url.is_some();
         let has_pending_auth_attention =
             self.oauth_waiting || self.pending_oauth_otp.is_some();
 
@@ -83,17 +84,6 @@ impl WorkspaceView {
                         palette,
                         cx.listener(|view, _, window, cx| {
                             view.open_new_topic_composer(window, cx);
-                        }),
-                    ))
-                    .child(self.render_rail_action_button(
-                        "rail-global-search-btn",
-                        IconName::Search,
-                        "全站搜索",
-                        self.search_overlay.open,
-                        RailBadge::None,
-                        palette,
-                        cx.listener(|view, _, window, cx| {
-                            view.open_global_search(window, cx);
                         }),
                     ))
                     .child(self.render_rail_action_button(
@@ -208,30 +198,11 @@ impl WorkspaceView {
                             view.open_settings_panel(cx);
                         }),
                     ))
-                    .child(self.render_rail_action_button(
-                        "rail-cf-btn",
-                        if has_cf_alert {
-                            LucideIcon::ShieldAlert
-                        } else {
-                            LucideIcon::Shield
-                        },
-                        "过 CF 盾验证",
+                    .child(self.render_rail_cf_button(
+                        is_auto_verifying,
                         has_cf_alert,
-                        if has_cf_alert {
-                            RailBadge::Dot
-                        } else {
-                            RailBadge::None
-                        },
                         palette,
-                        cx.listener(|view, _, _, cx| {
-                            view.close_floating_overlays_only();
-                            view.start_webview_auth(
-                                linuxdo_auth_webview::AuthMode::CfChallenge {
-                                    target_url: format!("{SITE_ORIGIN}/challenge"),
-                                },
-                                cx,
-                            );
-                        }),
+                        cx,
                     ))
                     .child(self.render_rail_action_button(
                         "rail-theme-btn",
@@ -324,16 +295,6 @@ impl WorkspaceView {
                                     .child(icon_el.size(px(20.)).text_color(icon_color))
                                     .map(|icon_wrap| match badge {
                                         RailBadge::None => icon_wrap,
-                                        RailBadge::Dot => icon_wrap.child(
-                                            div()
-                                                .absolute()
-                                                .top(px(-2.))
-                                                .right(px(-3.))
-                                                .w(px(7.))
-                                                .h(px(7.))
-                                                .rounded_full()
-                                                .bg(palette.warning),
-                                        ),
                                         RailBadge::Count(n) if n > 0 => {
                                             let badge_text = if n > 99 {
                                                 "99+".to_string()
@@ -383,6 +344,144 @@ impl WorkspaceView {
             .into_any_element()
     }
 
+    /// 渲染左侧过盾盾牌按钮：自动过盾阶段呈现呼吸脉冲光环与流光角标特效。
+    fn render_rail_cf_button(
+        &self,
+        is_auto_verifying: bool,
+        has_cf_alert: bool,
+        palette: ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let expanded = self.rail_expanded;
+        let phase_step = (self.cf_anim_phase % 16) as i32;
+        let pulse = 1.0_f32 - ((phase_step - 8).abs() as f32 / 8.0);
+        let ring_alpha = 0.14 + pulse * 0.34;
+        let outer_alpha = 0.25 + pulse * 0.65;
+
+        let icon_el = Icon::new(if has_cf_alert && !is_auto_verifying {
+            LucideIcon::ShieldAlert
+        } else if is_auto_verifying {
+            LucideIcon::ShieldCheck
+        } else {
+            LucideIcon::Shield
+        });
+        let icon_color = if is_auto_verifying {
+            palette.accent
+        } else if has_cf_alert {
+            palette.warning
+        } else {
+            palette.text_secondary
+        };
+        let label = if is_auto_verifying {
+            "自动过盾中..."
+        } else if has_cf_alert {
+            "需手动过盾"
+        } else {
+            "过 CF 盾验证"
+        };
+
+        div()
+            .relative()
+            .w_full()
+            .when(is_auto_verifying || has_cf_alert, |wrap| {
+                wrap.child(
+                    div()
+                        .absolute()
+                        .left(px(-6.))
+                        .top(px(10.))
+                        .bottom(px(10.))
+                        .w(px(3.))
+                        .rounded_full()
+                        .bg(if is_auto_verifying {
+                            palette.accent.opacity(outer_alpha)
+                        } else {
+                            palette.warning
+                        }),
+                )
+            })
+            .child(
+                div()
+                    .id("rail-cf-btn")
+                    .w_full()
+                    .h(px(42.))
+                    .px_2p5()
+                    .rounded(px(10.))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .when(!expanded, |btn| btn.justify_center())
+                    .bg(if is_auto_verifying {
+                        palette.accent.opacity(ring_alpha)
+                    } else if has_cf_alert {
+                        palette.warning.opacity(0.14)
+                    } else {
+                        rgba(0x00000000).into()
+                    })
+                    .when(is_auto_verifying, |btn| {
+                        btn.border_1().border_color(palette.accent.opacity(outer_alpha))
+                    })
+                    .hover(|s| s.bg(palette.surface2))
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.trigger_cf_shield_click(cx);
+                    }))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2p5()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex_shrink_0()
+                                    .child(icon_el.size(px(20.)).text_color(icon_color))
+                                    .when(is_auto_verifying, |wrap| {
+                                        wrap.child(
+                                            div()
+                                                .absolute()
+                                                .top(px(-3.))
+                                                .right(px(-3.))
+                                                .w(px(8.))
+                                                .h(px(8.))
+                                                .rounded_full()
+                                                .bg(palette.accent.opacity(outer_alpha)),
+                                        )
+                                    })
+                                    .when(has_cf_alert && !is_auto_verifying, |wrap| {
+                                        wrap.child(
+                                            div()
+                                                .absolute()
+                                                .top(px(-2.))
+                                                .right(px(-3.))
+                                                .w(px(7.))
+                                                .h(px(7.))
+                                                .rounded_full()
+                                                .bg(palette.warning),
+                                        )
+                                    }),
+                            )
+                            .when(expanded, |row| {
+                                row.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(13.5))
+                                        .truncate()
+                                        .text_color(if is_auto_verifying {
+                                            palette.accent
+                                        } else if has_cf_alert {
+                                            palette.warning
+                                        } else {
+                                            palette.text_secondary
+                                        })
+                                        .when(is_auto_verifying || has_cf_alert, |el| el.font_semibold())
+                                        .child(label),
+                                )
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_rail_category_item(
         &self,
         cat: &linuxdo_discourse::SiteCategory,
@@ -423,11 +522,19 @@ impl WorkspaceView {
                     .bg(if active {
                         palette.surface2
                     } else {
-                        gpui_kit::rgba(0x00000000).into()
+                        rgba(0x00000000).into()
                     })
                     .hover(|s| s.bg(palette.surface2))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |view, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            view.open_rail_cat_context_menu(cat_id, ev.position, cx);
+                        }),
+                    )
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.drawer_open = false;
+                        view.rail_cat_context_menu = None;
                         view.select_category(Some(cat_id), cx);
                     }))
                     .child(if expanded {
@@ -459,6 +566,22 @@ impl WorkspaceView {
                                     })
                                     .when(active, |el| el.font_semibold())
                                     .child(cat.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id(("rail-cat-remove", cat_id as usize))
+                                    .p(px(2.))
+                                    .rounded(px(4.))
+                                    .text_color(palette.text_muted)
+                                    .hover(|s| s.bg(palette.surface3).text_color(palette.text_primary))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        cx.stop_propagation();
+                                        view.toggle_pin_quick_category(cat_id, cx);
+                                    }))
+                                    .child(Icon::new(IconName::Close).size(px(11.))),
                             )
                             .into_any_element()
                     } else {

@@ -11,20 +11,68 @@ use std::{cell::RefCell, sync::Arc};
 
 use futures::channel::mpsc;
 use gpui_kit::{
-    AppContext as _, WindowBounds, WindowOptions, component::TitleBar, px, size,
+    App, AppContext as _, Bounds, Pixels, WindowBounds, WindowOptions, component::TitleBar, point,
+    px, size,
 };
 use linuxdo_core::{
     deeplink::{is_discourse_auth_callback, start_deeplink_listener, try_forward_deeplink},
+    local_state::{WindowLayoutState, WindowStateMode, load_local_state},
     paths::media_cache_dir,
+    settings::load_settings,
 };
 use linuxdo_discourse::DiscourseClient;
 use linuxdo_media::DiskMediaCache;
 
 use crate::{
     http_adapter::DiscourseGpuiHttpClient,
-    theme::{apply_claude_theme, init_ui_fonts},
+    theme::{apply_appearance_settings, init_ui_fonts},
     workspace::{SITE_ORIGIN, WorkspaceView},
 };
+
+fn bounds_visible_on_any_display(candidate: Bounds<Pixels>, cx: &App) -> bool {
+    let min_visible = 64.0_f32;
+    let c_left = f32::from(candidate.origin.x);
+    let c_top = f32::from(candidate.origin.y);
+    let c_right = c_left + f32::from(candidate.size.width);
+    let c_bottom = c_top + f32::from(candidate.size.height);
+
+    cx.displays().into_iter().any(|display| {
+        let d = display.visible_bounds();
+        let d_left = f32::from(d.origin.x);
+        let d_top = f32::from(d.origin.y);
+        let d_right = d_left + f32::from(d.size.width);
+        let d_bottom = d_top + f32::from(d.size.height);
+
+        let inter_w = c_right.min(d_right) - c_left.max(d_left);
+        let inter_h = c_bottom.min(d_bottom) - c_top.max(d_top);
+        inter_w >= min_visible && inter_h >= min_visible
+    })
+}
+
+fn resolve_initial_window_bounds(layout: &WindowLayoutState, cx: &App) -> WindowBounds {
+    let norm = layout.normalized();
+    let restore_size = size(px(norm.window_width as f32), px(norm.window_height as f32));
+    let restore_bounds = match (norm.window_x, norm.window_y) {
+        (Some(x), Some(y)) => {
+            let candidate = Bounds {
+                origin: point(px(x as f32), px(y as f32)),
+                size: restore_size,
+            };
+            if bounds_visible_on_any_display(candidate, cx) {
+                candidate
+            } else {
+                Bounds::centered(None, restore_size, cx)
+            }
+        }
+        _ => Bounds::centered(None, restore_size, cx),
+    };
+
+    match norm.window_mode {
+        WindowStateMode::Windowed => WindowBounds::Windowed(restore_bounds),
+        WindowStateMode::Maximized => WindowBounds::Maximized(restore_bounds),
+        WindowStateMode::Fullscreen => WindowBounds::Fullscreen(restore_bounds),
+    }
+}
 
 fn main() {
     linuxdo_core::logging::init();
@@ -39,6 +87,9 @@ fn main() {
         }
         tracing::warn!("未检测到运行中的主实例，无法自动接续本次深链授权回调");
     }
+
+    let initial_settings = load_settings().unwrap_or_default().normalized();
+    let initial_local_state = load_local_state().unwrap_or_default();
 
     let tokio_rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -75,21 +126,33 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             init_ui_fonts(cx);
-            apply_claude_theme(false, cx);
+            apply_appearance_settings(
+                initial_settings.dark_mode,
+                initial_settings.font_preset,
+                &initial_settings.custom_font_family,
+                initial_settings.font_scale_percent,
+                cx,
+            );
 
             let mut options: WindowOptions = TitleBar::window_options();
-            options.window_bounds =
-                Some(WindowBounds::centered(None, size(px(1440.), px(900.)), cx));
+            options.window_bounds = Some(resolve_initial_window_bounds(
+                &initial_local_state.layout,
+                cx,
+            ));
             options.window_min_size = Some(size(px(960.), px(640.)));
 
             let initial_rx = rx_slot.borrow_mut().take();
             let cache_for_view = media_cache.clone();
+            let settings_for_view = initial_settings.clone();
+            let state_for_view = initial_local_state.clone();
             if let Err(err) = gpui_kit::open_window(options, cx, move |window, cx| {
                 cx.new(|cx| {
                     WorkspaceView::new(
                         tokio_rt.clone(),
                         discourse.clone(),
                         cache_for_view,
+                        settings_for_view,
+                        state_for_view,
                         initial_rx,
                         window,
                         cx,

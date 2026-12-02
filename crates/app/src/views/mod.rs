@@ -14,29 +14,48 @@ pub mod search_overlay;
 pub mod settings;
 pub mod topic_list;
 
+use std::sync::{Arc, OnceLock};
+
 use gpui_kit::{
-    Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Styled, div,
-    prelude::FluentBuilder as _, px,
+    Context, Image, ImageFormat, InteractiveElement as _, IntoElement, MouseButton, ObjectFit,
+    ParentElement as _, Styled, StyledImage as _, div, img, prelude::FluentBuilder as _, px,
     component::{Disableable as _, IconName, Sizable as _, StyledExt as _, TitleBar, button::{Button, ButtonVariants as _}, h_flex},
 };
 
-use crate::{theme::ClaudePalette, workspace::WorkspaceView};
+use crate::{theme::ClaudePalette, workspace::{CfVerifyPhase, WorkspaceView}};
+
+fn titlebar_app_logo() -> Arc<Image> {
+    static LOGO: OnceLock<Arc<Image>> = OnceLock::new();
+    LOGO.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../../assets/app_icon.png").to_vec(),
+        ))
+    })
+    .clone()
+}
 
 impl WorkspaceView {
     /// 极简窗口标题栏（34px）：左侧品牌与轻量全局状态胶囊，右侧保留快速刷新并防拖拽穿透。
     pub(crate) fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *cx.global::<ClaudePalette>();
 
-        let state_badge: Option<(String, bool)> = if self.cf_challenge_url.is_some() {
-            Some(("需过 CF 盾".to_string(), true))
-        } else if self.oauth_waiting {
-            Some(("等待浏览器 OAuth 授权...".to_string(), false))
-        } else if self.auth_in_flight {
-            Some(("WebView2 认证中...".to_string(), false))
-        } else if self.topics_loading {
-            Some(("正在同步列表...".to_string(), false))
-        } else {
-            None
+        let state_badge: Option<(String, bool)> = match self.cf_verify_phase {
+            CfVerifyPhase::AutoVerifying => Some(("自动过盾中...".to_string(), false)),
+            CfVerifyPhase::ManualRequired => Some(("需手动过 CF 盾".to_string(), true)),
+            CfVerifyPhase::Idle => {
+                if self.cf_challenge_url.is_some() {
+                    Some(("需过 CF 盾".to_string(), true))
+                } else if self.oauth_waiting {
+                    Some(("等待浏览器 OAuth 授权...".to_string(), false))
+                } else if self.auth_in_flight {
+                    Some(("WebView2 认证中...".to_string(), false))
+                } else if self.topics_loading {
+                    Some(("正在同步列表...".to_string(), false))
+                } else {
+                    None
+                }
+            }
         };
 
         TitleBar::new().child(
@@ -52,10 +71,17 @@ impl WorkspaceView {
                         .gap_2()
                         .child(
                             div()
-                                .w(px(8.))
-                                .h(px(8.))
+                                .w(px(18.))
+                                .h(px(18.))
+                                .flex_shrink_0()
                                 .rounded_full()
-                                .bg(palette.accent),
+                                .overflow_hidden()
+                                .child(
+                                    img(titlebar_app_logo())
+                                        .size_full()
+                                        .rounded_full()
+                                        .object_fit(ObjectFit::Cover),
+                                ),
                         )
                         .child(
                             div()

@@ -2,7 +2,8 @@
 
 use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    StatefulInteractiveElement as _, Styled, div, prelude::FluentBuilder as _, px, rgba,
+    Point, Pixels, StatefulInteractiveElement as _, Styled,
+    assets::IconName as LucideIcon,
     component::{
         Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
         button::{Button, ButtonVariants as _},
@@ -10,14 +11,14 @@ use gpui_kit::{
         scroll::ScrollableElement as _,
         v_flex,
     },
+    div, prelude::FluentBuilder as _, px, rgba,
 };
-use linuxdo_auth_webview::AuthMode;
 use linuxdo_discourse::TopicFeedFilter;
 
 use super::components::render_category_mark_or_square;
 use crate::{
     theme::{ClaudePalette, resolve_category_color},
-    workspace::{OrderedCategory, SITE_ORIGIN, ToastLevel, WorkspaceView},
+    workspace::{OrderedCategory, ToastLevel, WorkspaceTabKind, WorkspaceView},
 };
 
 impl WorkspaceView {
@@ -62,6 +63,14 @@ impl WorkspaceView {
             layers.push(lightbox);
         }
 
+        if let Some((tab_kind, pos)) = &self.tab_context_menu {
+            layers.push(self.render_tab_context_menu_overlay(tab_kind, *pos, &palette, cx));
+        }
+
+        if let Some((cat_id, pos)) = self.rail_cat_context_menu {
+            layers.push(self.render_rail_cat_context_menu_overlay(cat_id, pos, &palette, cx));
+        }
+
         if let Some(toast) = self.render_floating_toast(&palette, cx) {
             layers.push(toast);
         }
@@ -86,6 +95,7 @@ impl WorkspaceView {
             .id("feed-menu-backdrop")
             .absolute()
             .inset_0()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|view, _, _, cx| {
@@ -165,6 +175,7 @@ impl WorkspaceView {
             .inset_0()
             .left(rail_w)
             .bg(rgba(0x00000044))
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|view, _, _, cx| {
@@ -179,10 +190,11 @@ impl WorkspaceView {
                     .left(px(0.))
                     .top(px(0.))
                     .bottom(px(0.))
-                    .w(px(304.))
+                    .w(px(312.))
                     .bg(palette.surface1)
                     .border_r_1()
                     .border_color(palette.border_strong)
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         h_flex()
@@ -458,6 +470,287 @@ impl WorkspaceView {
                         .child(total.to_string()),
                 )
             })
+            .when_some(entry.map(|e| e.category.id), |row, cat_id| {
+                let pinned = self.is_category_pinned_in_rail(cat_id);
+                row.child(
+                    div()
+                        .id(("drawer-cat-pin", cat_id as usize))
+                        .flex_shrink_0()
+                        .p(px(4.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .bg(if pinned {
+                            palette.accent_soft
+                        } else {
+                            rgba(0x00000000).into()
+                        })
+                        .text_color(if pinned {
+                            palette.accent
+                        } else {
+                            palette.text_muted
+                        })
+                        .hover(|s| s.bg(palette.surface3).text_color(palette.text_primary))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            cx.stop_propagation();
+                            view.toggle_pin_quick_category(cat_id, cx);
+                        }))
+                        .child(
+                            Icon::new(if pinned {
+                                LucideIcon::Pin
+                            } else {
+                                LucideIcon::PinOff
+                            })
+                            .size(px(13.)),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_context_menu_item(
+        id: &'static str,
+        icon: Icon,
+        label: impl Into<gpui_kit::SharedString>,
+        danger: bool,
+        palette: &ClaudePalette,
+        on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
+    ) -> AnyElement {
+        let text_col = if danger {
+            palette.error
+        } else {
+            palette.text_primary
+        };
+        div()
+            .id(id)
+            .w_full()
+            .px_2p5()
+            .py_1p5()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap_2()
+            .hover(|s| s.bg(palette.surface2))
+            .on_click(on_click)
+            .child(icon.size(px(13.5)).text_color(text_col))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(text_col)
+                    .child(label.into()),
+            )
+            .into_any_element()
+    }
+
+    fn render_tab_context_menu_overlay(
+        &self,
+        kind: &WorkspaceTabKind,
+        pos: Point<Pixels>,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_topic = matches!(kind, WorkspaceTabKind::Topic(_));
+        let is_pinned = self
+            .open_tabs
+            .iter()
+            .find(|t| &t.kind == kind)
+            .is_some_and(|t| t.pinned);
+        let left = px(f32::from(pos.x).max(8.0));
+        let top = px((f32::from(pos.y) - 34.0).max(6.0));
+        let kind_pin = kind.clone();
+        let kind_close = kind.clone();
+        let kind_others = kind.clone();
+
+        div()
+            .id("tab-ctx-backdrop")
+            .absolute()
+            .inset_0()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, _, _, cx| {
+                    view.close_tab_context_menu(cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|view, _, _, cx| {
+                    view.close_tab_context_menu(cx);
+                }),
+            )
+            .child(
+                v_flex()
+                    .id("tab-ctx-popover")
+                    .absolute()
+                    .left(left)
+                    .top(top)
+                    .w(px(188.))
+                    .p_1p5()
+                    .gap_0p5()
+                    .rounded(px(10.))
+                    .bg(palette.surface1)
+                    .border_1()
+                    .border_color(palette.border_strong)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when(is_topic, |menu| {
+                        let k = kind_pin.clone();
+                        menu.child(Self::render_context_menu_item(
+                            "tab-ctx-pin",
+                            Icon::new(if is_pinned {
+                                LucideIcon::PinOff
+                            } else {
+                                LucideIcon::Pin
+                            }),
+                            if is_pinned {
+                                "取消固定标签页"
+                            } else {
+                                "固定标签页（切帖保留）"
+                            },
+                            false,
+                            palette,
+                            cx.listener(move |view, _, _, cx| {
+                                view.close_tab_context_menu(cx);
+                                view.toggle_pin_workspace_tab(&k, cx);
+                            }),
+                        ))
+                    })
+                    .child(Self::render_context_menu_item(
+                        "tab-ctx-close",
+                        Icon::new(IconName::Close),
+                        "关闭当前标签页",
+                        false,
+                        palette,
+                        cx.listener(move |view, _, _, cx| {
+                            view.close_tab_context_menu(cx);
+                            view.close_workspace_tab(kind_close.clone(), cx);
+                        }),
+                    ))
+                    .child(Self::render_context_menu_item(
+                        "tab-ctx-close-others",
+                        Icon::new(LucideIcon::Trash),
+                        "关闭其他未固定帖",
+                        false,
+                        palette,
+                        cx.listener(move |view, _, _, cx| {
+                            view.close_tab_context_menu(cx);
+                            view.close_other_unpinned_tabs(&kind_others, cx);
+                        }),
+                    ))
+                    .child(Self::render_context_menu_item(
+                        "tab-ctx-close-all",
+                        Icon::new(IconName::Delete),
+                        "关闭全部标签页",
+                        true,
+                        palette,
+                        cx.listener(|view, _, _, cx| {
+                            view.close_tab_context_menu(cx);
+                            view.close_all_tabs(cx);
+                        }),
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn render_rail_cat_context_menu_overlay(
+        &self,
+        cat_id: u32,
+        pos: Point<Pixels>,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let left = px(f32::from(pos.x).max(8.0));
+        let top = px((f32::from(pos.y) - 34.0).max(6.0));
+        let cat_pos = self
+            .top_level_quick_categories
+            .iter()
+            .position(|c| c.id == cat_id);
+        let can_up = cat_pos.is_some_and(|i| i > 0);
+        let can_down = cat_pos
+            .is_some_and(|i| i + 1 < self.top_level_quick_categories.len());
+
+        div()
+            .id("rail-cat-ctx-backdrop")
+            .absolute()
+            .inset_0()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, _, _, cx| {
+                    view.close_rail_cat_context_menu(cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|view, _, _, cx| {
+                    view.close_rail_cat_context_menu(cx);
+                }),
+            )
+            .child(
+                v_flex()
+                    .id("rail-cat-ctx-popover")
+                    .absolute()
+                    .left(left)
+                    .top(top)
+                    .w(px(176.))
+                    .p_1p5()
+                    .gap_0p5()
+                    .rounded(px(10.))
+                    .bg(palette.surface1)
+                    .border_1()
+                    .border_color(palette.border_strong)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when(can_up, |menu| {
+                        menu.child(Self::render_context_menu_item(
+                            "rail-cat-ctx-up",
+                            Icon::new(LucideIcon::ArrowUp),
+                            "上移一位",
+                            false,
+                            palette,
+                            cx.listener(move |view, _, _, cx| {
+                                view.close_rail_cat_context_menu(cx);
+                                view.move_quick_category(cat_id, -1, cx);
+                            }),
+                        ))
+                    })
+                    .when(can_down, |menu| {
+                        menu.child(Self::render_context_menu_item(
+                            "rail-cat-ctx-down",
+                            Icon::new(LucideIcon::ArrowDown),
+                            "下移一位",
+                            false,
+                            palette,
+                            cx.listener(move |view, _, _, cx| {
+                                view.close_rail_cat_context_menu(cx);
+                                view.move_quick_category(cat_id, 1, cx);
+                            }),
+                        ))
+                    })
+                    .child(Self::render_context_menu_item(
+                        "rail-cat-ctx-remove",
+                        Icon::new(IconName::Close),
+                        "从快捷栏移除",
+                        true,
+                        palette,
+                        cx.listener(move |view, _, _, cx| {
+                            view.close_rail_cat_context_menu(cx);
+                            view.toggle_pin_quick_category(cat_id, cx);
+                        }),
+                    ))
+                    .child(Self::render_context_menu_item(
+                        "rail-cat-ctx-reset",
+                        Icon::new(IconName::RefreshCw),
+                        "恢复默认板块",
+                        false,
+                        palette,
+                        cx.listener(|view, _, _, cx| {
+                            view.close_rail_cat_context_menu(cx);
+                            view.reset_quick_categories(cx);
+                        }),
+                    )),
+            )
             .into_any_element()
     }
 
@@ -530,12 +823,7 @@ impl WorkspaceView {
                                     .disabled(self.auth_in_flight)
                                     .label("立即过盾")
                                     .on_click(cx.listener(|view, _, _, cx| {
-                                        view.start_webview_auth(
-                                            AuthMode::CfChallenge {
-                                                target_url: format!("{SITE_ORIGIN}/challenge"),
-                                            },
-                                            cx,
-                                        );
+                                        view.trigger_cf_shield_click(cx);
                                     })),
                             )
                         })

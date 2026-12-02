@@ -1,7 +1,7 @@
 //! 中栏 Master 话题列表面板（对齐图 1 紧凑卡片 + 变高自适应行 + 已读/未读高对比度 + 触底无感自动翻页）。
 
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
     StatefulInteractiveElement as _, Styled, Window,
     assets::IconName as LucideIcon,
     component::{
@@ -14,13 +14,12 @@ use gpui_kit::{
     },
     div, list, prelude::FluentBuilder as _, px,
 };
-use linuxdo_auth_webview::AuthMode;
 use linuxdo_core::time::{TopicAgeBucket, format_relative_cn, format_topic_creation_time};
 
 use super::components::{format_compact_count, render_round_avatar};
 use crate::{
     theme::{ClaudePalette, resolve_category_color},
-    workspace::{SITE_ORIGIN, WorkspaceView},
+    workspace::{CfVerifyPhase, WorkspaceView},
 };
 
 impl WorkspaceView {
@@ -125,73 +124,113 @@ impl WorkspaceView {
                             ),
                     ),
             )
-            // 2. 按需展开的本地过滤输入框
+            // 2. 按需展开的二合一搜索栏（输入实时过滤本地，回车或点右侧按钮全站搜索）
             .when(show_search_bar, |col| {
                 col.child(
-                    div()
+                    h_flex()
                         .px_3()
                         .py_2()
+                        .gap_1p5()
+                        .items_center()
                         .bg(palette.surface1)
                         .border_b_1()
                         .border_color(palette.border)
                         .child(
-                            Input::new(&self.search_input)
-                                .prefix(Icon::new(IconName::Search).small())
-                                .cleanable(true),
+                            div().flex_1().min_w_0().child(
+                                Input::new(&self.search_input)
+                                    .prefix(Icon::new(IconName::Search).small())
+                                    .cleanable(true),
+                            ),
+                        )
+                        .child(
+                            Button::new("topic-list-global-search-btn")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Search)
+                                .label("全站")
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    let q = view.search_query.clone();
+                                    view.open_global_search_with_query(q, window, cx);
+                                })),
                         ),
                 )
             })
             // 3. 38px 快捷分类与激活标签胶囊行
             .child(self.render_category_chips_row(&palette, cx))
             // 4. Cloudflare 挑战提醒横幅
-            .when_some(self.cf_challenge_url.as_ref(), |this, _| {
-                this.child(
-                    h_flex()
-                        .mx_2p5()
-                        .mt_2()
-                        .px_3()
-                        .py_2()
-                        .gap_2()
-                        .rounded(px(8.))
-                        .items_center()
-                        .justify_between()
-                        .bg(palette.warning.opacity(0.14))
-                        .border_1()
-                        .border_color(palette.warning.opacity(0.4))
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_2()
-                                .min_w_0()
-                                .child(
-                                    Icon::new(IconName::TriangleAlert)
+            .when(
+                matches!(self.cf_verify_phase, CfVerifyPhase::AutoVerifying)
+                    || self.cf_challenge_url.is_some(),
+                |this| {
+                    let auto_running =
+                        matches!(self.cf_verify_phase, CfVerifyPhase::AutoVerifying);
+                    this.child(
+                        h_flex()
+                            .mx_2p5()
+                            .mt_2()
+                            .px_3()
+                            .py_2()
+                            .gap_2()
+                            .rounded(px(8.))
+                            .items_center()
+                            .justify_between()
+                            .bg(if auto_running {
+                                palette.accent_soft
+                            } else {
+                                palette.warning.opacity(0.14)
+                            })
+                            .border_1()
+                            .border_color(if auto_running {
+                                palette.accent.opacity(0.45)
+                            } else {
+                                palette.warning.opacity(0.4)
+                            })
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(
+                                        Icon::new(if auto_running {
+                                            IconName::LoaderCircle
+                                        } else {
+                                            IconName::TriangleAlert
+                                        })
                                         .small()
-                                        .text_color(palette.warning),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(13.5))
-                                        .text_color(palette.text_primary)
-                                        .child("需要完成 Cloudflare 安全校验后继续"),
-                                ),
-                        )
-                        .child(
-                            Button::new("banner-cf-btn")
-                                .primary()
-                                .small()
-                                .disabled(self.auth_in_flight)
-                                .label("打开 WebView2 过盾")
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.start_webview_auth(
-                                        AuthMode::CfChallenge {
-                                            target_url: format!("{SITE_ORIGIN}/challenge"),
-                                        },
-                                        cx,
-                                    );
-                                })),
-                        ),
-                )
-            })
+                                        .text_color(if auto_running {
+                                            palette.accent
+                                        } else {
+                                            palette.warning
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .text_color(palette.text_primary)
+                                            .child(if auto_running {
+                                                "正在后台自动静默过 CF 盾，请稍候..."
+                                            } else {
+                                                "需要完成 Cloudflare 安全校验后继续"
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                Button::new("banner-cf-btn")
+                                    .primary()
+                                    .small()
+                                    .disabled(self.auth_in_flight)
+                                    .label(if auto_running {
+                                        "改用手动过盾"
+                                    } else {
+                                        "打开 WebView2 过盾"
+                                    })
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.trigger_cf_shield_click(cx);
+                                    })),
+                            ),
+                    )
+                },
+            )
             // 5. 紧凑圆角卡片虚拟列表 / 空态 / 加载态
             .child(if self.topics_loading && self.topics.is_empty() {
                 v_flex()
@@ -508,7 +547,14 @@ impl WorkspaceView {
                         palette.surface1
                     })
                     .when(!is_selected, |el| el.hover(|s| s.bg(palette.surface2)))
-                    .on_click(cx.listener(move |view, _, _, cx| {
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|view, _, window, cx| {
+                            view.focus_workspace_root(window, cx);
+                        }),
+                    )
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.focus_workspace_root(window, cx);
                         view.select_topic(topic_id, None, cx);
                     }))
                     .when(is_selected, |card| {

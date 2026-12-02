@@ -41,6 +41,59 @@ pub struct AccountProfileSlot {
     pub avatar_url: Option<String>,
 }
 
+/// 窗口显示状态模式（窗口化、最大化、全屏）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WindowStateMode {
+    #[default]
+    Windowed,
+    Maximized,
+    Fullscreen,
+}
+
+/// 桌面主窗口几何与工作区可调布局状态。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowLayoutState {
+    pub window_mode: WindowStateMode,
+    pub window_x: Option<i32>,
+    pub window_y: Option<i32>,
+    pub window_width: u32,
+    pub window_height: u32,
+    pub topic_list_width: u32,
+    pub rail_expanded: bool,
+    pub new_topic_composer_height: u32,
+    pub reply_composer_height: u32,
+}
+
+impl Default for WindowLayoutState {
+    fn default() -> Self {
+        Self {
+            window_mode: WindowStateMode::Windowed,
+            window_x: None,
+            window_y: None,
+            window_width: 1440,
+            window_height: 900,
+            topic_list_width: 430,
+            rail_expanded: false,
+            new_topic_composer_height: 440,
+            reply_composer_height: 280,
+        }
+    }
+}
+
+impl WindowLayoutState {
+    /// 夹紧所有布局与尺寸数值到合理安全范围。
+    pub fn normalized(&self) -> Self {
+        let mut out = self.clone();
+        out.window_width = out.window_width.clamp(960, 7680);
+        out.window_height = out.window_height.clamp(640, 4320);
+        out.topic_list_width = out.topic_list_width.clamp(330, 600);
+        out.new_topic_composer_height = out.new_topic_composer_height.clamp(260, 740);
+        out.reply_composer_height = out.reply_composer_height.clamp(180, 640);
+        out
+    }
+}
+
 /// 持久化到本地 `local_state.json` 的用户本地状态。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -49,6 +102,7 @@ pub struct LocalAppState {
     pub read_later: Vec<ReadLaterItem>,
     pub accounts: Vec<AccountProfileSlot>,
     pub active_account: Option<String>,
+    pub layout: WindowLayoutState,
 }
 
 /// 获取当前 Unix 秒级时间戳。
@@ -207,6 +261,26 @@ mod tests {
         save_local_state_to(&path, &st).unwrap();
         let reloaded = load_local_state_from(&path).unwrap();
         assert_eq!(reloaded.history, st.history);
+        assert_eq!(reloaded.layout, WindowLayoutState::default());
+
+        let dirty_layout = WindowLayoutState {
+            window_mode: WindowStateMode::Maximized,
+            window_x: Some(120),
+            window_y: Some(80),
+            window_width: 400,
+            window_height: 300,
+            topic_list_width: 900,
+            rail_expanded: true,
+            new_topic_composer_height: 100,
+            reply_composer_height: 900,
+        };
+        let norm = dirty_layout.normalized();
+        assert_eq!(norm.window_width, 960);
+        assert_eq!(norm.window_height, 640);
+        assert_eq!(norm.topic_list_width, 600);
+        assert_eq!(norm.new_topic_composer_height, 260);
+        assert_eq!(norm.reply_composer_height, 640);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,8 +1,8 @@
 //! 原生 Markdown 编辑器：默认采用非阻塞底部停靠抽屉（支持高度调节与折叠最小化），可选设置切换回模态浮层。
 
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    StatefulInteractiveElement as _, Styled,
+    AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement as _, StatefulInteractiveElement as _, Styled,
     assets::IconName as LucideIcon,
     component::{
         Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
@@ -35,80 +35,91 @@ impl WorkspaceView {
 
         if self.composer_minimized {
             return Some(
-                h_flex()
+                div()
                     .id("composer-dock-minimized")
                     .w_full()
                     .h(px(38.))
                     .flex_shrink_0()
-                    .px_4()
+                    .px_6()
+                    .flex()
+                    .justify_center()
                     .items_center()
-                    .justify_between()
-                    .gap_3()
                     .bg(palette.surface1)
                     .border_t_2()
                     .border_color(palette.accent.opacity(0.5))
                     .child(
                         h_flex()
-                            .id("composer-dock-min-title")
+                            .w_full()
+                            .max_w(px(800.))
                             .items_center()
-                            .gap_2()
-                            .min_w_0()
-                            .flex_1()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.toggle_composer_minimized(cx);
-                            }))
+                            .justify_between()
+                            .gap_3()
                             .child(
-                                Icon::new(LucideIcon::SquarePen)
-                                    .size(px(14.5))
-                                    .text_color(palette.accent),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_semibold()
-                                    .text_color(palette.text_primary)
-                                    .child(format!("{header_title}（已折叠）")),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
+                                h_flex()
+                                    .id("composer-dock-min-title")
+                                    .items_center()
+                                    .gap_2()
                                     .min_w_0()
-                                    .truncate()
-                                    .text_size(px(12.))
-                                    .text_color(palette.text_muted)
-                                    .child(header_sub),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_1p5()
-                            .flex_shrink_0()
-                            .child(
-                                Button::new("composer-restore-btn")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::ChevronUp)
-                                    .label("展开编辑")
+                                    .flex_1()
+                                    .cursor_pointer()
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         view.toggle_composer_minimized(cx);
-                                    })),
+                                    }))
+                                    .child(
+                                        Icon::new(LucideIcon::SquarePen)
+                                            .size(px(14.5))
+                                            .text_color(palette.accent),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_semibold()
+                                            .text_color(palette.text_primary)
+                                            .child(format!("{header_title}（已折叠）")),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .text_color(palette.text_muted)
+                                            .child(header_sub),
+                                    ),
                             )
                             .child(
-                                Button::new("composer-min-close-btn")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Close)
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.close_composer(cx);
-                                    })),
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .flex_shrink_0()
+                                    .child(
+                                        Button::new("composer-restore-btn")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::ChevronUp)
+                                            .label("展开编辑")
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.toggle_composer_minimized(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("composer-min-close-btn")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::Close)
+                                            .on_click(cx.listener(|view, _, window, cx| {
+                                                view.close_composer(cx);
+                                                view.focus_workspace_root(window, cx);
+                                            })),
+                                    ),
                             ),
                     )
                     .into_any_element(),
             );
         }
 
+        let dock_height = self.active_composer_dock_height();
+        let dragging = self.composer_resize_drag.is_some();
         let card = self.render_composer_card(
             true,
             header_title,
@@ -118,16 +129,69 @@ impl WorkspaceView {
             cx,
         );
         Some(
-            div()
+            v_flex()
                 .id("composer-dock-container")
                 .w_full()
-                .h(px(self.composer_dock_height))
+                .h(px(dock_height))
                 .flex_shrink_0()
-                .border_t_2()
-                .border_color(palette.accent.opacity(0.45))
                 .bg(palette.surface1)
+                .border_t_1()
+                .border_color(if dragging {
+                    palette.accent
+                } else {
+                    palette.accent.opacity(0.45)
+                })
                 .overflow_hidden()
-                .child(card)
+                // 顶部手动拖动调整高度把手
+                .child(
+                    div()
+                        .id("composer-dock-resize-handle")
+                        .w_full()
+                        .h(px(9.))
+                        .flex_shrink_0()
+                        .cursor_ns_resize()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(palette.accent.opacity(0.08)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|view, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                view.begin_composer_resize_drag(f32::from(ev.position.y), cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w(px(46.))
+                                .h(px(3.))
+                                .rounded_full()
+                                .bg(if dragging {
+                                    palette.accent
+                                } else {
+                                    palette.border_strong
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .px_6()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(800.))
+                                .h_full()
+                                .min_h_0()
+                                .overflow_hidden()
+                                .child(card),
+                        ),
+                )
                 .into_any_element(),
         )
     }
@@ -162,16 +226,18 @@ impl WorkspaceView {
                 .items_center()
                 .justify_center()
                 .p_6()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|view, _, _, cx| {
+                    cx.listener(|view, _, window, cx| {
                         view.close_composer(cx);
+                        view.focus_workspace_root(window, cx);
                     }),
                 )
                 .child(
                     div()
                         .id("composer-card")
-                        .w(px(760.))
+                        .w(px(800.))
                         .max_w_full()
                         .h(px(620.))
                         .max_h_full()
@@ -180,6 +246,7 @@ impl WorkspaceView {
                         .border_1()
                         .border_color(palette.border_strong)
                         .overflow_hidden()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(card),
                 )
@@ -235,13 +302,6 @@ impl WorkspaceView {
         let is_new_topic = matches!(state.mode, ComposerMode::NewTopic);
         let selected_cat = state.selected_category_id;
         let weak_view = cx.weak_entity();
-        let height_label = if self.composer_dock_height < 260.0 {
-            "紧凑"
-        } else if self.composer_dock_height < 360.0 {
-            "标准"
-        } else {
-            "宽裕"
-        };
 
         v_flex()
             .size_full()
@@ -294,22 +354,14 @@ impl WorkspaceView {
                             .flex_shrink_0()
                             .when(is_docked, |row| {
                                 row.child(
-                                    Button::new("composer-dock-height-btn")
-                                        .ghost()
-                                        .small()
-                                        .label(format!("高度:{height_label}"))
-                                        .on_click(cx.listener(|view, _, _, cx| {
-                                            view.cycle_composer_dock_height(cx);
-                                        })),
-                                )
-                                .child(
                                     Button::new("composer-minimize-btn")
                                         .ghost()
                                         .small()
                                         .icon(IconName::ChevronDown)
                                         .label("折叠")
-                                        .on_click(cx.listener(|view, _, _, cx| {
+                                        .on_click(cx.listener(|view, _, window, cx| {
                                             view.toggle_composer_minimized(cx);
+                                            view.focus_workspace_root(window, cx);
                                         })),
                                 )
                             })
@@ -332,8 +384,9 @@ impl WorkspaceView {
                                     .ghost()
                                     .small()
                                     .icon(IconName::Close)
-                                    .on_click(cx.listener(|view, _, _, cx| {
+                                    .on_click(cx.listener(|view, _, window, cx| {
                                         view.close_composer(cx);
+                                        view.focus_workspace_root(window, cx);
                                     })),
                             ),
                     ),
@@ -545,8 +598,9 @@ impl WorkspaceView {
                                     .small()
                                     .disabled(state.submitting)
                                     .label("放弃并关闭")
-                                    .on_click(cx.listener(|view, _, _, cx| {
+                                    .on_click(cx.listener(|view, _, window, cx| {
                                         view.close_composer(cx);
+                                        view.focus_workspace_root(window, cx);
                                     })),
                             )
                             .child(

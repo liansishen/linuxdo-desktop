@@ -19,6 +19,11 @@ pub fn media_cache_dir() -> PathBuf {
     app_data_dir().join("media_cache")
 }
 
+/// 返回本地诊断日志目录。
+pub fn logs_dir() -> PathBuf {
+    app_data_dir().join("logs")
+}
+
 /// 返回客户端偏好设置 JSON 路径。
 pub fn settings_file_path() -> PathBuf {
     app_data_dir().join("settings.json")
@@ -66,12 +71,15 @@ mod tests {
         let root = app_data_dir();
         let wv = webview2_user_data_dir();
         let mc = media_cache_dir();
+        let lg = logs_dir();
         let sp = settings_file_path();
         let lp = local_state_file_path();
         assert!(wv.starts_with(&root));
         assert!(wv.ends_with("webview2"));
         assert!(mc.starts_with(&root));
         assert!(mc.ends_with("media_cache"));
+        assert!(lg.starts_with(&root));
+        assert!(lg.ends_with("logs"));
         assert!(sp.starts_with(&root));
         assert!(lp.starts_with(&root));
     }
