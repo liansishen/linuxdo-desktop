@@ -2,9 +2,13 @@
 
 use gpui_kit::{
     AnyElement, AnyView, App, Hsla, IntoElement, ObjectFit, ParentElement as _, Pixels,
-    SharedString, Styled, StyledImage as _, Window,
+    SharedString, StyleRefinement, Styled, StyledImage as _, Window,
     assets::IconName as LucideIcon,
-    component::{Icon, StyledExt as _, tooltip::Tooltip},
+    component::{
+        Icon, StyledExt as _,
+        text::{TextView, TextViewStyle},
+        tooltip::Tooltip,
+    },
     div, img, px, rgb,
 };
 use linuxdo_discourse::SiteCategory;
@@ -17,6 +21,68 @@ pub(crate) fn build_text_tooltip(
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let tip: SharedString = text.into();
     move |window, cx| Tooltip::new(tip.clone()).build(window, cx)
+}
+
+/// 构造对齐 CFluxDo 的引用外框样式（柔和底色 + 左侧 4px 竖条 + 右侧圆角 + 舒适内边距）。
+pub(crate) fn quote_shell_style(palette: &ClaudePalette, compact: bool) -> StyleRefinement {
+    let quote_bg = if palette.dark && palette.background == rgb(0x000000).into() {
+        palette.surface2
+    } else {
+        palette.surface1
+    };
+    let pad_y = px(if compact { 6. } else { 8. });
+    let mut style = StyleRefinement::default()
+        .bg(quote_bg)
+        .border_color(palette.border_strong)
+        .pl(px(12.))
+        .pr(px(12.))
+        .pt(pad_y)
+        .pb(pad_y)
+        .text_color(palette.text_secondary);
+    style.border_widths.left = Some(px(4.).into());
+    style.corner_radii.top_right = Some(px(6.).into());
+    style.corner_radii.bottom_right = Some(px(6.).into());
+    style
+}
+
+/// 为 `TextView::html` / `TextView::markdown` 统一注入 Claude 明暗主题下清晰的引用块、代码块、行内代码与表格样式。
+pub(crate) fn style_rich_text_view(
+    view: TextView,
+    palette: &ClaudePalette,
+    compact: bool,
+) -> TextView {
+    let bq_style = quote_shell_style(palette, compact);
+    let ic_style = StyleRefinement::default()
+        .bg(palette.surface2)
+        .border_1()
+        .border_color(palette.border)
+        .rounded(px(4.))
+        .px(px(4.))
+        .text_color(palette.text_primary);
+    let code_block_style = StyleRefinement::default()
+        .bg(palette.surface1)
+        .border_1()
+        .border_color(palette.border)
+        .rounded(px(8.))
+        .p(px(12.));
+    let table_style = StyleRefinement::default()
+        .border_1()
+        .border_color(palette.border)
+        .rounded(px(8.));
+    let table_head_style = StyleRefinement::default()
+        .bg(palette.surface2)
+        .text_color(palette.text_primary);
+
+    let mut tv_style = TextViewStyle::default()
+        .paragraph_gap(gpui_kit::rems(if compact { 0.45 } else { 0.72 }))
+        .code_block(code_block_style)
+        .table(table_style)
+        .table_head(table_head_style);
+    tv_style.is_dark = palette.dark;
+
+    view.style(tv_style)
+        .blockquote_style(bq_style)
+        .inline_code_style(ic_style)
 }
 
 /// 渲染真圆形头像：在 `img()` 本身叠加 `.rounded_full().object_fit(ObjectFit::Cover)` 确保 GPU 圆角裁切。

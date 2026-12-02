@@ -15,6 +15,7 @@ use gpui_kit::{
     div, prelude::FluentBuilder as _, px, rgba,
 };
 
+use super::components::style_rich_text_view;
 use crate::{
     theme::{ClaudePalette, resolve_category_color},
     workspace::{ComposerMode, WorkspaceView},
@@ -725,18 +726,22 @@ impl WorkspaceView {
                                     .child("正文为空，切换回编辑模式输入内容")
                                     .into_any_element()
                             } else {
-                                TextView::markdown("composer-md-preview", body_preview_source)
-                                    .w_full()
-                                    .text_size(px(15.))
-                                    .line_height(px(24.))
-                                    .selectable(true)
-                                    .on_link_click({
-                                        let weak = weak_view.clone();
-                                        move |url, _event, _window, cx| {
-                                            Self::handle_post_link_click(url.as_ref(), &weak, cx);
-                                        }
-                                    })
-                                    .into_any_element()
+                                style_rich_text_view(
+                                    TextView::markdown("composer-md-preview", body_preview_source),
+                                    palette,
+                                    false,
+                                )
+                                .w_full()
+                                .text_size(px(15.))
+                                .line_height(px(24.))
+                                .selectable(true)
+                                .on_link_click({
+                                    let weak = weak_view.clone();
+                                    move |url, _event, _window, cx| {
+                                        Self::handle_post_link_click(url.as_ref(), &weak, cx);
+                                    }
+                                })
+                                .into_any_element()
                             })
                             .into_any_element()
                     } else {

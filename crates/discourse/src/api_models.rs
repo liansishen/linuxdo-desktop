@@ -4,6 +4,29 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+/// 允许服务端显式返回 `null` 时按类型默认值（如 `false`、`0`、空字符串或空列表）反序列化。
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_null_post_type<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<u32>::deserialize(deserializer)?.unwrap_or_else(default_post_type))
+}
+
+fn deserialize_null_cat_color<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_else(default_cat_color))
+}
+
 /// 话题频道过滤器类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TopicFeedFilter {
@@ -62,13 +85,13 @@ pub struct CurrentUser {
     pub username: String,
     #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub avatar_template: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub trust_level: u8,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub unread_notifications: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub unread_high_priority_notifications: u32,
 }
 
@@ -695,38 +718,38 @@ struct CurrentSessionEnvelope {
 
 #[derive(Debug, Deserialize)]
 struct RawUploadedLogo {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     url: String,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawSiteCategory {
     id: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     slug: String,
-    #[serde(default = "default_cat_color")]
+    #[serde(default = "default_cat_color", deserialize_with = "deserialize_null_cat_color")]
     color: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     text_color: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     topic_count: usize,
     #[serde(default)]
     parent_category_id: Option<u32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     position: i32,
     #[serde(default)]
     description_text: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     has_children: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     read_restricted: bool,
     #[serde(default)]
     uploaded_logo: Option<RawUploadedLogo>,
     #[serde(default)]
     icon: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     minimum_required_tags: u32,
     #[serde(default)]
     min_post_length: Option<serde_json::Value>,
@@ -738,28 +761,28 @@ struct RawSiteCategory {
 
 #[derive(Debug, Deserialize)]
 struct SiteJsonEnvelope {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     categories: Vec<RawSiteCategory>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     top_tags: Vec<RawTag>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     can_tag_topics: bool,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawTopicUser {
     id: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     username: String,
     #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     avatar_template: String,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawTopicPoster {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     description: String,
     #[serde(default)]
     user_id: Option<i64>,
@@ -768,19 +791,19 @@ struct RawTopicPoster {
 #[derive(Debug, Deserialize)]
 struct RawTopicItem {
     id: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     slug: String,
     #[serde(default)]
     category_id: Option<u32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     posts_count: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     reply_count: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     views: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     like_count: u32,
     #[serde(default)]
     excerpt: Option<String>,
@@ -790,31 +813,31 @@ struct RawTopicItem {
     last_posted_at: Option<String>,
     #[serde(default)]
     last_poster_username: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pinned: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     closed: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     archived: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     unseen: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     unread_posts: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     new_posts: u32,
     #[serde(default)]
     last_read_post_number: Option<u32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     has_accepted_answer: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     tags: Vec<RawTag>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     posters: Vec<RawTopicPoster>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawTopicListBody {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     topics: Vec<RawTopicItem>,
     #[serde(default)]
     more_topics_url: Option<String>,
@@ -822,7 +845,7 @@ struct RawTopicListBody {
 
 #[derive(Debug, Deserialize)]
 struct RawTopicListResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     users: Vec<RawTopicUser>,
     #[serde(default)]
     topic_list: Option<RawTopicListBody>,
@@ -830,43 +853,44 @@ struct RawTopicListResponse {
 
 #[derive(Debug, Deserialize)]
 struct RawActionSummaryItem {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     id: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     count: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     acted: bool,
     #[allow(dead_code)]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     can_act: bool,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawPostReaction {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     count: u32,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct RawBoostUser {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     id: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     username: String,
     #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     avatar_template: String,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawPostBoost {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     id: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     user_id: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     username: String,
     #[serde(default)]
     name: Option<String>,
@@ -874,23 +898,23 @@ struct RawPostBoost {
     avatar_template: Option<String>,
     #[serde(default)]
     user: Option<RawBoostUser>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     cooked: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     raw: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     created_at: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     can_delete: bool,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawReplyToUser {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     username: String,
     #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     avatar_template: String,
 }
 
@@ -899,55 +923,55 @@ struct RawPostItem {
     id: u64,
     #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     username: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     avatar_template: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     cooked: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     post_number: u32,
-    #[serde(default = "default_post_type")]
+    #[serde(default = "default_post_type", deserialize_with = "deserialize_null_post_type")]
     post_type: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     created_at: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     updated_at: String,
     #[serde(default)]
     like_count: Option<u32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     actions_summary: Vec<RawActionSummaryItem>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     reply_count: u32,
     #[serde(default)]
     reply_to_post_number: Option<u32>,
     #[serde(default)]
     reply_to_user: Option<RawReplyToUser>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     moderator: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     admin: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     accepted_answer: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     read: bool,
     #[serde(default)]
     ios_device_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     can_edit: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     bookmarked: bool,
     #[serde(default)]
     bookmark_id: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     reactions: Vec<RawPostReaction>,
     #[serde(default)]
     current_user_reaction: Option<RawPostReaction>,
     #[serde(default)]
     raw: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     boosts: Vec<RawPostBoost>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     can_boost: bool,
 }
 
@@ -957,29 +981,29 @@ fn default_post_type() -> u32 {
 
 #[derive(Debug, Deserialize)]
 struct RawPostStream {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     stream: Vec<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     posts: Vec<RawPostItem>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawTopicParticipant {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     id: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     username: String,
     #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     avatar_template: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     post_count: u32,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawTopicDetails {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     participants: Vec<RawTopicParticipant>,
     #[serde(default)]
     notification_level: Option<u8>,
@@ -998,45 +1022,45 @@ struct RawTopicBookmark {
 #[derive(Debug, Deserialize)]
 struct RawTopicDetailEnvelope {
     id: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     slug: String,
     #[serde(default)]
     category_id: Option<u32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     posts_count: u32,
     #[serde(default)]
     last_read_post_number: Option<u32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     highest_post_number: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     views: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     like_count: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     participant_count: u32,
     #[serde(default)]
     details: Option<RawTopicDetails>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     bookmarked: bool,
     #[serde(default)]
     bookmark_id: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     bookmarks: Vec<RawTopicBookmark>,
     #[serde(default)]
     draft_sequence: Option<u32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     created_at: String,
     #[serde(default)]
     last_posted_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     closed: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     archived: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     has_accepted_answer: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     tags: Vec<RawTag>,
     #[serde(default)]
     post_stream: Option<RawPostStream>,
@@ -3437,5 +3461,74 @@ mod tests {
             file.to_markdown(),
             "[logs.zip|attachment](upload://xyz.zip) (2 KB)"
         );
+    }
+
+    #[test]
+    fn parses_topic_detail_when_boolean_and_collection_fields_are_null() {
+        let raw = r#"{
+            "id": 3287570,
+            "title": "测试含 null 布尔字段的话题",
+            "slug": "test-null-bools",
+            "posts_count": 1,
+            "closed": null,
+            "archived": null,
+            "bookmarked": null,
+            "has_accepted_answer": null,
+            "tags": null,
+            "bookmarks": null,
+            "post_stream": {
+                "stream": [25557795],
+                "posts": [
+                    {
+                        "id": 25557795,
+                        "username": "binaryMan",
+                        "avatar_template": "/user_avatar/linux.do/binaryman/{size}/1.png",
+                        "cooked": "<p>hello</p>",
+                        "post_number": 1,
+                        "post_type": null,
+                        "read": null,
+                        "can_edit": null,
+                        "bookmarked": null,
+                        "moderator": null,
+                        "admin": null,
+                        "accepted_answer": null,
+                        "can_boost": null,
+                        "boosts": null,
+                        "actions_summary": null,
+                        "reactions": null
+                    },
+                    {
+                        "id": 25557796,
+                        "username": "helper",
+                        "avatar_template": null,
+                        "cooked": "<p>reply</p>",
+                        "post_number": 2,
+                        "boosts": [
+                            {
+                                "id": 9001,
+                                "cooked": null,
+                                "can_delete": null,
+                                "user": null
+                            }
+                        ]
+                    }
+                ]
+            }
+        }"#;
+
+        let detail = parse_topic_detail_json(raw, "https://linux.do").unwrap();
+        assert_eq!(detail.id, 3287570);
+        assert!(!detail.closed);
+        assert!(!detail.bookmarked);
+        assert_eq!(detail.posts.len(), 2);
+        let first = &detail.posts[0];
+        assert_eq!(first.post_type, 1);
+        assert!(!first.read);
+        assert!(!first.can_edit);
+        assert!(!first.can_boost);
+        assert!(first.boosts.is_empty());
+        let second = &detail.posts[1];
+        assert_eq!(second.boosts.len(), 1);
+        assert!(!second.boosts[0].can_delete);
     }
 }

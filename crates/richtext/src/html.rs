@@ -22,11 +22,58 @@ pub struct CodeBlock {
     pub code: String,
 }
 
+/// 从 Discourse `<aside class="quote">` 解析出的结构化引用卡片模型。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuoteCardBlock {
+    pub username: String,
+    pub display_name: Option<String>,
+    pub avatar_url: Option<String>,
+    pub title_text: Option<String>,
+    pub title_href: Option<String>,
+    pub topic_id: Option<u64>,
+    pub post_number: Option<u32>,
+    pub category_name: Option<String>,
+    pub category_color: Option<String>,
+    pub body_html: String,
+}
+
+/// 帖子正文结构化渲染单元：普通 HTML 正文段或对齐 CFluxDo 的原生引用卡片。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PostContentBlock {
+    Html(String),
+    QuoteCard(QuoteCardBlock),
+}
+
+fn strip_common_html_noise(cooked: &str) -> String {
+    let mut html = strip_tag_block_with_predicate(cooked, "svg", |_| true);
+    html = strip_tag_block_with_predicate(&html, "div", |attrs| {
+        attrs_has_class(attrs, "meta")
+            || attrs_has_class(attrs, "lightbox-wrapper-actions")
+            || attrs_has_class(attrs, "quote-controls")
+    });
+    html = strip_tag_block_with_predicate(&html, "span", |attrs| {
+        attrs_has_class(attrs, "badge-notification") || attrs_has_class(attrs, "informations")
+    });
+    html
+}
+
+fn preprocess_discourse_html_fragment(fragment: &str, base: &str, scheme: &str) -> String {
+    let mut html = normalize_details_blocks(fragment);
+    html = normalize_spoiler_blocks(&html);
+    html = normalize_onebox_asides(&html);
+    html = normalize_poll_blocks(&html);
+    html = normalize_quote_asides(&html);
+    html = absolutize_attr(&html, "src", base, scheme);
+    html = absolutize_attr(&html, "href", base, scheme);
+    html = normalize_inline_emojis(&html);
+    html
+}
+
 /// 清洗并规范化 Discourse 服务端下发的 `cooked` HTML，以适配原生 `TextView::html` 渲染：
 /// 1. 将 `<details>`、`<div class="spoiler">` / `<span class="spoiled">`、`<aside class="onebox">` 与 `<div class="poll">` 规整为清晰易读的原生区块；
 /// 2. 剔除 Lightbox 冗余 `<div class="meta">...</div>`、`<svg ...>...</svg>` 与 `<span class="badge-notification...">...</span>` 装饰节点；
 /// 3. 将 `<aside class="quote">...</aside>` 规整为清晰的引用结构；
-/// 4. 将站内相对路径 `/...` 与协议相对路径 `//...` 补全为绝对 URL。
+/// 4. 将站内相对路径 `/...` 与协议相对路径 `//...` 补全为绝对 URL，并将 `<img class="emoji">` 包裹为行内元素防换行。
 pub fn preprocess_discourse_html(cooked: &str, base_url: &str) -> String {
     let base = base_url.trim_end_matches('/');
     let scheme = Url::parse(base)
@@ -35,21 +82,79 @@ pub fn preprocess_discourse_html(cooked: &str, base_url: &str) -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "https".to_string());
 
-    let mut html = strip_tag_block_with_predicate(cooked, "svg", |_| true);
-    html = strip_tag_block_with_predicate(&html, "div", |attrs| {
-        attrs_has_class(attrs, "meta") || attrs_has_class(attrs, "lightbox-wrapper-actions")
-    });
-    html = strip_tag_block_with_predicate(&html, "span", |attrs| {
-        attrs_has_class(attrs, "badge-notification") || attrs_has_class(attrs, "informations")
-    });
-    html = normalize_details_blocks(&html);
-    html = normalize_spoiler_blocks(&html);
-    html = normalize_onebox_asides(&html);
-    html = normalize_poll_blocks(&html);
-    html = normalize_quote_asides(&html);
-    html = absolutize_attr(&html, "src", base, &scheme);
-    html = absolutize_attr(&html, "href", base, &scheme);
-    html
+    let stripped = strip_common_html_noise(cooked);
+    preprocess_discourse_html_fragment(&stripped, base, &scheme)
+}
+
+/// 将帖子正文拆分为顺序渲染块（普通 HTML 块 + 原生样式 `<aside class="quote">` 引用卡片）。
+pub fn parse_discourse_content_blocks(cooked: &str, base_url: &str) -> Vec<PostContentBlock> {
+    if cooked.trim().is_empty() {
+        return Vec::new();
+    }
+
+    let base = base_url.trim_end_matches('/');
+    let scheme = Url::parse(base)
+        .ok()
+        .map(|u| u.scheme().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "https".to_string());
+
+    let stripped = strip_common_html_noise(cooked);
+    let lower = stripped.to_ascii_lowercase();
+    let mut blocks = Vec::new();
+    let mut cursor = 0usize;
+
+    while cursor < stripped.len() {
+        let mut search = cursor;
+        let mut found_quote = None;
+        while let Some(pos) = find_tag_start(&lower, search, "aside") {
+            if let Some((attrs, open_end)) = read_open_tag(&stripped, pos, "aside") {
+                let (close_pos, after_close) =
+                    find_matching_close_end(&stripped, &lower, open_end, "aside");
+                if attrs_has_class(attrs, "quote") {
+                    found_quote = Some((pos, attrs, open_end, close_pos, after_close));
+                    break;
+                }
+                search = open_end;
+            } else {
+                break;
+            }
+        }
+
+        let Some((q_pos, q_attrs, q_open_end, q_close_pos, q_after_close)) = found_quote else {
+            break;
+        };
+
+        let before = &stripped[cursor..q_pos];
+        if !before.trim().is_empty() {
+            let cleaned = preprocess_discourse_html_fragment(before, base, &scheme);
+            if !cleaned.trim().is_empty() {
+                blocks.push(PostContentBlock::Html(cleaned));
+            }
+        }
+
+        let inner = &stripped[q_open_end..q_close_pos];
+        let quote_card = parse_single_quote_aside(q_attrs, inner, base, &scheme);
+        blocks.push(PostContentBlock::QuoteCard(quote_card));
+        cursor = q_after_close;
+    }
+
+    let tail = &stripped[cursor..];
+    if !tail.trim().is_empty() {
+        let cleaned = preprocess_discourse_html_fragment(tail, base, &scheme);
+        if !cleaned.trim().is_empty() {
+            blocks.push(PostContentBlock::Html(cleaned));
+        }
+    }
+
+    if blocks.is_empty() {
+        let fallback = preprocess_discourse_html_fragment(&stripped, base, &scheme);
+        if !fallback.trim().is_empty() {
+            blocks.push(PostContentBlock::Html(fallback));
+        }
+    }
+
+    blocks
 }
 
 /// 提取帖子正文中的图片列表（自动过滤头像、表情与站点 favicon，优先使用 lightbox 原图链接）。
@@ -746,6 +851,269 @@ fn normalize_quote_asides(input: &str) -> String {
     out
 }
 
+fn escape_html_attr(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn is_inline_emoji_img(attrs: &str) -> bool {
+    if attrs_has_class(attrs, "avatar")
+        || attrs_has_class(attrs, "favicon")
+        || attrs_has_class(attrs, "site-icon")
+        || attrs_has_class(attrs, "onebox-avatar")
+        || attrs_has_class(attrs, "thumbnail")
+    {
+        return false;
+    }
+    if attrs_has_class(attrs, "emoji") {
+        return true;
+    }
+    extract_attr(attrs, "src").is_some_and(|src| {
+        let lower = src.to_ascii_lowercase();
+        lower.contains("/images/emoji/") || lower.contains("/emoji/")
+    })
+}
+
+/// 将 `<img class="emoji">` 包裹为行内 `<span><img ... width="20" height="20"></span>`，
+/// 防止 `gpui-base` HTML 解析器把段落中的裸 `<img>` 切分成独立段落导致 emoji 后强制换行。
+fn normalize_inline_emojis(input: &str) -> String {
+    transform_tag_block_with_predicate(input, "img", is_inline_emoji_img, |attrs, _| {
+        let Some(src) = extract_attr(attrs, "src") else {
+            return String::new();
+        };
+        let alt = extract_attr(attrs, "alt").unwrap_or_default();
+        let size = if attrs_has_class(attrs, "only-emoji") {
+            32
+        } else {
+            20
+        };
+        let safe_src = escape_html_attr(&src);
+        let safe_alt = escape_html_attr(&alt);
+        format!(
+            r#"<span><img src="{safe_src}" alt="{safe_alt}" class="emoji" width="{size}" height="{size}"></span>"#
+        )
+    })
+}
+
+fn extract_css_custom_prop(style: &str, prop_name: &str) -> Option<String> {
+    let lower = style.to_ascii_lowercase();
+    let needle = prop_name.to_ascii_lowercase();
+    for decl in lower.split(';').zip(style.split(';')) {
+        let (decl_l, decl_raw) = decl;
+        let trimmed_l = decl_l.trim_start();
+        if trimmed_l.starts_with(&needle)
+            && let Some(colon_pos) = decl_raw.find(':')
+        {
+            let val = decl_raw[colon_pos + 1..].trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn find_first_anchor(html: &str, base: &str, scheme: &str) -> Option<(String, Option<String>)> {
+    let lower = html.to_ascii_lowercase();
+    let mut scan = 0usize;
+    while let Some(a_pos) = find_tag_start(&lower, scan, "a") {
+        let (a_attrs, open_end) = read_open_tag(html, a_pos, "a")?;
+        let (close_pos, after_close) = find_matching_close_end(html, &lower, open_end, "a");
+        let text = collapse_whitespace(&decode_basic_entities(&strip_all_tags(
+            &html[open_end..close_pos],
+        )));
+        let href = extract_attr(a_attrs, "href")
+            .map(|u| resolve_url(&u, base, scheme))
+            .filter(|u| !u.is_empty());
+        if !text.is_empty() || href.is_some() {
+            return Some((text, href));
+        }
+        scan = after_close;
+    }
+    None
+}
+
+fn extract_div_inner_by_class(html: &str, class_name: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut scan = 0usize;
+    while let Some(pos) = find_tag_start(&lower, scan, "div") {
+        let (attrs, open_end) = read_open_tag(html, pos, "div")?;
+        let (close_pos, _) = find_matching_close_end(html, &lower, open_end, "div");
+        if attrs_has_class(attrs, class_name) {
+            return Some(html[open_end..close_pos].to_string());
+        }
+        scan = open_end;
+    }
+    None
+}
+
+fn parse_single_quote_aside(
+    attrs: &str,
+    inner: &str,
+    base: &str,
+    scheme: &str,
+) -> QuoteCardBlock {
+    let mut username = extract_attr(attrs, "data-username")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default();
+    let display_name = extract_attr(attrs, "data-display-name")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let topic_id = extract_attr(attrs, "data-topic").and_then(|v| v.trim().parse::<u64>().ok());
+    let post_number = extract_attr(attrs, "data-post")
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&n| n > 0);
+
+    let lower = inner.to_ascii_lowercase();
+    let (bq_range, bq_inner) = if let Some(bq_pos) = find_tag_start(&lower, 0, "blockquote")
+        && let Some((_, open_end)) = read_open_tag(inner, bq_pos, "blockquote")
+    {
+        let (close_pos, _) = find_matching_close_end(inner, &lower, open_end, "blockquote");
+        (Some(bq_pos), inner[open_end..close_pos].to_string())
+    } else {
+        (None, String::new())
+    };
+
+    let title_section = extract_div_inner_by_class(inner, "title").unwrap_or_else(|| {
+        let end = bq_range.unwrap_or(inner.len());
+        inner[..end].to_string()
+    });
+    let title_lower = title_section.to_ascii_lowercase();
+
+    // 1. 解析头像 URL
+    let mut avatar_url: Option<String> = None;
+    let mut img_scan = 0usize;
+    while let Some(img_pos) = find_tag_start(&title_lower, img_scan, "img") {
+        let Some((img_attrs, img_end)) = read_open_tag(&title_section, img_pos, "img") else {
+            break;
+        };
+        if let Some(src_raw) = extract_attr(img_attrs, "src") {
+            let resolved = resolve_url(&src_raw, base, scheme).replace("{size}", "48");
+            if !resolved.is_empty() && !resolved.ends_with("transparent.png") {
+                avatar_url = Some(resolved);
+                break;
+            }
+        }
+        img_scan = img_end;
+    }
+
+    // 2. 解析分类徽章（名称与颜色）
+    let mut category_name: Option<String> = None;
+    let mut category_color: Option<String> = None;
+    for tag in ["a", "span"] {
+        if category_name.is_some() {
+            break;
+        }
+        let mut cat_scan = 0usize;
+        while let Some(pos) = find_tag_start(&title_lower, cat_scan, tag) {
+            let Some((cat_attrs, open_end)) = read_open_tag(&title_section, pos, tag) else {
+                break;
+            };
+            let (close_pos, _) =
+                find_matching_close_end(&title_section, &title_lower, open_end, tag);
+            if attrs_has_class(cat_attrs, "badge-category__wrapper") {
+                let cat_inner = &title_section[open_end..close_pos];
+                let cat_text =
+                    collapse_whitespace(&decode_basic_entities(&strip_all_tags(cat_inner)));
+                if !cat_text.is_empty() {
+                    category_name = Some(cat_text);
+                }
+                let mut span_scan = 0usize;
+                let cat_inner_lower = cat_inner.to_ascii_lowercase();
+                while let Some(sp_pos) = find_tag_start(&cat_inner_lower, span_scan, "span") {
+                    if let Some((sp_attrs, sp_end)) = read_open_tag(cat_inner, sp_pos, "span") {
+                        if let Some(style) = extract_attr(sp_attrs, "style")
+                            && let Some(hex) =
+                                extract_css_custom_prop(&style, "--category-badge-color")
+                        {
+                            category_color = Some(hex);
+                            break;
+                        }
+                        span_scan = sp_end;
+                    } else {
+                        break;
+                    }
+                }
+                break;
+            }
+            cat_scan = open_end;
+        }
+    }
+
+    // 3. 解析话题标题与链接（剥离分类徽章避免误提取分类链接）
+    let title_without_cat = {
+        let step1 = strip_tag_block_with_predicate(&title_section, "a", |a| {
+            attrs_has_class(a, "badge-category__wrapper")
+        });
+        strip_tag_block_with_predicate(&step1, "span", |a| {
+            attrs_has_class(a, "badge-category__wrapper")
+        })
+    };
+
+    let (title_text, title_href) =
+        if let Some(text_box) = extract_div_inner_by_class(&title_without_cat, "quote-title__text-content") {
+            if let Some((txt, href)) = find_first_anchor(&text_box, base, scheme) {
+                (
+                    (!txt.is_empty()).then_some(txt),
+                    href,
+                )
+            } else {
+                let plain = collapse_whitespace(&decode_basic_entities(&strip_all_tags(&text_box)));
+                ((!plain.is_empty()).then_some(plain), None)
+            }
+        } else if let Some((txt, href)) = find_first_anchor(&title_without_cat, base, scheme) {
+            ((!txt.is_empty()).then_some(txt), href)
+        } else {
+            (None, None)
+        };
+
+    // 4. 若 data-username 缺失且无跨帖标题，尝试从纯文本头部提取“username:”兜底
+    if username.is_empty() && title_text.is_none() {
+        let title_plain =
+            strip_tag_block_with_predicate(&title_without_cat, "div", |a| {
+                attrs_has_class(a, "quote-title__text-content")
+            });
+        let candidate = collapse_whitespace(&decode_basic_entities(&strip_all_tags(&title_plain)))
+            .trim_end_matches([':', '：'])
+            .trim()
+            .to_string();
+        if !candidate.is_empty() {
+            username = candidate;
+        }
+    }
+
+    // 5. 清洗引文正文（缺失 <blockquote> 时剥离 .title 后回退）
+    let body_raw = if !bq_inner.trim().is_empty() {
+        bq_inner
+    } else {
+        strip_tag_block_with_predicate(inner, "div", |a| attrs_has_class(a, "title"))
+    };
+    let body_html = preprocess_discourse_html_fragment(&body_raw, base, scheme);
+
+    QuoteCardBlock {
+        username,
+        display_name,
+        avatar_url,
+        title_text,
+        title_href,
+        topic_id,
+        post_number,
+        category_name,
+        category_color,
+        body_html,
+    }
+}
+
 /// 将 HTML 属性 `attr="/..."` 或 `attr="//..."` 补全为绝对 URL。
 fn absolutize_attr(input: &str, attr: &str, base: &str, scheme: &str) -> String {
     let mut result = input.to_string();
@@ -925,5 +1293,61 @@ mod tests {
         );
         assert_eq!(blocks[1].language.as_deref(), Some("bash"));
         assert_eq!(blocks[1].code, "echo \"hello\"");
+    }
+
+    #[test]
+    fn wraps_inline_emojis_and_splits_quote_cards() {
+        let cooked = r#"
+<p>前缀文字<img src="/images/emoji/twemoji/rocket.png?v=16" title=":rocket:" class="emoji" alt=":rocket:">后缀文字</p>
+<aside class="quote no-group" data-username="alice" data-display-name="Alice" data-post="3" data-topic="1001">
+  <div class="title">
+    <div class="quote-controls"></div>
+    <img alt="" width="24" height="24" src="/user_avatar/linux.do/alice/{size}/10.png" class="avatar">
+    <div class="quote-title__text-content"><a href="/t/demo-topic/1001/3">示例主题标题</a></div>
+    <a class="badge-category__wrapper" href="/c/dev/4"><span class="badge-category" style="--category-badge-color: #0088CC;"><span class="badge-category__name">开发调优</span></span></a>
+  </div>
+  <blockquote>
+    <p>引用内包含表情<img src="/images/emoji/noto/heart.png" class="emoji only-emoji" alt=":heart:">结束</p>
+  </blockquote>
+</aside>
+<p>尾部总结</p>
+"#;
+
+        let blocks = parse_discourse_content_blocks(cooked, "https://linux.do");
+        assert_eq!(blocks.len(), 3);
+
+        let PostContentBlock::Html(lead) = &blocks[0] else {
+            panic!("首块应为普通 HTML");
+        };
+        assert!(lead.contains(
+            r#"<span><img src="https://linux.do/images/emoji/twemoji/rocket.png?v=16" alt=":rocket:" class="emoji" width="20" height="20"></span>"#
+        ));
+
+        let PostContentBlock::QuoteCard(quote) = &blocks[1] else {
+            panic!("第二块应为 QuoteCard");
+        };
+        assert_eq!(quote.username, "alice");
+        assert_eq!(quote.display_name.as_deref(), Some("Alice"));
+        assert_eq!(quote.topic_id, Some(1001));
+        assert_eq!(quote.post_number, Some(3));
+        assert_eq!(
+            quote.avatar_url.as_deref(),
+            Some("https://linux.do/user_avatar/linux.do/alice/48/10.png")
+        );
+        assert_eq!(quote.title_text.as_deref(), Some("示例主题标题"));
+        assert_eq!(
+            quote.title_href.as_deref(),
+            Some("https://linux.do/t/demo-topic/1001/3")
+        );
+        assert_eq!(quote.category_name.as_deref(), Some("开发调优"));
+        assert_eq!(quote.category_color.as_deref(), Some("#0088CC"));
+        assert!(quote.body_html.contains(
+            r#"<span><img src="https://linux.do/images/emoji/noto/heart.png" alt=":heart:" class="emoji" width="32" height="32"></span>"#
+        ));
+
+        let PostContentBlock::Html(tail) = &blocks[2] else {
+            panic!("尾块应为普通 HTML");
+        };
+        assert!(tail.contains("尾部总结"));
     }
 }

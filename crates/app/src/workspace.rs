@@ -57,8 +57,9 @@ use linuxdo_discourse::{
 };
 use linuxdo_media::{DiskMediaCache, MediaCacheStats};
 use linuxdo_richtext::{
-    CodeBlock, PostImage, TocEntry, extract_code_blocks, extract_html_toc,
-    extract_internal_topic_id, extract_post_images, preprocess_discourse_html,
+    CodeBlock, PostContentBlock, PostImage, TocEntry, extract_code_blocks, extract_html_toc,
+    extract_internal_topic_id, extract_post_images, parse_discourse_content_blocks,
+    preprocess_discourse_html,
 };
 use tokio::{runtime::Runtime, sync::oneshot};
 use tracing::{debug, info, warn};
@@ -90,6 +91,7 @@ const MAX_VISIBLE_TOP_TAGS: usize = 18;
 pub(crate) struct RenderedPost {
     pub post: TopicPost,
     pub clean_html: SharedString,
+    pub content_blocks: Vec<PostContentBlock>,
     pub toc_entries: Vec<TocEntry>,
     pub images: Vec<PostImage>,
     pub code_blocks: Vec<CodeBlock>,
@@ -97,12 +99,14 @@ pub(crate) struct RenderedPost {
 
 fn build_rendered_post(post: TopicPost) -> RenderedPost {
     let clean_html: SharedString = preprocess_discourse_html(&post.cooked, SITE_ORIGIN).into();
+    let content_blocks = parse_discourse_content_blocks(&post.cooked, SITE_ORIGIN);
     let toc_entries = extract_html_toc(&post.cooked);
     let images = extract_post_images(&post.cooked, SITE_ORIGIN);
     let code_blocks = extract_code_blocks(&post.cooked);
     RenderedPost {
         post,
         clean_html,
+        content_blocks,
         toc_entries,
         images,
         code_blocks,
@@ -161,7 +165,8 @@ pub(crate) struct QuotedPostPreview {
     #[allow(dead_code)]
     pub topic_id: u64,
     pub post: TopicPost,
-    pub clean_html: SharedString,
+    pub content_blocks: Vec<PostContentBlock>,
+    pub images: Vec<PostImage>,
 }
 
 /// Markdown 编辑器工作模式。
@@ -2339,7 +2344,8 @@ impl WorkspaceView {
             self.quoted_post_preview = Some(QuotedPostPreview {
                 topic_id,
                 post: found.post.clone(),
-                clean_html: found.clean_html.clone(),
+                content_blocks: found.content_blocks.clone(),
+                images: found.images.clone(),
             });
             cx.notify();
             return;
@@ -2373,12 +2379,14 @@ impl WorkspaceView {
                             .or_else(|| data.posts.first())
                             .cloned();
                         if let Some(post) = target_post {
-                            let clean_html: SharedString =
-                                preprocess_discourse_html(&post.cooked, SITE_ORIGIN).into();
+                            let content_blocks =
+                                parse_discourse_content_blocks(&post.cooked, SITE_ORIGIN);
+                            let images = extract_post_images(&post.cooked, SITE_ORIGIN);
                             view.quoted_post_preview = Some(QuotedPostPreview {
                                 topic_id,
                                 post,
-                                clean_html,
+                                content_blocks,
+                                images,
                             });
                         } else {
                             view.show_notice(format!("未找到 #{target_post_number} 楼原文"), cx);
@@ -3353,25 +3361,60 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    fn spawn_open_external_url(
+        &self,
+        target_url: String,
+        err_prefix: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let url_clone = target_url.clone();
+            let res = spawn_blocking_io(&tokio_rt, move || open_external_url(&url_clone)).await;
+            let err_msg = match res {
+                Ok(Ok(())) => return,
+                Ok(Err(err)) | Err(err) => format!("{err:#}"),
+            };
+            let _ = this.update(cx, |view, cx| {
+                view.show_error(format!("{err_prefix}（{target_url}）: {err_msg}"), false, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn spawn_open_local_directory(
+        &self,
+        dir: std::path::PathBuf,
+        err_prefix: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = spawn_blocking_io(&tokio_rt, move || {
+                std::fs::create_dir_all(&dir)?;
+                open_local_directory(&dir)
+            })
+            .await;
+            let err_msg = match res {
+                Ok(Ok(())) => return,
+                Ok(Err(err)) | Err(err) => format!("{err:#}"),
+            };
+            let _ = this.update(cx, |view, cx| {
+                view.show_error(format!("{err_prefix}: {err_msg}"), false, cx);
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn open_logs_folder(&mut self, cx: &mut Context<Self>) {
-        let dir = logs_dir();
-        if let Err(err) = std::fs::create_dir_all(&dir).and_then(|()| {
-            open_local_directory(&dir).map_err(std::io::Error::other)
-        }) {
-            self.show_error(format!("打开日志目录失败: {err}"), false, cx);
-        }
+        self.spawn_open_local_directory(logs_dir(), "打开日志目录失败", cx);
     }
 
     pub(crate) fn open_data_folder(&mut self, cx: &mut Context<Self>) {
-        let dir = app_data_dir();
-        if let Err(err) = std::fs::create_dir_all(&dir).and_then(|()| {
-            open_local_directory(&dir).map_err(std::io::Error::other)
-        }) {
-            self.show_error(format!("打开本地数据目录失败: {err}"), false, cx);
-        }
+        self.spawn_open_local_directory(app_data_dir(), "打开本地数据目录失败", cx);
     }
 
-    /// 统一打开外部链接：支持按用户设置分流到内置 WebView2 浏览器或系统默认浏览器。
+    /// 统一打开外部链接：支持按用户设置分流到内置 WebView2 浏览器或系统默认浏览器（全程脱离 UI 主线程调用 `ShellExecuteW`）。
     pub(crate) fn open_external_link(
         &mut self,
         raw_url: &str,
@@ -3381,15 +3424,11 @@ impl WorkspaceView {
         let trimmed = raw_url.trim();
         let lower = trimmed.to_ascii_lowercase();
         if !(lower.starts_with("https://") || lower.starts_with("http://")) {
-            if let Err(err) = open_external_url(trimmed) {
-                self.show_error(format!("打开链接失败（{trimmed}）: {err:#}"), false, cx);
-            }
+            self.spawn_open_external_url(trimmed.to_string(), "打开链接失败", cx);
             return;
         }
         if !self.app_settings.open_external_links_in_webview {
-            if let Err(err) = open_external_url(trimmed) {
-                self.show_error(format!("打开外部浏览器失败（{trimmed}）: {err:#}"), false, cx);
-            }
+            self.spawn_open_external_url(trimmed.to_string(), "打开外部浏览器失败", cx);
             return;
         }
 
@@ -3422,7 +3461,10 @@ impl WorkspaceView {
             };
             if let Some(err_msg) = failed {
                 warn!(url = %target_url, error = %err_msg, "内置 WebView2 浏览失败，回退至系统浏览器");
-                if let Err(ext_err) = open_external_url(&target_url) {
+                let url_fallback = target_url.clone();
+                let ext_res =
+                    spawn_blocking_io(&tokio_rt, move || open_external_url(&url_fallback)).await;
+                if let Ok(Err(ext_err)) | Err(ext_err) = ext_res {
                     let _ = this.update(cx, |view, cx| {
                         view.show_error(
                             format!("打开链接失败（{target_url}）: {ext_err:#}"),
@@ -8485,11 +8527,19 @@ impl WorkspaceView {
         if self.oauth_waiting
             && let Some(existing) = &self.pending_oauth_session
         {
-            if let Err(err) = open_external_url(existing.authorize_url()) {
-                self.show_error(format!("重新拉起系统浏览器失败: {err:#}"), false, cx);
-            } else {
-                self.show_persistent_notice("已重新拉起系统浏览器授权页面", cx);
-            }
+            let auth_url = existing.authorize_url().to_string();
+            let tokio_rt = self.tokio_rt.clone();
+            self.show_persistent_notice("正在拉起系统默认浏览器授权页面...", cx);
+            cx.spawn(async move |this, cx| {
+                let res = spawn_blocking_io(&tokio_rt, move || open_external_url(&auth_url)).await;
+                let _ = this.update(cx, |view, cx| match res {
+                    Ok(Ok(())) => view.show_persistent_notice("已重新拉起系统浏览器授权页面", cx),
+                    Ok(Err(err)) | Err(err) => {
+                        view.show_error(format!("重新拉起系统浏览器失败: {err:#}"), false, cx);
+                    }
+                });
+            })
+            .detach();
             return;
         }
 
@@ -8510,16 +8560,19 @@ impl WorkspaceView {
             match prep_res {
                 Ok(Ok(session)) => {
                     let url = session.authorize_url().to_string();
-                    let open_res = open_external_url(&url);
+                    let url_for_shell = url.clone();
+                    let open_res =
+                        spawn_blocking_io(&tokio_rt, move || open_external_url(&url_for_shell))
+                            .await;
                     let _ = this.update(cx, |view, cx| match open_res {
-                        Ok(()) => {
+                        Ok(Ok(())) => {
                             view.pending_oauth_session = Some(session);
                             view.show_persistent_notice(
                                 "已拉起系统默认浏览器，请在网页点击「授权」完成登录",
                                 cx,
                             );
                         }
-                        Err(err) => {
+                        Ok(Err(err)) | Err(err) => {
                             view.oauth_waiting = false;
                             view.show_error(format!("打开系统浏览器失败: {err:#}"), false, cx);
                         }

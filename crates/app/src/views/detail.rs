@@ -8,7 +8,7 @@ use std::{
 
 use gpui_kit::{
     AnyElement, App, Bounds, ClickEvent, Context, InteractiveElement as _, IntoElement, MouseButton,
-    MouseDownEvent, ObjectFit, ParentElement as _, Pixels, SharedString,
+    MouseDownEvent, ObjectFit, ParentElement as _, Pixels, Refineable as _, SharedString,
     StatefulInteractiveElement as _, Styled, StyledImage as _, WeakEntity,
     assets::IconName as LucideIcon,
     component::{
@@ -25,11 +25,13 @@ use gpui_kit::{
 use linuxdo_core::time::format_relative_cn;
 use linuxdo_discourse::{TopicDetailData, TopicPost};
 use linuxdo_richtext::{
-    CodeBlock, apply_pangu_spacing, apply_pangu_spacing_html, extract_internal_topic_id,
+    CodeBlock, PostContentBlock, PostImage, QuoteCardBlock, apply_pangu_spacing,
+    apply_pangu_spacing_html, extract_internal_topic_id,
 };
 
 use super::components::{
-    build_text_tooltip, format_compact_count, render_category_icon, render_round_avatar,
+    build_text_tooltip, format_compact_count, quote_shell_style, render_category_icon,
+    render_round_avatar, style_rich_text_view,
 };
 use crate::{
     theme::{ClaudePalette, resolve_category_color},
@@ -846,9 +848,13 @@ impl WorkspaceView {
                 summary.filter(|s| !s.summarized_text.trim().is_empty()),
                 |col, sum| {
                     col.child(
-                        TextView::markdown(
-                            ("topic-ai-summary-md", topic_id as usize),
-                            sum.summarized_text.clone(),
+                        style_rich_text_view(
+                            TextView::markdown(
+                                ("topic-ai-summary-md", topic_id as usize),
+                                sum.summarized_text.clone(),
+                            ),
+                            palette,
+                            true,
                         )
                         .text_size(px(13.5))
                         .line_height(px(21.))
@@ -1565,29 +1571,18 @@ impl WorkspaceView {
                                     ),
                             ),
                     )
-                    // 2. 通透舒适的正文区
-                    .child({
-                        let display_html: SharedString = if pangu_spacing {
-                            apply_pangu_spacing_html(rendered.clean_html.as_ref()).into()
-                        } else {
-                            rendered.clean_html.clone()
-                        };
-                        TextView::html(
-                            ("post-body", post_id_usize * 2 + usize::from(pangu_spacing)),
-                            display_html,
-                        )
-                        .w_full()
-                        .text_size(px(body_font_px))
-                        .line_height(px(body_font_px * 1.65))
-                        .selectable(true)
-                        .on_link_click({
-                            let weak_view = weak_view.clone();
-                            move |url, _event, _window, cx| {
-                                tracing::debug!(topic_id, url = %url, "点击楼层正文链接");
-                                Self::handle_post_link_click(url.as_ref(), &weak_view, cx);
-                            }
-                        })
-                    })
+                    // 2. 通透舒适的正文区（支持行内 Emoji 与对齐 CFluxDo 的原生引用卡片）
+                    .child(Self::render_post_content_blocks(
+                        "post-body",
+                        post_id_usize,
+                        &rendered.content_blocks,
+                        &rendered.images,
+                        topic_id,
+                        body_font_px,
+                        pangu_spacing,
+                        palette,
+                        &weak_view,
+                    ))
                     // 2b. 附图缩略预览条（默认隐藏，仅经三个点更多菜单切换展开）
                     .when(images_expanded && !rendered.images.is_empty(), |post_col| {
                         let all_imgs = rendered.images.clone();
@@ -2856,9 +2851,296 @@ impl WorkspaceView {
             .child(icon)
     }
 
-    /// 处理正文内超链接：站内 `/t/...` 切帖跳转，外部 URL 经协议校验交由默认浏览器。
+    /// 按结构化内容块渲染楼层正文：普通 HTML 段落组与原生 CFluxDo 风格 `<aside class="quote">` 引用卡片。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_post_content_blocks(
+        scope_prefix: &'static str,
+        post_id_usize: usize,
+        blocks: &[PostContentBlock],
+        post_images: &[PostImage],
+        current_topic_id: u64,
+        body_font_px: f32,
+        pangu_spacing: bool,
+        palette: &ClaudePalette,
+        weak_view: &WeakEntity<Self>,
+    ) -> AnyElement {
+        if blocks.is_empty() {
+            return div().into_any_element();
+        }
+
+        v_flex()
+            .w_full()
+            .gap_2()
+            .children(blocks.iter().enumerate().map(|(block_idx, block)| match block {
+                PostContentBlock::Html(raw_html) => {
+                    let display_html: SharedString = if pangu_spacing {
+                        apply_pangu_spacing_html(raw_html).into()
+                    } else {
+                        raw_html.clone().into()
+                    };
+                    let elem_idx =
+                        post_id_usize * 200 + block_idx * 2 + usize::from(pangu_spacing);
+                    let imgs = post_images.to_vec();
+                    let weak = weak_view.clone();
+                    style_rich_text_view(
+                        TextView::html((scope_prefix, elem_idx), display_html),
+                        palette,
+                        false,
+                    )
+                    .w_full()
+                    .text_size(px(body_font_px))
+                    .line_height(px(body_font_px * 1.65))
+                    .selectable(true)
+                    .on_link_click(move |url, _event, _window, cx| {
+                        tracing::debug!(current_topic_id, url = %url, "点击楼层正文链接");
+                        Self::handle_post_link_click_with_images(url.as_ref(), &imgs, &weak, cx);
+                    })
+                    .into_any_element()
+                }
+                PostContentBlock::QuoteCard(quote) => Self::render_quote_card_block(
+                    scope_prefix,
+                    post_id_usize,
+                    block_idx,
+                    quote,
+                    post_images,
+                    current_topic_id,
+                    body_font_px,
+                    pangu_spacing,
+                    palette,
+                    weak_view,
+                ),
+            }))
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_quote_card_block(
+        scope_prefix: &'static str,
+        post_id_usize: usize,
+        block_idx: usize,
+        quote: &QuoteCardBlock,
+        post_images: &[PostImage],
+        current_topic_id: u64,
+        body_font_px: f32,
+        pangu_spacing: bool,
+        palette: &ClaudePalette,
+        weak_view: &WeakEntity<Self>,
+    ) -> AnyElement {
+        let display_user = quote
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(quote.username.as_str());
+        let has_header = quote.avatar_url.is_some()
+            || !display_user.is_empty()
+            || quote.title_text.is_some()
+            || quote.category_name.is_some()
+            || quote.topic_id.is_some()
+            || quote.post_number.is_some();
+
+        let target_url = quote.title_href.clone().or_else(|| {
+            quote.topic_id.map(|tid| match quote.post_number {
+                Some(pno) => format!("{SITE_ORIGIN}/t/{tid}/{pno}"),
+                None => format!("{SITE_ORIGIN}/t/{tid}"),
+            })
+        });
+
+        let quote_box_style = quote_shell_style(palette, false);
+        v_flex()
+            .w_full()
+            .my_1()
+            .gap_1p5()
+            .map(|mut box_div| {
+                box_div.style().refine(&quote_box_style);
+                box_div
+            })
+            .when(has_header, |card| {
+                card.child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .min_w_0()
+                        .when(quote.avatar_url.is_some() || !display_user.is_empty(), |row| {
+                            let avatar_label = if display_user.is_empty() {
+                                "?"
+                            } else {
+                                display_user
+                            };
+                            row.child(render_round_avatar(
+                                quote.avatar_url.as_deref(),
+                                avatar_label,
+                                px(22.),
+                                palette,
+                                None,
+                                false,
+                            ))
+                        })
+                        .when(!display_user.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(13.))
+                                    .font_medium()
+                                    .text_color(palette.text_secondary)
+                                    .child(format!("{display_user}:")),
+                            )
+                        })
+                        .when_some(quote.title_text.as_ref(), |row, title_text| {
+                            let title_str = title_text.clone();
+                            let weak_title = weak_view.clone();
+                            let href_opt = target_url.clone();
+                            let imgs = post_images.to_vec();
+                            let tid_opt = quote.topic_id;
+                            let pno_opt = quote.post_number;
+                            let title_id = format!("{scope_prefix}-qt-title");
+                            row.child(
+                                div()
+                                    .id((SharedString::from(title_id), post_id_usize * 100 + block_idx))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(13.))
+                                    .font_medium()
+                                    .text_color(palette.accent)
+                                    .cursor_pointer()
+                                    .hover(|s| s.underline())
+                                    .tooltip(build_text_tooltip("点击跳转至被引用话题/楼层"))
+                                    .on_click(move |_, _, cx| {
+                                        if let Some(href) = &href_opt {
+                                            Self::handle_post_link_click_with_images(
+                                                href,
+                                                &imgs,
+                                                &weak_title,
+                                                cx,
+                                            );
+                                        } else if let Some(tid) = tid_opt {
+                                            let _ = weak_title.update(cx, |view, cx| {
+                                                view.select_topic(tid, pno_opt, cx);
+                                            });
+                                        }
+                                    })
+                                    .child(title_str),
+                            )
+                        })
+                        .when_some(quote.category_name.as_ref(), |row, cat_name| {
+                            let hex = quote
+                                .category_color
+                                .as_deref()
+                                .unwrap_or("8C827A")
+                                .trim_start_matches('#');
+                            let cat_color = resolve_category_color(hex, palette.dark);
+                            row.child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_1p5()
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(palette.background.opacity(0.65))
+                                    .border_1()
+                                    .border_color(palette.border.opacity(0.65))
+                                    .child(div().w(px(6.)).h(px(6.)).rounded(px(2.)).bg(cat_color))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(palette.text_secondary)
+                                            .child(cat_name.clone()),
+                                    ),
+                            )
+                        })
+                        .when(
+                            quote.title_text.is_none()
+                                && (quote.topic_id.is_some() || quote.post_number.is_some()),
+                            |row| {
+                                let weak_jump = weak_view.clone();
+                                let tid_opt = quote.topic_id;
+                                let pno_opt = quote.post_number;
+                                let label = match pno_opt {
+                                    Some(pno) => format!("查看 #{pno}"),
+                                    None => "查看原帖".to_string(),
+                                };
+                                let jump_id = format!("{scope_prefix}-qt-jump");
+                                row.child(div().flex_1()).child(
+                                    h_flex()
+                                        .id((SharedString::from(jump_id), post_id_usize * 100 + block_idx))
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .gap_1()
+                                        .px_1p5()
+                                        .py(px(2.))
+                                        .rounded(px(6.))
+                                        .cursor_pointer()
+                                        .text_size(px(11.5))
+                                        .text_color(palette.text_muted)
+                                        .hover(|s| {
+                                            s.bg(palette.surface2).text_color(palette.accent)
+                                        })
+                                        .tooltip(build_text_tooltip("查看或跳转至被引用楼层"))
+                                        .on_click(move |_, _, cx| {
+                                            let _ = weak_jump.update(cx, |view, cx| {
+                                                let target_tid = tid_opt.unwrap_or(current_topic_id);
+                                                if target_tid == current_topic_id
+                                                    && let Some(pno) = pno_opt
+                                                {
+                                                    view.open_quoted_post_preview(pno, cx);
+                                                } else if target_tid > 0 {
+                                                    view.select_topic(target_tid, pno_opt, cx);
+                                                }
+                                            });
+                                        })
+                                        .child(label)
+                                        .child(Icon::new(IconName::ChevronRight).size(px(11.))),
+                                )
+                            },
+                        ),
+                )
+            })
+            .when(!quote.body_html.trim().is_empty(), |card| {
+                let display_html: SharedString = if pangu_spacing {
+                    apply_pangu_spacing_html(&quote.body_html).into()
+                } else {
+                    quote.body_html.clone().into()
+                };
+                let elem_idx =
+                    post_id_usize * 200 + block_idx * 2 + usize::from(pangu_spacing) + 1;
+                let imgs = post_images.to_vec();
+                let weak = weak_view.clone();
+                let body_id = format!("{scope_prefix}-qt-body");
+                let quote_font = (body_font_px * 0.94).max(13.);
+                card.child(
+                    style_rich_text_view(
+                        TextView::html((SharedString::from(body_id), elem_idx), display_html),
+                        palette,
+                        true,
+                    )
+                    .w_full()
+                    .text_size(px(quote_font))
+                    .line_height(px((quote_font * 1.55).max(20.)))
+                    .text_color(palette.text_secondary)
+                    .selectable(true)
+                    .on_link_click(move |url, _event, _window, cx| {
+                        Self::handle_post_link_click_with_images(url.as_ref(), &imgs, &weak, cx);
+                    }),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// 处理正文内超链接：优先跳转站内话题，其次命中本楼或常见图片直链打开原生灯箱，其余走外部链接。
     pub(crate) fn handle_post_link_click(
         raw_url: &str,
+        weak_view: &WeakEntity<Self>,
+        cx: &mut App,
+    ) {
+        Self::handle_post_link_click_with_images(raw_url, &[], weak_view, cx);
+    }
+
+    /// 处理楼层正文超链接，支持将图片链接直接分发给原生放大灯箱。
+    pub(crate) fn handle_post_link_click_with_images(
+        raw_url: &str,
+        post_images: &[PostImage],
         weak_view: &WeakEntity<Self>,
         cx: &mut App,
     ) {
@@ -2871,16 +3153,104 @@ impl WorkspaceView {
             return;
         }
 
-        let resolved = if raw_url.starts_with('/') {
-            format!("{SITE_ORIGIN}{raw_url}")
-        } else {
-            raw_url.to_string()
-        };
+        let resolved = resolve_post_link_url(raw_url);
+        if let Some(matched_idx) = match_post_image_index(&resolved, post_images) {
+            let imgs = post_images.to_vec();
+            let _ = weak_view.update(cx, |view, cx| {
+                view.open_lightbox(imgs, matched_idx, cx);
+            });
+            return;
+        }
+
+        if is_probable_image_url(&resolved) {
+            let single = PostImage {
+                src: resolved.clone(),
+                full_url: resolved,
+                alt: String::new(),
+            };
+            let _ = weak_view.update(cx, |view, cx| {
+                view.open_lightbox(vec![single], 0, cx);
+            });
+            return;
+        }
 
         let _ = weak_view.update(cx, |view, cx| {
             view.open_external_link(&resolved, "外链浏览 - Linux.do", cx);
         });
     }
+}
+
+fn resolve_post_link_url(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    if trimmed.starts_with("//") {
+        let scheme = SITE_ORIGIN.split("://").next().unwrap_or("https");
+        format!("{scheme}:{trimmed}")
+    } else if trimmed.starts_with('/') {
+        format!("{SITE_ORIGIN}{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn normalize_url_for_image_match(raw: &str, strip_query: bool) -> String {
+    let resolved = resolve_post_link_url(raw);
+    let no_frag = resolved.split('#').next().unwrap_or(&resolved);
+    let core = if strip_query {
+        no_frag.split('?').next().unwrap_or(no_frag)
+    } else {
+        no_frag
+    };
+    core.trim_end_matches('/').to_string()
+}
+
+fn match_post_image_index(resolved_url: &str, post_images: &[PostImage]) -> Option<usize> {
+    if post_images.is_empty() {
+        return None;
+    }
+    let exact_target = normalize_url_for_image_match(resolved_url, false);
+    if let Some(idx) = post_images.iter().position(|item| {
+        normalize_url_for_image_match(&item.full_url, false).eq_ignore_ascii_case(&exact_target)
+            || normalize_url_for_image_match(&item.src, false).eq_ignore_ascii_case(&exact_target)
+    }) {
+        return Some(idx);
+    }
+    let path_target = normalize_url_for_image_match(resolved_url, true);
+    if path_target.is_empty() {
+        return None;
+    }
+    post_images.iter().position(|item| {
+        normalize_url_for_image_match(&item.full_url, true).eq_ignore_ascii_case(&path_target)
+            || normalize_url_for_image_match(&item.src, true).eq_ignore_ascii_case(&path_target)
+    })
+}
+
+/// 判断点击的正文链接是否指向可直接打开原生灯箱查看的图片地址。
+pub(crate) fn is_probable_image_url(raw_url: &str) -> bool {
+    let resolved = resolve_post_link_url(raw_url);
+    let lower = resolved.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        return false;
+    }
+    let no_frag = lower.split('#').next().unwrap_or(&lower);
+    let path = no_frag.split('?').next().unwrap_or(no_frag);
+    if path.contains("/images/emoji/")
+        || path.contains("/emoji/")
+        || path.contains("/user_avatar/")
+        || path.contains("/letter_avatar")
+        || path.ends_with("transparent.png")
+    {
+        return false;
+    }
+    let has_img_ext = [
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".svg", ".ico",
+    ]
+    .iter()
+    .any(|ext| path.ends_with(ext));
+    let is_discourse_upload_img = path.contains("/uploads/default/original/")
+        || path.contains("/uploads/default/optimized/")
+        || path.contains("ldstatic.com/original/")
+        || path.contains("ldstatic.com/optimized/");
+    has_img_ext || is_discourse_upload_img
 }
 
 fn reaction_unicode_emoji(id: &str) -> Option<&'static str> {
@@ -2968,4 +3338,45 @@ pub(crate) fn render_reaction_glyph(id: &str, glyph_size: Pixels) -> AnyElement 
         .h(glyph_size)
         .object_fit(ObjectFit::Contain)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_post_image_urls_and_matches_lightbox_index() {
+        assert!(is_probable_image_url(
+            "https://cdn3.ldstatic.com/original/4X/3/b/2/3b2451c3ae2148204969f12da746773f70ec313c.jpeg"
+        ));
+        assert!(is_probable_image_url("/uploads/default/original/1X/a.png?v=1"));
+        assert!(!is_probable_image_url("https://linux.do/images/emoji/noto/heart.png"));
+        assert!(!is_probable_image_url("https://linux.do/user_avatar/linux.do/alice/48/1.png"));
+        assert!(!is_probable_image_url("https://linux.do/t/topic/12345"));
+
+        let imgs = vec![
+            PostImage {
+                src: "https://linux.do/uploads/default/optimized/1X/a_thumb.png".into(),
+                full_url: "https://linux.do/uploads/default/original/1X/a.png".into(),
+                alt: "first".into(),
+            },
+            PostImage {
+                src: "https://cdn3.ldstatic.com/optimized/4X/b_thumb.jpeg".into(),
+                full_url: "https://cdn3.ldstatic.com/original/4X/b.jpeg".into(),
+                alt: "second".into(),
+            },
+        ];
+        assert_eq!(
+            match_post_image_index("https://cdn3.ldstatic.com/original/4X/b.jpeg", &imgs),
+            Some(1)
+        );
+        assert_eq!(
+            match_post_image_index("https://linux.do/uploads/default/optimized/1X/a_thumb.png?w=800", &imgs),
+            Some(0)
+        );
+        assert_eq!(
+            match_post_image_index("https://example.com/other.png", &imgs),
+            None
+        );
+    }
 }

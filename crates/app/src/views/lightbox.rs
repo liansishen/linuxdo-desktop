@@ -7,9 +7,7 @@ use gpui_kit::{
     component::{
         Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
         button::{Button, ButtonVariants as _},
-        h_flex,
-        text::TextView,
-        v_flex,
+        h_flex, v_flex,
     },
     div, img, prelude::FluentBuilder as _, px, rgb, rgba,
 };
@@ -429,26 +427,17 @@ impl WorkspaceView {
                                         .max_h(px(360.))
                                         .overflow_y_scroll()
                                         .p_4()
-                                        .child(
-                                            TextView::html(
-                                                ("quoted-post-preview", post_id_usize),
-                                                preview.clean_html.clone(),
-                                            )
-                                            .w_full()
-                                            .text_size(px(14.5))
-                                            .line_height(px(24.))
-                                            .selectable(true)
-                                            .on_link_click({
-                                                let weak_view = weak_view.clone();
-                                                move |url, _event, _window, cx| {
-                                                    Self::handle_post_link_click(
-                                                        url.as_ref(),
-                                                        &weak_view,
-                                                        cx,
-                                                    );
-                                                }
-                                            }),
-                                        ),
+                                        .child(Self::render_post_content_blocks(
+                                            "quoted-preview-block",
+                                            post_id_usize,
+                                            &preview.content_blocks,
+                                            &preview.images,
+                                            preview.topic_id,
+                                            14.5,
+                                            self.app_settings.display_pangu_spacing,
+                                            palette,
+                                            &weak_view,
+                                        )),
                                 ),
                         )
                         // 底部操作栏
