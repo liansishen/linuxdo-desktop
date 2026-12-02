@@ -3,7 +3,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
@@ -15,6 +18,14 @@ pub const DEFAULT_MEM_CACHE_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_DISK_CACHE_BYTES: u64 = 300 * 1024 * 1024;
 /// 单条媒体允许缓存的最大字节数：16 MB。
 pub const MAX_CACHEABLE_MEDIA_BYTES: usize = 16 * 1024 * 1024;
+
+/// 判定媒体 URL 是否属于用户头像资源（用于分类统计与分项清理）。
+pub fn is_avatar_media_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("/user_avatar/")
+        || lower.contains("/letter_avatar_proxy/")
+        || lower.contains("/external_avatar/")
+}
 
 /// 缓存命中的媒体数据描述。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,17 +41,22 @@ pub trait MediaCache: Send + Sync {
     fn get_cached(&self, url: &str) -> Result<Option<CachedMedia>>;
 }
 
-/// 缓存容量与条目统计（供设置页展示与清理参考）。
+/// 缓存容量与条目统计（供设置页展示与分类清理参考）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaCacheStats {
     pub mem_entries: usize,
     pub mem_bytes: usize,
     pub disk_entries: usize,
     pub disk_bytes: u64,
+    pub avatar_entries: usize,
+    pub avatar_bytes: u64,
+    pub post_image_entries: usize,
+    pub post_image_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
 struct MemEntry {
+    url: String,
     mime_type: String,
     bytes: Vec<u8>,
 }
@@ -73,7 +89,7 @@ impl MemoryLru {
         Some((entry.mime_type, entry.bytes))
     }
 
-    fn put(&mut self, key: &str, mime_type: &str, bytes: &[u8]) {
+    fn put(&mut self, key: &str, url: &str, mime_type: &str, bytes: &[u8]) {
         if self.max_bytes == 0 || bytes.is_empty() || bytes.len() > self.max_bytes {
             return;
         }
@@ -93,6 +109,7 @@ impl MemoryLru {
         self.entries.insert(
             key.to_string(),
             MemEntry {
+                url: url.to_string(),
                 mime_type: mime_type.to_string(),
                 bytes: bytes.to_vec(),
             },
@@ -114,7 +131,7 @@ impl MemoryLru {
 /// 线程安全的「内存 LRU + 磁盘目录 LRU」双层媒体缓存。
 pub struct DiskMediaCache {
     cache_dir: PathBuf,
-    max_disk_bytes: u64,
+    max_disk_bytes: AtomicU64,
     memory: Mutex<MemoryLru>,
     disk_lock: Mutex<()>,
 }
@@ -127,7 +144,7 @@ impl DiskMediaCache {
         }
         Self {
             cache_dir,
-            max_disk_bytes,
+            max_disk_bytes: AtomicU64::new(max_disk_bytes),
             memory: Mutex::new(MemoryLru::new(max_mem_bytes)),
             disk_lock: Mutex::new(()),
         }
@@ -136,6 +153,21 @@ impl DiskMediaCache {
     /// 使用桌面端默认限制（64 MB 内存 + 300 MB 磁盘）创建缓存实例。
     pub fn default_limits(cache_dir: PathBuf) -> Self {
         Self::new(cache_dir, DEFAULT_MEM_CACHE_BYTES, DEFAULT_DISK_CACHE_BYTES)
+    }
+
+    /// 返回当前磁盘缓存上限（字节）。
+    pub fn max_disk_bytes(&self) -> u64 {
+        self.max_disk_bytes.load(Ordering::Relaxed)
+    }
+
+    /// 热更新磁盘缓存上限并在超过新上限时立即按 LRU 淘汰旧文件。
+    pub fn set_max_disk_bytes(&self, max_bytes: u64) {
+        self.max_disk_bytes.store(max_bytes, Ordering::Relaxed);
+        let _guard = match self.disk_lock.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        self.evict_disk_if_needed();
     }
 
     /// 返回当前缓存目录路径。
@@ -162,7 +194,7 @@ impl DiskMediaCache {
             let _ = file.set_modified(SystemTime::now());
         }
         if let Ok(mut mem) = self.memory.lock() {
-            mem.put(&key, &mime_type, &bytes);
+            mem.put(&key, url, &mime_type, &bytes);
         }
         Some((mime_type, bytes))
     }
@@ -181,10 +213,10 @@ impl DiskMediaCache {
         };
 
         if let Ok(mut mem) = self.memory.lock() {
-            mem.put(&key, mime, bytes);
+            mem.put(&key, url, mime, bytes);
         }
 
-        if self.max_disk_bytes == 0 {
+        if self.max_disk_bytes.load(Ordering::Relaxed) == 0 {
             return;
         }
 
@@ -213,7 +245,7 @@ impl DiskMediaCache {
         }
     }
 
-    /// 统计当前内存与磁盘缓存占有情况。
+    /// 统计当前内存与磁盘缓存占有情况（按头像与帖子图片分类统计）。
     pub fn stats(&self) -> MediaCacheStats {
         let (mem_entries, mem_bytes) = self
             .memory
@@ -223,14 +255,31 @@ impl DiskMediaCache {
 
         let mut disk_entries = 0usize;
         let mut disk_bytes = 0u64;
+        let mut avatar_entries = 0usize;
+        let mut avatar_bytes = 0u64;
+        let mut post_image_entries = 0usize;
+        let mut post_image_bytes = 0u64;
         if let Ok(read_dir) = fs::read_dir(&self.cache_dir) {
             for entry in read_dir.flatten() {
                 let path = entry.path();
                 if path.extension().and_then(|e| e.to_str()) == Some("bin")
                     && let Ok(meta) = entry.metadata()
                 {
+                    let len = meta.len();
                     disk_entries += 1;
-                    disk_bytes += meta.len();
+                    disk_bytes += len;
+                    let is_avatar = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .and_then(|stem| read_meta(&self.cache_dir.join(format!("{stem}.meta"))))
+                        .is_some_and(|(url, _)| is_avatar_media_url(&url));
+                    if is_avatar {
+                        avatar_entries += 1;
+                        avatar_bytes += len;
+                    } else {
+                        post_image_entries += 1;
+                        post_image_bytes += len;
+                    }
                 }
             }
         }
@@ -240,6 +289,10 @@ impl DiskMediaCache {
             mem_bytes,
             disk_entries,
             disk_bytes,
+            avatar_entries,
+            avatar_bytes,
+            post_image_entries,
+            post_image_bytes,
         }
     }
 
@@ -263,6 +316,53 @@ impl DiskMediaCache {
         Ok(())
     }
 
+    /// 按 URL 谓词分项清理内存与磁盘缓存条目，返回被删除的缓存条目数。
+    pub fn clear_by_url_predicate<F>(&self, mut pred: F) -> Result<usize>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let mut removed = std::collections::HashSet::new();
+        if let Ok(mut mem) = self.memory.lock() {
+            let mem_removed: Vec<String> = mem
+                .entries
+                .iter()
+                .filter_map(|(k, v)| pred(&v.url).then(|| k.clone()))
+                .collect();
+            for key in mem_removed {
+                if let Some(item) = mem.entries.remove(&key) {
+                    mem.total_bytes = mem.total_bytes.saturating_sub(item.bytes.len());
+                }
+                mem.order.retain(|k| k != &key);
+                removed.insert(key);
+            }
+        }
+
+        let _guard = self.disk_lock.lock().ok();
+        if self.cache_dir.exists() {
+            for entry in fs::read_dir(&self.cache_dir).with_context(|| {
+                format!("读取媒体缓存目录失败: {}", self.cache_dir.display())
+            })? {
+                let entry = entry?;
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("meta") {
+                    continue;
+                }
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if let Some((url, _)) = read_meta(&path)
+                    && pred(&url)
+                {
+                    let (bin_path, meta_path) = self.entry_paths(stem);
+                    let _ = fs::remove_file(bin_path);
+                    let _ = fs::remove_file(meta_path);
+                    removed.insert(stem.to_string());
+                }
+            }
+        }
+        Ok(removed.len())
+    }
+
     fn entry_paths(&self, key: &str) -> (PathBuf, PathBuf) {
         (
             self.cache_dir.join(format!("{key}.bin")),
@@ -271,6 +371,7 @@ impl DiskMediaCache {
     }
 
     fn evict_disk_if_needed(&self) {
+        let max_bytes = self.max_disk_bytes.load(Ordering::Relaxed);
         let Ok(read_dir) = fs::read_dir(&self.cache_dir) else {
             return;
         };
@@ -294,11 +395,11 @@ impl DiskMediaCache {
             records.push((stem.to_string(), size, modified));
         }
 
-        if total_bytes <= self.max_disk_bytes {
+        if total_bytes <= max_bytes {
             return;
         }
 
-        let target_bytes = (self.max_disk_bytes.saturating_mul(9)) / 10;
+        let target_bytes = (max_bytes.saturating_mul(9)) / 10;
         records.sort_by_key(|r| r.2);
         for (stem, size, _) in records {
             if total_bytes <= target_bytes {
@@ -415,6 +516,47 @@ mod tests {
         assert!(stats.disk_bytes <= 30, "磁盘用量未回收: {}", stats.disk_bytes);
         assert!(cache.get_cached("https://linux.do/a.png").unwrap().is_none());
         assert!(cache.get_cached("https://linux.do/c.png").unwrap().is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classifies_and_clears_avatar_vs_post_images_and_updates_disk_limit() {
+        let dir = temp_cache_dir("classified");
+        let cache = DiskMediaCache::new(dir.clone(), 4096, 1024);
+
+        let avatar_url = "https://linux.do/user_avatar/linux.do/neo/96/100.png";
+        let letter_url = "https://linux.do/letter_avatar_proxy/v4/letter/n/96.png";
+        let post_url = "https://linux.do/uploads/default/original/1X/post_pic.png";
+
+        cache.put(avatar_url, "image/png", &[1u8; 20]);
+        thread::sleep(Duration::from_millis(15));
+        cache.put(letter_url, "image/png", &[2u8; 30]);
+        thread::sleep(Duration::from_millis(15));
+        cache.put(post_url, "image/png", &[3u8; 40]);
+
+        let st = cache.stats();
+        assert_eq!(st.disk_entries, 3);
+        assert_eq!(st.avatar_entries, 2);
+        assert_eq!(st.avatar_bytes, 50);
+        assert_eq!(st.post_image_entries, 1);
+        assert_eq!(st.post_image_bytes, 40);
+
+        let removed_avatars = cache.clear_by_url_predicate(is_avatar_media_url).unwrap();
+        assert_eq!(removed_avatars, 2);
+        assert!(cache.get(avatar_url).is_none());
+        assert!(cache.get(letter_url).is_none());
+        assert!(cache.get(post_url).is_some());
+
+        let st2 = cache.stats();
+        assert_eq!(st2.disk_entries, 1);
+        assert_eq!(st2.avatar_entries, 0);
+        assert_eq!(st2.post_image_entries, 1);
+
+        // 下调上限触发立刻淘汰
+        cache.set_max_disk_bytes(20);
+        assert_eq!(cache.max_disk_bytes(), 20);
+        assert_eq!(cache.stats().disk_entries, 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

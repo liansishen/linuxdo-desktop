@@ -2820,6 +2820,19 @@ impl DiscourseClient {
             .collect()
     }
 
+    /// 检查本地 CookieStore 是否已存在指定生态子站（LDC / CDK）的非空授权 Cookie。
+    pub fn has_eco_cookies(&self, kind: crate::tier3_services::EcoServiceKind) -> bool {
+        let target_host = match kind {
+            crate::tier3_services::EcoServiceKind::Ldc => "credit.linux.do",
+            crate::tier3_services::EcoServiceKind::Cdk => "cdk.linux.do",
+        };
+        let suffix = format!(".{target_host}");
+        self.inner.cookie_store.export_all().into_iter().any(|c| {
+            let dom = c.domain.trim().trim_start_matches('.').to_ascii_lowercase();
+            (dom == target_host || dom.ends_with(&suffix)) && !c.value.trim().is_empty()
+        })
+    }
+
     /// 增量合并一组 Cookie（如内置浏览器或生态 OAuth 授权产生的子站会话）而不重置主站 Cookie。
     pub fn merge_cookies(&self, cookies: &[StoredCookie]) {
         if !cookies.is_empty() {

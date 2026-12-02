@@ -1611,6 +1611,12 @@ impl WorkspaceView {
         if self.ecosystem_overlay.ldc_loading {
             return;
         }
+        if !self.client.has_eco_cookies(EcoServiceKind::Ldc) {
+            self.ecosystem_overlay.ldc_info = None;
+            self.ecosystem_overlay.ldc_error = None;
+            cx.notify();
+            return;
+        }
         self.ecosystem_overlay.ldc_loading = true;
         self.ecosystem_overlay.ldc_error = None;
         cx.notify();
@@ -1625,7 +1631,18 @@ impl WorkspaceView {
                 view.ecosystem_overlay.ldc_loading = false;
                 match res {
                     Ok(info) => view.ecosystem_overlay.ldc_info = Some(info),
-                    Err(err) => view.ecosystem_overlay.ldc_error = Some(err.to_string()),
+                    Err(err) => {
+                        let is_unauth = matches!(
+                            err,
+                            DiscourseError::Unauthorized | DiscourseError::HttpStatus { status: 401, .. }
+                        );
+                        if is_unauth {
+                            view.ecosystem_overlay.ldc_info = None;
+                            view.ecosystem_overlay.ldc_error = Some("授权已失效，请重新点击「连接 LDC」".to_string());
+                        } else {
+                            view.ecosystem_overlay.ldc_error = Some(err.to_string());
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -1635,6 +1652,13 @@ impl WorkspaceView {
 
     pub(crate) fn refresh_cdk_data(&mut self, cx: &mut Context<Self>) {
         if self.ecosystem_overlay.cdk_loading {
+            return;
+        }
+        if !self.client.has_eco_cookies(EcoServiceKind::Cdk) {
+            self.ecosystem_overlay.cdk_info = None;
+            self.ecosystem_overlay.cdk_received.clear();
+            self.ecosystem_overlay.cdk_error = None;
+            cx.notify();
             return;
         }
         self.ecosystem_overlay.cdk_loading = true;
@@ -1661,7 +1685,19 @@ impl WorkspaceView {
                 view.ecosystem_overlay.cdk_loading = false;
                 match acc_res {
                     Ok(info) => view.ecosystem_overlay.cdk_info = Some(info),
-                    Err(err) => view.ecosystem_overlay.cdk_error = Some(err.to_string()),
+                    Err(err) => {
+                        let is_unauth = matches!(
+                            err,
+                            DiscourseError::Unauthorized | DiscourseError::HttpStatus { status: 401, .. }
+                        );
+                        if is_unauth {
+                            view.ecosystem_overlay.cdk_info = None;
+                            view.ecosystem_overlay.cdk_received.clear();
+                            view.ecosystem_overlay.cdk_error = Some("授权已失效，请重新点击「连接 CDK」".to_string());
+                        } else {
+                            view.ecosystem_overlay.cdk_error = Some(err.to_string());
+                        }
+                    }
                 }
                 if let Ok(items) = hist_res {
                     view.ecosystem_overlay.cdk_received = items;

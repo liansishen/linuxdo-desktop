@@ -115,6 +115,7 @@ fn main() {
 
     let discourse = DiscourseClient::new(SITE_ORIGIN).expect("初始化 Discourse 客户端失败");
     let media_cache = Arc::new(DiskMediaCache::default_limits(media_cache_dir()));
+    media_cache.set_max_disk_bytes(u64::from(initial_settings.media_cache_max_mb.clamp(50, 2048)) * 1024 * 1024);
     let http_adapter = Arc::new(DiscourseGpuiHttpClient::new(
         discourse.clone(),
         tokio_rt.clone(),

@@ -450,9 +450,19 @@ impl WorkspaceView {
             SettingsCategory::DataAbout => {
                 let stats = self.media_stats_cache;
                 let mb = (stats.disk_bytes as f64) / (1024.0 * 1024.0);
+                let av_mb = (stats.avatar_bytes as f64) / (1024.0 * 1024.0);
+                let post_mb = (stats.post_image_bytes as f64) / (1024.0 * 1024.0);
+                let current_cap_mb = s.media_cache_max_mb.clamp(50, 2048);
+                const CACHE_CAP_PRESETS: [(u32, &str); 5] = [
+                    (100, "100 MB"),
+                    (300, "300 MB"),
+                    (500, "500 MB"),
+                    (1024, "1 GB"),
+                    (2048, "2 GB"),
+                ];
                 Self::render_settings_card(
                     "数据、缓存、备份与关于",
-                    "管理启动加载策略、磁盘图片缓存、配置 JSON 导入导出与目录快捷访问",
+                    "管理启动加载策略、分项本地媒体/WebView 缓存、配置 JSON 导入导出与目录快捷访问",
                     palette,
                     vec![
                         Self::render_toggle_row(
@@ -495,46 +505,197 @@ impl WorkspaceView {
                                 view.toggle_clear_cache_on_exit(cx);
                             }),
                         ),
-                        Self::render_action_row(
-                            "媒体磁盘缓存",
-                            &format!(
-                                "磁盘已缓存 {} 个文件，约占用 {mb:.2} MB（内存 {} 条）",
-                                stats.disk_entries, stats.mem_entries
-                            ),
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    Button::new("set-open-data-dir-btn")
-                                        .ghost()
-                                        .small()
-                                        .icon(LucideIcon::Database)
-                                        .label("打开数据目录")
-                                        .on_click(cx.listener(|view, _, _, cx| {
-                                            view.open_data_folder(cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("set-refresh-cache-btn")
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::RefreshCw)
-                                        .label("刷新统计")
-                                        .on_click(cx.listener(|view, _, _, cx| {
-                                            view.refresh_media_cache_stats(cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("set-clear-cache-btn")
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::Delete)
-                                        .label("清空缓存")
-                                        .on_click(cx.listener(|view, _, _, cx| {
-                                            view.clear_media_cache_now(cx);
-                                        })),
-                                ),
-                            palette,
-                        ),
+                        v_flex()
+                            .px_2()
+                            .py_1p5()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        v_flex()
+                                            .gap(px(2.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.))
+                                                    .font_medium()
+                                                    .text_color(palette.text_primary)
+                                                    .child("本地媒体磁盘缓存上限"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .text_color(palette.text_muted)
+                                                    .child(format!(
+                                                        "当前上限 {current_cap_mb} MB（可选 50 ~ 2048 MB，下调后超额部分将自动按 LRU 淘汰）"
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(
+                                                Button::new("set-cache-cap-dec-btn")
+                                                    .ghost()
+                                                    .small()
+                                                    .label("-50 MB")
+                                                    .disabled(current_cap_mb <= 50)
+                                                    .on_click(cx.listener(
+                                                        move |view, _, _, cx| {
+                                                            view.update_media_cache_max_mb(
+                                                                current_cap_mb.saturating_sub(50),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("set-cache-cap-inc-btn")
+                                                    .ghost()
+                                                    .small()
+                                                    .label("+50 MB")
+                                                    .disabled(current_cap_mb >= 2048)
+                                                    .on_click(cx.listener(
+                                                        move |view, _, _, cx| {
+                                                            view.update_media_cache_max_mb(
+                                                                current_cap_mb.saturating_add(50),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .flex_wrap()
+                                    .children(CACHE_CAP_PRESETS.into_iter().enumerate().map(
+                                        |(idx, (mb_cap, label))| {
+                                            Self::render_chip_btn(
+                                                ("set-cache-cap-preset", idx),
+                                                label,
+                                                current_cap_mb == mb_cap,
+                                                palette,
+                                                cx.listener(move |view, _, _, cx| {
+                                                    view.update_media_cache_max_mb(mb_cap, cx);
+                                                }),
+                                            )
+                                        },
+                                    )),
+                            )
+                            .into_any_element(),
+                        v_flex()
+                            .px_2()
+                            .py_1p5()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .flex_wrap()
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(2.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.))
+                                                    .font_medium()
+                                                    .text_color(palette.text_primary)
+                                                    .child("本地与 WebView 分类缓存清理"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .text_color(palette.text_muted)
+                                                    .child(format!(
+                                                        "总计 {} 文件 ({mb:.2} MB) · 头像 {} 个 ({av_mb:.2} MB) · 帖子图 {} 个 ({post_mb:.2} MB) · 内存 {} 条",
+                                                        stats.disk_entries,
+                                                        stats.avatar_entries,
+                                                        stats.post_image_entries,
+                                                        stats.mem_entries
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .child(
+                                                Button::new("set-open-data-dir-btn")
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(LucideIcon::Database)
+                                                    .label("打开数据目录")
+                                                    .on_click(cx.listener(|view, _, _, cx| {
+                                                        view.open_data_folder(cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("set-refresh-cache-btn")
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(IconName::RefreshCw)
+                                                    .label("刷新统计")
+                                                    .on_click(cx.listener(|view, _, _, cx| {
+                                                        view.refresh_media_cache_stats(cx);
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .flex_wrap()
+                                    .child(
+                                        Button::new("set-clear-avatar-cache-btn")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::Delete)
+                                            .label("清理头像缓存")
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.clear_avatar_cache_now(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("set-clear-post-img-cache-btn")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::Delete)
+                                            .label("清理帖子图片缓存")
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.clear_post_image_cache_now(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("set-clear-webview-cache-btn")
+                                            .ghost()
+                                            .small()
+                                            .icon(LucideIcon::Globe)
+                                            .label("清理 WebView 网页缓存（保留登录）")
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.clear_webview_http_cache_now(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("set-clear-cache-btn")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::Delete)
+                                            .label("清空全部媒体")
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.clear_media_cache_now(cx);
+                                            })),
+                                    ),
+                            )
+                            .into_any_element(),
                         Self::render_action_row(
                             "本地阅读历史与稍后再看",
                             &format!(

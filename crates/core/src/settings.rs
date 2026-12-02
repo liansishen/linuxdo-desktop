@@ -155,6 +155,10 @@ impl Default for AiAssistantSettings {
     }
 }
 
+const fn default_media_cache_max_mb() -> u32 {
+    300
+}
+
 /// 持久化桌面端偏好设置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -191,6 +195,8 @@ pub struct AppSettings {
     pub show_filtered_notice: bool,
     pub clipboard_link_detection: bool,
     pub clear_cache_on_exit: bool,
+    #[serde(default = "default_media_cache_max_mb")]
+    pub media_cache_max_mb: u32,
     pub anonymous_share_links: bool,
     pub auto_report_read_timings: bool,
     pub windows_toast_enabled: bool,
@@ -263,6 +269,7 @@ impl Default for AppSettings {
             show_filtered_notice: true,
             clipboard_link_detection: true,
             clear_cache_on_exit: false,
+            media_cache_max_mb: default_media_cache_max_mb(),
             anonymous_share_links: false,
             auto_report_read_timings: true,
             windows_toast_enabled: true,
@@ -351,6 +358,7 @@ impl AppSettings {
         out.network_max_concurrent = out.network_max_concurrent.clamp(1, 10);
         out.network_max_per_window = out.network_max_per_window.clamp(2, 30);
         out.network_window_seconds = out.network_window_seconds.clamp(1, 10);
+        out.media_cache_max_mb = out.media_cache_max_mb.clamp(50, 2048);
         out.custom_font_family = out.custom_font_family.trim().to_string();
         out.proxy_url = out.proxy_url.trim().to_string();
         out.blocked_keywords = out
@@ -499,6 +507,20 @@ mod extended_settings_tests {
         .normalized();
         assert_eq!(legacy_migrated.shortcut_search, "Ctrl+F");
         assert!(!legacy_migrated.ai_drawer_auto_hide_reading_rail);
+        assert_eq!(legacy_migrated.media_cache_max_mb, 300);
+
+        let too_small_cache = AppSettings {
+            media_cache_max_mb: 10,
+            ..Default::default()
+        }
+        .normalized();
+        assert_eq!(too_small_cache.media_cache_max_mb, 50);
+        let too_large_cache = AppSettings {
+            media_cache_max_mb: 9999,
+            ..Default::default()
+        }
+        .normalized();
+        assert_eq!(too_large_cache.media_cache_max_mb, 2048);
 
         assert_eq!(imported.blocked_usernames, vec!["spammer"]);
         assert_eq!(imported.active_proxy_url(), Some("socks5://127.0.0.1:1080"));

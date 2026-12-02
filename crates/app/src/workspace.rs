@@ -66,7 +66,7 @@ use linuxdo_discourse::{
     resolve_avatar_url, resolve_composer_min_length, resolve_topic_title_limits,
     spawn_message_bus,
 };
-use linuxdo_media::{DiskMediaCache, MediaCacheStats};
+use linuxdo_media::{DiskMediaCache, MediaCacheStats, is_avatar_media_url};
 use linuxdo_richtext::{
     CodeBlock, PostContentBlock, PostImage, TocEntry, extract_code_blocks, extract_html_toc,
     extract_internal_topic_id, extract_post_images, parse_discourse_content_blocks,
@@ -684,7 +684,8 @@ pub(crate) struct ProfilePanelState {
     pub pm_sent_mode: bool,
     pub pm_composer_open: bool,
     pub pm_submitting: bool,
-    pub req_gen: u64,
+    pub header_req_gen: u64,
+    pub tab_req_gen: u64,
 }
 
 /// Discourse Chat 双栏聊天浮层状态。
@@ -3894,6 +3895,7 @@ impl WorkspaceView {
         self.upsert_open_tab(kind.clone(), &tab_title, "profile");
         self.active_tab = Some(kind);
 
+        let is_self_target = normalized_other.is_none();
         let fetch_uname = normalized_other
             .or_else(|| self.current_user.as_ref().map(|u| u.username.clone()));
 
@@ -3906,6 +3908,17 @@ impl WorkspaceView {
         if self.profile_panel.target_username.eq_ignore_ascii_case(&uname)
             && (self.profile_panel.profile.is_some() || self.profile_panel.loading_header)
         {
+            if !self.profile_panel.loading_header
+                && (self.profile_panel.profile.is_none() || self.profile_panel.summary.is_none())
+            {
+                let hgen = self.profile_panel.header_req_gen.wrapping_add(1);
+                self.profile_panel.header_req_gen = hgen;
+                self.profile_panel.loading_header = true;
+                self.spawn_profile_header_fetch(uname, hgen, cx);
+            }
+            if is_self_target {
+                self.refresh_connected_eco_cards_if_needed(cx);
+            }
             cx.notify();
             return;
         }
@@ -3913,18 +3926,27 @@ impl WorkspaceView {
         self.load_profile_target_data(uname, cx);
     }
 
-    fn load_profile_target_data(&mut self, uname: String, cx: &mut Context<Self>) {
-        let req_gen = self.profile_panel.req_gen.wrapping_add(1);
-        self.profile_panel = ProfilePanelState {
-            target_username: uname.clone(),
-            active_tab: ProfileTab::CreatedTopics,
-            loading_header: true,
-            loading_list: true,
-            req_gen,
-            ..ProfilePanelState::default()
-        };
-        cx.notify();
+    fn refresh_connected_eco_cards_if_needed(&mut self, cx: &mut Context<Self>) {
+        if self.ecosystem_overlay.ldc_info.is_none()
+            && !self.ecosystem_overlay.ldc_loading
+            && self.client.has_eco_cookies(EcoServiceKind::Ldc)
+        {
+            self.refresh_ldc_account(cx);
+        }
+        if self.ecosystem_overlay.cdk_info.is_none()
+            && !self.ecosystem_overlay.cdk_loading
+            && self.client.has_eco_cookies(EcoServiceKind::Cdk)
+        {
+            self.refresh_cdk_data(cx);
+        }
+    }
 
+    fn spawn_profile_header_fetch(
+        &self,
+        uname: String,
+        header_req_gen: u64,
+        cx: &mut Context<Self>,
+    ) {
         let client = self.client.clone();
         let tokio_rt = self.tokio_rt.clone();
         let header_user = uname;
@@ -3945,11 +3967,25 @@ impl WorkspaceView {
             });
 
             let _ = this.update(cx, |view, cx| {
-                if view.profile_panel.req_gen != req_gen {
+                if view.profile_panel.header_req_gen != header_req_gen {
                     return;
                 }
                 view.profile_panel.loading_header = false;
-                if let Ok(prof) = prof_res {
+                if let Ok(mut prof) = prof_res {
+                    let is_self_prof = view
+                        .current_user
+                        .as_ref()
+                        .is_some_and(|u| u.username.eq_ignore_ascii_case(&prof.username));
+                    if is_self_prof {
+                        if prof.gamification_score.is_none() {
+                            prof.gamification_score =
+                                view.current_user.as_ref().and_then(|u| u.gamification_score);
+                        } else if let Some(u) = view.current_user.as_mut()
+                            && u.gamification_score.is_none()
+                        {
+                            u.gamification_score = prof.gamification_score;
+                        }
+                    }
                     view.profile_panel.profile = Some(prof);
                 }
                 if let Ok(sum) = sum_res {
@@ -3963,7 +3999,30 @@ impl WorkspaceView {
             });
         })
         .detach();
+    }
 
+    fn load_profile_target_data(&mut self, uname: String, cx: &mut Context<Self>) {
+        let header_req_gen = self.profile_panel.header_req_gen.wrapping_add(1);
+        let tab_req_gen = self.profile_panel.tab_req_gen.wrapping_add(1);
+        let is_self = self
+            .current_user
+            .as_ref()
+            .is_some_and(|u| u.username.eq_ignore_ascii_case(&uname));
+        self.profile_panel = ProfilePanelState {
+            target_username: uname.clone(),
+            active_tab: ProfileTab::CreatedTopics,
+            loading_header: true,
+            loading_list: true,
+            header_req_gen,
+            tab_req_gen,
+            ..ProfilePanelState::default()
+        };
+        cx.notify();
+
+        self.spawn_profile_header_fetch(uname, header_req_gen, cx);
+        if is_self {
+            self.refresh_connected_eco_cards_if_needed(cx);
+        }
         self.load_profile_tab_data(cx);
     }
 
@@ -4020,8 +4079,8 @@ impl WorkspaceView {
         if target.is_empty() && tab != ProfileTab::Groups {
             return;
         }
-        self.profile_panel.req_gen = self.profile_panel.req_gen.wrapping_add(1);
-        let req_gen = self.profile_panel.req_gen;
+        self.profile_panel.tab_req_gen = self.profile_panel.tab_req_gen.wrapping_add(1);
+        let tab_req_gen = self.profile_panel.tab_req_gen;
         self.profile_panel.loading_list = true;
         self.profile_panel.topics.clear();
         self.profile_panel.user_actions.clear();
@@ -4171,7 +4230,7 @@ impl WorkspaceView {
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
-                if view.profile_panel.req_gen != req_gen {
+                if view.profile_panel.tab_req_gen != tab_req_gen {
                     return;
                 }
                 view.profile_panel.loading_list = false;
@@ -5383,6 +5442,34 @@ impl WorkspaceView {
         .detach();
     }
 
+    pub(crate) fn update_media_cache_max_mb(&mut self, max_mb: u32, cx: &mut Context<Self>) {
+        let clamped = max_mb.clamp(50, 2048);
+        if self.app_settings.media_cache_max_mb == clamped {
+            return;
+        }
+        self.app_settings.media_cache_max_mb = clamped;
+        self.persist_settings_async();
+
+        let cache = Arc::clone(&self.media_cache);
+        let tokio_rt = self.tokio_rt.clone();
+        let limit_bytes = u64::from(clamped) * 1024 * 1024;
+        cx.spawn(async move |this, cx| {
+            let stats_res = spawn_blocking_io(&tokio_rt, move || {
+                cache.set_max_disk_bytes(limit_bytes);
+                cache.stats()
+            })
+            .await;
+            let _ = this.update(cx, |view, cx| {
+                if let Ok(stats) = stats_res {
+                    view.media_stats_cache = stats;
+                }
+                view.show_notice(format!("已将媒体磁盘缓存上限调整为 {clamped} MB"), cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn clear_media_cache_now(&mut self, cx: &mut Context<Self>) {
         let cache = Arc::clone(&self.media_cache);
         let tokio_rt = self.tokio_rt.clone();
@@ -5395,10 +5482,67 @@ impl WorkspaceView {
             let _ = this.update(cx, |view, cx| match res {
                 Ok(Ok(stats)) => {
                     view.media_stats_cache = stats;
-                    view.show_notice("已清空本地内存与磁盘媒体缓存", cx);
+                    view.show_notice("已清空全部本地内存与磁盘媒体缓存", cx);
                 }
                 Ok(Err(err)) | Err(err) => {
                     view.show_error(format!("清空媒体缓存失败: {err:#}"), false, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn clear_avatar_cache_now(&mut self, cx: &mut Context<Self>) {
+        self.clear_media_cache_filtered(true, cx);
+    }
+
+    pub(crate) fn clear_post_image_cache_now(&mut self, cx: &mut Context<Self>) {
+        self.clear_media_cache_filtered(false, cx);
+    }
+
+    fn clear_media_cache_filtered(&mut self, only_avatars: bool, cx: &mut Context<Self>) {
+        let label = if only_avatars { "头像缓存" } else { "帖子图片缓存" };
+        let cache = Arc::clone(&self.media_cache);
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = spawn_blocking_io(&tokio_rt, move || {
+                let removed = cache.clear_by_url_predicate(|url| {
+                    let is_av = is_avatar_media_url(url);
+                    if only_avatars { is_av } else { !is_av }
+                })?;
+                Ok::<_, anyhow::Error>((removed, cache.stats()))
+            })
+            .await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(Ok((removed, stats))) => {
+                    view.media_stats_cache = stats;
+                    view.show_notice(format!("已清理 {removed} 条{label}"), cx);
+                }
+                Ok(Err(err)) | Err(err) => {
+                    view.show_error(format!("清理{label}失败: {err:#}"), false, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn clear_webview_http_cache_now(&mut self, cx: &mut Context<Self>) {
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = spawn_blocking_io(&tokio_rt, || clear_webview2_http_caches(&webview2_user_data_dir()))
+                .await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok((removed_files, freed_bytes)) => {
+                    let freed_mb = (freed_bytes as f64) / (1024.0 * 1024.0);
+                    view.show_notice(
+                        format!(
+                            "已清理 WebView2 网页缓存（{removed_files} 个文件，释放 {freed_mb:.2} MB），登录 Cookie 已完整保留"
+                        ),
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    view.show_error(format!("清理 WebView2 网页缓存失败: {err:#}"), false, cx);
                 }
             });
         })
@@ -10435,6 +10579,24 @@ impl WorkspaceView {
                     view.site_post_limits = cfg.limits;
                     view.user_premium_min_post_length = cfg.user_premium_min_post_length;
                     view.preloaded_config_fetched_at = Some(Instant::now());
+                    if let Some(score) = cfg.current_user_gamification_score {
+                        if let Some(u) = view.current_user.as_mut()
+                            && u.gamification_score.is_none()
+                        {
+                            u.gamification_score = Some(score);
+                        }
+                        let is_self_prof = view
+                            .current_user
+                            .as_ref()
+                            .zip(view.profile_panel.profile.as_ref())
+                            .is_some_and(|(u, p)| u.username.eq_ignore_ascii_case(&p.username));
+                        if is_self_prof
+                            && let Some(p) = view.profile_panel.profile.as_mut()
+                            && p.gamification_score.is_none()
+                        {
+                            p.gamification_score = Some(score);
+                        }
+                    }
                     view.message_bus
                         .configure(cfg.long_polling_base_url, cfg.shared_session_key);
                     cx.notify();
@@ -12625,6 +12787,58 @@ fn compose_discourse_search_query(
     parts.join(" ")
 }
 
+/// 仅清理 WebView2 用户目录中的 HTTP/脚本/GPU 缓存目录，保留 Cookie 与本地存储等登录状态。
+fn clear_webview2_http_caches(root: &std::path::Path) -> (usize, u64) {
+    fn purge_dir_contents(dir: &std::path::Path, files: &mut usize, bytes: &mut u64) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                purge_dir_contents(&p, files, bytes);
+                let _ = std::fs::remove_dir(&p);
+            } else {
+                let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                if std::fs::remove_file(&p).is_ok() {
+                    *files += 1;
+                    *bytes += sz;
+                }
+            }
+        }
+    }
+
+    let profile_roots = [
+        root.join("EBWebView").join("Default"),
+        root.join("Default"),
+        root.to_path_buf(),
+    ];
+    let mut removed_files = 0usize;
+    let mut freed_bytes = 0u64;
+    for prof in profile_roots {
+        if !prof.exists() {
+            continue;
+        }
+        let cache_dirs = [
+            prof.join("Cache"),
+            prof.join("Code Cache"),
+            prof.join("GPUCache"),
+            prof.join("DawnGraphiteCache"),
+            prof.join("DawnWebGPUCache"),
+            prof.join("GrShaderCache"),
+            prof.join("ShaderCache"),
+            prof.join("Service Worker").join("CacheStorage"),
+            prof.join("Service Worker").join("ScriptCache"),
+        ];
+        for dir in cache_dirs {
+            if dir.exists() {
+                purge_dir_contents(&dir, &mut removed_files, &mut freed_bytes);
+            }
+        }
+    }
+    (removed_files, freed_bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use linuxdo_core::credentials::StoredCookie;
@@ -13300,5 +13514,30 @@ mod tests {
             ),
             "rust status:open @bob order:views after:2026-11-01"
         );
+    }
+
+    #[test]
+    fn clear_webview2_http_caches_preserves_cookies_and_purges_cache() {
+        let dir = std::env::temp_dir().join(format!("linuxdo_wv_cache_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let default_dir = dir.join("EBWebView").join("Default");
+        std::fs::create_dir_all(default_dir.join("Cache").join("Cache_Data")).unwrap();
+        std::fs::create_dir_all(default_dir.join("GPUCache")).unwrap();
+        std::fs::create_dir_all(default_dir.join("Network")).unwrap();
+
+        std::fs::write(default_dir.join("Cache").join("Cache_Data").join("f_001"), b"123456").unwrap();
+        std::fs::write(default_dir.join("GPUCache").join("data_0"), b"7890").unwrap();
+        std::fs::write(default_dir.join("Network").join("Cookies"), b"keep-me").unwrap();
+        std::fs::write(default_dir.join("Cookies"), b"keep-me-root").unwrap();
+
+        let (files, bytes) = super::clear_webview2_http_caches(&dir);
+        assert_eq!(files, 2);
+        assert_eq!(bytes, 10);
+        assert!(!default_dir.join("Cache").join("Cache_Data").join("f_001").exists());
+        assert!(!default_dir.join("GPUCache").join("data_0").exists());
+        assert!(default_dir.join("Network").join("Cookies").exists());
+        assert!(default_dir.join("Cookies").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

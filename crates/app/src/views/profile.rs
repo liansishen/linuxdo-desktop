@@ -116,56 +116,60 @@ impl WorkspaceView {
             .filter(|t| !t.trim().is_empty())
             .map(str::to_string);
 
-        let nav_groups: Vec<(&'static str, Vec<(ProfileTab, &'static str)>)> = if is_self {
-            vec![
-                (
-                    "内容与互动",
-                    vec![
-                        (ProfileTab::CreatedTopics, "发帖记录"),
-                        (ProfileTab::Replies, "我的回复"),
-                        (ProfileTab::Likes, "我的点赞"),
-                        (ProfileTab::Bookmarks, "我的书签"),
-                        (ProfileTab::PrivateMessages, "站内私信"),
-                    ],
-                ),
-                (
-                    "成就与社区",
-                    vec![
-                        (ProfileTab::Badges, "我的徽章"),
-                        (ProfileTab::TrustLevel, "升级进度"),
-                        (ProfileTab::Groups, "群组目录"),
-                    ],
-                ),
-                (
-                    "阅读与记录",
-                    vec![
-                        (ProfileTab::CloudHistory, "云端已读"),
-                        (ProfileTab::ReadLater, "稍后阅读"),
-                        (ProfileTab::LocalHistory, "本地历史"),
-                    ],
-                ),
-                ("个人设定", vec![(ProfileTab::AccountSecurity, "账号与安全")]),
-            ]
-        } else {
-            vec![
-                (
-                    "TA 的动态",
-                    vec![
-                        (ProfileTab::CreatedTopics, "TA 的发布"),
-                        (ProfileTab::Replies, "TA 的回复"),
-                        (ProfileTab::Likes, "TA 的点赞"),
-                        (ProfileTab::Bookmarks, "公开书签"),
-                    ],
-                ),
-                (
-                    "成就与等级",
-                    vec![
-                        (ProfileTab::Badges, "TA 的徽章"),
-                        (ProfileTab::TrustLevel, "等级估算"),
-                    ],
-                ),
-            ]
-        };
+        let nav_groups: Vec<(&'static str, Vec<(ProfileTab, &'static str, LucideIcon)>)> =
+            if is_self {
+                vec![
+                    (
+                        "内容与互动",
+                        vec![
+                            (ProfileTab::CreatedTopics, "发帖记录", LucideIcon::FileText),
+                            (ProfileTab::Replies, "我的回复", LucideIcon::MessageSquare),
+                            (ProfileTab::Likes, "我的点赞", LucideIcon::Heart),
+                            (ProfileTab::Bookmarks, "我的书签", LucideIcon::Bookmark),
+                            (ProfileTab::PrivateMessages, "站内私信", LucideIcon::MessagesSquare),
+                        ],
+                    ),
+                    (
+                        "成就与社区",
+                        vec![
+                            (ProfileTab::Badges, "我的徽章", LucideIcon::Trophy),
+                            (ProfileTab::TrustLevel, "升级进度", LucideIcon::ShieldCheck),
+                            (ProfileTab::Groups, "群组目录", LucideIcon::Users),
+                        ],
+                    ),
+                    (
+                        "阅读与记录",
+                        vec![
+                            (ProfileTab::CloudHistory, "云端已读", LucideIcon::Globe),
+                            (ProfileTab::ReadLater, "稍后阅读", LucideIcon::Clock),
+                            (ProfileTab::LocalHistory, "本地历史", LucideIcon::BookOpen),
+                        ],
+                    ),
+                    (
+                        "个人设定",
+                        vec![(ProfileTab::AccountSecurity, "账号与安全", LucideIcon::Shield)],
+                    ),
+                ]
+            } else {
+                vec![
+                    (
+                        "TA 的动态",
+                        vec![
+                            (ProfileTab::CreatedTopics, "TA 的发布", LucideIcon::FileText),
+                            (ProfileTab::Replies, "TA 的回复", LucideIcon::MessageSquare),
+                            (ProfileTab::Likes, "TA 的点赞", LucideIcon::Heart),
+                            (ProfileTab::Bookmarks, "公开书签", LucideIcon::Bookmark),
+                        ],
+                    ),
+                    (
+                        "成就与等级",
+                        vec![
+                            (ProfileTab::Badges, "TA 的徽章", LucideIcon::Trophy),
+                            (ProfileTab::TrustLevel, "等级估算", LucideIcon::ShieldCheck),
+                        ],
+                    ),
+                ]
+            };
 
         let active_section_title = match st.active_tab {
             ProfileTab::CreatedTopics => {
@@ -456,23 +460,33 @@ impl WorkspaceView {
                                     .child(
                                         v_flex()
                                             .w_full()
-                                            .gap_3()
+                                            .gap_1p5()
                                             .children(nav_groups.into_iter().enumerate().map(
                                                 |(g_idx, (group_title, items))| {
                                                     v_flex()
                                                         .w_full()
-                                                        .gap_1()
+                                                        .gap_0p5()
+                                                        .when(g_idx > 0, |col| {
+                                                            col.pt_2()
+                                                                .mt_1()
+                                                                .border_t_1()
+                                                                .border_color(
+                                                                    palette.border.opacity(0.45),
+                                                                )
+                                                        })
                                                         .child(
                                                             div()
-                                                                .px_2p5()
-                                                                .py_1()
-                                                                .text_size(px(11.5))
+                                                                .px_2()
+                                                                .py_0p5()
+                                                                .text_size(px(10.5))
                                                                 .font_semibold()
-                                                                .text_color(palette.text_muted)
+                                                                .text_color(
+                                                                    palette.text_muted.opacity(0.8),
+                                                                )
                                                                 .child(group_title),
                                                         )
                                                         .children(items.into_iter().enumerate().map(
-                                                            |(i_idx, (tab, label))| {
+                                                            |(i_idx, (tab, label, icon))| {
                                                                 let active = st.active_tab == tab;
                                                                 h_flex()
                                                                     .id((
@@ -480,12 +494,13 @@ impl WorkspaceView {
                                                                         g_idx * 32 + i_idx,
                                                                     ))
                                                                     .w_full()
-                                                                    .px_2p5()
+                                                                    .pl_2()
+                                                                    .pr_2p5()
                                                                     .py_1p5()
+                                                                    .gap_2()
                                                                     .rounded(px(8.))
                                                                     .cursor_pointer()
                                                                     .items_center()
-                                                                    .justify_between()
                                                                     .bg(if active {
                                                                         palette.accent_soft
                                                                     } else {
@@ -514,6 +529,26 @@ impl WorkspaceView {
                                                                             );
                                                                         },
                                                                     ))
+                                                                    .child(
+                                                                        div()
+                                                                            .w(px(3.))
+                                                                            .h(px(14.))
+                                                                            .rounded_full()
+                                                                            .when(active, |bar| {
+                                                                                bar.bg(
+                                                                                    palette.accent,
+                                                                                )
+                                                                            }),
+                                                                    )
+                                                                    .child(
+                                                                        Icon::new(icon)
+                                                                            .size(px(13.5))
+                                                                            .text_color(if active {
+                                                                                palette.accent
+                                                                            } else {
+                                                                                palette.text_muted
+                                                                            }),
+                                                                    )
                                                                     .child(label)
                                                             },
                                                         ))
@@ -588,7 +623,7 @@ impl WorkspaceView {
             .into_any_element()
     }
 
-    /// 顶部横幅 Row 2：LD 生态三连卡片（LDC 积分 / CDK 社区 / LD 士多新标签入口）。
+    /// 顶部横幅 Row 2：LD 生态三连卡片（LDC 积分 / CDK 社区 / LD 士多新标签入口，三栏等宽等高）。
     fn render_profile_eco_banner(
         &self,
         palette: &ClaudePalette,
@@ -598,9 +633,11 @@ impl WorkspaceView {
 
         let ldc_card = v_flex()
             .flex_1()
-            .min_w(px(210.))
+            .min_w_0()
+            .min_h(px(108.))
+            .justify_between()
             .p_3()
-            .gap_1p5()
+            .gap_2()
             .rounded(px(10.))
             .bg(palette.background)
             .border_1()
@@ -616,6 +653,9 @@ impl WorkspaceView {
                     .gap_2()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(12.5))
                             .font_semibold()
                             .text_color(palette.text_primary)
@@ -623,6 +663,7 @@ impl WorkspaceView {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .px_1p5()
                             .py(px(1.))
                             .rounded_full()
@@ -658,6 +699,7 @@ impl WorkspaceView {
                             .gap_0p5()
                             .child(
                                 div()
+                                    .truncate()
                                     .text_size(px(16.))
                                     .font_bold()
                                     .text_color(palette.accent)
@@ -676,6 +718,7 @@ impl WorkspaceView {
                     )
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .items_center()
                             .gap_1()
                             .child(
@@ -702,7 +745,7 @@ impl WorkspaceView {
                     .into_any_element()
             } else {
                 h_flex()
-                    .items_center()
+                    .items_end()
                     .justify_between()
                     .gap_2()
                     .child(
@@ -737,9 +780,11 @@ impl WorkspaceView {
 
         let cdk_card = v_flex()
             .flex_1()
-            .min_w(px(210.))
+            .min_w_0()
+            .min_h(px(108.))
+            .justify_between()
             .p_3()
-            .gap_1p5()
+            .gap_2()
             .rounded(px(10.))
             .bg(palette.background)
             .border_1()
@@ -755,6 +800,9 @@ impl WorkspaceView {
                     .gap_2()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(12.5))
                             .font_semibold()
                             .text_color(palette.text_primary)
@@ -762,6 +810,7 @@ impl WorkspaceView {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .px_1p5()
                             .py(px(1.))
                             .rounded_full()
@@ -797,6 +846,7 @@ impl WorkspaceView {
                             .gap_0p5()
                             .child(
                                 div()
+                                    .truncate()
                                     .text_size(px(16.))
                                     .font_bold()
                                     .text_color(palette.accent)
@@ -816,6 +866,7 @@ impl WorkspaceView {
                     )
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .items_center()
                             .gap_1()
                             .child(
@@ -842,7 +893,7 @@ impl WorkspaceView {
                     .into_any_element()
             } else {
                 h_flex()
-                    .items_center()
+                    .items_end()
                     .justify_between()
                     .gap_2()
                     .child(
@@ -877,9 +928,11 @@ impl WorkspaceView {
 
         let store_card = v_flex()
             .flex_1()
-            .min_w(px(210.))
+            .min_w_0()
+            .min_h(px(108.))
+            .justify_between()
             .p_3()
-            .gap_1p5()
+            .gap_2()
             .rounded(px(10.))
             .bg(palette.background)
             .border_1()
@@ -891,6 +944,9 @@ impl WorkspaceView {
                     .gap_2()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(12.5))
                             .font_semibold()
                             .text_color(palette.text_primary)
@@ -898,6 +954,7 @@ impl WorkspaceView {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .px_1p5()
                             .py(px(1.))
                             .rounded_full()
@@ -919,7 +976,8 @@ impl WorkspaceView {
                             .gap_0p5()
                             .child(
                                 div()
-                                    .text_size(px(14.))
+                                    .truncate()
+                                    .text_size(px(15.))
                                     .font_bold()
                                     .text_color(palette.text_primary)
                                     .child(if eco.store_total > 0 {
@@ -954,7 +1012,7 @@ impl WorkspaceView {
             .border_t_1()
             .border_color(palette.border.opacity(0.6))
             .gap_3()
-            .flex_wrap()
+            .items_stretch()
             .child(ldc_card)
             .child(cdk_card)
             .child(store_card)

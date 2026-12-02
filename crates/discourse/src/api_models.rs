@@ -374,6 +374,8 @@ pub struct PreloadedSiteConfig {
     pub long_polling_base_url: Option<String>,
     pub shared_session_key: Option<String>,
     pub user_premium_min_post_length: Option<u32>,
+    #[serde(default)]
+    pub current_user_gamification_score: Option<i64>,
 }
 
 /// 编辑器图片与附件上传成功结果（`/uploads.json` 或 S3 直传合并响应）。
@@ -3002,6 +3004,10 @@ pub fn parse_preloaded_site_config_html(html: &str) -> Result<PreloadedSiteConfi
         .as_ref()
         .and_then(|u| u.get("premium_min_post_length"))
         .and_then(parse_positive_u32);
+    let current_user_gamification_score = current_user
+        .as_ref()
+        .and_then(|u| u.get("gamification_score"))
+        .and_then(|v| v.as_i64());
 
     let shared_session_key = shared_session_key_meta.or_else(|| {
         root.get("shared_session_key")
@@ -3015,6 +3021,7 @@ pub fn parse_preloaded_site_config_html(html: &str) -> Result<PreloadedSiteConfi
         long_polling_base_url,
         shared_session_key,
         user_premium_min_post_length,
+        current_user_gamification_score,
     })
 }
 
@@ -5388,5 +5395,10 @@ mod tests {
             resolve_avatar_url("/u/{size}.png", "https://linux.do", 96).as_deref(),
             Some("https://linux.do/u/96.png")
         );
+
+        let preloaded_html = r#"<html><body><script id="data-preloaded" type="application/json">{"siteSettings":"{\"min_post_length\":5}","currentUser":"{\"id\":1,\"username\":\"alice\",\"gamification_score\":987,\"premium_min_post_length\":3}"}</script></body></html>"#;
+        let cfg = parse_preloaded_site_config_html(preloaded_html).unwrap();
+        assert_eq!(cfg.current_user_gamification_score, Some(987));
+        assert_eq!(cfg.user_premium_min_post_length, Some(3));
     }
 }
