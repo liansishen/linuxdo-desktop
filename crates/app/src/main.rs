@@ -5,6 +5,7 @@
 mod composer_autocomplete;
 mod crypto_toolbox;
 mod http_adapter;
+mod smooth_scroll;
 mod theme;
 mod views;
 mod workspace;

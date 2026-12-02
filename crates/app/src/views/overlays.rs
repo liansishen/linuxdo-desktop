@@ -117,6 +117,22 @@ impl WorkspaceView {
             layers.push(crypto_dialog);
         }
 
+        if let Some(user_card) = self.render_user_card_overlay(&palette, cx) {
+            layers.push(user_card);
+        }
+
+        if let Some(bm_dialog) = self.render_bookmark_dialog_overlay(&palette, cx) {
+            layers.push(bm_dialog);
+        }
+
+        if let Some(rev_dialog) = self.render_post_revision_dialog_overlay(&palette, cx) {
+            layers.push(rev_dialog);
+        }
+
+        if let Some(scroll_demo) = self.render_smooth_scroll_demo_overlay(&palette, cx) {
+            layers.push(scroll_demo);
+        }
+
         if let Some(toast) = self.render_floating_toast(&palette, cx) {
             layers.push(toast);
         }
@@ -914,16 +930,34 @@ impl WorkspaceView {
                 (
                     rp.post.username.clone(),
                     rp.images.len(),
+                    rp.post.bookmark_id,
+                    rp.post.version,
+                    d.data.title.clone(),
                 )
             })
         });
-        let (post_username, img_count) = post_meta.unwrap_or_default();
+        let (post_username, img_count, post_bm_id, post_version, topic_title) =
+            post_meta.unwrap_or_default();
+        let is_logged_in = self.current_user.is_some();
         let is_own_post = self
             .current_user
             .as_ref()
             .is_some_and(|u| u.username == post_username);
-        let can_flag = self.current_user.is_some() && !is_own_post;
+        let can_flag = is_logged_in && !is_own_post;
         let imgs_expanded = self.expanded_post_images.contains(&post_id);
+        let bm_existing_note = post_bm_id
+            .and_then(|bid| self.profile_panel.bookmarks.iter().find(|b| b.id == bid))
+            .map(|b| (b.name.clone(), b.reminder_at.clone()));
+        let bm_label = if post_bm_id.is_some() {
+            "编辑书签备注 / 提醒"
+        } else {
+            "收藏书签并设提醒"
+        };
+        let bm_target_label = if topic_title.is_empty() {
+            format!("帖子 #{post_no} 楼 (@{post_username})")
+        } else {
+            format!("{topic_title} (#{post_no} 楼)")
+        };
 
         let left = px((f32::from(pos.x) - 188.0).max(16.0));
         let top = px((f32::from(pos.y) - 34.0 - 16.0).max(8.0));
@@ -1025,6 +1059,51 @@ impl WorkspaceView {
                             view.open_post_in_browser(post_no, cx);
                         }),
                     ))
+                    .when(is_logged_in, |menu| {
+                        let bm_note_init = bm_existing_note
+                            .as_ref()
+                            .and_then(|(n, _)| n.clone());
+                        let bm_rem_init = bm_existing_note.clone().and_then(|(_, r)| r);
+                        let bm_title_move = bm_target_label.clone();
+                        menu.child(Self::render_context_menu_item(
+                            "post-more-bookmark-opt",
+                            Icon::new(LucideIcon::Bookmark),
+                            bm_label,
+                            false,
+                            palette,
+                            cx.listener(move |view, _, window, cx| {
+                                view.close_post_more_menu(cx);
+                                view.open_bookmark_dialog(
+                                    "Post",
+                                    post_id,
+                                    post_bm_id,
+                                    bm_note_init.clone(),
+                                    bm_rem_init.clone(),
+                                    bm_title_move.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        ))
+                    })
+                    .when(post_version > 1, |menu| {
+                        menu.child(Self::render_context_menu_item(
+                            "post-more-revisions",
+                            Icon::new(LucideIcon::Pencil),
+                            format!("查看编辑历史 (v{post_version})"),
+                            false,
+                            palette,
+                            cx.listener(move |view, _, _, cx| {
+                                view.close_post_more_menu(cx);
+                                view.open_post_revision_dialog(
+                                    post_id,
+                                    post_no,
+                                    post_version,
+                                    cx,
+                                );
+                            }),
+                        ))
+                    })
                     .when(can_flag, |menu| {
                         menu.child(
                             div()

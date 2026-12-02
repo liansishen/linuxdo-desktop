@@ -1,7 +1,7 @@
 //! 统一个人中心与账号工作台标签页：合并账号登录、多账号快切、资料看板、7 个内容页签与私信。
 
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
     StatefulInteractiveElement as _, Styled,
     assets::IconName as LucideIcon,
     component::{
@@ -15,7 +15,9 @@ use gpui_kit::{
 };
 use linuxdo_auth_webview::AuthMode;
 use linuxdo_core::time::format_relative_cn;
-use linuxdo_discourse::{TopicListItem, resolve_avatar_url};
+use linuxdo_discourse::{
+    GroupItem, TopicListItem, TrustLevelProgress, UserActionItem, UserBadgeItem, resolve_avatar_url,
+};
 
 use super::components::{format_compact_count, render_round_avatar};
 use crate::{
@@ -96,7 +98,12 @@ impl WorkspaceView {
         let tabs: Vec<(ProfileTab, &'static str)> = if is_self {
             vec![
                 (ProfileTab::CreatedTopics, "发帖记录"),
+                (ProfileTab::Replies, "我的回复"),
+                (ProfileTab::Likes, "我的点赞"),
                 (ProfileTab::Bookmarks, "我的书签"),
+                (ProfileTab::Badges, "我的徽章"),
+                (ProfileTab::Groups, "群组目录"),
+                (ProfileTab::TrustLevel, "升级进度"),
                 (ProfileTab::PmInbox, "私信收件箱"),
                 (ProfileTab::PmSent, "已发私信"),
                 (ProfileTab::CloudHistory, "云端已读"),
@@ -106,7 +113,11 @@ impl WorkspaceView {
         } else {
             vec![
                 (ProfileTab::CreatedTopics, "TA 的发布"),
+                (ProfileTab::Replies, "TA 的回复"),
+                (ProfileTab::Likes, "TA 的点赞"),
+                (ProfileTab::Badges, "TA 的徽章"),
                 (ProfileTab::Bookmarks, "TA 的公开书签"),
+                (ProfileTab::TrustLevel, "等级估算"),
             ]
         };
 
@@ -757,12 +768,14 @@ impl WorkspaceView {
                         .child("暂无公开或个人书签记录")
                         .into_any_element();
                 }
+                let can_edit_bm = self.current_user.is_some();
                 v_flex()
                     .w_full()
                     .gap_2()
                     .children(st.bookmarks.iter().map(|bm| {
                         let tid = bm.topic_id;
                         let pno = bm.post_number;
+                        let bm_clone = bm.clone();
                         h_flex()
                             .id(("profile-bm-row", bm.id as usize))
                             .w_full()
@@ -804,13 +817,56 @@ impl WorkspaceView {
                                                 .text_color(palette.accent)
                                                 .child(format!("备注: {note}")),
                                         )
+                                    })
+                                    .when_some(bm.reminder_at.as_ref(), |col, rem| {
+                                        col.child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(palette.warning)
+                                                .child(format!(
+                                                    "定时提醒: {}",
+                                                    format_relative_cn(rem)
+                                                )),
+                                        )
                                     }),
                             )
                             .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(palette.text_muted)
-                                    .child(format_relative_cn(&bm.created_at)),
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(palette.text_muted)
+                                            .child(format_relative_cn(&bm.created_at)),
+                                    )
+                                    .when(can_edit_bm, |row| {
+                                        row.child(
+                                            div()
+                                                .id(("profile-bm-edit-stop", bm.id as usize))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .child(
+                                                    Button::new(("profile-bm-edit-btn", bm.id as usize))
+                                                        .ghost()
+                                                        .small()
+                                                        .icon(LucideIcon::Pencil)
+                                                        .tooltip("修改书签备注与提醒时间")
+                                                        .on_click(cx.listener(
+                                                            move |view, _, window, cx| {
+                                                                cx.stop_propagation();
+                                                                view.open_bookmark_dialog_from_entry(
+                                                                    &bm_clone,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                    }),
                             )
                     }))
                     .into_any_element()
@@ -926,11 +982,667 @@ impl WorkspaceView {
                     }))
                     .into_any_element()
             }
+            ProfileTab::Replies => {
+                self.render_profile_actions_list(&st.user_actions, false, palette, cx)
+            }
+            ProfileTab::Likes => {
+                self.render_profile_actions_list(&st.user_actions, true, palette, cx)
+            }
+            ProfileTab::Badges => {
+                let is_self = self
+                    .current_user
+                    .as_ref()
+                    .is_some_and(|u| u.username.eq_ignore_ascii_case(&st.target_username));
+                self.render_profile_badges_list(&st.badges, is_self, palette, cx)
+            }
+            ProfileTab::Groups => self.render_profile_groups_tab(palette, cx),
+            ProfileTab::TrustLevel => self.render_profile_trust_level_tab(palette, cx),
             ProfileTab::CreatedTopics
             | ProfileTab::PmInbox
             | ProfileTab::PmSent
             | ProfileTab::CloudHistory => self.render_profile_topic_list(&st.topics, palette, cx),
         }
+    }
+
+    fn render_profile_actions_list(
+        &self,
+        actions: &[UserActionItem],
+        is_likes: bool,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if actions.is_empty() {
+            return div()
+                .py_8()
+                .text_center()
+                .text_size(px(13.5))
+                .text_color(palette.text_muted)
+                .child(if is_likes {
+                    "暂无公开点赞记录"
+                } else {
+                    "暂无公开回复记录"
+                })
+                .into_any_element();
+        }
+        v_flex()
+            .w_full()
+            .gap_2()
+            .children(actions.iter().enumerate().map(|(idx, item)| {
+                let tid = item.topic_id;
+                let pno = item.post_number;
+                let badge_label = if is_likes { "点赞" } else { "回复" };
+                h_flex()
+                    .id(("profile-action-row", idx))
+                    .w_full()
+                    .p_2p5()
+                    .rounded(px(9.))
+                    .cursor_pointer()
+                    .items_start()
+                    .justify_between()
+                    .gap_2p5()
+                    .bg(palette.background)
+                    .border_1()
+                    .border_color(palette.border.opacity(0.65))
+                    .hover(|s| s.border_color(palette.accent))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if tid > 0 {
+                            view.select_topic(tid, pno, cx);
+                        }
+                    }))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py(px(1.))
+                                            .rounded(px(5.))
+                                            .bg(palette.accent_soft)
+                                            .text_size(px(11.))
+                                            .font_semibold()
+                                            .text_color(palette.accent)
+                                            .child(badge_label),
+                                    )
+                                    .when_some(pno, |row, p| {
+                                        row.child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(palette.text_muted)
+                                                .child(format!("#{p}")),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(14.))
+                                            .font_semibold()
+                                            .text_color(palette.text_primary)
+                                            .child(item.title.clone()),
+                                    ),
+                            )
+                            .when_some(
+                                item.excerpt.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                                |col, excerpt| {
+                                    col.child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(12.5))
+                                            .text_color(palette.text_secondary)
+                                            .child(excerpt.to_string()),
+                                    )
+                                },
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_shrink_0()
+                            .items_end()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(palette.text_muted)
+                                    .child(format_relative_cn(&item.acting_at)),
+                            )
+                            .when_some(item.username.as_ref(), |col, uname| {
+                                col.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(palette.text_muted)
+                                        .child(format!("@{uname}")),
+                                )
+                            }),
+                    )
+            }))
+            .into_any_element()
+    }
+
+    fn render_profile_badges_list(
+        &self,
+        badges: &[UserBadgeItem],
+        is_self: bool,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if badges.is_empty() {
+            return div()
+                .py_8()
+                .text_center()
+                .text_size(px(13.5))
+                .text_color(palette.text_muted)
+                .child("暂无已获社区徽章")
+                .into_any_element();
+        }
+        h_flex()
+            .w_full()
+            .flex_wrap()
+            .gap_2p5()
+            .children(badges.iter().map(|b| {
+                let ub_id = b.user_badge_id;
+                let badge_accent = match b.badge_type_id {
+                    1 => palette.warning,
+                    2 => palette.accent,
+                    _ => palette.success,
+                };
+                v_flex()
+                    .id(("profile-badge-card", ub_id as usize))
+                    .w(px(266.))
+                    .p_3()
+                    .gap_1p5()
+                    .rounded(px(10.))
+                    .bg(palette.background)
+                    .border_1()
+                    .border_color(if b.is_favorite {
+                        palette.accent.opacity(0.6)
+                    } else {
+                        palette.border.opacity(0.7)
+                    })
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(
+                                        Icon::new(LucideIcon::Star)
+                                            .size(px(14.))
+                                            .text_color(badge_accent),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(13.5))
+                                            .font_semibold()
+                                            .text_color(palette.text_primary)
+                                            .child(b.name.clone()),
+                                    )
+                                    .when(b.count > 1, |row| {
+                                        row.child(
+                                            div()
+                                                .px_1p5()
+                                                .py(px(1.))
+                                                .rounded(px(5.))
+                                                .bg(palette.surface2)
+                                                .text_size(px(11.))
+                                                .text_color(palette.text_secondary)
+                                                .child(format!("×{}", b.count)),
+                                        )
+                                    }),
+                            )
+                            .when(is_self && b.can_favorite, |row| {
+                                row.child(
+                                    Button::new(("profile-badge-fav-btn", ub_id as usize))
+                                        .ghost()
+                                        .small()
+                                        .icon(LucideIcon::Star)
+                                        .label(if b.is_favorite { "已展示" } else { "展示" })
+                                        .tooltip("切换是否在资料卡片置顶展示该徽章")
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.toggle_badge_favorite(ub_id, cx);
+                                        })),
+                                )
+                            }),
+                    )
+                    .when(!b.description.trim().is_empty(), |col| {
+                        col.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(palette.text_secondary)
+                                .child(b.description.clone()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(palette.text_muted)
+                            .child(format!(
+                                "获得于 {} · 全站 {} 人拥有",
+                                format_relative_cn(&b.granted_at),
+                                format_compact_count(b.grant_count)
+                            )),
+                    )
+            }))
+            .into_any_element()
+    }
+
+    fn render_profile_groups_tab(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let st = &self.profile_panel;
+        let logged_in = self.current_user.is_some();
+
+        v_flex()
+            .w_full()
+            .gap_3()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w(px(220.))
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.profile_group_search_input).small()),
+                            )
+                            .child(
+                                Button::new("profile-group-search-btn")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Search)
+                                    .label("查找")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.profile_panel.group_search_query = view
+                                            .profile_group_search_input
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .to_string();
+                                        view.load_profile_tab_data(cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Button::new("profile-group-filter-all")
+                                    .ghost()
+                                    .small()
+                                    .label("全部公开群组")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        if view.profile_panel.group_filter_mine {
+                                            view.toggle_profile_groups_mine_filter(cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("profile-group-filter-mine")
+                                    .ghost()
+                                    .small()
+                                    .disabled(!logged_in)
+                                    .icon(LucideIcon::Users)
+                                    .label(if st.group_filter_mine {
+                                        "仅我已加入 ✓"
+                                    } else {
+                                        "我已加入"
+                                    })
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.toggle_profile_groups_mine_filter(cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(if st.groups.is_empty() {
+                div()
+                    .py_8()
+                    .text_center()
+                    .text_size(px(13.5))
+                    .text_color(palette.text_muted)
+                    .child("未找到匹配的社区群组")
+                    .into_any_element()
+            } else {
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .children(st.groups.iter().map(|g: &GroupItem| {
+                        let gid = g.id;
+                        let is_member = g.is_member;
+                        let in_flight = st.group_action_in_flight.contains(&gid);
+                        let can_toggle = !g.automatic
+                            && ((is_member && g.public_exit) || (!is_member && g.public_admission));
+                        h_flex()
+                            .id(("profile-group-row", gid as usize))
+                            .w_full()
+                            .p_3()
+                            .rounded(px(10.))
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .bg(palette.background)
+                            .border_1()
+                            .border_color(if is_member {
+                                palette.accent.opacity(0.45)
+                            } else {
+                                palette.border.opacity(0.65)
+                            })
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .flex_wrap()
+                                            .child(
+                                                div()
+                                                    .text_size(px(14.))
+                                                    .font_semibold()
+                                                    .text_color(palette.text_primary)
+                                                    .child(g.display_name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .text_color(palette.text_muted)
+                                                    .child(format!("@{}", g.name)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py(px(1.))
+                                                    .rounded(px(5.))
+                                                    .bg(palette.surface2)
+                                                    .text_size(px(11.))
+                                                    .text_color(palette.text_secondary)
+                                                    .child(format!(
+                                                        "{} 名成员",
+                                                        format_compact_count(g.user_count)
+                                                    )),
+                                            )
+                                            .when(is_member, |row| {
+                                                row.child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .py(px(1.))
+                                                        .rounded(px(5.))
+                                                        .bg(palette.accent_soft)
+                                                        .text_size(px(11.))
+                                                        .font_semibold()
+                                                        .text_color(palette.accent)
+                                                        .child("已加入"),
+                                                )
+                                            }),
+                                    )
+                                    .when_some(
+                                        g.bio_excerpt.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                                        |col, bio| {
+                                            col.child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(12.5))
+                                                    .text_color(palette.text_secondary)
+                                                    .child(bio.to_string()),
+                                            )
+                                        },
+                                    ),
+                            )
+                            .child(
+                                div().flex_shrink_0().child(if can_toggle {
+                                    Button::new(("profile-group-toggle-btn", gid as usize))
+                                        .ghost()
+                                        .small()
+                                        .disabled(!logged_in || in_flight)
+                                        .label(if in_flight {
+                                            "处理中..."
+                                        } else if is_member {
+                                            "退出群组"
+                                        } else {
+                                            "加入群组"
+                                        })
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.toggle_group_membership(gid, is_member, cx);
+                                        }))
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(palette.text_muted)
+                                        .child(if g.automatic { "系统群组" } else { "需申请/受限" })
+                                        .into_any_element()
+                                }),
+                            )
+                    }))
+                    .into_any_element()
+            })
+            .into_any_element()
+    }
+
+    fn render_profile_trust_level_tab(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(tp): Option<&TrustLevelProgress> = self.profile_panel.trust_progress.as_ref()
+        else {
+            return div()
+                .py_8()
+                .text_center()
+                .text_size(px(13.5))
+                .text_color(palette.text_muted)
+                .child("暂无信任等级进度数据")
+                .into_any_element();
+        };
+
+        let met_count = tp.metrics.iter().filter(|m| m.met).count();
+        let total_count = tp.metrics.len();
+
+        v_flex()
+            .w_full()
+            .gap_3()
+            .child(
+                h_flex()
+                    .p_3p5()
+                    .rounded(px(10.))
+                    .bg(palette.background)
+                    .border_1()
+                    .border_color(palette.border.opacity(0.75))
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .flex_wrap()
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Icon::new(LucideIcon::Shield)
+                                            .size(px(16.))
+                                            .text_color(palette.accent),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(15.))
+                                            .font_bold()
+                                            .text_color(palette.text_primary)
+                                            .child(format!(
+                                                "信任等级 TL{} → TL{} 达标进度",
+                                                tp.current_level, tp.target_level
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py(px(1.5))
+                                            .rounded_full()
+                                            .bg(palette.accent_soft)
+                                            .text_size(px(11.5))
+                                            .font_semibold()
+                                            .text_color(palette.accent)
+                                            .child(format!("{met_count} / {total_count} 项已达标")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(palette.text_muted)
+                                    .child(match tp.period_days {
+                                        Some(days) => {
+                                            format!("数据源：{}（最近 {days} 天统计窗口）", tp.source_label)
+                                        }
+                                        None => format!("数据源：{}", tp.source_label),
+                                    }),
+                            ),
+                    )
+                    .child(
+                        Button::new("profile-tl-refresh-btn")
+                            .ghost()
+                            .small()
+                            .icon(IconName::RefreshCw)
+                            .label("重新检查")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.load_profile_tab_data(cx);
+                            })),
+                    ),
+            )
+            .when_some(
+                self.profile_panel
+                    .trust_error
+                    .as_ref()
+                    .filter(|_| tp.is_fallback),
+                |col, err| {
+                    col.child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(8.))
+                            .bg(palette.warning.opacity(0.12))
+                            .border_1()
+                            .border_color(palette.warning.opacity(0.35))
+                            .text_size(px(12.))
+                            .text_color(palette.warning)
+                            .child(format!("连接站直连提示：{err}")),
+                    )
+                },
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .gap_2p5()
+                    .children(tp.metrics.iter().enumerate().map(|(idx, m)| {
+                        let ratio = if m.required == 0 {
+                            1.0
+                        } else {
+                            (m.current as f32 / m.required as f32).clamp(0.0, 1.0)
+                        };
+                        let bar_color = if m.met { palette.success } else { palette.accent };
+                        v_flex()
+                            .id(("profile-tl-metric", idx))
+                            .w(px(266.))
+                            .p_3()
+                            .gap_1p5()
+                            .rounded(px(10.))
+                            .bg(palette.background)
+                            .border_1()
+                            .border_color(if m.met {
+                                palette.success.opacity(0.45)
+                            } else {
+                                palette.border.opacity(0.65)
+                            })
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_semibold()
+                                            .text_color(palette.text_primary)
+                                            .child(m.label.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_semibold()
+                                            .text_color(bar_color)
+                                            .child(if m.met { "已达标" } else { "待提升" }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(6.))
+                                    .rounded_full()
+                                    .bg(palette.surface2)
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .rounded_full()
+                                            .w(gpui_kit::relative(ratio))
+                                            .bg(bar_color),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(palette.text_muted)
+                                    .child(format!(
+                                        "{} / {}{}",
+                                        m.current, m.required, m.suffix
+                                    )),
+                            )
+                    })),
+            )
+            .when(!tp.notes.is_empty(), |col| {
+                col.child(
+                    v_flex()
+                        .p_3()
+                        .gap_1()
+                        .rounded(px(9.))
+                        .bg(palette.background)
+                        .border_1()
+                        .border_color(palette.border.opacity(0.6))
+                        .children(tp.notes.iter().map(|n| {
+                            div()
+                                .text_size(px(12.))
+                                .text_color(palette.text_secondary)
+                                .child(format!("• {n}"))
+                        })),
+                )
+            })
+            .into_any_element()
     }
 
     fn render_profile_topic_list(

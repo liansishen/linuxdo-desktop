@@ -53,11 +53,13 @@ use linuxdo_core::{
     },
 };
 use linuxdo_discourse::{
-    BookmarkEntry, ChatMessageItem, ComposerLengthKind, CurrentUser, DiscourseClient,
-    DiscourseError, MessageBusEvent, MessageBusHandle, MyChatChannels, NotificationItem, PostBoost,
-    PostPoll, PostReaction, RateLimitConfig, SearchPostHit, SearchUserHit, SiteCategory, SiteInfo,
-    SitePostLimits, TopPeriod, TopicAiSummary, TopicDetailData, TopicFeedFilter, TopicListItem,
-    TopicListPage, TopicPost, UserProfile, UserSummaryStats, parse_topic_ai_summary_value,
+    BookmarkEntry, ChatChannelItem, ChatMessageItem, ComposerLengthKind, CurrentUser,
+    DiscourseClient, DiscourseError, GroupItem, MessageBusEvent, MessageBusHandle,
+    MyChatChannels, NotificationItem, PostBoost, PostPoll, PostReaction, PostRevisionDetail,
+    RateLimitConfig, SearchPostHit, SearchUserHit, SiteCategory, SiteInfo, SitePostLimits,
+    TopPeriod, TopicAiSummary, TopicDetailData, TopicFeedFilter, TopicListItem, TopicListPage,
+    TopicPost, TrustLevelProgress, UserActionItem, UserBadgeItem, UserCardInfo, UserProfile,
+    UserSummaryStats, build_fallback_trust_level_progress, parse_topic_ai_summary_value,
     resolve_avatar_url, resolve_composer_min_length, resolve_topic_title_limits, spawn_message_bus,
 };
 use linuxdo_media::{DiskMediaCache, MediaCacheStats};
@@ -75,6 +77,7 @@ use crate::{
         byte_offset_to_input_position, detect_autocomplete_trigger, search_builtin_emojis,
     },
     crypto_toolbox::{CryptoAlgorithmKind, decrypt_with_algorithm, encrypt_with_algorithm},
+    smooth_scroll::SmoothScrollDriver,
     theme::{ClaudePalette, apply_appearance_settings, is_window_appearance_dark},
 };
 
@@ -604,7 +607,12 @@ pub(crate) fn matches_shortcut_spec(spec: &str, ks: &gpui_kit::Keystroke) -> boo
 pub(crate) enum ProfileTab {
     #[default]
     CreatedTopics,
+    Replies,
+    Likes,
     Bookmarks,
+    Badges,
+    Groups,
+    TrustLevel,
     PmInbox,
     PmSent,
     CloudHistory,
@@ -642,7 +650,16 @@ pub(crate) struct ProfilePanelState {
     pub profile: Option<UserProfile>,
     pub summary: Option<UserSummaryStats>,
     pub topics: Vec<TopicListItem>,
+    pub user_actions: Vec<UserActionItem>,
     pub bookmarks: Vec<BookmarkEntry>,
+    pub badges: Vec<UserBadgeItem>,
+    pub groups: Vec<GroupItem>,
+    pub group_filter_mine: bool,
+    pub group_search_query: String,
+    pub group_has_more: bool,
+    pub group_action_in_flight: HashSet<u64>,
+    pub trust_progress: Option<TrustLevelProgress>,
+    pub trust_error: Option<String>,
     pub pm_composer_open: bool,
     pub pm_submitting: bool,
     pub req_gen: u64,
@@ -664,6 +681,87 @@ pub(crate) struct ChatOverlayState {
     pub sending: bool,
     pub reply_to: Option<(u64, String, String)>,
     pub req_gen: u64,
+    // Tier 2: 浏览公开频道 / 串回复面板 / 图片上传 / 消息搜索
+    pub browsing_channels: bool,
+    pub browse_loading: bool,
+    pub browse_error: Option<String>,
+    pub browse_channels: Vec<ChatChannelItem>,
+    pub browse_filter_query: String,
+    pub channel_membership_in_flight: HashSet<u64>,
+    pub active_thread_id: Option<u64>,
+    pub active_thread_root: Option<ChatMessageItem>,
+    pub thread_messages: Vec<ChatMessageItem>,
+    pub thread_loading: bool,
+    pub thread_error: Option<String>,
+    pub thread_sending: bool,
+    pub thread_req_gen: u64,
+    pub pending_uploads: Vec<(u64, String, Option<String>)>,
+    pub uploading_count: usize,
+    pub thread_pending_uploads: Vec<(u64, String, Option<String>)>,
+    pub thread_uploading_count: usize,
+    pub search_open: bool,
+    pub search_loading: bool,
+    pub search_error: Option<String>,
+    pub search_results: Vec<ChatMessageItem>,
+    pub search_has_more: bool,
+    pub search_offset: u32,
+    pub search_all_channels: bool,
+    pub search_req_gen: u64,
+}
+
+/// 用户资料小卡片弹窗状态。
+#[derive(Default)]
+pub(crate) struct UserCardOverlayState {
+    pub username: String,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub card: Option<UserCardInfo>,
+    pub follow_in_flight: bool,
+    pub req_gen: u64,
+}
+
+/// 书签定时提醒预设选项。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum BookmarkReminderPreset {
+    #[default]
+    KeepOrNone,
+    Clear,
+    InHours(u32),
+}
+
+/// 书签备注与提醒编辑弹窗状态。
+#[derive(Clone, Debug)]
+pub(crate) struct BookmarkDialogState {
+    pub bookmarkable_type: &'static str,
+    pub bookmarkable_id: u64,
+    pub existing_bookmark_id: Option<u64>,
+    pub target_label: String,
+    pub reminder_preset: BookmarkReminderPreset,
+    pub current_reminder_at: Option<String>,
+    pub submitting: bool,
+}
+
+/// 帖子编辑历史（Revision Diff）弹窗状态。
+#[derive(Clone, Debug)]
+pub(crate) struct PostRevisionDialogState {
+    pub post_id: u64,
+    pub post_number: u32,
+    pub current_version: u32,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub detail: Option<PostRevisionDetail>,
+    pub side_by_side: bool,
+    pub req_gen: u64,
+}
+
+/// 平滑滚动双栏对比实验弹窗状态（左原生 / 右指数阻尼插值）。
+pub(crate) struct SmoothScrollDemoState {
+    pub left_scroll: ScrollHandle,
+    pub right_scroll: ScrollHandle,
+    pub right_driver: SmoothScrollDriver,
+    pub right_running: bool,
+    pub left_burst_frames: u32,
+    pub left_events_count: u64,
 }
 
 /// 已进入渲染态的详情数据（含预清洗楼层与已加载 ID 索引）。
@@ -745,7 +843,7 @@ impl ActiveTopicDetail {
         }
     }
 
-    fn update_post_in_place(&mut self, post_id: u64, mut updater: impl FnMut(&mut TopicPost)) {
+    pub(crate) fn update_post_in_place(&mut self, post_id: u64, mut updater: impl FnMut(&mut TopicPost)) {
         if let Some(rp) = self.rendered_posts.iter_mut().find(|r| r.post.id == post_id) {
             updater(&mut rp.post);
         }
@@ -883,7 +981,10 @@ fn should_close_composer_for_tabs(
         .any(|t| t.kind == WorkspaceTabKind::Topic(reply_tid))
 }
 
-fn guess_mime_and_image_flag(filename: &str, fallback_mime: Option<&str>) -> (String, bool) {
+pub(crate) fn guess_mime_and_image_flag(
+    filename: &str,
+    fallback_mime: Option<&str>,
+) -> (String, bool) {
     let ext = filename
         .trim()
         .rsplit('.')
@@ -1306,7 +1407,7 @@ where
 }
 
 /// 将阻塞型系统操作（Windows 凭据管理器、注册表、RSA 密钥生成等）放到 Tokio blocking 线程池执行。
-fn spawn_blocking_io<T, F>(
+pub(crate) fn spawn_blocking_io<T, F>(
     tokio_rt: &Arc<Runtime>,
     job: F,
 ) -> impl Future<Output = anyhow::Result<T>> + 'static
@@ -1572,6 +1673,11 @@ pub struct WorkspaceView {
     pub(crate) crypto_dialog: Option<CryptoDialogState>,
     pub(crate) crypto_text_input: Entity<TextareaState>,
     pub(crate) crypto_password_input: Entity<InputState>,
+    pub(crate) user_card_overlay: Option<UserCardOverlayState>,
+    pub(crate) bookmark_dialog: Option<BookmarkDialogState>,
+    pub(crate) bookmark_note_input: Entity<InputState>,
+    pub(crate) post_revision_dialog: Option<PostRevisionDialogState>,
+    pub(crate) profile_group_search_input: Entity<InputState>,
     upload_seq: u64,
 
     // 会话、OAuth、MessageBus 与安全校验状态
@@ -1638,6 +1744,9 @@ pub struct WorkspaceView {
     detail_req_gen: u64,
     pub(crate) detail_scroll_handle: ScrollHandle,
     pub(crate) last_detail_scroll_y: f32,
+    pub(crate) detail_smooth_driver: SmoothScrollDriver,
+    pub(crate) detail_smooth_running: bool,
+    pub(crate) smooth_scroll_demo: Option<SmoothScrollDemoState>,
     pub(crate) timeline_track_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(crate) timeline_scrub_drag: bool,
     pub(crate) timeline_scrub_ratio: Option<f32>,
@@ -1675,8 +1784,12 @@ pub struct WorkspaceView {
     pub(crate) pm_title_input: Entity<InputState>,
     pub(crate) pm_body_input: Entity<TextareaState>,
     pub(crate) chat_input: Entity<TextareaState>,
+    pub(crate) chat_browse_filter_input: Entity<InputState>,
+    pub(crate) chat_search_input: Entity<InputState>,
+    pub(crate) chat_thread_input: Entity<TextareaState>,
     pub(crate) chat_channel_scroll: ScrollHandle,
     pub(crate) chat_message_scroll: ScrollHandle,
+    pub(crate) chat_thread_scroll: ScrollHandle,
     pub(crate) open_tabs: Vec<WorkspaceTab>,
     pub(crate) active_tab: Option<WorkspaceTabKind>,
     pub(crate) nav_back_stack: Vec<NavSnapshot>,
@@ -1776,7 +1889,24 @@ impl WorkspaceView {
         let chat_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 5)
-                .placeholder("输入聊天内容，点击右侧发送...")
+                .placeholder("输入聊天内容（支持 Ctrl+V 粘贴图片），点击右侧发送...")
+        });
+        let chat_browse_filter_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("筛选公开聊天频道名称或描述...")
+        });
+        let chat_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("搜索聊天记录关键词，回车检索...")
+        });
+        let chat_thread_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 4)
+                .placeholder("在话题串中回复（支持粘贴图片）...")
+        });
+        let bookmark_note_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入书签备注名（可选，如：稍后精读 / 待复现）...")
+        });
+        let profile_group_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("按群组名称搜索，回车查找...")
         });
         let settings_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("跨分类实时搜索设置项（如：字体、代理、快捷键、屏蔽）...")
@@ -1889,6 +2019,21 @@ impl WorkspaceView {
                 window,
                 Self::on_settings_search_input_event,
             ),
+            cx.subscribe_in(
+                &profile_group_search_input,
+                window,
+                Self::on_profile_group_search_input_event,
+            ),
+            cx.subscribe_in(
+                &chat_browse_filter_input,
+                window,
+                Self::on_chat_browse_filter_input_event,
+            ),
+            cx.subscribe_in(
+                &chat_search_input,
+                window,
+                Self::on_chat_search_input_event,
+            ),
             cx.observe_window_bounds(window, Self::on_window_bounds_changed),
             cx.observe_window_appearance(window, Self::on_window_appearance_changed),
             cx.observe_window_activation(window, Self::on_window_activation_changed),
@@ -1990,6 +2135,11 @@ impl WorkspaceView {
             crypto_dialog: None,
             crypto_text_input,
             crypto_password_input,
+            user_card_overlay: None,
+            bookmark_dialog: None,
+            bookmark_note_input,
+            post_revision_dialog: None,
+            profile_group_search_input,
             upload_seq: 0,
 
             current_user: None,
@@ -2058,6 +2208,9 @@ impl WorkspaceView {
             detail_req_gen: 0,
             detail_scroll_handle: ScrollHandle::new(),
             last_detail_scroll_y: 0.0,
+            detail_smooth_driver: SmoothScrollDriver::new(),
+            detail_smooth_running: false,
+            smooth_scroll_demo: None,
             timeline_track_bounds: Rc::new(Cell::new(None)),
             timeline_scrub_drag: false,
             timeline_scrub_ratio: None,
@@ -2095,8 +2248,12 @@ impl WorkspaceView {
             pm_title_input,
             pm_body_input,
             chat_input,
+            chat_browse_filter_input,
+            chat_search_input,
+            chat_thread_input,
             chat_channel_scroll: ScrollHandle::new(),
             chat_message_scroll: ScrollHandle::new(),
+            chat_thread_scroll: ScrollHandle::new(),
             open_tabs: Vec::new(),
             active_tab: None,
             nav_back_stack: Vec::new(),
@@ -2325,6 +2482,10 @@ impl WorkspaceView {
         self.boost_dialog = None;
         self.poll_dialog = None;
         self.crypto_dialog = None;
+        self.user_card_overlay = None;
+        self.bookmark_dialog = None;
+        self.post_revision_dialog = None;
+        self.smooth_scroll_demo = None;
         self.tab_context_menu = None;
         self.rail_cat_context_menu = None;
     }
@@ -3337,6 +3498,22 @@ impl WorkspaceView {
             cx.notify();
             return true;
         }
+        if self.smooth_scroll_demo.take().is_some() {
+            cx.notify();
+            return true;
+        }
+        if self.post_revision_dialog.take().is_some() {
+            cx.notify();
+            return true;
+        }
+        if self.bookmark_dialog.take().is_some() {
+            cx.notify();
+            return true;
+        }
+        if self.user_card_overlay.take().is_some() {
+            cx.notify();
+            return true;
+        }
         if self.flag_post_dialog.take().is_some() {
             cx.notify();
             return true;
@@ -3506,13 +3683,8 @@ impl WorkspaceView {
             active_tab: ProfileTab::CreatedTopics,
             loading_header: true,
             loading_list: true,
-            profile: None,
-            summary: None,
-            topics: Vec::new(),
-            bookmarks: Vec::new(),
-            pm_composer_open: false,
-            pm_submitting: false,
             req_gen,
+            ..ProfilePanelState::default()
         };
         cx.notify();
 
@@ -3546,6 +3718,10 @@ impl WorkspaceView {
                 if let Ok(sum) = sum_res {
                     view.profile_panel.summary = Some(sum);
                 }
+                if view.profile_panel.active_tab == ProfileTab::TrustLevel {
+                    view.load_profile_tab_data(cx);
+                    return;
+                }
                 cx.notify();
             });
         })
@@ -3562,7 +3738,7 @@ impl WorkspaceView {
         self.load_profile_tab_data(cx);
     }
 
-    fn load_profile_tab_data(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn load_profile_tab_data(&mut self, cx: &mut Context<Self>) {
         let tab = self.profile_panel.active_tab;
         if matches!(tab, ProfileTab::ReadLater | ProfileTab::LocalHistory) {
             self.profile_panel.loading_list = false;
@@ -3570,22 +3746,58 @@ impl WorkspaceView {
             return;
         }
         let target = self.profile_panel.target_username.clone();
-        if target.is_empty() {
+        if target.is_empty() && tab != ProfileTab::Groups {
             return;
         }
         self.profile_panel.req_gen = self.profile_panel.req_gen.wrapping_add(1);
         let req_gen = self.profile_panel.req_gen;
         self.profile_panel.loading_list = true;
         self.profile_panel.topics.clear();
+        self.profile_panel.user_actions.clear();
         self.profile_panel.bookmarks.clear();
+        self.profile_panel.badges.clear();
+        self.profile_panel.groups.clear();
+        self.profile_panel.group_has_more = false;
+        self.profile_panel.trust_error = None;
         cx.notify();
+
+        let group_filter_mine = self.profile_panel.group_filter_mine;
+        let group_query = self.profile_panel.group_search_query.trim().to_string();
+        let is_self_user = self
+            .current_user
+            .as_ref()
+            .is_some_and(|u| u.username.eq_ignore_ascii_case(&target));
+        let known_tl = self
+            .profile_panel
+            .profile
+            .as_ref()
+            .map(|p| p.trust_level)
+            .or_else(|| {
+                if is_self_user {
+                    self.current_user.as_ref().map(|u| u.trust_level)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(1);
+        let summary_snapshot = self.profile_panel.summary.clone();
 
         let client = self.client.clone();
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             enum TabRes {
                 Topics(Vec<TopicListItem>),
+                UserActions(Vec<UserActionItem>),
                 Bookmarks(Vec<BookmarkEntry>),
+                Badges(Vec<UserBadgeItem>),
+                Groups {
+                    groups: Vec<GroupItem>,
+                    has_more: bool,
+                },
+                TrustLevel {
+                    progress: TrustLevelProgress,
+                    err_note: Option<String>,
+                },
             }
 
             let res: Result<TabRes, DiscourseError> = spawn_tokio(&tokio_rt, async move {
@@ -3594,9 +3806,61 @@ impl WorkspaceView {
                         let page = client.fetch_user_created_topics(&target, 0).await?;
                         Ok(TabRes::Topics(page.topics))
                     }
+                    ProfileTab::Replies => {
+                        let items = client.fetch_user_actions(&target, "5", 0).await?;
+                        Ok(TabRes::UserActions(items))
+                    }
+                    ProfileTab::Likes => {
+                        let items = client.fetch_user_actions(&target, "1", 0).await?;
+                        Ok(TabRes::UserActions(items))
+                    }
                     ProfileTab::Bookmarks => {
                         let bms = client.fetch_user_bookmarks(&target, 0).await?;
                         Ok(TabRes::Bookmarks(bms))
+                    }
+                    ProfileTab::Badges => {
+                        let items = client.fetch_user_badges(&target).await?;
+                        Ok(TabRes::Badges(items))
+                    }
+                    ProfileTab::Groups => {
+                        let filter_opt = (!group_query.is_empty()).then_some(group_query.as_str());
+                        let type_opt = group_filter_mine.then_some("my");
+                        let page = client.fetch_groups(filter_opt, type_opt, 0).await?;
+                        Ok(TabRes::Groups {
+                            groups: page.groups,
+                            has_more: page.has_more,
+                        })
+                    }
+                    ProfileTab::TrustLevel => {
+                        if !is_self_user {
+                            let progress = build_fallback_trust_level_progress(
+                                known_tl,
+                                summary_snapshot.as_ref(),
+                                Some("connect.linux.do 仅展示当前登录账号的精确升级明细，以下为公开统计估算"),
+                            );
+                            return Ok(TabRes::TrustLevel {
+                                progress,
+                                err_note: None,
+                            });
+                        }
+                        match client.fetch_connect_trust_level(known_tl).await {
+                            Ok(progress) => Ok(TabRes::TrustLevel {
+                                progress,
+                                err_note: None,
+                            }),
+                            Err(err) => {
+                                let msg = err.to_string();
+                                let progress = build_fallback_trust_level_progress(
+                                    known_tl,
+                                    summary_snapshot.as_ref(),
+                                    Some(&format!("连接站拉取受限（{msg}），已自动回退到论坛公开统计估算")),
+                                );
+                                Ok(TabRes::TrustLevel {
+                                    progress,
+                                    err_note: Some(msg),
+                                })
+                            }
+                        }
                     }
                     ProfileTab::PmInbox => {
                         let page = client.fetch_private_messages(&target, false, 0).await?;
@@ -3627,8 +3891,22 @@ impl WorkspaceView {
                     Ok(TabRes::Topics(items)) => {
                         view.profile_panel.topics = items;
                     }
+                    Ok(TabRes::UserActions(items)) => {
+                        view.profile_panel.user_actions = items;
+                    }
                     Ok(TabRes::Bookmarks(items)) => {
                         view.profile_panel.bookmarks = items;
+                    }
+                    Ok(TabRes::Badges(items)) => {
+                        view.profile_panel.badges = items;
+                    }
+                    Ok(TabRes::Groups { groups, has_more }) => {
+                        view.profile_panel.groups = groups;
+                        view.profile_panel.group_has_more = has_more;
+                    }
+                    Ok(TabRes::TrustLevel { progress, err_note }) => {
+                        view.profile_panel.trust_progress = Some(progress);
+                        view.profile_panel.trust_error = err_note;
                     }
                     Err(err) => {
                         view.handle_discourse_error(&err, cx);
@@ -3745,7 +4023,7 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn persist_settings_async(&self) {
+    pub(crate) fn persist_settings_async(&self) {
         let snapshot = self.app_settings.clone();
         self.tokio_rt.spawn_blocking(move || {
             if let Err(err) = save_settings(&snapshot) {
@@ -3754,7 +4032,7 @@ impl WorkspaceView {
         });
     }
 
-    fn persist_local_state_async(&self) {
+    pub(crate) fn persist_local_state_async(&self) {
         let snapshot = self.local_state.clone();
         self.tokio_rt.spawn_blocking(move || {
             if let Err(err) = save_local_state(&snapshot) {
@@ -9908,6 +10186,8 @@ impl WorkspaceView {
         self.jump_req_gen = self.jump_req_gen.wrapping_add(1);
         self.last_detail_scroll_y = 0.0;
         self.pending_scroll_y = None;
+        self.detail_smooth_driver.reset();
+        self.detail_smooth_running = false;
         if let Some(topic) = self.topics.iter_mut().find(|t| t.id == topic_id) {
             topic.unseen = false;
             topic.new_posts = 0;
@@ -11487,6 +11767,31 @@ fn format_utc_date_from_epoch_secs(now_secs: i64, days_ago: i64) -> String {
     format!("{year:04}-{m:02}-{d:02}")
 }
 
+/// 生成当前 UTC 时间向后偏移 `secs_from_now` 秒后的 ISO-8601 字符串（供书签提醒提交使用）。
+pub(crate) fn format_utc_iso_after_secs(secs_from_now: i64) -> String {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let target = now_secs.saturating_add(secs_from_now);
+    let days = target.div_euclid(86_400);
+    let rem = target.rem_euclid(86_400);
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
 fn format_utc_date_days_ago(days_ago: i64) -> String {
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -11934,6 +12239,7 @@ mod tests {
                 reactions: vec![],
                 current_user_reaction: None,
                 can_edit: false,
+                version: 1,
                 raw: None,
                 reply_count: 0,
                 reply_to_post_number: None,

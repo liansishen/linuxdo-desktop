@@ -8,8 +8,8 @@ use std::{
 
 use gpui_kit::{
     AnyElement, App, Bounds, ClickEvent, Context, InteractiveElement as _, IntoElement, MouseButton,
-    MouseDownEvent, ObjectFit, ParentElement as _, Pixels, Refineable as _, SharedString,
-    StatefulInteractiveElement as _, Styled, StyledImage as _, WeakEntity,
+    MouseDownEvent, ObjectFit, ParentElement as _, Pixels, Refineable as _, ScrollEvent,
+    SharedString, StatefulInteractiveElement as _, Styled, StyledImage as _, WeakEntity,
     assets::IconName as LucideIcon,
     component::{
         Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
@@ -258,13 +258,24 @@ impl WorkspaceView {
                                                         }),
                                                     )
                                                     .child(
-                                                        // 居中限宽 800px，通透统一暖色画布
+                                                        // 居中限宽 800px，通透统一暖色画布（开启平滑滚动时拦截直接子区滚轮并委派驱动）
                                                         div()
                                                             .w_full()
+                                                            .min_h_full()
                                                             .flex()
                                                             .justify_center()
                                                             .px_6()
                                                             .py_5()
+                                                            .when(self.app_settings.smooth_scroll_enabled, |el| {
+                                                                el.on_scroll(cx.listener(
+                                                                    |view, ev: &ScrollEvent, window, cx| {
+                                                                        view.handle_detail_smooth_scroll(
+                                                                            ev, window, cx,
+                                                                        );
+                                                                        cx.stop_propagation();
+                                                                    },
+                                                                ))
+                                                            })
                                                             .child(
                                                                 v_flex()
                                                                     .w_full()
@@ -1395,7 +1406,7 @@ impl WorkspaceView {
                                             .on_click(move |_, _, cx| {
                                                 let uname = profile_uname.clone();
                                                 let _ = weak_profile.update(cx, |view, cx| {
-                                                    view.open_profile_panel(Some(uname), cx);
+                                                    view.open_user_card(uname, Some(topic_id), cx);
                                                 });
                                             })
                                             .child(render_round_avatar(
@@ -1553,23 +1564,61 @@ impl WorkspaceView {
                                                 ),
                                         )
                                     })
-                                    .child(
+                                    .child({
+                                        let post_ver = post.version;
+                                        let weak_rev = weak_view.clone();
                                         v_flex()
                                             .items_end()
                                             .gap(px(2.))
                                             .child(
-                                                div()
-                                                    .text_size(px(12.5))
-                                                    .text_color(palette.text_muted)
-                                                    .child(time_label),
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .when(post_ver > 1, |row| {
+                                                        row.child(
+                                                            div()
+                                                                .id(("post-rev-chip", post_id_usize))
+                                                                .px_1p5()
+                                                                .py(px(1.))
+                                                                .rounded(px(5.))
+                                                                .cursor_pointer()
+                                                                .bg(palette.surface2.opacity(0.75))
+                                                                .text_size(px(11.))
+                                                                .text_color(palette.text_muted)
+                                                                .hover(|s| {
+                                                                    s.bg(palette.accent_soft)
+                                                                        .text_color(palette.accent)
+                                                                })
+                                                                .tooltip(build_text_tooltip(format!(
+                                                                    "查看此楼层编辑历史（共 {post_ver} 版）"
+                                                                )))
+                                                                .on_click(move |_, _, cx| {
+                                                                    let _ = weak_rev.update(cx, |view, cx| {
+                                                                        view.open_post_revision_dialog(
+                                                                            post_id,
+                                                                            post_no,
+                                                                            post_ver,
+                                                                            cx,
+                                                                        );
+                                                                    });
+                                                                })
+                                                                .child(format!("已编辑 v{post_ver}")),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.5))
+                                                            .text_color(palette.text_muted)
+                                                            .child(time_label),
+                                                    ),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(px(12.))
                                                     .text_color(palette.text_muted.opacity(0.75))
                                                     .child(format!("#{post_no}")),
-                                            ),
-                                    ),
+                                            )
+                                    }),
                             ),
                     )
                     // 2. 通透舒适的正文区（支持行内 Emoji、交互富文本块、选中文本右键菜单及原生引用卡片）

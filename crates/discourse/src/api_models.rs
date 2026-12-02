@@ -579,6 +579,12 @@ pub struct TopicPost {
     pub polls: Vec<PostPoll>,
     #[serde(default)]
     pub polls_votes: HashMap<String, Vec<String>>,
+    #[serde(default = "default_post_version")]
+    pub version: u32,
+}
+
+fn default_post_version() -> u32 {
+    1
 }
 
 /// 话题参与者概要信息（来自 `details.participants`）。
@@ -726,6 +732,10 @@ pub struct BookmarkEntry {
     pub title: String,
     pub name: Option<String>,
     pub created_at: String,
+    #[serde(default)]
+    pub reminder_at: Option<String>,
+    #[serde(default)]
+    pub excerpt: Option<String>,
 }
 
 /// Discourse Chat 频道概要模型（公共频道或私聊/群聊）。
@@ -745,6 +755,12 @@ pub struct ChatChannelItem {
     pub last_message_at: Option<String>,
     pub last_read_message_id: Option<u64>,
     pub message_bus_last_id: Option<i64>,
+    #[serde(default)]
+    pub threading_enabled: bool,
+    #[serde(default)]
+    pub members_count: u32,
+    #[serde(default)]
+    pub following: bool,
 }
 
 /// 当前用户的聊天频道列表快照（`/chat/api/me/channels`）。
@@ -773,6 +789,16 @@ pub struct ChatReactionItem {
     pub reacted: bool,
 }
 
+/// Chat 消息附件/图片元数据。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessageUpload {
+    pub id: u64,
+    pub url: String,
+    pub original_filename: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
 /// 单条 Chat 消息模型。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessageItem {
@@ -791,6 +817,12 @@ pub struct ChatMessageItem {
     pub in_reply_to_user: Option<String>,
     pub in_reply_to_excerpt: Option<String>,
     pub reactions: Vec<ChatReactionItem>,
+    #[serde(default)]
+    pub thread_id: Option<u64>,
+    #[serde(default)]
+    pub thread_reply_count: u32,
+    #[serde(default)]
+    pub uploads: Vec<ChatMessageUpload>,
 }
 
 /// 单次 Chat 消息游标分页响应。
@@ -1126,6 +1158,8 @@ struct RawPostItem {
     polls: Vec<PostPoll>,
     #[serde(default, deserialize_with = "deserialize_null_polls_votes")]
     polls_votes: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    version: Option<u32>,
 }
 
 fn default_post_type() -> u32 {
@@ -2034,6 +2068,10 @@ pub fn parse_user_bookmarks_json(json: &str) -> Result<Vec<BookmarkEntry>, serde
         name: Option<String>,
         #[serde(default)]
         created_at: String,
+        #[serde(default)]
+        reminder_at: Option<String>,
+        #[serde(default)]
+        excerpt: Option<String>,
     }
     #[derive(Debug, Deserialize)]
     struct RawListWrap {
@@ -2066,6 +2104,10 @@ pub fn parse_user_bookmarks_json(json: &str) -> Result<Vec<BookmarkEntry>, serde
                 .map(|s| clean_excerpt_text(&s))
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "无标题书签".to_string());
+            let excerpt = b
+                .excerpt
+                .map(|s| clean_excerpt_text(&s))
+                .filter(|s| !s.is_empty());
             BookmarkEntry {
                 id: b.id,
                 bookmarkable_id: b.bookmarkable_id.or(b.topic_id).unwrap_or(b.id),
@@ -2075,6 +2117,8 @@ pub fn parse_user_bookmarks_json(json: &str) -> Result<Vec<BookmarkEntry>, serde
                 title,
                 name: clean_optional_str(b.name),
                 created_at: b.created_at,
+                reminder_at: clean_optional_str(b.reminder_at),
+                excerpt,
             }
         })
         .collect())
@@ -2218,6 +2262,20 @@ fn parse_chat_channel_value(
         .and_then(|m| m.get("created_at"))
         .and_then(|v| v.as_str())
         .map(str::to_string);
+    let threading_enabled = val
+        .get("threading_enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let members_count = val
+        .get("memberships_count")
+        .or_else(|| val.get("members_count"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+    let following = val
+        .get("current_user_membership")
+        .and_then(|m| m.get("following"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     Some(ChatChannelItem {
         id,
@@ -2234,6 +2292,9 @@ fn parse_chat_channel_value(
         last_message_at,
         last_read_message_id,
         message_bus_last_id,
+        threading_enabled,
+        members_count,
+        following,
     })
 }
 
@@ -2336,6 +2397,54 @@ pub fn parse_chat_message_value(
         })
         .unwrap_or_default();
 
+    let thread_id = val
+        .get("thread_id")
+        .and_then(|v| v.as_u64())
+        .or_else(|| {
+            val.get("thread")
+                .and_then(|t| t.get("id"))
+                .and_then(|v| v.as_u64())
+        });
+    let thread_reply_count = val
+        .get("thread_reply_count")
+        .and_then(|v| v.as_u64())
+        .or_else(|| {
+            val.get("thread")
+                .and_then(|t| t.get("meta"))
+                .and_then(|m| m.get("message_count"))
+                .and_then(|v| v.as_u64())
+        })
+        .unwrap_or(0) as u32;
+    let uploads = val
+        .get("uploads")
+        .and_then(|u| u.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|up| {
+                    let up_id = up.get("id").and_then(|v| v.as_u64())?;
+                    let raw_url = up.get("url").and_then(|v| v.as_str())?;
+                    let resolved = resolve_site_url(raw_url, base_url)?;
+                    let original_filename = up
+                        .get("original_filename")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("attachment")
+                        .to_string();
+                    let width = up.get("width").and_then(|v| v.as_u64()).map(|n| n as u32);
+                    let height = up.get("height").and_then(|v| v.as_u64()).map(|n| n as u32);
+                    Some(ChatMessageUpload {
+                        id: up_id,
+                        url: resolved,
+                        original_filename,
+                        width,
+                        height,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     Some(ChatMessageItem {
         id,
         channel_id,
@@ -2352,6 +2461,9 @@ pub fn parse_chat_message_value(
         in_reply_to_user,
         in_reply_to_excerpt,
         reactions,
+        thread_id,
+        thread_reply_count,
+        uploads,
     })
 }
 
@@ -2527,6 +2639,7 @@ fn convert_raw_post(raw: RawPostItem, base_url: &str) -> TopicPost {
         can_boost: raw.can_boost,
         polls: raw.polls,
         polls_votes: raw.polls_votes,
+        version: raw.version.unwrap_or(1).max(1),
     }
 }
 
@@ -3214,6 +3327,1007 @@ pub fn parse_upload_result_json(
         filesize: raw.filesize,
         human_filesize: clean_optional_str(raw.human_filesize),
     })
+}
+
+/// 用户动态条目（来自 `GET /user_actions.json`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserActionItem {
+    pub action_type: u32,
+    pub topic_id: u64,
+    pub post_number: Option<u32>,
+    pub title: String,
+    pub excerpt: Option<String>,
+    pub category_id: Option<u32>,
+    pub username: Option<String>,
+    pub acting_name: Option<String>,
+    pub avatar_url: Option<String>,
+    pub acting_at: String,
+}
+
+/// 用户快捷名片卡信息（来自 `GET /u/{username}/card.json`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserCardInfo {
+    pub id: i64,
+    pub username: String,
+    pub name: Option<String>,
+    pub avatar_url: Option<String>,
+    pub card_background_url: Option<String>,
+    pub title: Option<String>,
+    pub bio_excerpt: Option<String>,
+    pub trust_level: u8,
+    pub badge_count: u32,
+    pub created_at: Option<String>,
+    pub last_seen_at: Option<String>,
+    pub time_read: u64,
+    pub topic_post_count: Option<u32>,
+    pub can_follow: bool,
+    pub is_followed: bool,
+    pub can_send_pm: bool,
+    pub location: Option<String>,
+    pub website_name: Option<String>,
+}
+
+/// 用户徽章条目（合并 `/user-badges/{username}.json` 中的 `user_badges`/`badges`/`topics`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserBadgeItem {
+    pub user_badge_id: u64,
+    pub badge_id: u64,
+    pub name: String,
+    pub description: String,
+    pub badge_type_id: u32,
+    pub icon: Option<String>,
+    pub image_url: Option<String>,
+    pub grant_count: u32,
+    pub count: u32,
+    pub granted_at: String,
+    pub is_favorite: bool,
+    pub can_favorite: bool,
+    pub topic_id: Option<u64>,
+    pub post_number: Option<u32>,
+    pub topic_title: Option<String>,
+}
+
+/// 社区群组条目（来自 `GET /groups.json`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupItem {
+    pub id: u64,
+    pub name: String,
+    pub display_name: String,
+    pub full_name: Option<String>,
+    pub bio_excerpt: Option<String>,
+    pub flair_url: Option<String>,
+    pub flair_color: Option<String>,
+    pub flair_bg_color: Option<String>,
+    pub user_count: u32,
+    pub public_admission: bool,
+    pub public_exit: bool,
+    pub is_member: bool,
+    pub automatic: bool,
+}
+
+/// 群组目录分页响应。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupDirectoryPage {
+    pub groups: Vec<GroupItem>,
+    pub total: u32,
+    pub has_more: bool,
+}
+
+/// 帖子楼层修订版本与 Diff 详情（来自 `/posts/{id}/revisions/*.json`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostRevisionDetail {
+    pub post_id: u64,
+    pub first_revision: u32,
+    pub previous_revision: u32,
+    pub current_revision: u32,
+    pub next_revision: Option<u32>,
+    pub last_revision: u32,
+    pub current_version: u32,
+    pub version_count: u32,
+    pub username: String,
+    pub display_username: Option<String>,
+    pub avatar_url: Option<String>,
+    pub created_at: String,
+    pub edit_reason: Option<String>,
+    pub inline_diff_html: Option<String>,
+    pub side_by_side_html: Option<String>,
+    pub title_before: Option<String>,
+    pub title_after: Option<String>,
+    pub tags_before: Vec<String>,
+    pub tags_after: Vec<String>,
+    pub diff_error: bool,
+}
+
+/// 信任等级指标进度条目。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustLevelMetric {
+    pub label: String,
+    pub current: u32,
+    pub required: u32,
+    pub suffix: String,
+    pub met: bool,
+}
+
+/// 信任等级升级/保级进度概览（源自 `connect.linux.do` 或本地摘要推算回退）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustLevelProgress {
+    pub current_level: u8,
+    pub target_level: u8,
+    pub period_days: Option<u32>,
+    pub source_label: String,
+    pub is_fallback: bool,
+    pub metrics: Vec<TrustLevelMetric>,
+    pub notes: Vec<String>,
+}
+
+/// Chat 消息检索分页响应（`/chat/api/search`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatSearchPage {
+    pub messages: Vec<ChatMessageItem>,
+    pub has_more: bool,
+}
+
+/// 解析 `/user_actions.json` 动态列表。
+pub fn parse_user_actions_json(
+    json: &str,
+    base_url: &str,
+) -> Result<Vec<UserActionItem>, serde_json::Error> {
+    let val: serde_json::Value = serde_json::from_str(json)?;
+    let arr = val
+        .get("user_actions")
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    Ok(arr
+        .iter()
+        .filter_map(|item| {
+            let topic_id = item.get("topic_id").and_then(|v| v.as_u64())?;
+            let action_type = item
+                .get("action_type")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32;
+            let post_number = item
+                .get("post_number")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as u32);
+            let title = item
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(clean_excerpt_text)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("话题 #{topic_id}"));
+            let excerpt = item
+                .get("excerpt")
+                .and_then(|v| v.as_str())
+                .map(clean_excerpt_text)
+                .filter(|s| !s.is_empty());
+            let category_id = item
+                .get("category_id")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as u32);
+            let username = item
+                .get("acting_username")
+                .or_else(|| item.get("username"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let acting_name = item
+                .get("acting_name")
+                .or_else(|| item.get("name"))
+                .and_then(|v| v.as_str())
+                .and_then(|s| clean_optional_str(Some(s.to_string())));
+            let avatar_url = item
+                .get("acting_avatar_template")
+                .or_else(|| item.get("avatar_template"))
+                .and_then(|v| v.as_str())
+                .and_then(|tmpl| resolve_avatar_url(tmpl, base_url, 64));
+            let acting_at = item
+                .get("acting_at")
+                .or_else(|| item.get("created_at"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            Some(UserActionItem {
+                action_type,
+                topic_id,
+                post_number,
+                title,
+                excerpt,
+                category_id,
+                username,
+                acting_name,
+                avatar_url,
+                acting_at,
+            })
+        })
+        .collect())
+}
+
+/// 解析 `/u/{username}/card.json` 用户快捷名片。
+pub fn parse_user_card_json(json: &str, base_url: &str) -> Result<UserCardInfo, serde_json::Error> {
+    let val: serde_json::Value = serde_json::from_str(json)?;
+    let user = val.get("user").unwrap_or(&val);
+    let id = user.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+    let username = user
+        .get("username")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let name = user
+        .get("name")
+        .and_then(|v| v.as_str())
+        .and_then(|s| clean_optional_str(Some(s.to_string())));
+    let avatar_url = user
+        .get("avatar_template")
+        .and_then(|v| v.as_str())
+        .and_then(|tmpl| resolve_avatar_url(tmpl, base_url, 120));
+    let card_background_url = user
+        .get("card_background_upload_url")
+        .and_then(|v| v.as_str())
+        .and_then(|u| resolve_site_url(u, base_url));
+    let title = user
+        .get("title")
+        .and_then(|v| v.as_str())
+        .and_then(|s| clean_optional_str(Some(s.to_string())));
+    let bio_excerpt = user
+        .get("bio_excerpt")
+        .or_else(|| user.get("bio_raw"))
+        .and_then(|v| v.as_str())
+        .map(clean_excerpt_text)
+        .filter(|s| !s.is_empty());
+    let trust_level = user
+        .get("trust_level")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .min(4) as u8;
+    let badge_count = user
+        .get("badge_count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+    let created_at = user
+        .get("created_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| clean_optional_str(Some(s.to_string())));
+    let last_seen_at = user
+        .get("last_seen_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| clean_optional_str(Some(s.to_string())));
+    let time_read = user
+        .get("time_read")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let topic_post_count = user
+        .get("topic_post_count")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as u32);
+    let can_follow = user
+        .get("can_follow")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let is_followed = user
+        .get("is_followed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let can_send_pm = user
+        .get("can_send_private_messages")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let location = user
+        .get("location")
+        .and_then(|v| v.as_str())
+        .and_then(|s| clean_optional_str(Some(s.to_string())));
+    let website_name = user
+        .get("website_name")
+        .and_then(|v| v.as_str())
+        .and_then(|s| clean_optional_str(Some(s.to_string())));
+
+    Ok(UserCardInfo {
+        id,
+        username,
+        name,
+        avatar_url,
+        card_background_url,
+        title,
+        bio_excerpt,
+        trust_level,
+        badge_count,
+        created_at,
+        last_seen_at,
+        time_read,
+        topic_post_count,
+        can_follow,
+        is_followed,
+        can_send_pm,
+        location,
+        website_name,
+    })
+}
+
+/// 解析 `/user-badges/{username}.json` 徽章详情响应。
+pub fn parse_user_badges_json(
+    json: &str,
+    base_url: &str,
+) -> Result<Vec<UserBadgeItem>, serde_json::Error> {
+    let val: serde_json::Value = serde_json::from_str(json)?;
+    let mut badge_map: HashMap<u64, &serde_json::Value> = HashMap::new();
+    if let Some(badges) = val.get("badges").and_then(|v| v.as_array()) {
+        for b in badges {
+            if let Some(bid) = b.get("id").and_then(|v| v.as_u64()) {
+                badge_map.insert(bid, b);
+            }
+        }
+    }
+    let mut topic_map: HashMap<u64, String> = HashMap::new();
+    if let Some(topics) = val.get("topics").and_then(|v| v.as_array()) {
+        for t in topics {
+            if let Some(tid) = t.get("id").and_then(|v| v.as_u64())
+                && let Some(title) = t
+                    .get("title")
+                    .or_else(|| t.get("fancy_title"))
+                    .and_then(|v| v.as_str())
+            {
+                let cleaned = clean_excerpt_text(title);
+                if !cleaned.is_empty() {
+                    topic_map.insert(tid, cleaned);
+                }
+            }
+        }
+    }
+
+    let user_badges = val
+        .get("user_badges")
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    Ok(user_badges
+        .iter()
+        .filter_map(|ub| {
+            let ub_id = ub.get("id").and_then(|v| v.as_u64())?;
+            let badge_id = ub.get("badge_id").and_then(|v| v.as_u64())?;
+            let badge_obj = ub.get("badge").or_else(|| badge_map.get(&badge_id).copied());
+            let name = badge_obj
+                .and_then(|b| b.get("name"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("未命名徽章")
+                .to_string();
+            let description = badge_obj
+                .and_then(|b| b.get("description"))
+                .and_then(|v| v.as_str())
+                .map(clean_excerpt_text)
+                .unwrap_or_default();
+            let badge_type_id = badge_obj
+                .and_then(|b| b.get("badge_type_id"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(3) as u32;
+            let icon = badge_obj
+                .and_then(|b| b.get("icon"))
+                .and_then(|v| v.as_str())
+                .and_then(|s| clean_optional_str(Some(s.to_string())));
+            let image_url = badge_obj
+                .and_then(|b| b.get("image_url"))
+                .and_then(|v| v.as_str())
+                .and_then(|u| resolve_site_url(u, base_url));
+            let grant_count = badge_obj
+                .and_then(|b| b.get("grant_count"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32;
+            let count = ub.get("count").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as u32;
+            let granted_at = ub
+                .get("granted_at")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let is_favorite = ub
+                .get("is_favorite")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let can_favorite = ub
+                .get("can_favorite")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let topic_id = ub.get("topic_id").and_then(|v| v.as_u64());
+            let post_number = ub
+                .get("post_number")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as u32);
+            let topic_title = ub
+                .get("topic_title")
+                .and_then(|v| v.as_str())
+                .and_then(|s| clean_optional_str(Some(s.to_string())))
+                .or_else(|| topic_id.and_then(|tid| topic_map.get(&tid).cloned()));
+
+            Some(UserBadgeItem {
+                user_badge_id: ub_id,
+                badge_id,
+                name,
+                description,
+                badge_type_id,
+                icon,
+                image_url,
+                grant_count,
+                count,
+                granted_at,
+                is_favorite,
+                can_favorite,
+                topic_id,
+                post_number,
+                topic_title,
+            })
+        })
+        .collect())
+}
+
+/// 解析 `/groups.json` 群组目录分页响应。
+pub fn parse_groups_json(json: &str, base_url: &str) -> Result<GroupDirectoryPage, serde_json::Error> {
+    let val: serde_json::Value = serde_json::from_str(json)?;
+    let arr = val
+        .get("groups")
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let groups: Vec<GroupItem> = arr
+        .iter()
+        .filter_map(|g| {
+            let id = g.get("id").and_then(|v| v.as_u64())?;
+            let name = g
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_string();
+            let full_name = g
+                .get("full_name")
+                .and_then(|v| v.as_str())
+                .and_then(|s| clean_optional_str(Some(s.to_string())));
+            let display_name = g
+                .get("display_name")
+                .and_then(|v| v.as_str())
+                .and_then(|s| clean_optional_str(Some(s.to_string())))
+                .or_else(|| full_name.clone())
+                .unwrap_or_else(|| name.clone());
+            let bio_excerpt = g
+                .get("bio_excerpt")
+                .and_then(|v| v.as_str())
+                .map(clean_excerpt_text)
+                .filter(|s| !s.is_empty());
+            let flair_url = g
+                .get("flair_url")
+                .and_then(|v| v.as_str())
+                .and_then(|u| resolve_site_url(u, base_url));
+            let flair_color = g
+                .get("flair_color")
+                .and_then(|v| v.as_str())
+                .and_then(|s| clean_optional_str(Some(s.to_string())));
+            let flair_bg_color = g
+                .get("flair_bg_color")
+                .and_then(|v| v.as_str())
+                .and_then(|s| clean_optional_str(Some(s.to_string())));
+            let user_count = g.get("user_count").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let public_admission = g
+                .get("public_admission")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let public_exit = g
+                .get("public_exit")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let is_member = g
+                .get("is_group_user")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let automatic = g
+                .get("automatic")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            Some(GroupItem {
+                id,
+                name,
+                display_name,
+                full_name,
+                bio_excerpt,
+                flair_url,
+                flair_color,
+                flair_bg_color,
+                user_count,
+                public_admission,
+                public_exit,
+                is_member,
+                automatic,
+            })
+        })
+        .collect();
+
+    let total = val
+        .get("total_rows_groups")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(groups.len() as u64) as u32;
+    let has_more = val
+        .get("load_more_groups")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+
+    Ok(GroupDirectoryPage {
+        groups,
+        total,
+        has_more,
+    })
+}
+
+/// 解析 `/posts/{id}/revisions/*.json` 编辑历史与 Diff。
+pub fn parse_post_revision_json(
+    json: &str,
+    post_id: u64,
+    base_url: &str,
+) -> Result<PostRevisionDetail, serde_json::Error> {
+    let val: serde_json::Value = serde_json::from_str(json)?;
+    let current_revision = val
+        .get("current_revision")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1) as u32;
+    let first_revision = val
+        .get("first_revision")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1) as u32;
+    let previous_revision = val
+        .get("previous_revision")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(current_revision as u64) as u32;
+    let next_revision = val
+        .get("next_revision")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as u32);
+    let last_revision = val
+        .get("last_revision")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(current_revision as u64) as u32;
+    let current_version = val
+        .get("current_version")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(current_revision as u64) as u32;
+    let version_count = val
+        .get("version_count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(last_revision as u64) as u32;
+    let username = val
+        .get("username")
+        .and_then(|v| v.as_str())
+        .unwrap_or("system")
+        .to_string();
+    let display_username = val
+        .get("display_username")
+        .and_then(|v| v.as_str())
+        .and_then(|s| clean_optional_str(Some(s.to_string())));
+    let avatar_url = val
+        .get("avatar_template")
+        .and_then(|v| v.as_str())
+        .and_then(|tmpl| resolve_avatar_url(tmpl, base_url, 64));
+    let created_at = val
+        .get("created_at")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let edit_reason = val
+        .get("edit_reason")
+        .and_then(|v| v.as_str())
+        .and_then(|s| clean_optional_str(Some(s.to_string())));
+
+    let body_changes = val.get("body_changes");
+    let inline_diff_html = body_changes
+        .and_then(|b| b.get("inline"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| clean_optional_str(Some(s.to_string())));
+    let side_by_side_html = body_changes
+        .and_then(|b| b.get("side_by_side"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| clean_optional_str(Some(s.to_string())));
+
+    let title_changes = val.get("title_changes");
+    let title_before = title_changes
+        .and_then(|t| t.get("previous"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| clean_optional_str(Some(s.to_string())));
+    let title_after = title_changes
+        .and_then(|t| t.get("current"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| clean_optional_str(Some(s.to_string())));
+
+    let extract_tags = |obj: Option<&serde_json::Value>, key: &str| -> Vec<String> {
+        obj.and_then(|t| t.get(key))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let tags_changes = val.get("tags_changes");
+    let tags_before = extract_tags(tags_changes, "previous");
+    let tags_after = extract_tags(tags_changes, "current");
+    let diff_error = val
+        .get("diff_error")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    Ok(PostRevisionDetail {
+        post_id: val.get("post_id").and_then(|v| v.as_u64()).unwrap_or(post_id),
+        first_revision,
+        previous_revision,
+        current_revision,
+        next_revision,
+        last_revision,
+        current_version,
+        version_count,
+        username,
+        display_username,
+        avatar_url,
+        created_at,
+        edit_reason,
+        inline_diff_html,
+        side_by_side_html,
+        title_before,
+        title_after,
+        tags_before,
+        tags_after,
+        diff_error,
+    })
+}
+
+fn extract_style_css_number(chunk: &str, var_name: &str) -> Option<u32> {
+    let idx = chunk.find(var_name)?;
+    let rest = &chunk[idx + var_name.len()..];
+    let after_colon = rest.trim_start().strip_prefix(':')?.trim_start();
+    let num_str: String = after_colon
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    if num_str.is_empty() {
+        return None;
+    }
+    num_str.parse::<f64>().ok().map(|v| v.round().max(0.0) as u32)
+}
+
+fn extract_tag_text_by_class_marker(chunk: &str, marker: &str) -> Option<String> {
+    let idx = chunk.find(marker)?;
+    let after = &chunk[idx + marker.len()..];
+    let gt = after.find('>')?;
+    let body = &after[gt + 1..];
+    let end = body.find('<')?;
+    let cleaned = clean_excerpt_text(&body[..end]);
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn extract_nums_pair(text: &str) -> Option<(u32, u32)> {
+    let mut nums: Vec<u32> = Vec::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_digit() {
+            cur.push(ch);
+        } else if ch == ',' || ch == '，' {
+            continue;
+        } else if !cur.is_empty() {
+            if let Ok(v) = cur.parse::<u32>() {
+                nums.push(v);
+            }
+            cur.clear();
+        }
+    }
+    if !cur.is_empty()
+        && let Ok(v) = cur.parse::<u32>()
+    {
+        nums.push(v);
+    }
+    if nums.len() >= 2 {
+        Some((nums[0], nums[1]))
+    } else {
+        None
+    }
+}
+
+/// 解析 `https://connect.linux.do/` HTML 中的 TL2/TL3 周期统计卡片。
+pub fn parse_connect_trust_level_html(
+    html: &str,
+    current_level: u8,
+) -> Result<TrustLevelProgress, String> {
+    let card_idx = html
+        .find("tl3-ring")
+        .or_else(|| html.find("tl3-bar-item"))
+        .ok_or_else(|| "页面中未包含信任等级统计卡片".to_string())?;
+    let scope = &html[card_idx.saturating_sub(512)..];
+
+    let period_days = extract_tag_text_by_class_marker(html, "card-subtitle").and_then(|sub| {
+        let mut digits = String::new();
+        for ch in sub.chars() {
+            if ch.is_ascii_digit() {
+                digits.push(ch);
+            } else if !digits.is_empty() {
+                break;
+            }
+        }
+        digits.parse::<u32>().ok()
+    });
+
+    let mut metrics: Vec<TrustLevelMetric> = Vec::new();
+
+    for (i, part) in scope.split("tl3-ring\"").skip(1).enumerate() {
+        let _ = i;
+        let window = &part[..part.len().min(600)];
+        let Some(label) = extract_tag_text_by_class_marker(window, "tl3-ring-label") else {
+            continue;
+        };
+        let current = extract_style_css_number(window, "--val").unwrap_or(0);
+        let required = extract_style_css_number(window, "--max").unwrap_or(0);
+        let met = required > 0 && current >= required;
+        metrics.push(TrustLevelMetric {
+            label,
+            current,
+            required,
+            suffix: String::new(),
+            met,
+        });
+    }
+
+    for part in scope.split("tl3-bar-item").skip(1) {
+        let window = &part[..part.len().min(700)];
+        let Some(label) = extract_tag_text_by_class_marker(window, "tl3-bar-label") else {
+            continue;
+        };
+        let nums_text = extract_tag_text_by_class_marker(window, "tl3-bar-nums");
+        let (current, required) = nums_text
+            .as_deref()
+            .and_then(extract_nums_pair)
+            .unwrap_or_else(|| {
+                (
+                    extract_style_css_number(window, "--val").unwrap_or(0),
+                    extract_style_css_number(window, "--max").unwrap_or(0),
+                )
+            });
+        let met = required > 0 && current >= required;
+        if !metrics.iter().any(|m| m.label == label) {
+            metrics.push(TrustLevelMetric {
+                label,
+                current,
+                required,
+                suffix: String::new(),
+                met,
+            });
+        }
+    }
+
+    if metrics.is_empty() {
+        return Err("未能从 Connect 页面提取出有效指标".to_string());
+    }
+
+    let mut notes = Vec::new();
+    if let Some(subtitle) = extract_tag_text_by_class_marker(html, "card-subtitle") {
+        notes.push(subtitle);
+    }
+    if let Some(status_note) = extract_tag_text_by_class_marker(html, "card-footer") {
+        notes.push(status_note);
+    }
+
+    let target_level = if current_level >= 3 {
+        3
+    } else {
+        (current_level + 1).min(4)
+    };
+
+    Ok(TrustLevelProgress {
+        current_level,
+        target_level,
+        period_days,
+        source_label: "connect.linux.do 实时统计".to_string(),
+        is_fallback: false,
+        metrics,
+        notes,
+    })
+}
+
+/// 当未能直连解析 `connect.linux.do` 时，结合 `UserSummaryStats` 构造 Discourse 标准等级要求参考卡片。
+pub fn build_fallback_trust_level_progress(
+    current_level: u8,
+    summary: Option<&UserSummaryStats>,
+    reason: Option<&str>,
+) -> TrustLevelProgress {
+    let s = summary.cloned().unwrap_or_default();
+    let minutes_read = (s.time_read_secs / 60) as u32;
+    let (target_level, period_days, metrics) = match current_level {
+        0 => (
+            1,
+            None,
+            vec![
+                TrustLevelMetric {
+                    label: "浏览话题数".to_string(),
+                    current: s.topics_entered,
+                    required: 5,
+                    suffix: "篇".to_string(),
+                    met: s.topics_entered >= 5,
+                },
+                TrustLevelMetric {
+                    label: "阅读帖子数".to_string(),
+                    current: s.posts_read_count,
+                    required: 30,
+                    suffix: "条".to_string(),
+                    met: s.posts_read_count >= 30,
+                },
+                TrustLevelMetric {
+                    label: "累计阅读时长".to_string(),
+                    current: minutes_read,
+                    required: 10,
+                    suffix: "分钟".to_string(),
+                    met: minutes_read >= 10,
+                },
+            ],
+        ),
+        1 => (
+            2,
+            None,
+            vec![
+                TrustLevelMetric {
+                    label: "累计访问天数".to_string(),
+                    current: s.days_visited,
+                    required: 15,
+                    suffix: "天".to_string(),
+                    met: s.days_visited >= 15,
+                },
+                TrustLevelMetric {
+                    label: "浏览话题数".to_string(),
+                    current: s.topics_entered,
+                    required: 20,
+                    suffix: "篇".to_string(),
+                    met: s.topics_entered >= 20,
+                },
+                TrustLevelMetric {
+                    label: "阅读帖子数".to_string(),
+                    current: s.posts_read_count,
+                    required: 100,
+                    suffix: "条".to_string(),
+                    met: s.posts_read_count >= 100,
+                },
+                TrustLevelMetric {
+                    label: "累计阅读时长".to_string(),
+                    current: minutes_read,
+                    required: 60,
+                    suffix: "分钟".to_string(),
+                    met: minutes_read >= 60,
+                },
+                TrustLevelMetric {
+                    label: "送出点赞".to_string(),
+                    current: s.likes_given,
+                    required: 1,
+                    suffix: "次".to_string(),
+                    met: s.likes_given >= 1,
+                },
+                TrustLevelMetric {
+                    label: "收到点赞".to_string(),
+                    current: s.likes_received,
+                    required: 1,
+                    suffix: "次".to_string(),
+                    met: s.likes_received >= 1,
+                },
+            ],
+        ),
+        _ => (
+            3,
+            Some(100),
+            vec![
+                TrustLevelMetric {
+                    label: "累计访问天数（近百日需 50）".to_string(),
+                    current: s.days_visited,
+                    required: 50,
+                    suffix: "天".to_string(),
+                    met: s.days_visited >= 50,
+                },
+                TrustLevelMetric {
+                    label: "浏览话题数（近百日需 500）".to_string(),
+                    current: s.topics_entered,
+                    required: 500,
+                    suffix: "篇".to_string(),
+                    met: s.topics_entered >= 500,
+                },
+                TrustLevelMetric {
+                    label: "阅读帖子数（参考 20000）".to_string(),
+                    current: s.posts_read_count,
+                    required: 20_000,
+                    suffix: "条".to_string(),
+                    met: s.posts_read_count >= 20_000,
+                },
+                TrustLevelMetric {
+                    label: "送出点赞（近百日需 30）".to_string(),
+                    current: s.likes_given,
+                    required: 30,
+                    suffix: "次".to_string(),
+                    met: s.likes_given >= 30,
+                },
+                TrustLevelMetric {
+                    label: "收到点赞（近百日需 20）".to_string(),
+                    current: s.likes_received,
+                    required: 20,
+                    suffix: "次".to_string(),
+                    met: s.likes_received >= 20,
+                },
+            ],
+        ),
+    };
+
+    let mut notes = vec![
+        "当前展示基于账号历史统计摘要估算的等级进度参考；TL2/TL3 滚动 100 天精准考核指标由 connect.linux.do 提供。".to_string(),
+    ];
+    if let Some(r) = reason.map(str::trim).filter(|s| !s.is_empty()) {
+        notes.push(format!("Connect 页面暂未直出：{r}"));
+    }
+
+    TrustLevelProgress {
+        current_level,
+        target_level,
+        period_days,
+        source_label: "论坛资料摘要推算".to_string(),
+        is_fallback: true,
+        metrics,
+        notes,
+    }
+}
+
+/// 解析 `/chat/api/channels` 公共频道目录响应。
+pub fn parse_browse_chat_channels_json(
+    json: &str,
+    base_url: &str,
+) -> Result<Vec<ChatChannelItem>, serde_json::Error> {
+    let val: serde_json::Value = serde_json::from_str(json)?;
+    let arr = val
+        .get("channels")
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    Ok(arr
+        .iter()
+        .filter_map(|item| parse_chat_channel_value(item, None, false, base_url))
+        .collect())
+}
+
+/// 解析 `/chat/api/channels/{id}/threads` 创建或获取线程响应，提取 `thread_id`。
+pub fn parse_create_chat_thread_json(json: &str) -> Result<u64, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("解析 Thread 响应失败: {e}"))?;
+    val.get("thread")
+        .and_then(|t| t.get("id"))
+        .or_else(|| val.get("id"))
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| "创建线程响应缺少 thread.id".to_string())
+}
+
+/// 解析 `/chat/api/search` 聊天消息搜索响应。
+pub fn parse_chat_search_json(
+    json: &str,
+    base_url: &str,
+) -> Result<ChatSearchPage, serde_json::Error> {
+    let val: serde_json::Value = serde_json::from_str(json)?;
+    let messages = val
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| parse_chat_message_value(item, 0, base_url))
+                .collect()
+        })
+        .unwrap_or_default();
+    let has_more = val
+        .get("meta")
+        .and_then(|m| m.get("has_more"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    Ok(ChatSearchPage { messages, has_more })
 }
 
 #[cfg(test)]
@@ -4081,5 +5195,135 @@ mod tests {
         assert_eq!(follow.next_before.as_deref(), Some("2026-12-01T12:00:00Z"));
         assert_eq!(follow.topics[0].jump_post_number, Some(8));
         assert_eq!(follow.topics[0].excerpt.as_deref(), Some("一段摘要"));
+    }
+
+    #[test]
+    fn parses_tier2_community_chat_revision_and_connect_trust_models() {
+        let card = parse_user_card_json(
+            r#"{
+                "user": {
+                    "id": 77,
+                    "username": "neo",
+                    "name": "Neo",
+                    "avatar_template": "/a/{size}.png",
+                    "card_background_upload_url": "/uploads/bg.jpg",
+                    "bio_excerpt": "<p>Rust <b>GPUI</b> 爱好者</p>",
+                    "trust_level": 3,
+                    "badge_count": 12,
+                    "time_read": 36000,
+                    "topic_post_count": 9,
+                    "can_follow": true,
+                    "is_followed": true,
+                    "can_send_private_messages": true,
+                    "location": "Shanghai"
+                }
+            }"#,
+            "https://linux.do",
+        )
+        .unwrap();
+        assert_eq!(card.username, "neo");
+        assert_eq!(card.card_background_url.as_deref(), Some("https://linux.do/uploads/bg.jpg"));
+        assert_eq!(card.bio_excerpt.as_deref(), Some("Rust GPUI 爱好者"));
+        assert_eq!(card.topic_post_count, Some(9));
+        assert!(card.is_followed);
+
+        let badges = parse_user_badges_json(
+            r#"{
+                "user_badges": [
+                    {"id": 1001, "badge_id": 5, "count": 2, "granted_at": "2026-01-02T00:00:00Z", "is_favorite": true, "can_favorite": true, "topic_id": 88}
+                ],
+                "badges": [
+                    {"id": 5, "name": "资深开发者", "description": "<p>技术分享达人</p>", "badge_type_id": 1, "grant_count": 42, "icon": "certificate"}
+                ],
+                "topics": [
+                    {"id": 88, "title": "GPUI 桌面实战"}
+                ]
+            }"#,
+            "https://linux.do",
+        )
+        .unwrap();
+        assert_eq!(badges.len(), 1);
+        assert_eq!(badges[0].name, "资深开发者");
+        assert_eq!(badges[0].badge_type_id, 1);
+        assert!(badges[0].is_favorite);
+        assert_eq!(badges[0].topic_title.as_deref(), Some("GPUI 桌面实战"));
+
+        let rev = parse_post_revision_json(
+            r#"{
+                "post_id": 321,
+                "first_revision": 2,
+                "previous_revision": 2,
+                "current_revision": 3,
+                "next_revision": null,
+                "last_revision": 3,
+                "current_version": 3,
+                "version_count": 3,
+                "username": "alice",
+                "edit_reason": "补充细节",
+                "body_changes": {
+                    "inline": "<p>原文 <del>旧词</del><ins>新词</ins></p>",
+                    "side_by_side": "<table><tr><td>旧</td><td>新</td></tr></table>"
+                },
+                "title_changes": {"previous": "旧标题", "current": "新标题"},
+                "tags_changes": {"previous": ["a"], "current": ["a", "b"]}
+            }"#,
+            321,
+            "https://linux.do",
+        )
+        .unwrap();
+        assert_eq!(rev.current_version, 3);
+        assert_eq!(rev.title_after.as_deref(), Some("新标题"));
+        assert_eq!(rev.tags_after, vec!["a", "b"]);
+        assert!(rev.inline_diff_html.is_some());
+
+        let connect_html = r#"
+            <div class="card">
+                <div class="card-subtitle">过去 100 天统计周期</div>
+                <div class="tl3-ring">
+                    <div class="tl3-ring-circle" style="--val: 68; --max: 50;"></div>
+                    <div class="tl3-ring-label">访问天数</div>
+                </div>
+                <div class="tl3-bar-item">
+                    <span class="tl3-bar-label">浏览帖子</span>
+                    <span class="tl3-bar-fill" style="--val: 12000; --max: 20000;"></span>
+                    <span class="tl3-bar-nums">12,000 / 20,000</span>
+                </div>
+                <div class="card-footer">尚有部分指标待达标</div>
+            </div>
+        "#;
+        let progress = parse_connect_trust_level_html(connect_html, 2).unwrap();
+        assert!(!progress.is_fallback);
+        assert_eq!(progress.period_days, Some(100));
+        assert_eq!(progress.metrics.len(), 2);
+        assert_eq!(progress.metrics[0].current, 68);
+        assert!(progress.metrics[0].met);
+        assert_eq!(progress.metrics[1].current, 12000);
+        assert!(!progress.metrics[1].met);
+
+        let fallback = build_fallback_trust_level_progress(1, None, Some("未登录 Connect"));
+        assert!(fallback.is_fallback);
+        assert_eq!(fallback.target_level, 2);
+        assert!(!fallback.metrics.is_empty());
+
+        let search = parse_chat_search_json(
+            r#"{
+                "messages": [{
+                    "id": 900,
+                    "chat_channel_id": 12,
+                    "message": "你好",
+                    "thread_id": 45,
+                    "thread": {"id": 45, "meta": {"message_count": 3}},
+                    "uploads": [{"id": 7, "url": "/uploads/pic.png", "original_filename": "pic.png", "width": 100, "height": 80}],
+                    "user": {"username": "bob"}
+                }],
+                "meta": {"has_more": true}
+            }"#,
+            "https://linux.do",
+        )
+        .unwrap();
+        assert!(search.has_more);
+        assert_eq!(search.messages[0].thread_id, Some(45));
+        assert_eq!(search.messages[0].thread_reply_count, 3);
+        assert_eq!(search.messages[0].uploads[0].url, "https://linux.do/uploads/pic.png");
     }
 }

@@ -19,20 +19,25 @@ use wreq_util::{Emulation, Platform, Profile};
 
 use crate::{
     api_models::{
-        BookmarkEntry, ChatMessagesPage, CreatePostOutcome, CurrentUser, FollowingFeedPage,
-        GlobalSearchResult, HashtagCandidate, MentionGroupCandidate, MentionUserCandidate,
-        MessageBusEvent, MyChatChannels, NotificationListData, PostBoost, PostPoll,
-        PreloadedSiteConfig, ReactionToggleResult, SiteInfo, TopPeriod, TopicAiSummary,
-        TopicDetailData, TopicFeedFilter, TopicListPage, TopicPost, UploadResult, UserProfile,
-        UserSummaryStats, parse_chat_messages_json, parse_create_post_response,
+        BookmarkEntry, ChatChannelItem, ChatMessagesPage, ChatSearchPage, CreatePostOutcome,
+        CurrentUser, FollowingFeedPage, GlobalSearchResult, GroupDirectoryPage, HashtagCandidate,
+        MentionGroupCandidate, MentionUserCandidate, MessageBusEvent, MyChatChannels,
+        NotificationListData, PostBoost, PostPoll, PostRevisionDetail, PreloadedSiteConfig,
+        ReactionToggleResult, SiteInfo, TopPeriod, TopicAiSummary, TopicDetailData,
+        TopicFeedFilter, TopicListPage, TopicPost, TrustLevelProgress, UploadResult,
+        UserActionItem, UserBadgeItem, UserCardInfo, UserProfile, UserSummaryStats,
+        parse_browse_chat_channels_json, parse_chat_messages_json, parse_chat_search_json,
+        parse_connect_trust_level_html, parse_create_chat_thread_json, parse_create_post_response,
         parse_current_session_json, parse_following_feed_json, parse_global_search_json,
-        parse_hashtags_search_json, parse_mention_search_json, parse_message_bus_events,
-        parse_my_chat_channels_json, parse_notifications_json, parse_poll_only_response_json,
-        parse_poll_vote_response_json, parse_post_boost_json, parse_post_replies_json,
-        parse_post_stream_json, parse_preloaded_site_config_html, parse_reaction_toggle_json,
-        parse_single_post_json, parse_site_info_json, parse_topic_ai_summary_value,
-        parse_topic_detail_json, parse_topic_list_json, parse_upload_result_json,
-        parse_user_bookmarks_json, parse_user_profile_json, parse_user_summary_json,
+        parse_groups_json, parse_hashtags_search_json, parse_mention_search_json,
+        parse_message_bus_events, parse_my_chat_channels_json, parse_notifications_json,
+        parse_poll_only_response_json, parse_poll_vote_response_json, parse_post_boost_json,
+        parse_post_replies_json, parse_post_revision_json, parse_post_stream_json,
+        parse_preloaded_site_config_html, parse_reaction_toggle_json, parse_single_post_json,
+        parse_site_info_json, parse_topic_ai_summary_value, parse_topic_detail_json,
+        parse_topic_list_json, parse_upload_result_json, parse_user_actions_json,
+        parse_user_badges_json, parse_user_bookmarks_json, parse_user_card_json,
+        parse_user_profile_json, parse_user_summary_json,
     },
     cf::is_cf_challenge,
     cookie_store::SharedCookieStore,
@@ -1022,6 +1027,102 @@ impl DiscourseClient {
         Ok(())
     }
 
+    /// 添加带可选备注与提醒时间的书签（`Topic` 或 `Post`）。
+    pub async fn bookmark_target_with_options(
+        &self,
+        bookmarkable_type: &str,
+        bookmarkable_id: u64,
+        name: Option<&str>,
+        reminder_at: Option<&str>,
+    ) -> Result<u64, DiscourseError> {
+        self.ensure_csrf_for_write().await?;
+        let mut form = vec![
+            ("bookmarkable_id".to_string(), bookmarkable_id.to_string()),
+            (
+                "bookmarkable_type".to_string(),
+                bookmarkable_type.to_string(),
+            ),
+        ];
+        if let Some(note) = name.map(str::trim).filter(|s| !s.is_empty()) {
+            form.push(("name".to_string(), note.to_string()));
+        }
+        if let Some(rem) = reminder_at.map(str::trim).filter(|s| !s.is_empty()) {
+            form.push(("reminder_at".to_string(), rem.to_string()));
+        }
+        let url = format!("{}/bookmarks.json", self.inner.base_url);
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::POST, &url, None, Some(form), &[])
+            .await?;
+        let val: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        val.get("id")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| DiscourseError::Parse("书签响应缺少 id 字段".to_string()))
+    }
+
+    /// 更新已有书签的备注与提醒时间（支持清空提醒）。
+    pub async fn update_bookmark(
+        &self,
+        bookmark_id: u64,
+        name: Option<&str>,
+        reminder_at: Option<&str>,
+        clear_reminder: bool,
+    ) -> Result<(), DiscourseError> {
+        self.ensure_csrf_for_write().await?;
+        let mut body = serde_json::Map::new();
+        if let Some(note) = name {
+            body.insert(
+                "name".to_string(),
+                serde_json::Value::String(note.trim().to_string()),
+            );
+        }
+        if clear_reminder {
+            body.insert("reminder_at".to_string(), serde_json::Value::Null);
+        } else if let Some(rem) = reminder_at.map(str::trim).filter(|s| !s.is_empty()) {
+            body.insert(
+                "reminder_at".to_string(),
+                serde_json::Value::String(rem.to_string()),
+            );
+        }
+        let url = format!("{}/bookmarks/{bookmark_id}.json", self.inner.base_url);
+        let http = self.http();
+        let (_status, _text) = self
+            .send_request_with_client(
+                &http,
+                Method::PUT,
+                &url,
+                None,
+                Some(RequestPayload::Json(serde_json::Value::Object(body))),
+                &[],
+                Some(RequestPriority::High),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// 拉取楼层指定版本或最新修订历史 Diff。
+    pub async fn fetch_post_revision(
+        &self,
+        post_id: u64,
+        revision: Option<u32>,
+    ) -> Result<PostRevisionDetail, DiscourseError> {
+        let url = match revision {
+            Some(rev) => format!(
+                "{}/posts/{post_id}/revisions/{rev}.json",
+                self.inner.base_url
+            ),
+            None => format!(
+                "{}/posts/{post_id}/revisions/latest.json",
+                self.inner.base_url
+            ),
+        };
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::GET, &url, None, None, &[])
+            .await?;
+        parse_post_revision_json(&text, post_id, &self.inner.base_url)
+            .map_err(|e| DiscourseError::Parse(e.to_string()))
+    }
+
     /// 设置话题通知订阅级别（`0=免打扰 / 1=常规 / 2=追踪 / 3=关注`）。
     pub async fn set_topic_notification_level(
         &self,
@@ -1244,6 +1345,193 @@ impl DiscourseClient {
         parse_user_summary_json(&text).map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
+    /// 获取用户快捷名片信息（`GET /u/{username}/card.json`）。
+    pub async fn fetch_user_card(
+        &self,
+        username: &str,
+        include_post_count_for: Option<u64>,
+    ) -> Result<UserCardInfo, DiscourseError> {
+        let mut url = Url::parse(&format!("{}/u", self.inner.base_url))
+            .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        url.path_segments_mut()
+            .map_err(|_| DiscourseError::Parse("构造用户卡片路径失败".to_string()))?
+            .push(username.trim())
+            .push("card.json");
+        if let Some(tid) = include_post_count_for {
+            url.query_pairs_mut()
+                .append_pair("include_post_count_for", &tid.to_string());
+        }
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
+            .await?;
+        parse_user_card_json(&text, &self.inner.base_url)
+            .map_err(|e| DiscourseError::Parse(e.to_string()))
+    }
+
+    /// 关注指定用户（`PUT /follow/{username}`）。
+    pub async fn follow_user(&self, username: &str) -> Result<(), DiscourseError> {
+        self.ensure_csrf_for_write().await?;
+        let mut url = Url::parse(&format!("{}/follow", self.inner.base_url))
+            .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        url.path_segments_mut()
+            .map_err(|_| DiscourseError::Parse("构造关注路径失败".to_string()))?
+            .push(username.trim());
+        let _ = self
+            .send_text_allow_statuses(Method::PUT, url.as_str(), None, None, &[])
+            .await?;
+        Ok(())
+    }
+
+    /// 取消关注指定用户（`DELETE /follow/{username}`）。
+    pub async fn unfollow_user(&self, username: &str) -> Result<(), DiscourseError> {
+        self.ensure_csrf_for_write().await?;
+        let mut url = Url::parse(&format!("{}/follow", self.inner.base_url))
+            .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        url.path_segments_mut()
+            .map_err(|_| DiscourseError::Parse("构造取消关注路径失败".to_string()))?
+            .push(username.trim());
+        let _ = self
+            .send_text_allow_statuses(Method::DELETE, url.as_str(), None, None, &[])
+            .await?;
+        Ok(())
+    }
+
+    /// 拉取用户动态（`filter="5"` 为回复，`"1"` 为点赞，`offset` 分页）。
+    pub async fn fetch_user_actions(
+        &self,
+        username: &str,
+        filter: &str,
+        offset: u32,
+    ) -> Result<Vec<UserActionItem>, DiscourseError> {
+        let mut url = Url::parse(&format!("{}/user_actions.json", self.inner.base_url))
+            .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("username", username.trim());
+            pairs.append_pair("offset", &offset.to_string());
+            if !filter.trim().is_empty() {
+                pairs.append_pair("filter", filter.trim());
+            }
+        }
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
+            .await?;
+        parse_user_actions_json(&text, &self.inner.base_url)
+            .map_err(|e| DiscourseError::Parse(e.to_string()))
+    }
+
+    /// 获取用户全部已获徽章（`GET /user-badges/{username}.json?grouped=true`）。
+    pub async fn fetch_user_badges(
+        &self,
+        username: &str,
+    ) -> Result<Vec<UserBadgeItem>, DiscourseError> {
+        let mut url = Url::parse(&format!("{}/user-badges", self.inner.base_url))
+            .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        url.path_segments_mut()
+            .map_err(|_| DiscourseError::Parse("构造用户徽章路径失败".to_string()))?
+            .push(&format!("{}.json", username.trim().to_ascii_lowercase()));
+        url.query_pairs_mut().append_pair("grouped", "true");
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
+            .await?;
+        parse_user_badges_json(&text, &self.inner.base_url)
+            .map_err(|e| DiscourseError::Parse(e.to_string()))
+    }
+
+    /// 切换个人名片徽章星标展示状态（`PUT /user_badges/{user_badge_id}/toggle_favorite`）。
+    pub async fn toggle_favorite_user_badge(&self, user_badge_id: u64) -> Result<(), DiscourseError> {
+        self.ensure_csrf_for_write().await?;
+        let url = format!(
+            "{}/user_badges/{user_badge_id}/toggle_favorite",
+            self.inner.base_url
+        );
+        let _ = self
+            .send_text_allow_statuses(Method::PUT, &url, None, None, &[])
+            .await?;
+        Ok(())
+    }
+
+    /// 拉取群组目录（`GET /groups.json`）。
+    pub async fn fetch_groups(
+        &self,
+        filter: Option<&str>,
+        group_type: Option<&str>,
+        page: u32,
+    ) -> Result<GroupDirectoryPage, DiscourseError> {
+        let mut url = Url::parse(&format!("{}/groups.json", self.inner.base_url))
+            .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("page", &page.to_string());
+            if let Some(f) = filter.map(str::trim).filter(|s| !s.is_empty()) {
+                pairs.append_pair("filter", f);
+            }
+            if let Some(tp) = group_type.map(str::trim).filter(|s| !s.is_empty()) {
+                pairs.append_pair("type", tp);
+            }
+        }
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
+            .await?;
+        parse_groups_json(&text, &self.inner.base_url)
+            .map_err(|e| DiscourseError::Parse(e.to_string()))
+    }
+
+    /// 加入公开群组（`PUT /groups/{group_id}/join.json`）。
+    pub async fn join_group(&self, group_id: u64) -> Result<(), DiscourseError> {
+        self.ensure_csrf_for_write().await?;
+        let url = format!("{}/groups/{group_id}/join.json", self.inner.base_url);
+        let _ = self
+            .send_text_allow_statuses(Method::PUT, &url, None, None, &[])
+            .await?;
+        Ok(())
+    }
+
+    /// 退出群组（`DELETE /groups/{group_id}/leave.json`）。
+    pub async fn leave_group(&self, group_id: u64) -> Result<(), DiscourseError> {
+        self.ensure_csrf_for_write().await?;
+        let url = format!("{}/groups/{group_id}/leave.json", self.inner.base_url);
+        let _ = self
+            .send_text_allow_statuses(Method::DELETE, &url, None, None, &[])
+            .await?;
+        Ok(())
+    }
+
+    /// 请求 `https://connect.linux.do/` 并解析信任等级周期达标进度。
+    pub async fn fetch_connect_trust_level(
+        &self,
+        current_level: u8,
+    ) -> Result<TrustLevelProgress, DiscourseError> {
+        let mut extra = HeaderMap::new();
+        extra.insert(
+            ACCEPT,
+            HeaderValue::from_static(
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            ),
+        );
+        extra.insert("Sec-Fetch-Site", HeaderValue::from_static("cross-site"));
+        extra.insert(REFERER, HeaderValue::from_static("https://connect.linux.do/"));
+        let http = self.http();
+        let (status, html) = self
+            .send_request_with_client(
+                &http,
+                Method::GET,
+                "https://connect.linux.do/",
+                Some(extra),
+                None,
+                &[],
+                Some(RequestPriority::Normal),
+            )
+            .await?;
+        if !(200..300).contains(&status) {
+            return Err(DiscourseError::HttpStatus {
+                status,
+                body_preview: format!("请求 connect.linux.do 返回 HTTP {status}"),
+            });
+        }
+        parse_connect_trust_level_html(&html, current_level).map_err(DiscourseError::Parse)
+    }
+
     /// 按路径段分页获取标准 TopicList（供发帖历史、浏览历史、私信收发复用）。
     async fn fetch_topic_list_at_segments(
         &self,
@@ -1405,6 +1693,19 @@ impl DiscourseClient {
         message: &str,
         in_reply_to_id: Option<u64>,
     ) -> Result<Option<u64>, DiscourseError> {
+        self.send_chat_message_ext(channel_id, message, in_reply_to_id, None, &[])
+            .await
+    }
+
+    /// 在 Chat 频道或指定 Thread 内发送消息（支持附带 `upload_ids` 图片/文件）。
+    pub async fn send_chat_message_ext(
+        &self,
+        channel_id: u64,
+        message: &str,
+        in_reply_to_id: Option<u64>,
+        thread_id: Option<u64>,
+        upload_ids: &[u64],
+    ) -> Result<Option<u64>, DiscourseError> {
         self.ensure_csrf_for_write().await?;
         let url = format!("{}/chat/{channel_id}", self.inner.base_url);
         let mut body = serde_json::Map::new();
@@ -1416,6 +1717,23 @@ impl DiscourseClient {
             body.insert(
                 "in_reply_to_id".to_string(),
                 serde_json::Value::Number(reply_id.into()),
+            );
+        }
+        if let Some(tid) = thread_id {
+            body.insert(
+                "thread_id".to_string(),
+                serde_json::Value::Number(tid.into()),
+            );
+        }
+        if !upload_ids.is_empty() {
+            body.insert(
+                "upload_ids".to_string(),
+                serde_json::Value::Array(
+                    upload_ids
+                        .iter()
+                        .map(|&id| serde_json::Value::Number(id.into()))
+                        .collect(),
+                ),
             );
         }
         let http = self.http();
@@ -1491,6 +1809,139 @@ impl DiscourseClient {
             .send_text_allow_statuses(Method::PUT, url.as_str(), None, None, &[])
             .await?;
         Ok(())
+    }
+
+    /// 浏览所有可发现的公开 Chat 频道（含未加入频道，`GET /chat/api/channels`）。
+    pub async fn browse_chat_channels(
+        &self,
+        filter: Option<&str>,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<ChatChannelItem>, DiscourseError> {
+        let mut url = Url::parse(&format!("{}/chat/api/channels", self.inner.base_url))
+            .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("offset", &offset.to_string());
+            pairs.append_pair("limit", &limit.clamp(1, 50).to_string());
+            pairs.append_pair("status", "open");
+            if let Some(f) = filter.map(str::trim).filter(|s| !s.is_empty()) {
+                pairs.append_pair("filter", f);
+            }
+        }
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
+            .await?;
+        parse_browse_chat_channels_json(&text, &self.inner.base_url)
+            .map_err(|e| DiscourseError::Parse(e.to_string()))
+    }
+
+    /// 加入并关注公开 Chat 频道（`POST /chat/api/channels/{id}/memberships/me`）。
+    pub async fn join_chat_channel(&self, channel_id: u64) -> Result<(), DiscourseError> {
+        self.ensure_csrf_for_write().await?;
+        let url = format!(
+            "{}/chat/api/channels/{channel_id}/memberships/me",
+            self.inner.base_url
+        );
+        let _ = self
+            .send_text_allow_statuses(Method::POST, &url, None, None, &[])
+            .await?;
+        Ok(())
+    }
+
+    /// 退出或取消关注 Chat 频道（`DELETE /chat/api/channels/{id}/memberships/me/follows`）。
+    pub async fn leave_chat_channel(&self, channel_id: u64) -> Result<(), DiscourseError> {
+        self.ensure_csrf_for_write().await?;
+        let url = format!(
+            "{}/chat/api/channels/{channel_id}/memberships/me/follows",
+            self.inner.base_url
+        );
+        let _ = self
+            .send_text_allow_statuses(Method::DELETE, &url, None, None, &[])
+            .await?;
+        Ok(())
+    }
+
+    /// 拉取指定 Chat Thread 消息流（`GET /chat/api/channels/{id}/threads/{thread_id}/messages`）。
+    pub async fn fetch_chat_thread_messages(
+        &self,
+        channel_id: u64,
+        thread_id: u64,
+        target_message_id: Option<u64>,
+        page_size: u32,
+    ) -> Result<ChatMessagesPage, DiscourseError> {
+        let mut url = Url::parse(&format!(
+            "{}/chat/api/channels/{channel_id}/threads/{thread_id}/messages",
+            self.inner.base_url
+        ))
+        .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("page_size", &page_size.clamp(1, 50).to_string());
+            if let Some(tid) = target_message_id {
+                pairs.append_pair("direction", "past");
+                pairs.append_pair("target_message_id", &tid.to_string());
+            }
+        }
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
+            .await?;
+        parse_chat_messages_json(&text, channel_id, &self.inner.base_url)
+            .map_err(|e| DiscourseError::Parse(e.to_string()))
+    }
+
+    /// 为指定消息创建或关联一个 Thread 消息串（`POST /chat/api/channels/{id}/threads`）。
+    pub async fn create_chat_thread(
+        &self,
+        channel_id: u64,
+        original_message_id: u64,
+    ) -> Result<u64, DiscourseError> {
+        self.ensure_csrf_for_write().await?;
+        let url = format!(
+            "{}/chat/api/channels/{channel_id}/threads",
+            self.inner.base_url
+        );
+        let http = self.http();
+        let (_status, text) = self
+            .send_request_with_client(
+                &http,
+                Method::POST,
+                &url,
+                None,
+                Some(RequestPayload::Json(serde_json::json!({
+                    "original_message_id": original_message_id
+                }))),
+                &[],
+                Some(RequestPriority::High),
+            )
+            .await?;
+        parse_create_chat_thread_json(&text).map_err(DiscourseError::Parse)
+    }
+
+    /// 搜索 Chat 消息（`channel_id` 可选指定当前频道；`GET /chat/api/search`）。
+    pub async fn search_chat_messages(
+        &self,
+        query: &str,
+        channel_id: Option<u64>,
+        offset: u32,
+        limit: u32,
+    ) -> Result<ChatSearchPage, DiscourseError> {
+        let mut url = Url::parse(&format!("{}/chat/api/search", self.inner.base_url))
+            .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("query", query.trim());
+            pairs.append_pair("offset", &offset.to_string());
+            pairs.append_pair("limit", &limit.clamp(1, 40).to_string());
+            if let Some(cid) = channel_id {
+                pairs.append_pair("channel_id", &cid.to_string());
+            }
+        }
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
+            .await?;
+        parse_chat_search_json(&text, &self.inner.base_url)
+            .map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
     /// 探测并触发话题 AI 摘要（支持缓存直出与 MessageBus 流式增量推送）。

@@ -92,6 +92,8 @@ pub struct AppSettings {
     pub proxy_url: String,
     pub auto_cf_verify: bool,
     pub auto_load_on_startup: bool,
+    pub smooth_scroll_enabled: bool,
+    pub smooth_scroll_damping_percent: u8,
     pub network_max_concurrent: u32,
     pub network_max_per_window: u32,
     pub network_window_seconds: u32,
@@ -157,6 +159,8 @@ impl Default for AppSettings {
             proxy_url: String::new(),
             auto_cf_verify: true,
             auto_load_on_startup: false,
+            smooth_scroll_enabled: false,
+            smooth_scroll_damping_percent: 22,
             network_max_concurrent: 3,
             network_max_per_window: 6,
             network_window_seconds: 3,
@@ -207,6 +211,7 @@ impl AppSettings {
         out.font_scale_percent = out.font_scale_percent.clamp(80, 150);
         out.body_font_scale_percent = out.body_font_scale_percent.clamp(80, 150);
         out.card_title_font_size = out.card_title_font_size.clamp(13, 18);
+        out.smooth_scroll_damping_percent = out.smooth_scroll_damping_percent.clamp(10, 45);
         out.network_max_concurrent = out.network_max_concurrent.clamp(1, 10);
         out.network_max_per_window = out.network_max_per_window.clamp(2, 30);
         out.network_window_seconds = out.network_window_seconds.clamp(1, 10);
@@ -314,6 +319,8 @@ mod extended_settings_tests {
         assert_eq!(norm.network_window_seconds, 3);
         assert!(norm.windows_toast_enabled);
         assert!(!norm.auto_load_on_startup);
+        assert!(!norm.smooth_scroll_enabled);
+        assert_eq!(norm.smooth_scroll_damping_percent, 22);
         assert!(norm.auto_fetch_topic_updates);
         assert!(norm.clipboard_link_detection);
         assert!(!norm.display_pangu_spacing);
@@ -345,6 +352,21 @@ mod extended_settings_tests {
         assert_eq!(imported.custom_font_family, "JetBrains Mono");
         assert_eq!(imported.body_font_scale_percent, 80);
         assert_eq!(imported.blocked_keywords, vec!["广告"]);
+
+        let clamped = serde_json::from_str::<AppSettings>(
+            r#"{"smooth_scroll_enabled":true,"smooth_scroll_damping_percent":99}"#,
+        )
+        .expect("解析阻尼超限 JSON")
+        .normalized();
+        assert!(clamped.smooth_scroll_enabled);
+        assert_eq!(clamped.smooth_scroll_damping_percent, 45);
+
+        let low_clamped = serde_json::from_str::<AppSettings>(
+            r#"{"smooth_scroll_damping_percent":2}"#,
+        )
+        .expect("解析阻尼过小 JSON")
+        .normalized();
+        assert_eq!(low_clamped.smooth_scroll_damping_percent, 10);
         assert_eq!(imported.blocked_usernames, vec!["spammer"]);
         assert_eq!(imported.active_proxy_url(), Some("socks5://127.0.0.1:1080"));
     }

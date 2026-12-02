@@ -1129,6 +1129,55 @@ impl WorkspaceView {
                         view.toggle_auto_report_read_timings(cx);
                     }),
                 ),
+                Self::render_toggle_row(
+                    "set-smooth-scroll-btn",
+                    "平滑滚动（实验性 · 按需插值）",
+                    "开启后帖子详情滚轮采用指数阻尼滑行，并在静止收敛后立即休眠（0 FPS GPU 空转）",
+                    s.smooth_scroll_enabled,
+                    palette,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_smooth_scroll(cx);
+                    }),
+                ),
+                Self::render_action_row(
+                    "平滑滚动阻尼系数与对比实验",
+                    &format!(
+                        "当前阻尼 {}%（数值越小越丝滑，越大越跟手）；可打开双栏对比实测 Demo",
+                        s.smooth_scroll_damping_percent
+                    ),
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .flex_wrap()
+                        .children(
+                            [(15u8, "15% 丝滑"), (22u8, "22% 推荐"), (32u8, "32% 跟手")]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(idx, (pct, label))| {
+                                    Self::render_chip_btn(
+                                        ("set-smooth-damping", idx),
+                                        label,
+                                        s.smooth_scroll_damping_percent == pct,
+                                        palette,
+                                        cx.listener(move |view, _, _, cx| {
+                                            view.update_smooth_scroll_damping(pct, cx);
+                                        }),
+                                    )
+                                }),
+                        )
+                        .child(
+                            Button::new("set-open-smooth-demo-btn")
+                                .ghost()
+                                .small()
+                                .icon(LucideIcon::Zap)
+                                .label("对比实测 Demo")
+                                .tooltip("打开原生滚动 vs 平滑滚动双栏对比实验室")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.open_smooth_scroll_demo(cx);
+                                })),
+                        ),
+                    palette,
+                ),
             ],
         )
     }
