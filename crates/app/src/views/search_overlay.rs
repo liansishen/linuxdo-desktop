@@ -17,7 +17,9 @@ use linuxdo_core::time::format_relative_cn;
 use super::components::render_round_avatar;
 use crate::{
     theme::{ClaudePalette, resolve_category_color},
-    workspace::WorkspaceView,
+    workspace::{
+        SearchSortOrder, SearchStatusFilter, SearchTimeRange, WorkspaceView,
+    },
 };
 
 impl WorkspaceView {
@@ -31,14 +33,39 @@ impl WorkspaceView {
             return None;
         }
         let state = &self.search_overlay;
+        let author_val = self.search_author_input.read(cx).value();
+        let tag_val = self.search_tag_input.read(cx).value();
+        let active_filter_count = usize::from(state.sort_order != SearchSortOrder::Relevance)
+            + usize::from(state.status_filter.is_some())
+            + usize::from(state.time_range.is_some())
+            + usize::from(state.in_title_only)
+            + usize::from(state.category_slug.is_some())
+            + usize::from(!author_val.trim().is_empty())
+            + usize::from(!tag_val.trim().is_empty());
+        let search_history = self.local_state.search_history.clone();
 
-        const SYNTAX_HINTS: [(&str, &str); 3] = [
-            ("in:title", "仅搜标题"),
-            ("order:latest", "按最新排序"),
-            ("status:solved", "已解决"),
-        ];
         const TYPE_FILTERS: [(Option<&'static str>, &str); 3] =
             [(None, "全部"), (Some("post"), "仅帖子"), (Some("user"), "仅用户")];
+        const SORT_OPTIONS: [SearchSortOrder; 5] = [
+            SearchSortOrder::Relevance,
+            SearchSortOrder::Latest,
+            SearchSortOrder::Likes,
+            SearchSortOrder::Views,
+            SearchSortOrder::LatestTopic,
+        ];
+        const STATUS_OPTIONS: [Option<SearchStatusFilter>; 5] = [
+            None,
+            Some(SearchStatusFilter::Solved),
+            Some(SearchStatusFilter::Unsolved),
+            Some(SearchStatusFilter::Open),
+            Some(SearchStatusFilter::Closed),
+        ];
+        const TIME_OPTIONS: [Option<SearchTimeRange>; 4] = [
+            None,
+            Some(SearchTimeRange::Last7Days),
+            Some(SearchTimeRange::Last30Days),
+            Some(SearchTimeRange::LastYear),
+        ];
 
         Some(
             div()
@@ -110,7 +137,7 @@ impl WorkspaceView {
                                         })),
                                 ),
                         )
-                        // 2. 类型过滤 + 高级语法快捷插入栏
+                        // 2. 类型过滤 + 高级筛选开关与重置按钮
                         .child(
                             h_flex()
                                 .px_3p5()
@@ -154,19 +181,262 @@ impl WorkspaceView {
                                 .child(
                                     h_flex()
                                         .items_center()
-                                        .gap_1()
-                                        .children(SYNTAX_HINTS.into_iter().enumerate().map(|(idx, (token, hint))| {
-                                            Button::new(("search-token", idx))
+                                        .gap_1p5()
+                                        .when(active_filter_count > 0, |row| {
+                                            row.child(
+                                                Button::new("search-reset-filters-btn")
+                                                    .ghost()
+                                                    .small()
+                                                    .label("重置筛选")
+                                                    .tooltip("清空全部高级筛选条件")
+                                                    .on_click(cx.listener(|view, _, window, cx| {
+                                                        view.reset_search_filters(window, cx);
+                                                    })),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new("search-toggle-adv-btn")
                                                 .ghost()
                                                 .small()
-                                                .label(format!("+ {hint}"))
-                                                .on_click(cx.listener(move |view, _, window, cx| {
-                                                    view.append_search_token(token, window, cx);
-                                                }))
-                                        })),
+                                                .label(if active_filter_count > 0 {
+                                                    format!("高级筛选 ({active_filter_count})")
+                                                } else if state.advanced_open {
+                                                    "收起筛选".to_string()
+                                                } else {
+                                                    "高级筛选".to_string()
+                                                })
+                                                .tooltip("展开/收起排序、状态、时间、作者与标签过滤")
+                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                    view.toggle_search_advanced(cx);
+                                                })),
+                                        ),
                                 ),
                         )
-                        // 3. 结果列表
+                        // 2b. 高级筛选可折叠面板
+                        .when(state.advanced_open, |card| {
+                            card.child(
+                                v_flex()
+                                    .w_full()
+                                    .px_3p5()
+                                    .py_2p5()
+                                    .gap_2()
+                                    .bg(palette.background.opacity(0.7))
+                                    .border_b_1()
+                                    .border_color(palette.border.opacity(0.65))
+                                    // 排序
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .w(px(56.))
+                                                    .text_size(px(12.))
+                                                    .text_color(palette.text_muted)
+                                                    .child("排序:"),
+                                            )
+                                            .children(SORT_OPTIONS.into_iter().enumerate().map(|(idx, ord)| {
+                                                let active = state.sort_order == ord;
+                                                div()
+                                                    .id(("search-sort-chip", idx))
+                                                    .px_2()
+                                                    .py(px(2.))
+                                                    .rounded_full()
+                                                    .cursor_pointer()
+                                                    .text_size(px(12.))
+                                                    .bg(if active { palette.accent_soft } else { palette.surface1 })
+                                                    .border_1()
+                                                    .border_color(if active { palette.accent.opacity(0.6) } else { palette.border.opacity(0.7) })
+                                                    .text_color(if active { palette.accent } else { palette.text_secondary })
+                                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                                        view.set_search_sort_order(ord, cx);
+                                                    }))
+                                                    .child(ord.label())
+                                            })),
+                                    )
+                                    // 状态 + 仅标题
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .w(px(56.))
+                                                    .text_size(px(12.))
+                                                    .text_color(palette.text_muted)
+                                                    .child("状态:"),
+                                            )
+                                            .children(STATUS_OPTIONS.into_iter().enumerate().map(|(idx, st)| {
+                                                let active = state.status_filter == st;
+                                                let label = st.map_or("不限", SearchStatusFilter::label);
+                                                div()
+                                                    .id(("search-status-chip", idx))
+                                                    .px_2()
+                                                    .py(px(2.))
+                                                    .rounded_full()
+                                                    .cursor_pointer()
+                                                    .text_size(px(12.))
+                                                    .bg(if active { palette.accent_soft } else { palette.surface1 })
+                                                    .border_1()
+                                                    .border_color(if active { palette.accent.opacity(0.6) } else { palette.border.opacity(0.7) })
+                                                    .text_color(if active { palette.accent } else { palette.text_secondary })
+                                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                                        view.set_search_status_filter(st, cx);
+                                                    }))
+                                                    .child(label)
+                                            }))
+                                            .child(
+                                                div()
+                                                    .id("search-in-title-chip")
+                                                    .ml_2()
+                                                    .px_2()
+                                                    .py(px(2.))
+                                                    .rounded_full()
+                                                    .cursor_pointer()
+                                                    .text_size(px(12.))
+                                                    .bg(if state.in_title_only { palette.accent_soft } else { palette.surface1 })
+                                                    .border_1()
+                                                    .border_color(if state.in_title_only { palette.accent.opacity(0.6) } else { palette.border.opacity(0.7) })
+                                                    .text_color(if state.in_title_only { palette.accent } else { palette.text_secondary })
+                                                    .on_click(cx.listener(|view, _, _, cx| {
+                                                        view.toggle_search_in_title_only(cx);
+                                                    }))
+                                                    .child("仅搜标题"),
+                                            ),
+                                    )
+                                    // 时间范围
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .w(px(56.))
+                                                    .text_size(px(12.))
+                                                    .text_color(palette.text_muted)
+                                                    .child("时间:"),
+                                            )
+                                            .children(TIME_OPTIONS.into_iter().enumerate().map(|(idx, range)| {
+                                                let active = state.time_range == range;
+                                                let label = range.map_or("不限", SearchTimeRange::label);
+                                                div()
+                                                    .id(("search-time-chip", idx))
+                                                    .px_2()
+                                                    .py(px(2.))
+                                                    .rounded_full()
+                                                    .cursor_pointer()
+                                                    .text_size(px(12.))
+                                                    .bg(if active { palette.accent_soft } else { palette.surface1 })
+                                                    .border_1()
+                                                    .border_color(if active { palette.accent.opacity(0.6) } else { palette.border.opacity(0.7) })
+                                                    .text_color(if active { palette.accent } else { palette.text_secondary })
+                                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                                        view.set_search_time_range(range, cx);
+                                                    }))
+                                                    .child(label)
+                                            })),
+                                    )
+                                    // 作者与标签输入
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .w(px(56.))
+                                                    .text_size(px(12.))
+                                                    .text_color(palette.text_muted)
+                                                    .child("作者/签:"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(140.))
+                                                    .child(Input::new(&self.search_author_input).cleanable(true)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(140.))
+                                                    .child(Input::new(&self.search_tag_input).cleanable(true)),
+                                            )
+                                            .child(
+                                                Button::new("search-apply-adv-btn")
+                                                    .ghost()
+                                                    .small()
+                                                    .label("应用")
+                                                    .on_click(cx.listener(|view, _, _, cx| {
+                                                        view.execute_global_search(1, cx);
+                                                    })),
+                                            ),
+                                    )
+                                    // 快捷板块芯片
+                                    .when(!self.top_level_quick_categories.is_empty(), |col| {
+                                        col.child(
+                                            h_flex()
+                                                .items_center()
+                                                .flex_wrap()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .w(px(56.))
+                                                        .text_size(px(12.))
+                                                        .text_color(palette.text_muted)
+                                                        .child("板块:"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("search-cat-all")
+                                                        .px_2()
+                                                        .py(px(2.))
+                                                        .rounded_full()
+                                                        .cursor_pointer()
+                                                        .text_size(px(12.))
+                                                        .bg(if state.category_slug.is_none() { palette.accent_soft } else { palette.surface1 })
+                                                        .border_1()
+                                                        .border_color(if state.category_slug.is_none() { palette.accent.opacity(0.6) } else { palette.border.opacity(0.7) })
+                                                        .text_color(if state.category_slug.is_none() { palette.accent } else { palette.text_secondary })
+                                                        .on_click(cx.listener(|view, _, _, cx| {
+                                                            view.set_search_category_slug(None, cx);
+                                                        }))
+                                                        .child("全部"),
+                                                )
+                                                .children(self.top_level_quick_categories.iter().take(7).enumerate().map(|(idx, cat)| {
+                                                    let slug = cat.slug.clone();
+                                                    let active = state.category_slug.as_deref() == Some(slug.as_str());
+                                                    let dot_color = resolve_category_color(&cat.color, palette.dark);
+                                                    h_flex()
+                                                        .id(("search-cat-chip", idx))
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .px_2()
+                                                        .py(px(2.))
+                                                        .rounded_full()
+                                                        .cursor_pointer()
+                                                        .text_size(px(12.))
+                                                        .bg(if active { palette.accent_soft } else { palette.surface1 })
+                                                        .border_1()
+                                                        .border_color(if active { palette.accent.opacity(0.6) } else { palette.border.opacity(0.7) })
+                                                        .text_color(if active { palette.accent } else { palette.text_secondary })
+                                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                                            let target = if view.search_overlay.category_slug.as_deref() == Some(slug.as_str()) {
+                                                                None
+                                                            } else {
+                                                                Some(slug.clone())
+                                                            };
+                                                            view.set_search_category_slug(target, cx);
+                                                        }))
+                                                        .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(dot_color))
+                                                        .child(cat.name.clone())
+                                                })),
+                                        )
+                                    }),
+                            )
+                        })
+                        // 3. 结果列表 / 最近搜索历史
                         .child(
                             div()
                                 .id("global-search-results-scroll")
@@ -186,19 +456,112 @@ impl WorkspaceView {
                                         .child("正在检索 Linux.do 全站索引...")
                                         .into_any_element()
                                 } else if state.posts.is_empty() && state.users.is_empty() {
-                                    v_flex()
-                                        .py_10()
-                                        .items_center()
-                                        .gap_2()
-                                        .text_size(px(13.5))
-                                        .text_color(palette.text_muted)
-                                        .child(Icon::new(IconName::Search).size(px(26.)))
-                                        .child(if state.last_query.is_empty() {
-                                            "输入关键词并按回车搜索全站话题、楼层与坛友"
-                                        } else {
-                                            "未找到匹配的站内内容，请尝试更精简的关键词"
-                                        })
-                                        .into_any_element()
+                                    if state.last_query.is_empty() && !search_history.is_empty() {
+                                        v_flex()
+                                            .w_full()
+                                            .gap_2p5()
+                                            .child(
+                                                h_flex()
+                                                    .w_full()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.5))
+                                                            .font_medium()
+                                                            .text_color(palette.text_secondary)
+                                                            .child("最近搜索"),
+                                                    )
+                                                    .child(
+                                                        Button::new("search-clear-history-btn")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("清空历史")
+                                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                                view.clear_search_history_now(cx);
+                                                            })),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .flex_wrap()
+                                                    .gap_2()
+                                                    .children(search_history.into_iter().enumerate().map(|(idx, hist)| {
+                                                        let hist_apply = hist.clone();
+                                                        let hist_remove = hist.clone();
+                                                        h_flex()
+                                                            .id(("search-history-item", idx))
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .pl_2p5()
+                                                            .pr_1p5()
+                                                            .py_1()
+                                                            .rounded_full()
+                                                            .cursor_pointer()
+                                                            .bg(palette.background)
+                                                            .border_1()
+                                                            .border_color(palette.border.opacity(0.85))
+                                                            .hover(|s| s.border_color(palette.accent))
+                                                            .on_click(cx.listener(move |view, _, window, cx| {
+                                                                view.apply_search_history_item(
+                                                                    hist_apply.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            }))
+                                                            .child(
+                                                                Icon::new(IconName::Search)
+                                                                    .size(px(11.5))
+                                                                    .text_color(palette.text_muted),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .max_w(px(220.))
+                                                                    .truncate()
+                                                                    .text_size(px(12.5))
+                                                                    .text_color(palette.text_primary)
+                                                                    .child(hist),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id(("search-history-del", idx))
+                                                                    .p(px(2.))
+                                                                    .rounded_full()
+                                                                    .cursor_pointer()
+                                                                    .hover(|s| s.bg(palette.surface2))
+                                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                    })
+                                                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                                                        view.remove_search_history_item(
+                                                                            hist_remove.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    }))
+                                                                    .child(
+                                                                        Icon::new(IconName::Close)
+                                                                            .size(px(10.5))
+                                                                            .text_color(palette.text_muted),
+                                                                    ),
+                                                            )
+                                                    })),
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        v_flex()
+                                            .py_10()
+                                            .items_center()
+                                            .gap_2()
+                                            .text_size(px(13.5))
+                                            .text_color(palette.text_muted)
+                                            .child(Icon::new(IconName::Search).size(px(26.)))
+                                            .child(if state.last_query.is_empty() {
+                                                "输入关键词或展开高级筛选后搜索全站话题、楼层与坛友"
+                                            } else {
+                                                "未找到匹配的站内内容，请尝试更精简的关键词"
+                                            })
+                                            .into_any_element()
+                                    }
                                 } else {
                                     v_flex()
                                         .w_full()

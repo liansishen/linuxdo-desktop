@@ -19,13 +19,16 @@ use wreq_util::{Emulation, Platform, Profile};
 
 use crate::{
     api_models::{
-        BookmarkEntry, ChatMessagesPage, CreatePostOutcome, CurrentUser, GlobalSearchResult,
-        MessageBusEvent, MyChatChannels, NotificationListData, PostBoost, PreloadedSiteConfig,
-        ReactionToggleResult, SiteInfo, TopicAiSummary, TopicDetailData, TopicFeedFilter,
-        TopicListPage, TopicPost, UploadResult, UserProfile, UserSummaryStats,
-        parse_chat_messages_json, parse_create_post_response, parse_current_session_json,
-        parse_global_search_json, parse_message_bus_events, parse_my_chat_channels_json,
-        parse_notifications_json, parse_post_boost_json, parse_post_replies_json,
+        BookmarkEntry, ChatMessagesPage, CreatePostOutcome, CurrentUser, FollowingFeedPage,
+        GlobalSearchResult, HashtagCandidate, MentionGroupCandidate, MentionUserCandidate,
+        MessageBusEvent, MyChatChannels, NotificationListData, PostBoost, PostPoll,
+        PreloadedSiteConfig, ReactionToggleResult, SiteInfo, TopPeriod, TopicAiSummary,
+        TopicDetailData, TopicFeedFilter, TopicListPage, TopicPost, UploadResult, UserProfile,
+        UserSummaryStats, parse_chat_messages_json, parse_create_post_response,
+        parse_current_session_json, parse_following_feed_json, parse_global_search_json,
+        parse_hashtags_search_json, parse_mention_search_json, parse_message_bus_events,
+        parse_my_chat_channels_json, parse_notifications_json, parse_poll_only_response_json,
+        parse_poll_vote_response_json, parse_post_boost_json, parse_post_replies_json,
         parse_post_stream_json, parse_preloaded_site_config_html, parse_reaction_toggle_json,
         parse_single_post_json, parse_site_info_json, parse_topic_ai_summary_value,
         parse_topic_detail_json, parse_topic_list_json, parse_upload_result_json,
@@ -589,13 +592,42 @@ impl DiscourseClient {
         tag: Option<&str>,
         page: u32,
     ) -> Result<TopicListPage, DiscourseError> {
+        self.fetch_topics_with_period(filter, None, category, tag, page)
+            .await
+    }
+
+    /// 按频道、可选榜单周期、分类或标签分页获取话题列表。
+    pub async fn fetch_topics_with_period(
+        &self,
+        filter: TopicFeedFilter,
+        top_period: Option<TopPeriod>,
+        category: Option<(u32, &str, Option<&str>)>,
+        tag: Option<&str>,
+        page: u32,
+    ) -> Result<TopicListPage, DiscourseError> {
         let seg = filter.as_path_segment();
-        let path = match category {
+        let mut url = match category {
             Some((cat_id, cat_slug, Some(parent_slug))) => {
-                format!("/c/{parent_slug}/{cat_slug}/{cat_id}/l/{seg}.json")
+                let mut u = Url::parse(&format!(
+                    "{}/c/{parent_slug}/{cat_slug}/{cat_id}/l/{seg}.json",
+                    self.inner.base_url
+                ))
+                .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+                if let Some(tag_name) = tag.filter(|t| !t.trim().is_empty()) {
+                    u.query_pairs_mut().append_pair("tags[]", tag_name);
+                }
+                u
             }
             Some((cat_id, cat_slug, None)) => {
-                format!("/c/{cat_slug}/{cat_id}/l/{seg}.json")
+                let mut u = Url::parse(&format!(
+                    "{}/c/{cat_slug}/{cat_id}/l/{seg}.json",
+                    self.inner.base_url
+                ))
+                .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+                if let Some(tag_name) = tag.filter(|t| !t.trim().is_empty()) {
+                    u.query_pairs_mut().append_pair("tags[]", tag_name);
+                }
+                u
             }
             None => {
                 if let Some(tag_name) = tag.filter(|t| !t.trim().is_empty()) {
@@ -607,37 +639,23 @@ impl DiscourseClient {
                         .push(tag_name)
                         .push("l")
                         .push(&format!("{seg}.json"));
-                    let mut query_pairs = Vec::new();
-                    if page > 0 {
-                        query_pairs.push(("page", page.to_string()));
-                    }
-                    let full = if query_pairs.is_empty() {
-                        encoded.to_string()
-                    } else {
-                        for (k, v) in &query_pairs {
-                            encoded.query_pairs_mut().append_pair(k, v);
-                        }
-                        encoded.to_string()
-                    };
-                    let (_status, text) = self
-                        .send_text_allow_statuses(Method::GET, &full, None, None, &[])
-                        .await?;
-                    return parse_topic_list_json(&text, &self.inner.base_url, page)
-                        .map_err(|e| DiscourseError::Parse(e.to_string()));
+                    encoded
+                } else {
+                    Url::parse(&format!("{}/{seg}.json", self.inner.base_url))
+                        .map_err(|e| DiscourseError::Parse(e.to_string()))?
                 }
-                format!("/{seg}.json")
             }
         };
 
-        let mut url = Url::parse(&format!("{}{}", self.inner.base_url, path))
-            .map_err(|e| DiscourseError::Parse(e.to_string()))?;
         {
             let mut pairs = url.query_pairs_mut();
-            if let Some(tag_name) = tag.filter(|t| !t.trim().is_empty()) {
-                pairs.append_pair("tags[]", tag_name);
-            }
             if page > 0 {
                 pairs.append_pair("page", &page.to_string());
+            }
+            if filter == TopicFeedFilter::Top
+                && let Some(period) = top_period
+            {
+                pairs.append_pair("period", period.as_api_param());
             }
         }
 
@@ -649,6 +667,31 @@ impl DiscourseClient {
             warn!(url = %sanitize_url_for_log(url.as_str()), page, body_preview = %preview, "解析话题列表 JSON 失败: {e}");
             DiscourseError::Parse(e.to_string())
         })
+    }
+
+    /// 获取关注用户最新动态信息流（`GET /follow/posts/{username}.json`）。
+    pub async fn fetch_following_feed(
+        &self,
+        username: &str,
+        created_before: Option<&str>,
+    ) -> Result<FollowingFeedPage, DiscourseError> {
+        let mut url = Url::parse(&format!("{}/follow/posts/", self.inner.base_url))
+            .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        url.path_segments_mut()
+            .map_err(|_| DiscourseError::Parse("构造关注动态路径失败".to_string()))?
+            .push(&format!("{}.json", username.trim()));
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("limit", "20");
+            if let Some(before) = created_before.map(str::trim).filter(|s| !s.is_empty()) {
+                pairs.append_pair("created_before", before);
+            }
+        }
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
+            .await?;
+        parse_following_feed_json(&text, &self.inner.base_url)
+            .map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
     /// 拉取指定话题详情（可选指定目标楼层号）。
@@ -1571,6 +1614,95 @@ impl DiscourseClient {
         Ok(())
     }
 
+    /// 投票或改投指定楼层 Poll（`PUT /polls/vote`）。
+    pub async fn vote_poll(
+        &self,
+        post_id: u64,
+        poll_name: &str,
+        options: &[String],
+    ) -> Result<(PostPoll, Vec<String>), DiscourseError> {
+        self.ensure_csrf_for_write().await?;
+        let url = format!("{}/polls/vote", self.inner.base_url);
+        let mut form = vec![
+            ("post_id".to_string(), post_id.to_string()),
+            ("poll_name".to_string(), poll_name.trim().to_string()),
+        ];
+        for opt in options {
+            form.push(("options[]".to_string(), opt.clone()));
+        }
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::PUT, &url, None, Some(form), &[])
+            .await?;
+        parse_poll_vote_response_json(&text, options)
+            .map_err(|e| DiscourseError::Parse(e.to_string()))
+    }
+
+    /// 撤销指定楼层 Poll 的当前投票（`DELETE /polls/vote`）。
+    pub async fn remove_poll_vote(
+        &self,
+        post_id: u64,
+        poll_name: &str,
+    ) -> Result<PostPoll, DiscourseError> {
+        self.ensure_csrf_for_write().await?;
+        let url = format!("{}/polls/vote", self.inner.base_url);
+        let form = vec![
+            ("post_id".to_string(), post_id.to_string()),
+            ("poll_name".to_string(), poll_name.trim().to_string()),
+        ];
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::DELETE, &url, None, Some(form), &[])
+            .await?;
+        parse_poll_only_response_json(&text).map_err(|e| DiscourseError::Parse(e.to_string()))
+    }
+
+    /// 编辑器 `@` 提及用户/群组自动补全检索（注意：不传 `category_id=0` 避免 404）。
+    pub async fn search_users_for_mention(
+        &self,
+        term: &str,
+        topic_id: Option<u64>,
+        category_id: Option<u32>,
+        limit: u32,
+    ) -> Result<(Vec<MentionUserCandidate>, Vec<MentionGroupCandidate>), DiscourseError> {
+        let mut url = Url::parse(&format!("{}/u/search/users.json", self.inner.base_url))
+            .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("term", term.trim());
+            pairs.append_pair("include_groups", "true");
+            pairs.append_pair("limit", &limit.clamp(1, 20).to_string());
+            if let Some(tid) = topic_id {
+                pairs.append_pair("topic_id", &tid.to_string());
+            }
+            if let Some(cid) = category_id.filter(|&id| id > 0) {
+                pairs.append_pair("category_id", &cid.to_string());
+            }
+        }
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
+            .await?;
+        parse_mention_search_json(&text, &self.inner.base_url)
+            .map_err(|e| DiscourseError::Parse(e.to_string()))
+    }
+
+    /// 编辑器 `#` 分类/标签自动补全检索（`GET /hashtags/search.json`）。
+    pub async fn search_hashtags(
+        &self,
+        term: &str,
+    ) -> Result<Vec<HashtagCandidate>, DiscourseError> {
+        let mut url = Url::parse(&format!("{}/hashtags/search.json", self.inner.base_url))
+            .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("term", term.trim());
+            pairs.append_pair("order[]", "category");
+            pairs.append_pair("order[]", "tag");
+        }
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
+            .await?;
+        parse_hashtags_search_json(&text).map_err(|e| DiscourseError::Parse(e.to_string()))
+    }
+
     /// 上传编辑器图片或附件字节流：优先走 `/uploads.json?client_id=...`，必要时自动回退 S3 直传。
     pub async fn upload_composer_bytes(
         &self,
@@ -1923,6 +2055,25 @@ impl DiscourseClient {
         };
 
         Ok((status, headers, bytes))
+    }
+
+    /// 下载并返回原始字节流与 `Content-Type`（用于灯箱保存/复制图片）。
+    pub async fn fetch_raw_bytes(
+        &self,
+        url: &str,
+    ) -> Result<(Vec<u8>, Option<String>), DiscourseError> {
+        let (status, headers, bytes) = self.fetch_raw_resource(url).await?;
+        if !(200..300).contains(&status) {
+            return Err(DiscourseError::HttpStatus {
+                status,
+                body_preview: format!("下载图片资源返回 HTTP {status}"),
+            });
+        }
+        let content_type = headers
+            .into_iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v);
+        Ok((bytes, content_type))
     }
 
     async fn ensure_csrf_for_write(&self) -> Result<(), DiscourseError> {

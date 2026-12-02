@@ -18,7 +18,7 @@ use linuxdo_core::{
     settings::AppSettings,
     time::{TopicAgeBucket, format_relative_cn, format_topic_creation_time},
 };
-use linuxdo_discourse::{SiteCategory, TopicListItem};
+use linuxdo_discourse::{SiteCategory, TopPeriod, TopicFeedFilter, TopicListItem};
 use linuxdo_richtext::apply_pangu_spacing;
 
 use super::components::{format_compact_count, render_round_avatar};
@@ -174,6 +174,59 @@ impl WorkspaceView {
             })
             // 3. 38px 快捷分类与激活标签胶囊行
             .child(self.render_category_chips_row(&palette, cx))
+            // 3a. 热门排行时间粒度筛选行（仅在 Top 频道显示）
+            .when(self.feed_filter == TopicFeedFilter::Top, |this| {
+                this.child(
+                    h_flex()
+                        .w_full()
+                        .px_2p5()
+                        .py_1()
+                        .items_center()
+                        .gap_1()
+                        .border_b_1()
+                        .border_color(palette.border.opacity(0.65))
+                        .bg(palette.background.opacity(0.55))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(palette.text_muted)
+                                .pr_1()
+                                .child("榜单周期:"),
+                        )
+                        .children(TopPeriod::ALL.into_iter().enumerate().map(|(idx, period)| {
+                            let active = self.top_period == period;
+                            div()
+                                .id(("top-period-chip", idx))
+                                .px_2()
+                                .py(px(2.))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .text_size(px(12.))
+                                .bg(if active {
+                                    palette.accent_soft
+                                } else {
+                                    palette.surface1
+                                })
+                                .border_1()
+                                .border_color(if active {
+                                    palette.accent.opacity(0.6)
+                                } else {
+                                    palette.border.opacity(0.75)
+                                })
+                                .text_color(if active {
+                                    palette.accent
+                                } else {
+                                    palette.text_secondary
+                                })
+                                .when(active, |el| el.font_medium())
+                                .hover(|s| s.bg(palette.surface2))
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.select_top_period(period, cx);
+                                }))
+                                .child(period.display_name())
+                        })),
+                )
+            })
             // 3b. P1 规则屏蔽轻提示条（统计已过滤关键字/用户数，并提供跳转管理入口）
             .when(
                 self.app_settings.show_filtered_notice && self.blocked_filtered_count > 0,
@@ -554,6 +607,10 @@ impl WorkspaceView {
 
         let palette = *cx.global::<ClaudePalette>();
         let topic_id = topic.id;
+        let jump_post = topic.jump_post_number;
+        let card_dom_seed = (topic_id as usize)
+            .wrapping_mul(10_000)
+            .wrapping_add(jump_post.unwrap_or(0) as usize);
         let is_selected = self.selected_topic_id == Some(topic_id);
         let has_unread = topic.unseen || topic.unread_posts > 0 || topic.new_posts > 0;
         let is_fully_read = is_topic_fully_read(topic);
@@ -562,7 +619,7 @@ impl WorkspaceView {
         let compact_density = self.app_settings.compact_card_density;
 
         let card = render_topic_card_visual(
-            ("compact-topic-card", topic_id as usize),
+            ("compact-topic-card", card_dom_seed),
             topic,
             category,
             &self.app_settings,
@@ -581,7 +638,7 @@ impl WorkspaceView {
         )
         .on_click(cx.listener(move |view, _, window, cx| {
             view.focus_workspace_root(window, cx);
-            view.select_topic(topic_id, None, cx);
+            view.select_topic(topic_id, jump_post, cx);
         }));
 
         div()
@@ -743,6 +800,22 @@ pub(crate) fn render_topic_card_visual(
                                 .child(display_title),
                         ),
                 )
+                .when_some(topic.jump_post_number, |row, pno| {
+                    row.child(
+                        div()
+                            .mt(px(2.))
+                            .px_1p5()
+                            .py(px(1.))
+                            .flex_shrink_0()
+                            .rounded(px(4.))
+                            .bg(palette.surface2)
+                            .border_1()
+                            .border_color(palette.border.opacity(0.75))
+                            .text_size(px(11.))
+                            .text_color(palette.accent)
+                            .child(format!("#{pno}")),
+                    )
+                })
                 .when(has_unread, |row| {
                     if topic.unread_posts > 0 {
                         row.child(

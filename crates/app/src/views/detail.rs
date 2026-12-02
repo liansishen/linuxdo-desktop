@@ -20,13 +20,13 @@ use gpui_kit::{
         text::TextView,
         v_flex,
     },
-    div, img, prelude::FluentBuilder as _, px, rgba,
+    div, img, prelude::FluentBuilder as _, px, relative, rgba,
 };
 use linuxdo_core::time::format_relative_cn;
-use linuxdo_discourse::{TopicDetailData, TopicPost};
+use linuxdo_discourse::{PostPoll, TopicDetailData, TopicPost};
 use linuxdo_richtext::{
-    CodeBlock, PostContentBlock, PostImage, QuoteCardBlock, apply_pangu_spacing,
-    apply_pangu_spacing_html, extract_internal_topic_id,
+    CodeBlock, DetailsBlock, PollBlock, PostContentBlock, PostImage, QuoteCardBlock,
+    SpoilerBlock, apply_pangu_spacing, apply_pangu_spacing_html, extract_internal_topic_id,
 };
 
 use super::components::{
@@ -369,7 +369,7 @@ impl WorkspaceView {
                                                                                 .reply_to_post_number
                                                                                 .and_then(|n| post_author_map.get(&n));
                                                                             rendered_items.push(
-                                                                                Self::render_post_item(
+                                                                                self.render_post_item(
                                                                                     detail.id,
                                                                                     rp,
                                                                                     can_edit_post,
@@ -1291,6 +1291,7 @@ impl WorkspaceView {
 
     #[allow(clippy::too_many_arguments)]
     fn render_post_item(
+        &self,
         topic_id: u64,
         rendered: &RenderedPost,
         can_edit_post: bool,
@@ -1571,18 +1572,37 @@ impl WorkspaceView {
                                     ),
                             ),
                     )
-                    // 2. 通透舒适的正文区（支持行内 Emoji 与对齐 CFluxDo 的原生引用卡片）
-                    .child(Self::render_post_content_blocks(
-                        "post-body",
-                        post_id_usize,
-                        &rendered.content_blocks,
-                        &rendered.images,
-                        topic_id,
-                        body_font_px,
-                        pangu_spacing,
-                        palette,
-                        &weak_view,
-                    ))
+                    // 2. 通透舒适的正文区（支持行内 Emoji、交互富文本块、选中文本右键菜单及原生引用卡片）
+                    .child({
+                        let weak_ctx = weak_view.clone();
+                        let ctx_username = post.username.clone();
+                        div()
+                            .id(("post-body-wrap", post_id_usize))
+                            .w_full()
+                            .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, window, cx| {
+                                let selected =
+                                    gpui_kit::base::TextSelection::selected_text(window, cx);
+                                let pos = ev.position;
+                                let uname = ctx_username.clone();
+                                cx.stop_propagation();
+                                let _ = weak_ctx.update(cx, |view, cx| {
+                                    view.open_post_context_menu(
+                                        post_id, post_no, uname, selected, pos, cx,
+                                    );
+                                });
+                            })
+                            .child(self.render_post_content_blocks(
+                                "post-body",
+                                post,
+                                &rendered.content_blocks,
+                                &rendered.images,
+                                topic_id,
+                                body_font_px,
+                                pangu_spacing,
+                                palette,
+                                &weak_view,
+                            ))
+                    })
                     // 2b. 附图缩略预览条（默认隐藏，仅经三个点更多菜单切换展开）
                     .when(images_expanded && !rendered.images.is_empty(), |post_col| {
                         let all_imgs = rendered.images.clone();
@@ -2851,11 +2871,12 @@ impl WorkspaceView {
             .child(icon)
     }
 
-    /// 按结构化内容块渲染楼层正文：普通 HTML 段落组与原生 CFluxDo 风格 `<aside class="quote">` 引用卡片。
+    /// 按结构化内容块渲染楼层正文：普通 HTML 段落、原生引用卡片、`<details>` 折叠块、`.spoiler` 防剧透与行内 Poll 投票。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_post_content_blocks(
+        &self,
         scope_prefix: &'static str,
-        post_id_usize: usize,
+        post: &TopicPost,
         blocks: &[PostContentBlock],
         post_images: &[PostImage],
         current_topic_id: u64,
@@ -2867,6 +2888,7 @@ impl WorkspaceView {
         if blocks.is_empty() {
             return div().into_any_element();
         }
+        let post_id_usize = post.id as usize;
 
         v_flex()
             .w_full()
@@ -2909,7 +2931,710 @@ impl WorkspaceView {
                     palette,
                     weak_view,
                 ),
+                PostContentBlock::Details(details) => self.render_details_block(
+                    scope_prefix,
+                    post.id,
+                    block_idx,
+                    details,
+                    post_images,
+                    current_topic_id,
+                    body_font_px,
+                    pangu_spacing,
+                    palette,
+                    weak_view,
+                ),
+                PostContentBlock::Spoiler(spoiler) => self.render_spoiler_block(
+                    scope_prefix,
+                    post.id,
+                    block_idx,
+                    spoiler,
+                    post_images,
+                    body_font_px,
+                    pangu_spacing,
+                    palette,
+                    weak_view,
+                ),
+                PostContentBlock::Poll(poll_block) => {
+                    self.render_poll_block(scope_prefix, post, block_idx, poll_block, palette, weak_view)
+                }
             }))
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_details_block(
+        &self,
+        scope_prefix: &'static str,
+        post_id: u64,
+        block_idx: usize,
+        details: &DetailsBlock,
+        post_images: &[PostImage],
+        _current_topic_id: u64,
+        body_font_px: f32,
+        pangu_spacing: bool,
+        palette: &ClaudePalette,
+        weak_view: &WeakEntity<Self>,
+    ) -> AnyElement {
+        let post_id_usize = post_id as usize;
+        let is_open = self.is_details_block_open(post_id, block_idx, details.default_open);
+        let raw_summary = if details.summary.trim().is_empty() {
+            "详细信息"
+        } else {
+            details.summary.trim()
+        };
+        let summary_text = if pangu_spacing {
+            apply_pangu_spacing(raw_summary)
+        } else {
+            raw_summary.to_string()
+        };
+        let weak_toggle = weak_view.clone();
+        let hdr_id = format!("{scope_prefix}-details-hdr");
+
+        v_flex()
+            .w_full()
+            .my_1()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(palette.border)
+            .bg(palette.surface1.opacity(0.65))
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .id((SharedString::from(hdr_id), post_id_usize * 100 + block_idx))
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(palette.surface2.opacity(0.6)))
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_toggle.update(cx, |view, cx| {
+                            view.toggle_details_block(post_id, block_idx, cx);
+                        });
+                    })
+                    .child(
+                        Icon::new(if is_open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .size(px(14.))
+                        .text_color(palette.accent),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px((body_font_px * 0.92).max(13.)))
+                            .font_medium()
+                            .text_color(palette.text_primary)
+                            .child(summary_text),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.5))
+                            .text_color(palette.text_muted)
+                            .child(if is_open { "点击收起" } else { "点击展开" }),
+                    ),
+            )
+            .when(is_open && !details.body_html.trim().is_empty(), |box_el| {
+                let display_html: SharedString = if pangu_spacing {
+                    apply_pangu_spacing_html(&details.body_html).into()
+                } else {
+                    details.body_html.clone().into()
+                };
+                let elem_idx =
+                    post_id_usize * 300 + block_idx * 2 + usize::from(pangu_spacing);
+                let imgs = post_images.to_vec();
+                let weak = weak_view.clone();
+                let body_id = format!("{scope_prefix}-details-body");
+                let font_px = (body_font_px * 0.94).max(13.);
+                box_el.child(
+                    div()
+                        .w_full()
+                        .px_3()
+                        .pb_2p5()
+                        .pt_1p5()
+                        .border_t_1()
+                        .border_color(palette.border.opacity(0.55))
+                        .child(
+                            style_rich_text_view(
+                                TextView::html((SharedString::from(body_id), elem_idx), display_html),
+                                palette,
+                                true,
+                            )
+                            .w_full()
+                            .text_size(px(font_px))
+                            .line_height(px((font_px * 1.55).max(20.)))
+                            .selectable(true)
+                            .on_link_click(move |url, _event, _window, cx| {
+                                Self::handle_post_link_click_with_images(
+                                    url.as_ref(),
+                                    &imgs,
+                                    &weak,
+                                    cx,
+                                );
+                            }),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_spoiler_block(
+        &self,
+        scope_prefix: &'static str,
+        post_id: u64,
+        block_idx: usize,
+        spoiler: &SpoilerBlock,
+        post_images: &[PostImage],
+        body_font_px: f32,
+        pangu_spacing: bool,
+        palette: &ClaudePalette,
+        weak_view: &WeakEntity<Self>,
+    ) -> AnyElement {
+        let post_id_usize = post_id as usize;
+        let revealed = self.revealed_spoiler_blocks.contains(&(post_id, block_idx));
+        let weak_toggle = weak_view.clone();
+
+        if !revealed {
+            let cover_id = format!("{scope_prefix}-spoiler-cover");
+            return h_flex()
+                .id((SharedString::from(cover_id), post_id_usize * 100 + block_idx))
+                .w_full()
+                .my_1()
+                .px_3p5()
+                .py_3()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(palette.border_strong.opacity(0.8))
+                .bg(palette.surface2.opacity(0.85))
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .cursor_pointer()
+                .hover(|s| s.bg(palette.surface2).border_color(palette.accent.opacity(0.6)))
+                .on_click(move |_, _, cx| {
+                    let _ = weak_toggle.update(cx, |view, cx| {
+                        view.toggle_spoiler_block(post_id, block_idx, cx);
+                    });
+                })
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Icon::new(LucideIcon::EyeOff)
+                                .size(px(14.))
+                                .text_color(palette.text_muted),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_medium()
+                                .text_color(palette.text_secondary)
+                                .child("包含剧透或折叠保护内容"),
+                        ),
+                )
+                .child(
+                    div()
+                        .px_2()
+                        .py(px(2.))
+                        .rounded(px(5.))
+                        .bg(palette.background.opacity(0.75))
+                        .text_size(px(11.5))
+                        .text_color(palette.accent)
+                        .child("点击揭晓"),
+                )
+                .into_any_element();
+        }
+
+        let display_html: SharedString = if pangu_spacing {
+            apply_pangu_spacing_html(&spoiler.body_html).into()
+        } else {
+            spoiler.body_html.clone().into()
+        };
+        let elem_idx = post_id_usize * 400 + block_idx * 2 + usize::from(pangu_spacing);
+        let imgs = post_images.to_vec();
+        let weak_link = weak_view.clone();
+        let body_id = format!("{scope_prefix}-spoiler-body");
+        let hide_id = format!("{scope_prefix}-spoiler-hide");
+        let font_px = (body_font_px * 0.96).max(13.);
+
+        v_flex()
+            .w_full()
+            .my_1()
+            .px_3()
+            .py_2p5()
+            .gap_1p5()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(palette.accent.opacity(0.35))
+            .bg(palette.surface1)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .text_size(px(11.5))
+                            .text_color(palette.text_muted)
+                            .child(Icon::new(LucideIcon::Eye).size(px(12.)))
+                            .child("剧透内容（已展开）"),
+                    )
+                    .child(
+                        Button::new((SharedString::from(hide_id), post_id_usize * 100 + block_idx))
+                            .ghost()
+                            .xsmall()
+                            .label("重新隐藏")
+                            .on_click(move |_, _, cx| {
+                                let _ = weak_toggle.update(cx, |view, cx| {
+                                    view.toggle_spoiler_block(post_id, block_idx, cx);
+                                });
+                            }),
+                    ),
+            )
+            .child(
+                style_rich_text_view(
+                    TextView::html((SharedString::from(body_id), elem_idx), display_html),
+                    palette,
+                    false,
+                )
+                .w_full()
+                .text_size(px(font_px))
+                .line_height(px((font_px * 1.6).max(21.)))
+                .selectable(true)
+                .on_link_click(move |url, _event, _window, cx| {
+                    Self::handle_post_link_click_with_images(url.as_ref(), &imgs, &weak_link, cx);
+                }),
+            )
+            .into_any_element()
+    }
+
+    fn render_poll_block(
+        &self,
+        scope_prefix: &'static str,
+        post: &TopicPost,
+        block_idx: usize,
+        poll_block: &PollBlock,
+        palette: &ClaudePalette,
+        weak_view: &WeakEntity<Self>,
+    ) -> AnyElement {
+        let post_id = post.id;
+        let post_id_usize = post_id as usize;
+        let matched_poll: Option<&PostPoll> = post
+            .polls
+            .iter()
+            .find(|p| p.name == poll_block.poll_name)
+            .or_else(|| {
+                (post.polls.len() == 1 || poll_block.poll_name == "poll")
+                    .then(|| post.polls.first())
+                    .flatten()
+            });
+
+        let Some(poll) = matched_poll else {
+            let fallback_title = poll_block
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("站内投票");
+            return v_flex()
+                .w_full()
+                .my_1()
+                .p_3()
+                .gap_2()
+                .rounded(px(10.))
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.surface1)
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    Icon::new(LucideIcon::Vote)
+                                        .size(px(14.))
+                                        .text_color(palette.accent),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .font_semibold()
+                                        .text_color(palette.text_primary)
+                                        .child(fallback_title.to_string()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(palette.text_muted)
+                                .child("静态预览"),
+                        ),
+                )
+                .children(poll_block.fallback_options.iter().enumerate().map(|(idx, opt)| {
+                    div()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded(px(6.))
+                        .bg(palette.background)
+                        .border_1()
+                        .border_color(palette.border.opacity(0.65))
+                        .text_size(px(12.5))
+                        .text_color(palette.text_secondary)
+                        .child(format!("{}. {opt}", idx + 1))
+                }))
+                .into_any_element();
+        };
+
+        let poll_name = poll.name.clone();
+        let my_votes: Vec<String> = post.polls_votes.get(&poll_name).cloned().unwrap_or_default();
+        let my_vote_count = my_votes.len();
+        let has_voted = my_vote_count > 0;
+        let is_closed = poll.status.eq_ignore_ascii_case("closed");
+        let is_multiple = poll.poll_type.eq_ignore_ascii_case("multiple");
+        let pending_votes: Vec<String> = self
+            .poll_pending_selections
+            .get(&(post_id, poll_name.clone()))
+            .cloned()
+            .unwrap_or_default();
+        let is_busy = self
+            .poll_voting_keys
+            .contains(&(post_id, poll_name.clone()));
+
+        let show_results = !poll.results.eq_ignore_ascii_case("staff_only")
+            && (poll.results.eq_ignore_ascii_case("always") || is_closed || has_voted);
+        let total_option_votes: u32 = poll.options.iter().map(|o| o.votes).sum();
+        let total_denom = total_option_votes.max(poll.voters).max(1) as f32;
+
+        let title = poll_block
+            .title
+            .as_deref()
+            .or(poll.title.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if is_multiple {
+                "多选投票"
+            } else {
+                "单选投票"
+            })
+            .to_string();
+        let meta_label = match (is_multiple, poll.min, poll.max) {
+            (true, Some(min_v), Some(max_v)) => format!("多选 {min_v}~{max_v} 项 · {} 人参与", poll.voters),
+            (true, _, Some(max_v)) => format!("最多可选 {max_v} 项 · {} 人参与", poll.voters),
+            (true, _, _) => format!("多选 · {} 人参与", poll.voters),
+            (false, _, _) => format!("单选 · {} 人参与", poll.voters),
+        };
+
+        let submit_id = format!("{scope_prefix}-poll-submit");
+        let remove_id = format!("{scope_prefix}-poll-remove");
+        let weak_submit = weak_view.clone();
+        let weak_remove = weak_view.clone();
+        let poll_name_submit = poll_name.clone();
+        let poll_name_remove = poll_name.clone();
+        let pending_for_submit = pending_votes.clone();
+
+        v_flex()
+            .w_full()
+            .my_1()
+            .p_3p5()
+            .gap_2p5()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(palette.border_strong.opacity(0.75))
+            .bg(palette.surface1.opacity(0.85))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                Icon::new(LucideIcon::Vote)
+                                    .size(px(15.))
+                                    .text_color(palette.accent),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(14.))
+                                    .font_semibold()
+                                    .text_color(palette.text_primary)
+                                    .child(title),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py(px(2.))
+                                    .rounded_full()
+                                    .bg(if is_closed {
+                                        palette.surface2
+                                    } else {
+                                        palette.accent_soft
+                                    })
+                                    .text_size(px(11.))
+                                    .text_color(if is_closed {
+                                        palette.text_muted
+                                    } else {
+                                        palette.accent
+                                    })
+                                    .child(if is_closed { "已截止" } else { "进行中" }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(palette.text_muted)
+                                    .child(meta_label),
+                            ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_1p5()
+                    .children(poll.options.iter().enumerate().map(|(opt_idx, opt)| {
+                        let opt_id = opt.id.clone();
+                        let voted_this = my_votes.iter().any(|v| v == &opt_id);
+                        let pending_this = pending_votes.iter().any(|v| v == &opt_id);
+                        let highlighted = voted_this || pending_this;
+                        let ratio = if show_results && total_option_votes > 0 {
+                            (opt.votes as f32 / total_denom).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let pct = (ratio * 100.0).round() as u32;
+                        let opt_text = {
+                            let plain = strip_html_plain_text(&opt.html);
+                            if plain.is_empty() {
+                                format!("选项 {}", opt_idx + 1)
+                            } else {
+                                plain
+                            }
+                        };
+                        let can_click = !is_closed && !is_busy && (!is_multiple || !has_voted);
+                        let weak_opt = weak_view.clone();
+                        let pname_opt = poll_name.clone();
+                        let opt_id_click = opt_id.clone();
+                        let max_choices = poll.max;
+                        let opt_dom = format!("{scope_prefix}-poll-opt");
+                        let key_seed = post_id_usize * 1000 + block_idx * 50 + opt_idx;
+
+                        div()
+                            .id((SharedString::from(opt_dom), key_seed))
+                            .relative()
+                            .w_full()
+                            .rounded(px(8.))
+                            .overflow_hidden()
+                            .bg(palette.background)
+                            .border_1()
+                            .border_color(if highlighted {
+                                palette.accent
+                            } else {
+                                palette.border.opacity(0.85)
+                            })
+                            .when(can_click, |row| {
+                                row.cursor_pointer()
+                                    .hover(|s| s.border_color(palette.accent.opacity(0.8)))
+                                    .on_click(move |_, _, cx| {
+                                        let oid = opt_id_click.clone();
+                                        let pn = pname_opt.clone();
+                                        let _ = weak_opt.update(cx, |view, cx| {
+                                            if is_multiple {
+                                                view.toggle_poll_option_selection(
+                                                    post_id,
+                                                    pn,
+                                                    oid,
+                                                    max_choices,
+                                                    cx,
+                                                );
+                                            } else if voted_this && my_vote_count == 1 {
+                                                view.remove_post_poll_vote(post_id, pn, cx);
+                                            } else {
+                                                view.submit_poll_vote(post_id, pn, vec![oid], cx);
+                                            }
+                                        });
+                                    })
+                            })
+                            .when(show_results && ratio > 0.0, |row| {
+                                row.child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .bottom_0()
+                                        .left_0()
+                                        .w(relative(ratio))
+                                        .bg(if voted_this {
+                                            palette.accent.opacity(0.18)
+                                        } else {
+                                            palette.surface2.opacity(0.85)
+                                        }),
+                                )
+                            })
+                            .child(
+                                h_flex()
+                                    .relative()
+                                    .w_full()
+                                    .px_3()
+                                    .py_2()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(
+                                                div()
+                                                    .w(px(16.))
+                                                    .h(px(16.))
+                                                    .flex_shrink_0()
+                                                    .rounded(px(if is_multiple { 4. } else { 8. }))
+                                                    .border_1()
+                                                    .border_color(if highlighted {
+                                                        palette.accent
+                                                    } else {
+                                                        palette.border_strong
+                                                    })
+                                                    .bg(if highlighted {
+                                                        palette.accent
+                                                    } else {
+                                                        rgba(0x00000000).into()
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .when(highlighted, |ind| {
+                                                        ind.child(
+                                                            Icon::new(IconName::Check)
+                                                                .size(px(11.))
+                                                                .text_color(palette.on_accent),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .text_size(px(13.))
+                                                    .when(highlighted, |el| el.font_medium())
+                                                    .text_color(palette.text_primary)
+                                                    .child(opt_text),
+                                            ),
+                                    )
+                                    .when(show_results, |row| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(12.))
+                                                .font_medium()
+                                                .text_color(if voted_this {
+                                                    palette.accent
+                                                } else {
+                                                    palette.text_muted
+                                                })
+                                                .child(format!("{} 票 · {pct}%", opt.votes)),
+                                        )
+                                    }),
+                            )
+                    })),
+            )
+            .when(
+                (is_multiple && !has_voted && !is_closed) || (has_voted && !is_closed),
+                |card| {
+                    card.child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .pt_1()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(palette.text_muted)
+                                    .child(if is_busy {
+                                        "正在同步投票结果...".to_string()
+                                    } else if has_voted {
+                                        "您已完成投票，可点击撤销重新选择".to_string()
+                                    } else {
+                                        format!("已选 {} 项", pending_votes.len())
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .when(is_multiple && !has_voted && !is_closed, |row| {
+                                        let opts_for_click = pending_for_submit.clone();
+                                        let pn = poll_name_submit.clone();
+                                        let wk = weak_submit.clone();
+                                        row.child(
+                                            Button::new((
+                                                SharedString::from(submit_id),
+                                                post_id_usize * 100 + block_idx,
+                                            ))
+                                            .primary()
+                                            .small()
+                                            .disabled(is_busy || opts_for_click.is_empty())
+                                            .label("提交投票")
+                                            .on_click(move |_, _, cx| {
+                                                let opts = opts_for_click.clone();
+                                                let p = pn.clone();
+                                                let _ = wk.update(cx, |view, cx| {
+                                                    view.submit_poll_vote(post_id, p, opts, cx);
+                                                });
+                                            }),
+                                        )
+                                    })
+                                    .when(has_voted && !is_closed, |row| {
+                                        let pn = poll_name_remove.clone();
+                                        let wk = weak_remove.clone();
+                                        row.child(
+                                            Button::new((
+                                                SharedString::from(remove_id),
+                                                post_id_usize * 100 + block_idx,
+                                            ))
+                                            .ghost()
+                                            .small()
+                                            .disabled(is_busy)
+                                            .label("撤销投票")
+                                            .on_click(move |_, _, cx| {
+                                                let p = pn.clone();
+                                                let _ = wk.update(cx, |view, cx| {
+                                                    view.remove_post_poll_vote(post_id, p, cx);
+                                                });
+                                            }),
+                                        )
+                                    }),
+                            ),
+                    )
+                },
+            )
             .into_any_element()
     }
 

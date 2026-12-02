@@ -115,10 +115,32 @@ impl WorkspaceView {
                     h_flex()
                         .items_center()
                         .gap_1()
-                        // 阻止标题栏右侧按钮点击向上冒泡到 TitleBar Drag 区域（防止 Win32 HTCAPTION 吞松开事件）
+                        // 阻止标题栏右侧与导航按钮点击向上冒泡到 TitleBar Drag 区域（防止 Win32 HTCAPTION 吞松开事件）
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })
+                        .child(
+                            Button::new("titlebar-nav-back-btn")
+                                .ghost()
+                                .small()
+                                .disabled(!self.can_navigate_back())
+                                .icon(IconName::ChevronLeft)
+                                .tooltip("后退 (Alt+← / 鼠标侧键)")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.navigate_back(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("titlebar-nav-forward-btn")
+                                .ghost()
+                                .small()
+                                .disabled(!self.can_navigate_forward())
+                                .icon(IconName::ChevronRight)
+                                .tooltip("前进 (Alt+→ / 鼠标侧键)")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.navigate_forward(cx);
+                                })),
+                        )
                         .child(
                             Button::new("titlebar-refresh-btn")
                                 .ghost()

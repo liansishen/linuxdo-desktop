@@ -80,6 +80,7 @@ fn preview_sample_topic_and_category() -> (TopicListItem, SiteCategory) {
         last_read_post_number: None,
         has_accepted_answer: true,
         tags: vec!["Rust".to_string(), "GPUI".to_string(), "开源分享".to_string()],
+        jump_post_number: None,
     };
     (topic, category)
 }
@@ -467,7 +468,7 @@ impl WorkspaceView {
                         Self::render_toggle_row(
                             "set-tray-btn",
                             "关闭窗口时最小化到系统托盘",
-                            "记录托盘常驻偏好（完整系统托盘常驻服务正在迭代）",
+                            "开启后点右上角关闭按钮将隐藏窗口并常驻右下角系统托盘（右键托盘可切换主题或彻底退出）",
                             s.minimize_to_tray,
                             palette,
                             cx.listener(|view, _, _, cx| {

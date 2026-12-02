@@ -13,14 +13,17 @@ pub mod scheduler;
 pub use api_models::{
     BookmarkEntry, ChatChannelItem, ChatMessageItem, ChatMessagesPage, ChatReactionItem,
     ComposerLengthKind, CreatePostOutcome, CurrentUser, DEFAULT_FLAG_REASONS, FlagReasonOption,
-    GlobalSearchResult, MessageBusEvent, MyChatChannels, NotificationItem, NotificationListData,
-    PostBoost, PostReaction, PreloadedSiteConfig, ReactionToggleResult, ReplyToUser, SearchPostHit,
-    SearchUserHit, SiteCategory, SiteInfo, SitePostLimits, TopicAiSummary, TopicDetailData,
-    TopicFeedFilter, TopicListItem, TopicListPage, TopicParticipant, TopicPost, UploadResult,
-    UserProfile, UserSummaryStats, parse_chat_message_value, parse_post_boost_json,
-    parse_post_replies_json, parse_preloaded_site_config_html, parse_topic_ai_summary_value,
-    parse_upload_result_json, resolve_avatar_url, resolve_composer_min_length, resolve_site_url,
-    resolve_topic_title_limits,
+    FollowingFeedPage, GlobalSearchResult, HashtagCandidate, MentionGroupCandidate,
+    MentionUserCandidate, MessageBusEvent, MyChatChannels, NotificationItem,
+    NotificationListData, PostBoost, PostPoll, PostPollOption, PostReaction, PreloadedSiteConfig,
+    ReactionToggleResult, ReplyToUser, SearchPostHit, SearchUserHit, SiteCategory, SiteInfo,
+    SitePostLimits, TopPeriod, TopicAiSummary, TopicDetailData, TopicFeedFilter, TopicListItem,
+    TopicListPage, TopicParticipant, TopicPost, UploadResult, UserProfile, UserSummaryStats,
+    parse_chat_message_value, parse_following_feed_json, parse_hashtags_search_json,
+    parse_mention_search_json, parse_poll_only_response_json, parse_poll_vote_response_json,
+    parse_post_boost_json, parse_post_replies_json, parse_preloaded_site_config_html,
+    parse_topic_ai_summary_value, parse_upload_result_json, resolve_avatar_url,
+    resolve_composer_min_length, resolve_site_url, resolve_topic_title_limits,
 };
 pub use cf::is_cf_challenge;
 pub use client::DiscourseClient;

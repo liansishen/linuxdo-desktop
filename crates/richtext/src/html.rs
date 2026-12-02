@@ -37,11 +37,36 @@ pub struct QuoteCardBlock {
     pub body_html: String,
 }
 
-/// 帖子正文结构化渲染单元：普通 HTML 正文段或对齐 CFluxDo 的原生引用卡片。
+/// 从 Discourse `<details>` 块解析出的可折叠详情模型。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetailsBlock {
+    pub summary: String,
+    pub body_html: String,
+    pub default_open: bool,
+}
+
+/// 从 Discourse `<div class="spoiler">` 解析出的点击揭晓剧透块。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpoilerBlock {
+    pub body_html: String,
+}
+
+/// 从 Discourse `<div class="poll">` 解析出的投票占位块。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollBlock {
+    pub poll_name: String,
+    pub title: Option<String>,
+    pub fallback_options: Vec<String>,
+}
+
+/// 帖子正文结构化渲染单元：普通 HTML 正文段或原生交互块。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PostContentBlock {
     Html(String),
     QuoteCard(QuoteCardBlock),
+    Details(DetailsBlock),
+    Spoiler(SpoilerBlock),
+    Poll(PollBlock),
 }
 
 fn strip_common_html_noise(cooked: &str) -> String {
@@ -86,7 +111,7 @@ pub fn preprocess_discourse_html(cooked: &str, base_url: &str) -> String {
     preprocess_discourse_html_fragment(&stripped, base, &scheme)
 }
 
-/// 将帖子正文拆分为顺序渲染块（普通 HTML 块 + 原生样式 `<aside class="quote">` 引用卡片）。
+/// 将帖子正文拆分为顺序渲染块（普通 HTML 块、引用卡片、交互式折叠块、剧透遮罩块、投票块）。
 pub fn parse_discourse_content_blocks(cooked: &str, base_url: &str) -> Vec<PostContentBlock> {
     if cooked.trim().is_empty() {
         return Vec::new();
@@ -105,27 +130,11 @@ pub fn parse_discourse_content_blocks(cooked: &str, base_url: &str) -> Vec<PostC
     let mut cursor = 0usize;
 
     while cursor < stripped.len() {
-        let mut search = cursor;
-        let mut found_quote = None;
-        while let Some(pos) = find_tag_start(&lower, search, "aside") {
-            if let Some((attrs, open_end)) = read_open_tag(&stripped, pos, "aside") {
-                let (close_pos, after_close) =
-                    find_matching_close_end(&stripped, &lower, open_end, "aside");
-                if attrs_has_class(attrs, "quote") {
-                    found_quote = Some((pos, attrs, open_end, close_pos, after_close));
-                    break;
-                }
-                search = open_end;
-            } else {
-                break;
-            }
-        }
-
-        let Some((q_pos, q_attrs, q_open_end, q_close_pos, q_after_close)) = found_quote else {
+        let Some(matched) = find_next_structured_block(&stripped, &lower, cursor) else {
             break;
         };
 
-        let before = &stripped[cursor..q_pos];
+        let before = &stripped[cursor..matched.pos];
         if !before.trim().is_empty() {
             let cleaned = preprocess_discourse_html_fragment(before, base, &scheme);
             if !cleaned.trim().is_empty() {
@@ -133,10 +142,28 @@ pub fn parse_discourse_content_blocks(cooked: &str, base_url: &str) -> Vec<PostC
             }
         }
 
-        let inner = &stripped[q_open_end..q_close_pos];
-        let quote_card = parse_single_quote_aside(q_attrs, inner, base, &scheme);
-        blocks.push(PostContentBlock::QuoteCard(quote_card));
-        cursor = q_after_close;
+        let inner = &stripped[matched.open_end..matched.close_pos];
+        match matched.kind {
+            StructuredBlockKind::Quote => {
+                let quote_card = parse_single_quote_aside(matched.attrs, inner, base, &scheme);
+                blocks.push(PostContentBlock::QuoteCard(quote_card));
+            }
+            StructuredBlockKind::Details => {
+                let details = parse_single_details_block(matched.attrs, inner, base, &scheme);
+                blocks.push(PostContentBlock::Details(details));
+            }
+            StructuredBlockKind::Spoiler => {
+                let body_html = preprocess_discourse_html_fragment(inner, base, &scheme);
+                if !body_html.trim().is_empty() {
+                    blocks.push(PostContentBlock::Spoiler(SpoilerBlock { body_html }));
+                }
+            }
+            StructuredBlockKind::Poll => {
+                let poll = parse_single_poll_block(matched.attrs, inner);
+                blocks.push(PostContentBlock::Poll(poll));
+            }
+        }
+        cursor = matched.after_close;
     }
 
     let tail = &stripped[cursor..];
@@ -155,6 +182,82 @@ pub fn parse_discourse_content_blocks(cooked: &str, base_url: &str) -> Vec<PostC
     }
 
     blocks
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StructuredBlockKind {
+    Quote,
+    Details,
+    Spoiler,
+    Poll,
+}
+
+struct MatchedStructuredBlock<'a> {
+    kind: StructuredBlockKind,
+    pos: usize,
+    attrs: &'a str,
+    open_end: usize,
+    close_pos: usize,
+    after_close: usize,
+}
+
+fn find_next_matching_tag_block<'a>(
+    input: &'a str,
+    lower: &str,
+    cursor: usize,
+    tag: &str,
+    kind: StructuredBlockKind,
+    predicate: impl Fn(&str) -> bool,
+) -> Option<MatchedStructuredBlock<'a>> {
+    let mut search = cursor;
+    while let Some(pos) = find_tag_start(lower, search, tag) {
+        let (attrs, open_end) = read_open_tag(input, pos, tag)?;
+        if predicate(attrs) {
+            let (close_pos, after_close) = find_matching_close_end(input, lower, open_end, tag);
+            return Some(MatchedStructuredBlock {
+                kind,
+                pos,
+                attrs,
+                open_end,
+                close_pos,
+                after_close,
+            });
+        }
+        search = open_end;
+    }
+    None
+}
+
+fn find_next_structured_block<'a>(
+    input: &'a str,
+    lower: &str,
+    cursor: usize,
+) -> Option<MatchedStructuredBlock<'a>> {
+    let candidates = [
+        find_next_matching_tag_block(input, lower, cursor, "aside", StructuredBlockKind::Quote, |a| {
+            attrs_has_class(a, "quote")
+        }),
+        find_next_matching_tag_block(
+            input,
+            lower,
+            cursor,
+            "details",
+            StructuredBlockKind::Details,
+            |_| true,
+        ),
+        find_next_matching_tag_block(
+            input,
+            lower,
+            cursor,
+            "div",
+            StructuredBlockKind::Spoiler,
+            |a| attrs_has_class(a, "spoiler"),
+        ),
+        find_next_matching_tag_block(input, lower, cursor, "div", StructuredBlockKind::Poll, |a| {
+            attrs_has_class(a, "poll")
+        }),
+    ];
+    candidates.into_iter().flatten().min_by_key(|m| m.pos)
 }
 
 /// 提取帖子正文中的图片列表（自动过滤头像、表情与站点 favicon，优先使用 lightbox 原图链接）。
@@ -1114,6 +1217,128 @@ fn parse_single_quote_aside(
     }
 }
 
+fn has_open_boolean_attr(attrs: &str) -> bool {
+    let bytes = attrs.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            i += 1;
+        }
+        let name = attrs[name_start..i].trim();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut val: Option<&str> = None;
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let v_start = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                val = Some(attrs[v_start..i].trim());
+                if i < bytes.len() && bytes[i] == q {
+                    i += 1;
+                }
+            } else {
+                let v_start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                val = Some(attrs[v_start..i].trim());
+            }
+        }
+        if name.eq_ignore_ascii_case("open") {
+            return match val {
+                None => true,
+                Some(v) => !v.eq_ignore_ascii_case("false"),
+            };
+        }
+    }
+    false
+}
+
+fn parse_single_details_block(
+    attrs: &str,
+    inner: &str,
+    base: &str,
+    scheme: &str,
+) -> DetailsBlock {
+    let default_open = has_open_boolean_attr(attrs);
+    let lower = inner.to_ascii_lowercase();
+    let (summary_text, body_raw) = if let Some(s_pos) = find_tag_start(&lower, 0, "summary")
+        && let Some((_, s_open_end)) = read_open_tag(inner, s_pos, "summary")
+    {
+        let (s_close, s_after) = find_matching_close_end(inner, &lower, s_open_end, "summary");
+        let title =
+            collapse_whitespace(&decode_basic_entities(&strip_all_tags(&inner[s_open_end..s_close])));
+        let mut rest = String::with_capacity(inner.len());
+        rest.push_str(&inner[..s_pos]);
+        rest.push_str(&inner[s_after..]);
+        (title, rest)
+    } else {
+        (String::new(), inner.to_string())
+    };
+    let summary = if summary_text.is_empty() {
+        "点击展开详情".to_string()
+    } else {
+        summary_text
+    };
+    let body_html = preprocess_discourse_html_fragment(&body_raw, base, scheme);
+    DetailsBlock {
+        summary,
+        body_html,
+        default_open,
+    }
+}
+
+fn parse_single_poll_block(attrs: &str, inner: &str) -> PollBlock {
+    let poll_name = extract_attr(attrs, "data-poll-name")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "poll".to_string());
+
+    let title = extract_div_inner_by_class(inner, "poll-title")
+        .map(|raw| collapse_whitespace(&decode_basic_entities(&strip_all_tags(&raw))))
+        .filter(|t| !t.is_empty());
+
+    let inner_lower = inner.to_ascii_lowercase();
+    let mut fallback_options = Vec::new();
+    let mut scan = 0usize;
+    while let Some(li_pos) = find_tag_start(&inner_lower, scan, "li") {
+        let Some((_, open_end)) = read_open_tag(inner, li_pos, "li") else {
+            break;
+        };
+        let (close_pos, after_close) =
+            find_matching_close_end(inner, &inner_lower, open_end, "li");
+        let opt_text = collapse_whitespace(&decode_basic_entities(&strip_all_tags(
+            &inner[open_end..close_pos],
+        )));
+        if !opt_text.is_empty() {
+            fallback_options.push(opt_text);
+        }
+        scan = after_close;
+    }
+
+    PollBlock {
+        poll_name,
+        title,
+        fallback_options,
+    }
+}
+
 /// 将 HTML 属性 `attr="/..."` 或 `attr="//..."` 补全为绝对 URL。
 fn absolutize_attr(input: &str, attr: &str, base: &str, scheme: &str) -> String {
     let mut result = input.to_string();
@@ -1349,5 +1574,51 @@ mod tests {
             panic!("尾块应为普通 HTML");
         };
         assert!(tail.contains("尾部总结"));
+    }
+
+    #[test]
+    fn parses_interactive_details_spoiler_and_poll_blocks_in_order() {
+        let cooked = r#"
+<p>前置说明</p>
+<details open data-open="false"><summary>日志明细 &amp; 参数</summary><p>折叠内容<img src="/uploads/demo.png"></p></details>
+<details data-open="true"><summary>默认关闭块</summary><p>次要说明</p></details>
+<aside class="quote" data-username="bob"><blockquote><p>引文</p></blockquote></aside>
+<div class="spoiler"><p>隐藏剧情内容</p></div>
+<div class="poll" data-poll-name="poll1"><div class="poll-title">本周选哪个？</div><ul><li data-poll-option-id="a">选项甲</li><li data-poll-option-id="b">选项乙 &amp; 丙</li></ul></div>
+<p>结尾总结</p>
+"#;
+
+        let blocks = parse_discourse_content_blocks(cooked, "https://linux.do");
+        assert_eq!(blocks.len(), 7);
+        assert!(matches!(&blocks[0], PostContentBlock::Html(h) if h.contains("前置说明")));
+
+        let PostContentBlock::Details(d1) = &blocks[1] else {
+            panic!("第 2 块应为 Details");
+        };
+        assert_eq!(d1.summary, "日志明细 & 参数");
+        assert!(d1.default_open);
+        assert!(d1.body_html.contains("https://linux.do/uploads/demo.png"));
+
+        let PostContentBlock::Details(d2) = &blocks[2] else {
+            panic!("第 3 块应为 Details");
+        };
+        assert_eq!(d2.summary, "默认关闭块");
+        assert!(!d2.default_open);
+
+        assert!(matches!(&blocks[3], PostContentBlock::QuoteCard(q) if q.username == "bob"));
+
+        let PostContentBlock::Spoiler(sp) = &blocks[4] else {
+            panic!("第 5 块应为 Spoiler");
+        };
+        assert!(sp.body_html.contains("隐藏剧情内容"));
+
+        let PostContentBlock::Poll(poll) = &blocks[5] else {
+            panic!("第 6 块应为 Poll");
+        };
+        assert_eq!(poll.poll_name, "poll1");
+        assert_eq!(poll.title.as_deref(), Some("本周选哪个？"));
+        assert_eq!(poll.fallback_options, vec!["选项甲", "选项乙 & 丙"]);
+
+        assert!(matches!(&blocks[6], PostContentBlock::Html(h) if h.contains("结尾总结")));
     }
 }

@@ -4298,6 +4298,7 @@ dependencies = [
  "embed-resource",
  "futures",
  "gpui-kit",
+ "image",
  "linuxdo-auth-webview",
  "linuxdo-core",
  "linuxdo-discourse",

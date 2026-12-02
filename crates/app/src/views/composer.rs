@@ -15,8 +15,9 @@ use gpui_kit::{
     div, prelude::FluentBuilder as _, px, rgba,
 };
 
-use super::components::style_rich_text_view;
+use super::components::{render_round_avatar, style_rich_text_view};
 use crate::{
+    composer_autocomplete::AutocompleteKind,
     theme::{ClaudePalette, resolve_category_color},
     workspace::{ComposerMode, WorkspaceView},
 };
@@ -745,15 +746,209 @@ impl WorkspaceView {
                             })
                             .into_any_element()
                     } else {
-                        Textarea::new(&self.composer_body_input)
+                        let ac_opt = state.autocomplete.clone();
+                        div()
+                            .relative()
                             .w_full()
                             .h(px(body_height_px))
-                            .on_paste(move |item, window, app| {
-                                weak_paste
-                                    .update(app, |view, cx| {
-                                        view.handle_composer_paste(item, window, cx)
-                                    })
-                                    .unwrap_or(false)
+                            .child(
+                                Textarea::new(&self.composer_body_input)
+                                    .w_full()
+                                    .h(px(body_height_px))
+                                    .on_paste(move |item, window, app| {
+                                        weak_paste
+                                            .update(app, |view, cx| {
+                                                view.handle_composer_paste(item, window, cx)
+                                            })
+                                            .unwrap_or(false)
+                                    }),
+                            )
+                            .when_some(ac_opt, |box_el, ac| {
+                                let header_label = match ac.trigger.kind {
+                                    AutocompleteKind::Mention => "@ 提及坛友或群组",
+                                    AutocompleteKind::Hashtag => "# 引用分类或标签",
+                                    AutocompleteKind::Emoji => ": 插入标准表情",
+                                };
+                                let sel_idx = ac.selected_index;
+                                box_el.child(
+                                    v_flex()
+                                        .id("composer-autocomplete-popup")
+                                        .absolute()
+                                        .left(px(8.))
+                                        .bottom(px(8.))
+                                        .w(px(330.))
+                                        .max_w_full()
+                                        .max_h(px(210.))
+                                        .rounded(px(10.))
+                                        .bg(palette.surface1)
+                                        .border_1()
+                                        .border_color(palette.border_strong)
+                                        .overflow_hidden()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                                        .child(
+                                            h_flex()
+                                                .px_2p5()
+                                                .py_1()
+                                                .items_center()
+                                                .justify_between()
+                                                .border_b_1()
+                                                .border_color(palette.border.opacity(0.65))
+                                                .bg(palette.background.opacity(0.85))
+                                                .child(
+                                                    h_flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.5))
+                                                                .font_semibold()
+                                                                .text_color(palette.text_secondary)
+                                                                .child(header_label),
+                                                        )
+                                                        .when(ac.loading, |r| {
+                                                            r.child(
+                                                                Icon::new(IconName::LoaderCircle)
+                                                                    .size(px(11.))
+                                                                    .text_color(palette.text_muted),
+                                                            )
+                                                        }),
+                                                )
+                                                .child(
+                                                    Button::new("composer-ac-close")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(IconName::Close)
+                                                        .tooltip("关闭自动补全 (Esc)")
+                                                        .on_click(cx.listener(|view, _, _, cx| {
+                                                            view.dismiss_composer_autocomplete(cx);
+                                                        })),
+                                                ),
+                                        )
+                                        .child(if ac.candidates.is_empty() {
+                                            div()
+                                                .px_3()
+                                                .py_2()
+                                                .text_size(px(12.))
+                                                .text_color(palette.text_muted)
+                                                .child(if ac.loading {
+                                                    "正在检索匹配项..."
+                                                } else {
+                                                    "未找到匹配候选"
+                                                })
+                                                .into_any_element()
+                                        } else {
+                                            v_flex()
+                                                .w_full()
+                                                .p_1()
+                                                .gap_0p5()
+                                                .children(ac.candidates.into_iter().enumerate().map(
+                                                    |(idx, cand)| {
+                                                        let is_sel = idx == sel_idx;
+                                                        let swatch_hex = cand.badge_color.clone();
+                                                        let avatar = cand.avatar_url.clone();
+                                                        let glyph = cand.glyph.clone();
+                                                        h_flex()
+                                                            .id(("composer-ac-row", idx))
+                                                            .w_full()
+                                                            .px_2()
+                                                            .py_1()
+                                                            .rounded(px(6.))
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap_2()
+                                                            .cursor_pointer()
+                                                            .bg(if is_sel {
+                                                                palette.accent_soft
+                                                            } else {
+                                                                rgba(0x00000000).into()
+                                                            })
+                                                            .hover(|s| s.bg(palette.surface2))
+                                                            .on_click(cx.listener(
+                                                                move |view, _, window, cx| {
+                                                                    view.apply_composer_autocomplete(
+                                                                        idx, window, cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                h_flex()
+                                                                    .items_center()
+                                                                    .gap_1p5()
+                                                                    .min_w_0()
+                                                                    .flex_1()
+                                                                    .when_some(glyph, |r, g| {
+                                                                        r.child(
+                                                                            div()
+                                                                                .text_size(px(14.))
+                                                                                .child(g),
+                                                                        )
+                                                                    })
+                                                                    .when_some(avatar, |r, av| {
+                                                                        r.child(render_round_avatar(
+                                                                            Some(&av),
+                                                                            &cand.primary_label,
+                                                                            px(18.),
+                                                                            palette,
+                                                                            None,
+                                                                            false,
+                                                                        ))
+                                                                    })
+                                                                    .when_some(swatch_hex, |r, hex| {
+                                                                        let col = resolve_category_color(
+                                                                            hex.trim_start_matches('#'),
+                                                                            palette.dark,
+                                                                        );
+                                                                        r.child(
+                                                                            div()
+                                                                                .w(px(8.))
+                                                                                .h(px(8.))
+                                                                                .rounded_full()
+                                                                                .flex_shrink_0()
+                                                                                .bg(col),
+                                                                        )
+                                                                    })
+                                                                    .child(
+                                                                        div()
+                                                                            .truncate()
+                                                                            .text_size(px(12.5))
+                                                                            .font_medium()
+                                                                            .text_color(if is_sel {
+                                                                                palette.accent
+                                                                            } else {
+                                                                                palette.text_primary
+                                                                            })
+                                                                            .child(cand.primary_label),
+                                                                    ),
+                                                            )
+                                                            .when_some(cand.secondary_label, |r, sec| {
+                                                                r.child(
+                                                                    div()
+                                                                        .flex_shrink_0()
+                                                                        .max_w(px(120.))
+                                                                        .truncate()
+                                                                        .text_size(px(11.5))
+                                                                        .text_color(palette.text_muted)
+                                                                        .child(sec),
+                                                                )
+                                                            })
+                                                    },
+                                                ))
+                                                .into_any_element()
+                                        })
+                                        .child(
+                                            div()
+                                                .px_2p5()
+                                                .py(px(3.))
+                                                .border_t_1()
+                                                .border_color(palette.border.opacity(0.45))
+                                                .text_size(px(11.))
+                                                .text_color(palette.text_muted)
+                                                .child("↑↓ 切换 · Enter / Tab 插入 · Esc 关闭"),
+                                        ),
+                                )
                             })
                             .into_any_element()
                     }),

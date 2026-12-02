@@ -1,8 +1,8 @@
 //! 按需浮层组件：分类/标签侧滑抽屉、频道下拉浮层、登录/账户卡片与右下角轻量 Toast。
 
 use gpui_kit::{
-    AnyElement, Bounds, Context, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Point, Pixels, StatefulInteractiveElement as _, Styled,
+    AnyElement, Bounds, ClipboardItem, Context, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Pixels, Point, StatefulInteractiveElement as _, Styled,
     assets::IconName as LucideIcon,
     component::{
         Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
@@ -23,7 +23,9 @@ use super::{
 use crate::{
     crypto_toolbox::CryptoAlgorithmKind,
     theme::{ClaudePalette, resolve_category_color},
-    workspace::{OrderedCategory, ToastLevel, WorkspaceTabKind, WorkspaceView},
+    workspace::{
+        OrderedCategory, PostContextMenuState, ToastLevel, WorkspaceTabKind, WorkspaceView,
+    },
 };
 
 impl WorkspaceView {
@@ -95,6 +97,10 @@ impl WorkspaceView {
             ));
         }
 
+        if let Some(ctx_menu) = self.post_context_menu.clone() {
+            layers.push(self.render_post_context_menu_overlay(ctx_menu, &palette, cx));
+        }
+
         if let Some(flag_dialog) = self.render_flag_post_dialog_overlay(&palette, cx) {
             layers.push(flag_dialog);
         }
@@ -129,6 +135,7 @@ impl WorkspaceView {
             TopicFeedFilter::Top,
             TopicFeedFilter::New,
             TopicFeedFilter::Unread,
+            TopicFeedFilter::Following,
         ];
 
         div()
@@ -1039,6 +1046,152 @@ impl WorkspaceView {
                             }),
                         ))
                     }),
+            )
+            .into_any_element()
+    }
+
+    fn render_post_context_menu_overlay(
+        &self,
+        menu: PostContextMenuState,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let post_id = menu.post_id;
+        let post_no = menu.post_number;
+        let topic_id = menu.topic_id;
+        let username = menu.username;
+        let selected_opt = menu.selected_text;
+
+        let left = px(f32::from(menu.position.x).clamp(12.0, 1020.0));
+        let top = px((f32::from(menu.position.y) - 34.0).clamp(8.0, 560.0));
+
+        let uname_full = username.clone();
+        let selected_for_quote = selected_opt.clone();
+        let selected_for_copy = selected_opt.clone();
+
+        div()
+            .id("post-body-ctx-backdrop")
+            .absolute()
+            .inset_0()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, _, _, cx| {
+                    view.close_post_context_menu(cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|view, _, _, cx| {
+                    view.close_post_context_menu(cx);
+                }),
+            )
+            .child(
+                v_flex()
+                    .id("post-body-ctx-popover")
+                    .absolute()
+                    .left(left)
+                    .top(top)
+                    .w(px(222.))
+                    .p_1p5()
+                    .gap_0p5()
+                    .rounded(px(10.))
+                    .bg(palette.surface1)
+                    .border_1()
+                    .border_color(palette.border_strong)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when_some(selected_for_quote, |card, sel_txt| {
+                        let uname_sel = username.clone();
+                        let sel_copy = selected_for_copy.clone().unwrap_or_default();
+                        let preview_snippet: String = {
+                            let chars: String = sel_txt.chars().take(16).collect();
+                            if sel_txt.chars().count() > 16 {
+                                format!("引用「{chars}…」回复")
+                            } else {
+                                format!("引用「{chars}」回复")
+                            }
+                        };
+                        card.child(Self::render_context_menu_item(
+                            "post-ctx-quote-sel",
+                            Icon::new(LucideIcon::Quote),
+                            preview_snippet,
+                            false,
+                            palette,
+                            cx.listener(move |view, _, window, cx| {
+                                let uname = uname_sel.clone();
+                                let snippet = sel_txt.clone();
+                                view.close_post_context_menu(cx);
+                                view.quote_selected_text_reply(
+                                    topic_id, post_no, uname, snippet, window, cx,
+                                );
+                            }),
+                        ))
+                        .child(Self::render_context_menu_item(
+                            "post-ctx-copy-sel",
+                            Icon::new(LucideIcon::Copy),
+                            "复制选中文本",
+                            false,
+                            palette,
+                            cx.listener(move |view, _, _, cx| {
+                                let txt = sel_copy.clone();
+                                view.close_post_context_menu(cx);
+                                cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                                view.show_notice("已复制选中文本到剪贴板", cx);
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(1.))
+                                .my(px(2.))
+                                .bg(palette.border.opacity(0.6)),
+                        )
+                    })
+                    .child(Self::render_context_menu_item(
+                        "post-ctx-quote-full",
+                        Icon::new(LucideIcon::Reply),
+                        format!("引用回复 #{post_no}"),
+                        false,
+                        palette,
+                        cx.listener(move |view, _, window, cx| {
+                            let uname = uname_full.clone();
+                            view.close_post_context_menu(cx);
+                            view.quote_reply_post(post_id, post_no, uname, window, cx);
+                        }),
+                    ))
+                    .child(Self::render_context_menu_item(
+                        "post-ctx-copy-body",
+                        Icon::new(LucideIcon::Copy),
+                        "复制楼层正文",
+                        false,
+                        palette,
+                        cx.listener(move |view, _, _, cx| {
+                            view.close_post_context_menu(cx);
+                            view.copy_post_content(post_id, cx);
+                        }),
+                    ))
+                    .child(Self::render_context_menu_item(
+                        "post-ctx-copy-link",
+                        Icon::new(LucideIcon::Link2),
+                        "复制楼层链接",
+                        false,
+                        palette,
+                        cx.listener(move |view, _, _, cx| {
+                            view.close_post_context_menu(cx);
+                            view.copy_post_url(post_no, cx);
+                        }),
+                    ))
+                    .child(Self::render_context_menu_item(
+                        "post-ctx-open-browser",
+                        Icon::new(IconName::ExternalLink),
+                        "浏览器中打开",
+                        false,
+                        palette,
+                        cx.listener(move |view, _, _, cx| {
+                            view.close_post_context_menu(cx);
+                            view.open_post_in_browser(post_no, cx);
+                        }),
+                    )),
             )
             .into_any_element()
     }

@@ -27,6 +27,28 @@ where
     Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_else(default_cat_color))
 }
 
+fn deserialize_null_polls_votes<'de, D>(
+    deserializer: D,
+) -> Result<HashMap<String, Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Option<HashMap<String, Option<Vec<Option<String>>>>> =
+        Option::deserialize(deserializer)?;
+    let mut out = HashMap::new();
+    if let Some(map) = raw {
+        for (k, v_opt) in map {
+            if let Some(vec) = v_opt {
+                let cleaned: Vec<String> = vec.into_iter().flatten().collect();
+                if !cleaned.is_empty() {
+                    out.insert(k, cleaned);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// 话题频道过滤器类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TopicFeedFilter {
@@ -34,6 +56,7 @@ pub enum TopicFeedFilter {
     Top,
     New,
     Unread,
+    Following,
 }
 
 impl TopicFeedFilter {
@@ -44,6 +67,7 @@ impl TopicFeedFilter {
             Self::Top => "top",
             Self::New => "new",
             Self::Unread => "unread",
+            Self::Following => "follow",
         }
     }
 
@@ -54,6 +78,53 @@ impl TopicFeedFilter {
             Self::Top => "热门",
             Self::New => "新帖",
             Self::Unread => "未读",
+            Self::Following => "关注动态",
+        }
+    }
+}
+
+/// Top 榜单统计周期。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TopPeriod {
+    Daily,
+    Weekly,
+    Monthly,
+    Quarterly,
+    Yearly,
+    All,
+}
+
+impl TopPeriod {
+    pub const ALL: [TopPeriod; 6] = [
+        Self::Daily,
+        Self::Weekly,
+        Self::Monthly,
+        Self::Quarterly,
+        Self::Yearly,
+        Self::All,
+    ];
+
+    /// 返回传给 `/top.json?period=...` 的参数值。
+    pub fn as_api_param(self) -> &'static str {
+        match self {
+            Self::Daily => "daily",
+            Self::Weekly => "weekly",
+            Self::Monthly => "monthly",
+            Self::Quarterly => "quarterly",
+            Self::Yearly => "yearly",
+            Self::All => "all",
+        }
+    }
+
+    /// 返回面向界面的中文周期标签。
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Daily => "今日",
+            Self::Weekly => "本周",
+            Self::Monthly => "本月",
+            Self::Quarterly => "本季",
+            Self::Yearly => "今年",
+            Self::All => "全部",
         }
     }
 }
@@ -172,6 +243,9 @@ pub struct TopicListItem {
     pub last_read_post_number: Option<u32>,
     pub has_accepted_answer: bool,
     pub tags: Vec<String>,
+    /// 关注动态等回复流条目点击后直达的楼层号。
+    #[serde(default)]
+    pub jump_post_number: Option<u32>,
 }
 
 /// 话题列表分页响应结果。
@@ -180,6 +254,39 @@ pub struct TopicListPage {
     pub topics: Vec<TopicListItem>,
     pub has_more: bool,
     pub next_page: u32,
+}
+
+/// 关注动态分页响应结果（基于 `created_before` 游标）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FollowingFeedPage {
+    pub topics: Vec<TopicListItem>,
+    pub has_more: bool,
+    pub next_before: Option<String>,
+}
+
+/// 编辑器 `@` 提及自动补全用户候选项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MentionUserCandidate {
+    pub username: String,
+    pub name: Option<String>,
+    pub avatar_url: Option<String>,
+}
+
+/// 编辑器 `@` 提及自动补全群组候选项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MentionGroupCandidate {
+    pub name: String,
+    pub full_name: Option<String>,
+}
+
+/// 编辑器 `#` 分类/标签自动补全候选项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HashtagCandidate {
+    pub slug: String,
+    pub text: String,
+    pub ref_name: String,
+    pub kind: String,
+    pub color: Option<String>,
 }
 
 /// 帖子表情回应统计项（来自 `discourse-reactions` 插件）。
@@ -389,6 +496,44 @@ pub struct ReactionToggleResult {
     pub current_user_reaction: Option<String>,
 }
 
+/// 帖子投票选项模型（来自 `discourse-poll` 插件）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostPollOption {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub html: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub votes: u32,
+}
+
+/// 帖子投票模型（来自 `discourse-poll` 插件）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostPoll {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub id: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    #[serde(rename = "type", default, deserialize_with = "deserialize_null_default")]
+    pub poll_type: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub status: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub results: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub options: Vec<PostPollOption>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub voters: u32,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub min: Option<u32>,
+    #[serde(default)]
+    pub max: Option<u32>,
+    #[serde(default)]
+    pub chart_type: Option<String>,
+}
+
 /// 真实帖子楼层模型。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TopicPost {
@@ -430,6 +575,10 @@ pub struct TopicPost {
     pub boosts: Vec<PostBoost>,
     #[serde(default)]
     pub can_boost: bool,
+    #[serde(default)]
+    pub polls: Vec<PostPoll>,
+    #[serde(default)]
+    pub polls_votes: HashMap<String, Vec<String>>,
 }
 
 /// 话题参与者概要信息（来自 `details.participants`）。
@@ -973,6 +1122,10 @@ struct RawPostItem {
     boosts: Vec<RawPostBoost>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     can_boost: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    polls: Vec<PostPoll>,
+    #[serde(default, deserialize_with = "deserialize_null_polls_votes")]
+    polls_votes: HashMap<String, Vec<String>>,
 }
 
 fn default_post_type() -> u32 {
@@ -1250,6 +1403,7 @@ pub fn parse_topic_list_json(
                 last_read_post_number: t.last_read_post_number,
                 has_accepted_answer: t.has_accepted_answer,
                 tags,
+                jump_post_number: None,
             }
         })
         .collect();
@@ -2371,6 +2525,8 @@ fn convert_raw_post(raw: RawPostItem, base_url: &str) -> TopicPost {
         ios_device_name: clean_optional_str(raw.ios_device_name),
         boosts,
         can_boost: raw.can_boost,
+        polls: raw.polls,
+        polls_votes: raw.polls_votes,
     }
 }
 
@@ -2733,6 +2889,286 @@ pub fn parse_post_boost_json(json: &str, base_url: &str) -> Result<PostBoost, se
     let target = val.get("boost").cloned().unwrap_or(val);
     let raw: RawPostBoost = serde_json::from_value(target)?;
     Ok(convert_raw_boost(raw, base_url))
+}
+
+/// 解析 `/polls/vote`（PUT）投票响应：提取更新后的 `PostPoll` 与当前用户已投选项 ID 列表。
+pub fn parse_poll_vote_response_json(
+    json: &str,
+    requested_options: &[String],
+) -> Result<(PostPoll, Vec<String>), serde_json::Error> {
+    #[derive(Debug, Deserialize)]
+    struct RawVoteResp {
+        poll: PostPoll,
+        #[serde(default)]
+        vote: Option<Vec<Option<String>>>,
+    }
+    let raw: RawVoteResp = serde_json::from_str(json)?;
+    let voted = raw
+        .vote
+        .map(|arr| arr.into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>())
+        .filter(|arr| !arr.is_empty())
+        .unwrap_or_else(|| requested_options.to_vec());
+    Ok((raw.poll, voted))
+}
+
+/// 解析 `/polls/vote`（DELETE）撤票响应：提取更新后的 `PostPoll`。
+pub fn parse_poll_only_response_json(json: &str) -> Result<PostPoll, serde_json::Error> {
+    #[derive(Debug, Deserialize)]
+    struct RawPollOnlyResp {
+        poll: PostPoll,
+    }
+    let raw: RawPollOnlyResp = serde_json::from_str(json)?;
+    Ok(raw.poll)
+}
+
+/// 解析 `/u/search/users.json` 自动补全候选项响应。
+pub fn parse_mention_search_json(
+    json: &str,
+    base_url: &str,
+) -> Result<(Vec<MentionUserCandidate>, Vec<MentionGroupCandidate>), serde_json::Error> {
+    #[derive(Debug, Deserialize)]
+    struct RawUserItem {
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        username: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        avatar_template: String,
+    }
+    #[derive(Debug, Deserialize)]
+    struct RawGroupItem {
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        name: String,
+        #[serde(default)]
+        full_name: Option<String>,
+    }
+    #[derive(Debug, Deserialize)]
+    struct RawEnvelope {
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        users: Vec<RawUserItem>,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        groups: Vec<RawGroupItem>,
+    }
+
+    let env: RawEnvelope = serde_json::from_str(json)?;
+    let users = env
+        .users
+        .into_iter()
+        .filter(|u| !u.username.trim().is_empty())
+        .map(|u| MentionUserCandidate {
+            username: u.username,
+            name: clean_optional_str(u.name),
+            avatar_url: resolve_avatar_url(&u.avatar_template, base_url, 48),
+        })
+        .collect();
+    let groups = env
+        .groups
+        .into_iter()
+        .filter(|g| !g.name.trim().is_empty())
+        .map(|g| MentionGroupCandidate {
+            name: g.name,
+            full_name: clean_optional_str(g.full_name),
+        })
+        .collect();
+    Ok((users, groups))
+}
+
+/// 解析 `/hashtags/search.json` `#分类/标签` 自动补全响应。
+pub fn parse_hashtags_search_json(json: &str) -> Result<Vec<HashtagCandidate>, serde_json::Error> {
+    #[derive(Debug, Deserialize)]
+    struct RawHashtagItem {
+        #[serde(default)]
+        slug: Option<String>,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        text: String,
+        #[serde(rename = "ref", default, deserialize_with = "deserialize_null_default")]
+        ref_name: String,
+        #[serde(rename = "type", default, deserialize_with = "deserialize_null_default")]
+        kind: String,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        colors: Vec<Option<String>>,
+    }
+    #[derive(Debug, Deserialize)]
+    struct RawEnvelope {
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        results: Vec<RawHashtagItem>,
+    }
+
+    let env: RawEnvelope = serde_json::from_str(json)?;
+    Ok(env
+        .results
+        .into_iter()
+        .filter(|r| !r.ref_name.trim().is_empty())
+        .map(|r| {
+            let color = r
+                .colors
+                .into_iter()
+                .flatten()
+                .map(|c| c.trim().to_string())
+                .find(|c| !c.is_empty());
+            let slug = r
+                .slug
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| r.ref_name.clone());
+            let text = if r.text.trim().is_empty() {
+                slug.clone()
+            } else {
+                r.text
+            };
+            let kind = if r.kind.trim().is_empty() {
+                "tag".to_string()
+            } else {
+                r.kind
+            };
+            HashtagCandidate {
+                slug,
+                text,
+                ref_name: r.ref_name,
+                kind,
+                color,
+            }
+        })
+        .collect())
+}
+
+/// 解析 `/follow/posts/{username}.json` 关注动态信息流响应。
+pub fn parse_following_feed_json(
+    json: &str,
+    base_url: &str,
+) -> Result<FollowingFeedPage, serde_json::Error> {
+    #[derive(Debug, Deserialize)]
+    struct RawFollowTopic {
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        title: String,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        slug: String,
+        #[serde(default)]
+        category_id: Option<u32>,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        posts_count: u32,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        closed: bool,
+    }
+    #[derive(Debug, Deserialize)]
+    struct RawFollowUser {
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        username: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        avatar_template: String,
+    }
+    #[derive(Debug, Deserialize)]
+    struct RawFollowPost {
+        topic_id: u64,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        post_number: u32,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        created_at: String,
+        #[serde(default)]
+        excerpt: Option<String>,
+        #[serde(default)]
+        category_id: Option<u32>,
+        topic: Option<RawFollowTopic>,
+        user: Option<RawFollowUser>,
+    }
+    #[derive(Debug, Deserialize)]
+    struct RawExtras {
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        has_more: bool,
+    }
+    #[derive(Debug, Deserialize)]
+    struct RawFollowResp {
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        posts: Vec<RawFollowPost>,
+        #[serde(default)]
+        extras: Option<RawExtras>,
+    }
+
+    let raw: RawFollowResp = serde_json::from_str(json)?;
+    let has_more = raw.extras.is_some_and(|e| e.has_more);
+    let next_before = raw
+        .posts
+        .last()
+        .map(|p| p.created_at.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let topics = raw
+        .posts
+        .into_iter()
+        .map(|p| {
+            let post_no = p.post_number.max(1);
+            let topic = p.topic;
+            let user = p.user;
+            let title = topic
+                .as_ref()
+                .map(|t| t.title.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("话题 #{}", p.topic_id));
+            let slug = topic
+                .as_ref()
+                .map(|t| t.slug.clone())
+                .unwrap_or_default();
+            let category_id = p
+                .category_id
+                .or_else(|| topic.as_ref().and_then(|t| t.category_id))
+                .unwrap_or(0);
+            let posts_count = topic
+                .as_ref()
+                .map(|t| t.posts_count)
+                .unwrap_or(0)
+                .max(post_no);
+            let closed = topic.as_ref().is_some_and(|t| t.closed);
+            let author_username = user
+                .as_ref()
+                .map(|u| u.username.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "未知用户".to_string());
+            let author_name = user.as_ref().and_then(|u| clean_optional_str(u.name.clone()));
+            let author_avatar_url = user
+                .as_ref()
+                .and_then(|u| resolve_avatar_url(&u.avatar_template, base_url, 96));
+            let excerpt = p
+                .excerpt
+                .map(|e| clean_excerpt_text(&e))
+                .filter(|e| !e.is_empty());
+
+            TopicListItem {
+                id: p.topic_id,
+                title,
+                slug,
+                category_id,
+                posts_count,
+                reply_count: posts_count.saturating_sub(1),
+                views: 0,
+                like_count: 0,
+                excerpt,
+                created_at: p.created_at.clone(),
+                last_posted_at: p.created_at,
+                author_username,
+                author_name,
+                author_avatar_url,
+                last_poster_username: None,
+                pinned: false,
+                closed,
+                archived: false,
+                unseen: false,
+                unread_posts: 0,
+                new_posts: 0,
+                last_read_post_number: None,
+                has_accepted_answer: false,
+                tags: Vec::new(),
+                jump_post_number: Some(post_no),
+            }
+        })
+        .collect();
+
+    Ok(FollowingFeedPage {
+        topics,
+        has_more,
+        next_before,
+    })
 }
 
 /// 解析 `/uploads.json` 或 S3 `complete-multipart.json` 响应体。
@@ -3530,5 +3966,120 @@ mod tests {
         let second = &detail.posts[1];
         assert_eq!(second.boosts.len(), 1);
         assert!(!second.boosts[0].can_delete);
+    }
+
+    #[test]
+    fn parses_polls_votes_mention_hashtags_and_following_feed() {
+        let topic_raw = r#"{
+            "id": 777,
+            "title": "包含投票的话题",
+            "slug": "poll-topic",
+            "posts_count": 1,
+            "post_stream": {
+                "stream": [101],
+                "posts": [
+                    {
+                        "id": 101,
+                        "username": "op",
+                        "cooked": "<p>vote</p>",
+                        "post_number": 1,
+                        "polls": [
+                            {
+                                "id": 12,
+                                "name": "poll",
+                                "type": "multiple",
+                                "status": "open",
+                                "results": "on_vote",
+                                "voters": 5,
+                                "min": 1,
+                                "max": 2,
+                                "options": [
+                                    {"id": "opt1", "html": "Rust", "votes": 3},
+                                    {"id": "opt2", "html": "GPUI", "votes": 2}
+                                ]
+                            }
+                        ],
+                        "polls_votes": {
+                            "poll": ["opt1", null],
+                            "empty": null
+                        }
+                    }
+                ]
+            }
+        }"#;
+        let detail = parse_topic_detail_json(topic_raw, "https://linux.do").unwrap();
+        let p = &detail.posts[0];
+        assert_eq!(p.polls.len(), 1);
+        assert_eq!(p.polls[0].poll_type, "multiple");
+        assert_eq!(p.polls[0].options[0].votes, 3);
+        assert_eq!(
+            p.polls_votes.get("poll").cloned(),
+            Some(vec!["opt1".to_string()])
+        );
+        assert!(!p.polls_votes.contains_key("empty"));
+
+        let vote_resp = r#"{
+            "poll": {
+                "id": 12,
+                "name": "poll",
+                "type": "regular",
+                "status": "open",
+                "results": "always",
+                "voters": 6,
+                "options": [{"id": "opt2", "html": "GPUI", "votes": 3}]
+            },
+            "vote": ["opt2"]
+        }"#;
+        let (updated_poll, voted) = parse_poll_vote_response_json(vote_resp, &[]).unwrap();
+        assert_eq!(updated_poll.voters, 6);
+        assert_eq!(voted, vec!["opt2"]);
+
+        let (users, groups) = parse_mention_search_json(
+            r##"{
+                "users": [{"username": "neo", "name": "Neo", "avatar_template": "/a/{size}.png"}],
+                "groups": [{"name": "moderators", "full_name": "版主组"}]
+            }"##,
+            "https://linux.do",
+        )
+        .unwrap();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].avatar_url.as_deref(), Some("https://linux.do/a/48.png"));
+        assert_eq!(groups[0].name, "moderators");
+
+        let hashtags = parse_hashtags_search_json(
+            r##"{
+                "results": [
+                    {"slug": "dev", "text": "开发调优", "ref": "dev", "type": "category", "colors": ["#0088CC"]},
+                    {"slug": "rust", "text": "rust", "ref": "rust", "type": "tag", "colors": []}
+                ]
+            }"##,
+        )
+        .unwrap();
+        assert_eq!(hashtags.len(), 2);
+        assert_eq!(hashtags[0].color.as_deref(), Some("#0088CC"));
+        assert_eq!(hashtags[1].kind, "tag");
+
+        let follow = parse_following_feed_json(
+            r#"{
+                "posts": [
+                    {
+                        "id": 901,
+                        "topic_id": 555,
+                        "post_number": 8,
+                        "created_at": "2026-12-01T12:00:00Z",
+                        "excerpt": "一段<b>摘要</b>",
+                        "topic": {"title": "关注动态帖子", "slug": "follow-t", "category_id": 4, "posts_count": 10},
+                        "user": {"username": "alice", "name": "Alice", "avatar_template": "/u/{size}.png"}
+                    }
+                ],
+                "extras": {"has_more": true}
+            }"#,
+            "https://linux.do",
+        )
+        .unwrap();
+        assert!(follow.has_more);
+        assert_eq!(follow.next_before.as_deref(), Some("2026-12-01T12:00:00Z"));
+        assert_eq!(follow.topics[0].jump_post_number, Some(8));
+        assert_eq!(follow.topics[0].excerpt.as_deref(), Some("一段摘要"));
     }
 }

@@ -14,6 +14,9 @@ use crate::paths::local_state_file_path;
 /// 本地浏览历史和稍后阅读默认最大保留条目数。
 pub const MAX_LOCAL_ENTRIES: usize = 100;
 
+/// 本地全站搜索历史默认最大保留条目数。
+pub const MAX_SEARCH_HISTORY: usize = 20;
+
 /// 单条本地浏览历史记录。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryEntry {
@@ -103,6 +106,8 @@ pub struct LocalAppState {
     pub accounts: Vec<AccountProfileSlot>,
     pub active_account: Option<String>,
     pub layout: WindowLayoutState,
+    #[serde(default)]
+    pub search_history: Vec<String>,
 }
 
 /// 获取当前 Unix 秒级时间戳。
@@ -187,6 +192,30 @@ impl LocalAppState {
         {
             self.active_account = None;
         }
+    }
+
+    /// 记录并置顶一条搜索历史关键词（去重，最多保留 `MAX_SEARCH_HISTORY` 条）。
+    pub fn record_search_history(&mut self, query: &str) {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.search_history
+            .retain(|item| !item.trim().eq_ignore_ascii_case(trimmed));
+        self.search_history.insert(0, trimmed.to_string());
+        self.search_history.truncate(MAX_SEARCH_HISTORY);
+    }
+
+    /// 移除指定一条搜索历史。
+    pub fn remove_search_history(&mut self, query: &str) {
+        let trimmed = query.trim();
+        self.search_history
+            .retain(|item| !item.trim().eq_ignore_ascii_case(trimmed));
+    }
+
+    /// 清空全部搜索历史。
+    pub fn clear_search_history(&mut self) {
+        self.search_history.clear();
     }
 }
 
@@ -280,6 +309,16 @@ mod tests {
         assert_eq!(norm.topic_list_width, 600);
         assert_eq!(norm.new_topic_composer_height, 260);
         assert_eq!(norm.reply_composer_height, 640);
+
+        let mut search_st = LocalAppState::default();
+        search_st.record_search_history("  rust gpui ");
+        search_st.record_search_history("linuxdo");
+        search_st.record_search_history("Rust GPUI");
+        assert_eq!(search_st.search_history, vec!["Rust GPUI", "linuxdo"]);
+        search_st.remove_search_history("linuxdo");
+        assert_eq!(search_st.search_history, vec!["Rust GPUI"]);
+        search_st.clear_search_history();
+        assert!(search_st.search_history.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

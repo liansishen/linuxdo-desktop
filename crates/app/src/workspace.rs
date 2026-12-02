@@ -15,11 +15,12 @@ use std::{
 use anyhow::Context as _;
 use futures::{StreamExt as _, channel::mpsc};
 use gpui_kit::{
-    AppContext as _, Bounds, ClipboardEntry, ClipboardItem, Context, Entity, ExternalPaths,
-    FocusHandle, Focusable as _, InteractiveElement as _, IntoElement, KeystrokeEvent,
-    ListAlignment, ListState, MouseButton, MouseMoveEvent, ParentElement as _, PathPromptOptions,
-    Pixels, Point, Render, ScrollHandle, SharedString, Styled, Subscription, Window,
-    WindowAppearance, WindowBounds, div, point, prelude::FluentBuilder as _, px,
+    AnyWindowHandle, AppContext as _, Bounds, ClipboardEntry, ClipboardItem, Context, Entity,
+    ExternalPaths, FocusHandle, Focusable as _, Image, ImageFormat, InteractiveElement as _,
+    IntoElement, KeystrokeEvent, ListAlignment, ListState, MouseButton, MouseMoveEvent,
+    NavigationDirection, ParentElement as _, PathPromptOptions, Pixels, Point, Render,
+    ScrollHandle, SharedString, Styled, Subscription, Window, WindowAppearance, WindowBounds, div,
+    point, prelude::FluentBuilder as _, px,
     component::{
         ActiveTheme as _, ResizableState, WindowExt as _, h_flex, h_resizable,
         input::{InputEvent, InputState, TextareaState},
@@ -45,13 +46,17 @@ use linuxdo_core::{
         AppSettings, FontPreset, ThemeModePreference, export_settings_backup_json,
         import_settings_backup_json, save_settings,
     },
-    shell::{open_external_url, open_local_directory},
+    shell::{open_external_url, open_local_directory, write_image_to_system_clipboard},
+    tray::{
+        TrayCommand, TrayHandle, find_current_process_main_window, hide_window_by_hwnd,
+        show_and_restore_window_by_hwnd, start_system_tray,
+    },
 };
 use linuxdo_discourse::{
     BookmarkEntry, ChatMessageItem, ComposerLengthKind, CurrentUser, DiscourseClient,
-    DiscourseError, MessageBusEvent, MessageBusHandle, MyChatChannels, NotificationItem,
-    PostBoost, PostReaction, RateLimitConfig, SearchPostHit, SearchUserHit, SiteCategory,
-    SiteInfo, SitePostLimits, TopicAiSummary, TopicDetailData, TopicFeedFilter, TopicListItem,
+    DiscourseError, MessageBusEvent, MessageBusHandle, MyChatChannels, NotificationItem, PostBoost,
+    PostPoll, PostReaction, RateLimitConfig, SearchPostHit, SearchUserHit, SiteCategory, SiteInfo,
+    SitePostLimits, TopPeriod, TopicAiSummary, TopicDetailData, TopicFeedFilter, TopicListItem,
     TopicListPage, TopicPost, UserProfile, UserSummaryStats, parse_topic_ai_summary_value,
     resolve_avatar_url, resolve_composer_min_length, resolve_topic_title_limits, spawn_message_bus,
 };
@@ -65,6 +70,10 @@ use tokio::{runtime::Runtime, sync::oneshot};
 use tracing::{debug, info, warn};
 
 use crate::{
+    composer_autocomplete::{
+        AutocompleteCandidate, AutocompleteKind, ComposerAutocompleteState,
+        byte_offset_to_input_position, detect_autocomplete_trigger, search_builtin_emojis,
+    },
     crypto_toolbox::{CryptoAlgorithmKind, decrypt_with_algorithm, encrypt_with_algorithm},
     theme::{ClaudePalette, apply_appearance_settings, is_window_appearance_dark},
 };
@@ -153,11 +162,38 @@ pub(crate) fn strip_html_plain_text(html: &str) -> String {
         .to_string()
 }
 
-/// 原生图片灯箱浏览状态（支持多图切换与 50%~300% 缩放）。
+/// 原生图片灯箱浏览状态（支持多图切换、50%~400% 缩放、拖拽平移、旋转与导出）。
 pub(crate) struct LightboxState {
     pub images: Vec<PostImage>,
     pub current_index: usize,
     pub zoom_percent: u16,
+    pub pan_x: f32,
+    pub pan_y: f32,
+    pub dragging: bool,
+    pub drag_start_mouse: Option<Point<Pixels>>,
+    pub drag_start_pan: (f32, f32),
+    pub drag_moved: bool,
+    pub rotation_deg: u16,
+    pub rotated_image: Option<(usize, u16, Arc<Image>)>,
+    pub image_action_busy: bool,
+}
+
+/// 楼层正文右键菜单状态（支持选中文本引用与楼层快捷操作）。
+#[derive(Debug, Clone)]
+pub(crate) struct PostContextMenuState {
+    pub post_id: u64,
+    pub post_number: u32,
+    pub username: String,
+    pub topic_id: u64,
+    pub selected_text: Option<String>,
+    pub position: Point<Pixels>,
+}
+
+/// 浏览前进/后退历史栈单条快照。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NavSnapshot {
+    pub tab: WorkspaceTabKind,
+    pub post_number: Option<u32>,
 }
 
 /// 被回复目标楼层的轻量预览弹窗状态。
@@ -198,6 +234,8 @@ pub(crate) struct ComposerState {
     pub selected_category_id: Option<u32>,
     pub uploading_count: usize,
     pub emoji_picker_open: bool,
+    pub autocomplete: Option<ComposerAutocompleteState>,
+    pub autocomplete_req_gen: u64,
 }
 
 /// 举报楼层弹窗状态。
@@ -238,6 +276,94 @@ pub(crate) enum TimelineTarget {
     UnloadedPostNo(u32),
 }
 
+/// 全站高级搜索排序方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum SearchSortOrder {
+    #[default]
+    Relevance,
+    Latest,
+    Likes,
+    Views,
+    LatestTopic,
+}
+
+impl SearchSortOrder {
+    pub(crate) fn as_token(self) -> Option<&'static str> {
+        match self {
+            Self::Relevance => None,
+            Self::Latest => Some("order:latest"),
+            Self::Likes => Some("order:likes"),
+            Self::Views => Some("order:views"),
+            Self::LatestTopic => Some("order:latest_topic"),
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Relevance => "相关度",
+            Self::Latest => "最新发布",
+            Self::Likes => "最多点赞",
+            Self::Views => "最多浏览",
+            Self::LatestTopic => "最新话题",
+        }
+    }
+}
+
+/// 全站高级搜索话题状态筛选。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SearchStatusFilter {
+    Solved,
+    Unsolved,
+    Open,
+    Closed,
+}
+
+impl SearchStatusFilter {
+    pub(crate) fn as_token(self) -> &'static str {
+        match self {
+            Self::Solved => "status:solved",
+            Self::Unsolved => "status:unsolved",
+            Self::Open => "status:open",
+            Self::Closed => "status:closed",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Solved => "已解决",
+            Self::Unsolved => "未解决",
+            Self::Open => "进行中",
+            Self::Closed => "已关闭",
+        }
+    }
+}
+
+/// 全站高级搜索时间范围预设。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SearchTimeRange {
+    Last7Days,
+    Last30Days,
+    LastYear,
+}
+
+impl SearchTimeRange {
+    pub(crate) fn days(self) -> i64 {
+        match self {
+            Self::Last7Days => 7,
+            Self::Last30Days => 30,
+            Self::LastYear => 365,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Last7Days => "近 7 天",
+            Self::Last30Days => "近 30 天",
+            Self::LastYear => "近一年",
+        }
+    }
+}
+
 /// 全站搜索模态面板状态。
 #[derive(Default)]
 pub(crate) struct SearchOverlayState {
@@ -246,6 +372,12 @@ pub(crate) struct SearchOverlayState {
     pub loading_more: bool,
     pub page: u32,
     pub type_filter: Option<&'static str>,
+    pub sort_order: SearchSortOrder,
+    pub status_filter: Option<SearchStatusFilter>,
+    pub time_range: Option<SearchTimeRange>,
+    pub in_title_only: bool,
+    pub category_slug: Option<String>,
+    pub advanced_open: bool,
     pub last_query: String,
     pub req_gen: u64,
     pub posts: Vec<SearchPostHit>,
@@ -1424,6 +1556,11 @@ pub struct WorkspaceView {
     pub(crate) expanded_post_images: HashSet<u64>,
     pub(crate) expanded_post_replies: HashMap<u64, Vec<TopicPost>>,
     pub(crate) loading_post_replies: HashSet<u64>,
+    pub(crate) toggled_details_blocks: HashSet<(u64, usize)>,
+    pub(crate) revealed_spoiler_blocks: HashSet<(u64, usize)>,
+    pub(crate) poll_pending_selections: HashMap<(u64, String), Vec<String>>,
+    pub(crate) poll_voting_keys: HashSet<(u64, String)>,
+    pub(crate) post_context_menu: Option<PostContextMenuState>,
     pub(crate) post_more_menu: Option<(u64, u32, Point<Pixels>)>,
     pub(crate) flag_post_dialog: Option<FlagPostDialogState>,
     pub(crate) flag_reason_input: Entity<InputState>,
@@ -1464,6 +1601,8 @@ pub struct WorkspaceView {
 
     // 导航与过滤
     pub(crate) feed_filter: TopicFeedFilter,
+    pub(crate) top_period: TopPeriod,
+    pub(crate) following_before_cursor: Option<String>,
     pub(crate) ordered_categories: Vec<OrderedCategory>,
     pub(crate) category_map: HashMap<u32, SiteCategory>,
     pub(crate) top_level_quick_categories: Vec<SiteCategory>,
@@ -1507,6 +1646,8 @@ pub struct WorkspaceView {
     pub(crate) rail_toc_tab: bool,
     pub(crate) jump_floor_input: Entity<InputState>,
     pub(crate) global_search_input: Entity<InputState>,
+    pub(crate) search_author_input: Entity<InputState>,
+    pub(crate) search_tag_input: Entity<InputState>,
     pub(crate) composer_title_input: Entity<InputState>,
     pub(crate) composer_tags_input: Entity<InputState>,
     pub(crate) composer_body_input: Entity<TextareaState>,
@@ -1538,6 +1679,13 @@ pub struct WorkspaceView {
     pub(crate) chat_message_scroll: ScrollHandle,
     pub(crate) open_tabs: Vec<WorkspaceTab>,
     pub(crate) active_tab: Option<WorkspaceTabKind>,
+    pub(crate) nav_back_stack: Vec<NavSnapshot>,
+    pub(crate) nav_forward_stack: Vec<NavSnapshot>,
+    nav_restoring: bool,
+    window_handle: AnyWindowHandle,
+    tray_handle: Option<TrayHandle>,
+    main_hwnd: Option<isize>,
+    force_quit: bool,
     pub(crate) topic_detail_cache: HashMap<u64, ActiveTopicDetail>,
     pub(crate) highlighted_post_number: Option<u32>,
     pub(crate) pending_scroll_post: Option<u32>,
@@ -1598,6 +1746,10 @@ impl WorkspaceView {
         let global_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("输入全站关键词（如 in:title rust status:solved）并回车...")
         });
+        let search_author_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("按作者用户名筛选（可选，如 neo）"));
+        let search_tag_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("按标签筛选（可选，如 rust）"));
         let composer_title_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("请输入话题标题（不少于 4 个字）...")
         });
@@ -1679,11 +1831,45 @@ impl WorkspaceView {
             }
         });
 
+        let window_handle = window.window_handle();
+        let weak_close = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            weak_close
+                .update(cx, |view, _| {
+                    if view.force_quit || !view.app_settings.minimize_to_tray {
+                        view.tray_handle = None;
+                        return true;
+                    }
+                    if view.main_hwnd.is_none() {
+                        view.main_hwnd = find_current_process_main_window();
+                    }
+                    if let Some(hwnd) = view.main_hwnd {
+                        view.sync_layout_from_window(window);
+                        view.persist_local_state_async();
+                        hide_window_by_hwnd(hwnd);
+                        return false;
+                    }
+                    view.tray_handle = None;
+                    true
+                })
+                .unwrap_or(true)
+        });
+
         let subscriptions = vec![
             cx.subscribe_in(&search_input, window, Self::on_search_input_event),
             cx.subscribe_in(&jump_floor_input, window, Self::on_jump_floor_input_event),
             cx.subscribe_in(
                 &global_search_input,
+                window,
+                Self::on_global_search_input_event,
+            ),
+            cx.subscribe_in(
+                &search_author_input,
+                window,
+                Self::on_global_search_input_event,
+            ),
+            cx.subscribe_in(
+                &search_tag_input,
                 window,
                 Self::on_global_search_input_event,
             ),
@@ -1788,6 +1974,11 @@ impl WorkspaceView {
             expanded_post_images: HashSet::new(),
             expanded_post_replies: HashMap::new(),
             loading_post_replies: HashSet::new(),
+            toggled_details_blocks: HashSet::new(),
+            revealed_spoiler_blocks: HashSet::new(),
+            poll_pending_selections: HashMap::new(),
+            poll_voting_keys: HashSet::new(),
+            post_context_menu: None,
             post_more_menu: None,
             flag_post_dialog: None,
             flag_reason_input,
@@ -1832,6 +2023,8 @@ impl WorkspaceView {
             toast_gen: 0,
 
             feed_filter: TopicFeedFilter::Latest,
+            top_period: TopPeriod::Weekly,
+            following_before_cursor: None,
             ordered_categories: Vec::new(),
             category_map: HashMap::new(),
             top_level_quick_categories: Vec::new(),
@@ -1873,6 +2066,8 @@ impl WorkspaceView {
             rail_toc_tab: false,
             jump_floor_input,
             global_search_input,
+            search_author_input,
+            search_tag_input,
             composer_title_input,
             composer_tags_input,
             composer_body_input,
@@ -1904,6 +2099,13 @@ impl WorkspaceView {
             chat_message_scroll: ScrollHandle::new(),
             open_tabs: Vec::new(),
             active_tab: None,
+            nav_back_stack: Vec::new(),
+            nav_forward_stack: Vec::new(),
+            nav_restoring: false,
+            window_handle,
+            tray_handle: None,
+            main_hwnd: None,
+            force_quit: false,
             topic_detail_cache: HashMap::new(),
             highlighted_post_number: None,
             pending_scroll_post: None,
@@ -1938,6 +2140,18 @@ impl WorkspaceView {
         };
 
         view.sync_layout_from_window(window);
+        view.sync_system_tray_state(cx);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+            let _ = this.update(cx, |view, _| {
+                if view.main_hwnd.is_none() {
+                    view.main_hwnd = find_current_process_main_window();
+                }
+            });
+        })
+        .detach();
         if let Some(rx) = deeplink_rx {
             view.listen_deeplink_callbacks(rx, cx);
         }
@@ -2106,6 +2320,7 @@ impl WorkspaceView {
         self.reaction_popup_hovered = false;
         self.reaction_hover_gen = self.reaction_hover_gen.wrapping_add(1);
         self.post_more_menu = None;
+        self.post_context_menu = None;
         self.flag_post_dialog = None;
         self.boost_dialog = None;
         self.poll_dialog = None;
@@ -2271,6 +2486,15 @@ impl WorkspaceView {
             images,
             current_index: clamped,
             zoom_percent: 100,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            dragging: false,
+            drag_start_mouse: None,
+            drag_start_pan: (0.0, 0.0),
+            drag_moved: false,
+            rotation_deg: 0,
+            rotated_image: None,
+            image_action_busy: false,
         });
         cx.notify();
     }
@@ -2281,8 +2505,27 @@ impl WorkspaceView {
         }
     }
 
-    pub(crate) fn lightbox_step(&mut self, delta: isize, cx: &mut Context<Self>) {
+    pub(crate) fn lightbox_select_index(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(lb) = self.lightbox.as_mut() else {
+            return;
+        };
+        if index >= lb.images.len() || lb.current_index == index {
+            return;
+        }
+        lb.current_index = index;
+        lb.zoom_percent = 100;
+        lb.pan_x = 0.0;
+        lb.pan_y = 0.0;
+        lb.dragging = false;
+        lb.drag_start_mouse = None;
+        lb.drag_moved = false;
+        lb.rotation_deg = 0;
+        lb.rotated_image = None;
+        cx.notify();
+    }
+
+    pub(crate) fn lightbox_step(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(lb) = self.lightbox.as_ref() else {
             return;
         };
         let len = lb.images.len();
@@ -2290,9 +2533,7 @@ impl WorkspaceView {
             return;
         }
         let next = ((lb.current_index as isize) + delta).rem_euclid(len as isize) as usize;
-        lb.current_index = next;
-        lb.zoom_percent = 100;
-        cx.notify();
+        self.lightbox_select_index(next, cx);
     }
 
     pub(crate) fn lightbox_zoom(&mut self, delta: i16, reset: bool, cx: &mut Context<Self>) {
@@ -2300,11 +2541,270 @@ impl WorkspaceView {
             return;
         };
         lb.zoom_percent = if reset {
+            lb.pan_x = 0.0;
+            lb.pan_y = 0.0;
             100
         } else {
-            (lb.zoom_percent as i16 + delta).clamp(50, 300) as u16
+            (lb.zoom_percent as i16 + delta).clamp(50, 400) as u16
         };
         cx.notify();
+    }
+
+    pub(crate) fn begin_lightbox_drag(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(lb) = self.lightbox.as_mut() else {
+            return;
+        };
+        lb.dragging = true;
+        lb.drag_moved = false;
+        lb.drag_start_mouse = Some(pos);
+        lb.drag_start_pan = (lb.pan_x, lb.pan_y);
+        cx.notify();
+    }
+
+    pub(crate) fn update_lightbox_drag(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(lb) = self.lightbox.as_mut() else {
+            return;
+        };
+        if !lb.dragging {
+            return;
+        }
+        let Some(start) = lb.drag_start_mouse else {
+            return;
+        };
+        let dx = f32::from(pos.x) - f32::from(start.x);
+        let dy = f32::from(pos.y) - f32::from(start.y);
+        if dx.abs() > 4.0 || dy.abs() > 4.0 {
+            lb.drag_moved = true;
+        }
+        lb.pan_x = (lb.drag_start_pan.0 + dx).clamp(-2400.0, 2400.0);
+        lb.pan_y = (lb.drag_start_pan.1 + dy).clamp(-2400.0, 2400.0);
+        cx.notify();
+    }
+
+    pub(crate) fn end_lightbox_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(lb) = self.lightbox.as_mut() else {
+            return;
+        };
+        if lb.dragging {
+            lb.dragging = false;
+            lb.drag_start_mouse = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn rotate_lightbox(&mut self, delta_deg: i16, cx: &mut Context<Self>) {
+        let Some(lb) = self.lightbox.as_mut() else {
+            return;
+        };
+        let target_idx = lb.current_index;
+        let Some(img_url) = lb.images.get(target_idx).map(|im| im.full_url.clone()) else {
+            return;
+        };
+        let next_deg = ((lb.rotation_deg as i16 + delta_deg).rem_euclid(360)) as u16;
+        lb.rotation_deg = next_deg;
+        if next_deg == 0 {
+            lb.rotated_image = None;
+            cx.notify();
+            return;
+        }
+        lb.image_action_busy = true;
+        cx.notify();
+
+        let media_cache = Arc::clone(&self.media_cache);
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move {
+                load_or_fetch_image_bytes(&media_cache, &client, &img_url).await
+            })
+            .await
+            .and_then(|inner| inner);
+
+            let rendered_res = match res {
+                Ok(raw_bytes) => spawn_blocking_io(&tokio_rt, move || {
+                    let (png, _, _, _) = transform_image_bytes(&raw_bytes, next_deg)?;
+                    Ok::<_, anyhow::Error>(Arc::new(Image::from_bytes(ImageFormat::Png, png)))
+                })
+                .await
+                .and_then(|inner| inner),
+                Err(err) => Err(err),
+            };
+
+            let _ = this.update(cx, |view, cx| {
+                if let Some(lb) = view.lightbox.as_mut() {
+                    lb.image_action_busy = false;
+                    if lb.current_index == target_idx && lb.rotation_deg == next_deg {
+                        match rendered_res {
+                            Ok(rotated) => {
+                                lb.rotated_image = Some((target_idx, next_deg, rotated));
+                            }
+                            Err(err) => {
+                                view.show_error(format!("旋转图片失败: {err:#}"), false, cx);
+                            }
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn copy_lightbox_image(&mut self, cx: &mut Context<Self>) {
+        let Some(lb) = self.lightbox.as_mut() else {
+            return;
+        };
+        if lb.image_action_busy {
+            return;
+        }
+        let Some(img_url) = lb.images.get(lb.current_index).map(|im| im.full_url.clone()) else {
+            return;
+        };
+        let rotation = lb.rotation_deg;
+        lb.image_action_busy = true;
+        cx.notify();
+
+        let media_cache = Arc::clone(&self.media_cache);
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let fetch_res = spawn_tokio(&tokio_rt, async move {
+                load_or_fetch_image_bytes(&media_cache, &client, &img_url).await
+            })
+            .await
+            .and_then(|inner| inner);
+
+            let copy_res = match fetch_res {
+                Ok(raw_bytes) => spawn_blocking_io(&tokio_rt, move || {
+                    let (png, w, h, rgba) = transform_image_bytes(&raw_bytes, rotation)?;
+                    write_image_to_system_clipboard(&png, w, h, &rgba)?;
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await
+                .and_then(|inner| inner),
+                Err(err) => Err(err),
+            };
+
+            let _ = this.update(cx, |view, cx| {
+                if let Some(lb) = view.lightbox.as_mut() {
+                    lb.image_action_busy = false;
+                }
+                match copy_res {
+                    Ok(()) => view.show_notice("已复制图片位图到系统剪贴板", cx),
+                    Err(err) => view.show_error(format!("复制图片失败: {err:#}"), false, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn save_lightbox_image(&mut self, cx: &mut Context<Self>) {
+        let Some(lb) = self.lightbox.as_mut() else {
+            return;
+        };
+        if lb.image_action_busy {
+            return;
+        }
+        let Some(img_url) = lb.images.get(lb.current_index).map(|im| im.full_url.clone()) else {
+            return;
+        };
+        let rotation = lb.rotation_deg;
+        let suggested = suggest_lightbox_filename(&img_url, rotation != 0);
+        let initial_dir = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(std::path::PathBuf::from)
+            .and_then(|home| {
+                let dl = home.join("Downloads");
+                if dl.is_dir() {
+                    Some(dl)
+                } else {
+                    let pic = home.join("Pictures");
+                    if pic.is_dir() { Some(pic) } else { None }
+                }
+            })
+            .unwrap_or_else(app_data_dir);
+        let path_rx = cx.prompt_for_new_path(&initial_dir, Some(&suggested));
+
+        lb.image_action_busy = true;
+        cx.notify();
+
+        let media_cache = Arc::clone(&self.media_cache);
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let picked = match path_rx.await {
+                Ok(Ok(Some(path))) => path,
+                Ok(Ok(None)) => {
+                    let _ = this.update(cx, |view, cx| {
+                        if let Some(lb) = view.lightbox.as_mut() {
+                            lb.image_action_busy = false;
+                        }
+                        cx.notify();
+                    });
+                    return;
+                }
+                Ok(Err(err)) => {
+                    let _ = this.update(cx, |view, cx| {
+                        if let Some(lb) = view.lightbox.as_mut() {
+                            lb.image_action_busy = false;
+                        }
+                        view.show_error(format!("打开保存路径对话框失败: {err:#}"), false, cx);
+                    });
+                    return;
+                }
+                Err(_) => {
+                    let _ = this.update(cx, |view, cx| {
+                        if let Some(lb) = view.lightbox.as_mut() {
+                            lb.image_action_busy = false;
+                        }
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+
+            let fetch_res = spawn_tokio(&tokio_rt, async move {
+                load_or_fetch_image_bytes(&media_cache, &client, &img_url).await
+            })
+            .await
+            .and_then(|inner| inner);
+
+            let dest_for_notice = picked.clone();
+            let write_res = match fetch_res {
+                Ok(raw_bytes) => spawn_blocking_io(&tokio_rt, move || {
+                    let bytes_to_write = if rotation == 0 {
+                        raw_bytes
+                    } else {
+                        let (png, _, _, _) = transform_image_bytes(&raw_bytes, rotation)?;
+                        png
+                    };
+                    if let Some(parent) = picked.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::write(&picked, bytes_to_write)?;
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await
+                .and_then(|inner| inner),
+                Err(err) => Err(err),
+            };
+
+            let _ = this.update(cx, |view, cx| {
+                if let Some(lb) = view.lightbox.as_mut() {
+                    lb.image_action_busy = false;
+                }
+                match write_res {
+                    Ok(()) => view.show_notice(
+                        format!("图片已保存至 {}", dest_for_notice.display()),
+                        cx,
+                    ),
+                    Err(err) => view.show_error(format!("保存图片失败: {err:#}"), false, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn copy_lightbox_url(&mut self, cx: &mut Context<Self>) {
@@ -2628,7 +3128,85 @@ impl WorkspaceView {
         }
 
         let key = event.keystroke.key.to_ascii_lowercase();
+        if self.lightbox.is_some() {
+            match key.as_str() {
+                "escape" => {
+                    self.close_lightbox(cx);
+                    return true;
+                }
+                "left" | "arrowleft" => {
+                    self.lightbox_step(-1, cx);
+                    return true;
+                }
+                "right" | "arrowright" => {
+                    self.lightbox_step(1, cx);
+                    return true;
+                }
+                "=" | "+" | "equal" => {
+                    self.lightbox_zoom(25, false, cx);
+                    return true;
+                }
+                "-" | "minus" => {
+                    self.lightbox_zoom(-25, false, cx);
+                    return true;
+                }
+                "0" => {
+                    self.lightbox_zoom(0, true, cx);
+                    return true;
+                }
+                "r" => {
+                    self.rotate_lightbox(90, cx);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
         if key == "escape" && self.handle_escape_shortcut(cx) {
+            return true;
+        }
+
+        if let Some(comp) = self.composer.as_mut()
+            && !self.composer_minimized
+            && !comp.preview_mode
+            && let Some(ac) = comp.autocomplete.as_mut()
+            && !ac.candidates.is_empty()
+        {
+            match key.as_str() {
+                "down" | "arrowdown" => {
+                    ac.selected_index = (ac.selected_index + 1) % ac.candidates.len();
+                    cx.notify();
+                    return true;
+                }
+                "up" | "arrowup" => {
+                    ac.selected_index = (ac.selected_index + ac.candidates.len() - 1) % ac.candidates.len();
+                    cx.notify();
+                    return true;
+                }
+                "enter" | "return" | "tab"
+                    if !event.keystroke.modifiers.control
+                        && !event.keystroke.modifiers.platform
+                        && !event.keystroke.modifiers.alt =>
+                {
+                    let idx = ac.selected_index;
+                    if self.apply_composer_autocomplete(idx, window, cx) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if event.keystroke.modifiers.alt
+            && (key == "left" || key == "arrowleft")
+            && self.navigate_back(cx)
+        {
+            return true;
+        }
+        if event.keystroke.modifiers.alt
+            && (key == "right" || key == "arrowright")
+            && self.navigate_forward(cx)
+        {
             return true;
         }
 
@@ -2766,11 +3344,19 @@ impl WorkspaceView {
         if self.tab_context_menu.take().is_some()
             || self.rail_cat_context_menu.take().is_some()
             || self.post_more_menu.take().is_some()
+            || self.post_context_menu.take().is_some()
         {
             cx.notify();
             return true;
         }
         if self.lightbox.take().is_some() || self.quoted_post_preview.take().is_some() {
+            cx.notify();
+            return true;
+        }
+        if let Some(comp) = self.composer.as_mut()
+            && !self.composer_minimized
+            && comp.autocomplete.take().is_some()
+        {
             cx.notify();
             return true;
         }
@@ -2886,6 +3472,9 @@ impl WorkspaceView {
             Some(u) => format!("用户 · @{u}"),
         };
 
+        if !self.nav_restoring && self.active_tab.as_ref() != Some(&kind) {
+            self.record_nav_snapshot();
+        }
         self.close_floating_overlays_only();
         self.save_active_tab_scroll_and_cache();
         self.upsert_open_tab(kind.clone(), &tab_title, "profile");
@@ -3144,6 +3733,9 @@ impl WorkspaceView {
     // --- 设置中心、本地持久化与多账号切换 ---
 
     pub(crate) fn open_settings_panel(&mut self, cx: &mut Context<Self>) {
+        if !self.nav_restoring && self.active_tab.as_ref() != Some(&WorkspaceTabKind::Settings) {
+            self.record_nav_snapshot();
+        }
         self.close_floating_overlays_only();
         self.save_active_tab_scroll_and_cache();
         self.upsert_open_tab(WorkspaceTabKind::Settings, "设置中心", "settings");
@@ -3892,8 +4484,58 @@ impl WorkspaceView {
 
     pub(crate) fn toggle_minimize_to_tray_pref(&mut self, cx: &mut Context<Self>) {
         self.app_settings.minimize_to_tray = !self.app_settings.minimize_to_tray;
+        self.sync_system_tray_state(cx);
         self.persist_settings_async();
         cx.notify();
+    }
+
+    pub(crate) fn sync_system_tray_state(&mut self, cx: &mut Context<Self>) {
+        if !self.app_settings.minimize_to_tray {
+            self.tray_handle = None;
+            return;
+        }
+        if self.tray_handle.is_some() {
+            return;
+        }
+        let (tx, mut rx) = mpsc::unbounded::<TrayCommand>();
+        match start_system_tray("Linux.do Desktop", move |cmd| {
+            let _ = tx.unbounded_send(cmd);
+        }) {
+            Ok(handle) => {
+                self.tray_handle = Some(handle);
+                let win_handle = self.window_handle;
+                cx.spawn(async move |this, cx| {
+                    while let Some(cmd) = rx.next().await {
+                        let _ = cx.update_window(win_handle, |_, window, cx| {
+                            let _ = this.update(cx, |view, cx| match cmd {
+                                TrayCommand::ShowWindow => {
+                                    if let Some(hwnd) =
+                                        view.main_hwnd.or_else(find_current_process_main_window)
+                                    {
+                                        view.main_hwnd = Some(hwnd);
+                                        show_and_restore_window_by_hwnd(hwnd);
+                                    }
+                                    window.activate_window();
+                                    cx.notify();
+                                }
+                                TrayCommand::ToggleTheme => {
+                                    view.toggle_theme(cx);
+                                }
+                                TrayCommand::Quit => {
+                                    view.force_quit = true;
+                                    view.tray_handle = None;
+                                    cx.quit();
+                                }
+                            });
+                        });
+                    }
+                })
+                .detach();
+            }
+            Err(err) => {
+                warn!("启动系统托盘图标失败: {err:#}");
+            }
+        }
     }
 
     pub(crate) fn refresh_media_cache_stats(&mut self, cx: &mut Context<Self>) {
@@ -4209,12 +4851,16 @@ impl WorkspaceView {
         if self.active_tab.as_ref() == Some(&kind) {
             return;
         }
+        if !self.nav_restoring {
+            self.record_nav_snapshot();
+        }
         self.save_active_tab_scroll_and_cache();
         self.hover_reaction_picker = None;
         self.reaction_btn_hovered = None;
         self.reaction_popup_hovered = false;
         self.reaction_hover_gen = self.reaction_hover_gen.wrapping_add(1);
         self.post_more_menu = None;
+        self.post_context_menu = None;
         self.flag_post_dialog = None;
         self.expanded_post_images.clear();
         self.expanded_post_replies.clear();
@@ -4361,6 +5007,118 @@ impl WorkspaceView {
         self.message_bus.set_topic(None);
         self.close_orphaned_topic_composer(None, cx);
         cx.notify();
+    }
+
+    pub(crate) fn can_navigate_back(&self) -> bool {
+        !self.nav_back_stack.is_empty()
+    }
+
+    pub(crate) fn can_navigate_forward(&self) -> bool {
+        !self.nav_forward_stack.is_empty()
+    }
+
+    fn current_nav_snapshot(&self) -> Option<NavSnapshot> {
+        let tab = self.active_tab.clone()?;
+        let post_number = match tab {
+            WorkspaceTabKind::Topic(tid) => self
+                .detail
+                .as_ref()
+                .filter(|d| d.data.id == tid)
+                .and_then(|d| {
+                    self.highlighted_post_number
+                        .or_else(|| d.rendered_posts.first().map(|rp| rp.post.post_number))
+                }),
+            _ => None,
+        };
+        Some(NavSnapshot { tab, post_number })
+    }
+
+    fn record_nav_snapshot(&mut self) {
+        let Some(snap) = self.current_nav_snapshot() else {
+            return;
+        };
+        if self.nav_back_stack.last() != Some(&snap) {
+            self.nav_back_stack.push(snap);
+            if self.nav_back_stack.len() > 50 {
+                let drop_count = self.nav_back_stack.len() - 50;
+                self.nav_back_stack.drain(..drop_count);
+            }
+        }
+        self.nav_forward_stack.clear();
+    }
+
+    fn apply_nav_snapshot(&mut self, snap: NavSnapshot, cx: &mut Context<Self>) {
+        self.nav_restoring = true;
+        match snap.tab {
+            WorkspaceTabKind::Topic(tid) => {
+                let cached_or_open = self.topic_detail_cache.contains_key(&tid)
+                    || self.open_tabs.iter().any(|t| t.kind == WorkspaceTabKind::Topic(tid));
+                if cached_or_open {
+                    self.switch_workspace_tab(WorkspaceTabKind::Topic(tid), cx);
+                    if let Some(pno) = snap.post_number
+                        && self.detail.as_ref().is_some_and(|d| {
+                            d.data.id == tid
+                                && d.rendered_posts.iter().any(|rp| rp.post.post_number == pno)
+                        })
+                    {
+                        self.pending_scroll_y = None;
+                        self.pending_scroll_post = Some(pno);
+                        cx.notify();
+                    }
+                } else {
+                    self.select_topic_internal(tid, snap.post_number, false, false, cx);
+                }
+            }
+            WorkspaceTabKind::Profile(target) => {
+                if self
+                    .open_tabs
+                    .iter()
+                    .any(|t| t.kind == WorkspaceTabKind::Profile(target.clone()))
+                {
+                    self.switch_workspace_tab(WorkspaceTabKind::Profile(target), cx);
+                } else {
+                    self.open_profile_panel(target, cx);
+                }
+            }
+            WorkspaceTabKind::Settings => {
+                if self
+                    .open_tabs
+                    .iter()
+                    .any(|t| t.kind == WorkspaceTabKind::Settings)
+                {
+                    self.switch_workspace_tab(WorkspaceTabKind::Settings, cx);
+                } else {
+                    self.open_settings_panel(cx);
+                }
+            }
+        }
+        self.nav_restoring = false;
+    }
+
+    pub(crate) fn navigate_back(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(target) = self.nav_back_stack.pop() else {
+            return false;
+        };
+        if let Some(cur) = self.current_nav_snapshot()
+            && self.nav_forward_stack.last() != Some(&cur)
+        {
+            self.nav_forward_stack.push(cur);
+        }
+        self.apply_nav_snapshot(target, cx);
+        true
+    }
+
+    pub(crate) fn navigate_forward(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(target) = self.nav_forward_stack.pop() else {
+            return false;
+        };
+        if let Some(cur) = self.current_nav_snapshot()
+            && self.nav_back_stack.last() != Some(&cur)
+        {
+            self.nav_back_stack.push(cur);
+        }
+        self.apply_nav_snapshot(target, cx);
+        true
     }
 
     fn format_share_url(&self, base_url: String) -> String {
@@ -4711,6 +5469,8 @@ impl WorkspaceView {
             selected_category_id: default_cat,
             uploading_count: 0,
             emoji_picker_open: false,
+            autocomplete: None,
+            autocomplete_req_gen: 0,
         });
         let handle = self.composer_title_input.read(cx).focus_handle(cx);
         handle.focus(window, cx);
@@ -4755,6 +5515,8 @@ impl WorkspaceView {
             selected_category_id: None,
             uploading_count: 0,
             emoji_picker_open: false,
+            autocomplete: None,
+            autocomplete_req_gen: 0,
         });
         let handle = self.composer_body_input.read(cx).focus_handle(cx);
         handle.focus(window, cx);
@@ -4806,6 +5568,8 @@ impl WorkspaceView {
             selected_category_id: None,
             uploading_count: 0,
             emoji_picker_open: false,
+            autocomplete: None,
+            autocomplete_req_gen: 0,
         });
         let handle = self.composer_body_input.read(cx).focus_handle(cx);
         handle.focus(window, cx);
@@ -5574,7 +6338,442 @@ impl WorkspaceView {
     ) {
         if matches!(event, InputEvent::Change) {
             self.handle_composer_text_changed(cx);
+            self.refresh_composer_autocomplete(cx);
         }
+    }
+
+    pub(crate) fn dismiss_composer_autocomplete(&mut self, cx: &mut Context<Self>) {
+        if let Some(comp) = self.composer.as_mut()
+            && comp.autocomplete.take().is_some()
+        {
+            comp.autocomplete_req_gen = comp.autocomplete_req_gen.wrapping_add(1);
+            cx.notify();
+        }
+    }
+
+    fn build_local_mention_candidates(&self, query: &str) -> Vec<AutocompleteCandidate> {
+        let q = query.trim().to_ascii_lowercase();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        if let Some(active) = &self.detail {
+            for rp in &active.rendered_posts {
+                let uname = rp.post.username.trim();
+                if uname.is_empty() {
+                    continue;
+                }
+                let lower = uname.to_ascii_lowercase();
+                let name_matches = rp
+                    .post
+                    .name
+                    .as_deref()
+                    .is_some_and(|n| n.to_ascii_lowercase().contains(&q));
+                if !q.is_empty() && !lower.contains(&q) && !name_matches {
+                    continue;
+                }
+                if !seen.insert(lower) {
+                    continue;
+                }
+                out.push(AutocompleteCandidate {
+                    kind: AutocompleteKind::Mention,
+                    insert_text: format!("@{uname} "),
+                    primary_label: format!("@{uname}"),
+                    secondary_label: rp
+                        .post
+                        .name
+                        .clone()
+                        .filter(|n| !n.trim().is_empty() && !n.eq_ignore_ascii_case(uname)),
+                    avatar_url: rp.post.avatar_url.clone(),
+                    badge_color: None,
+                    glyph: None,
+                });
+                if out.len() >= 6 {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    fn build_local_hashtag_candidates(&self, query: &str) -> Vec<AutocompleteCandidate> {
+        let q = query.trim().to_ascii_lowercase();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+
+        for oc in &self.ordered_categories {
+            let cat = &oc.category;
+            let name_lower = cat.name.to_ascii_lowercase();
+            let slug_lower = cat.slug.to_ascii_lowercase();
+            if !q.is_empty() && !name_lower.contains(&q) && !slug_lower.contains(&q) {
+                continue;
+            }
+            let ref_slug = if let Some(pid) = cat.parent_category_id
+                && let Some(parent) = self.category_map.get(&pid)
+            {
+                format!("{}:{}", parent.slug, cat.slug)
+            } else {
+                cat.slug.clone()
+            };
+            let key = format!("cat:{}", ref_slug.to_ascii_lowercase());
+            if !seen.insert(key) {
+                continue;
+            }
+            out.push(AutocompleteCandidate {
+                kind: AutocompleteKind::Hashtag,
+                insert_text: format!("#{ref_slug} "),
+                primary_label: format!("#{ref_slug}"),
+                secondary_label: Some(cat.name.clone()),
+                avatar_url: None,
+                badge_color: Some(cat.color.clone()),
+                glyph: None,
+            });
+            if out.len() >= 5 {
+                break;
+            }
+        }
+
+        for tag in &self.top_tags {
+            let tag_lower = tag.to_ascii_lowercase();
+            if !q.is_empty() && !tag_lower.contains(&q) {
+                continue;
+            }
+            let key = format!("tag:{tag_lower}");
+            if !seen.insert(key) {
+                continue;
+            }
+            out.push(AutocompleteCandidate {
+                kind: AutocompleteKind::Hashtag,
+                insert_text: format!("#{tag} "),
+                primary_label: format!("#{tag}"),
+                secondary_label: Some("标签".to_string()),
+                avatar_url: None,
+                badge_color: None,
+                glyph: None,
+            });
+            if out.len() >= 8 {
+                break;
+            }
+        }
+        out
+    }
+
+    pub(crate) fn refresh_composer_autocomplete(&mut self, cx: &mut Context<Self>) {
+        let (comp_ok, topic_id, category_id) = match &self.composer {
+            Some(c) if !self.composer_minimized && !c.preview_mode => {
+                let (tid, cid) = match &c.mode {
+                    ComposerMode::NewTopic => (None, c.selected_category_id),
+                    ComposerMode::Reply { topic_id, .. }
+                    | ComposerMode::EditPost { topic_id, .. } => {
+                        let cid = self
+                            .detail
+                            .as_ref()
+                            .filter(|d| d.data.id == *topic_id)
+                            .map(|d| d.data.category_id);
+                        (Some(*topic_id), cid)
+                    }
+                };
+                (true, tid, cid)
+            }
+            _ => (false, None, None),
+        };
+        if !comp_ok {
+            if let Some(comp) = self.composer.as_mut()
+                && comp.autocomplete.take().is_some()
+            {
+                comp.autocomplete_req_gen = comp.autocomplete_req_gen.wrapping_add(1);
+                cx.notify();
+            }
+            return;
+        }
+
+        let (text, cursor) = {
+            let input = self.composer_body_input.read(cx);
+            (input.value().to_string(), input.cursor())
+        };
+        let Some(trigger) = detect_autocomplete_trigger(&text, cursor) else {
+            if let Some(comp) = self.composer.as_mut()
+                && comp.autocomplete.take().is_some()
+            {
+                comp.autocomplete_req_gen = comp.autocomplete_req_gen.wrapping_add(1);
+                cx.notify();
+            }
+            return;
+        };
+
+        match trigger.kind {
+            AutocompleteKind::Emoji => {
+                let candidates = search_builtin_emojis(&trigger.query, 8);
+                if let Some(comp) = self.composer.as_mut() {
+                    comp.autocomplete_req_gen = comp.autocomplete_req_gen.wrapping_add(1);
+                    if candidates.is_empty() {
+                        comp.autocomplete = None;
+                    } else {
+                        comp.autocomplete = Some(ComposerAutocompleteState {
+                            trigger,
+                            candidates,
+                            selected_index: 0,
+                            loading: false,
+                        });
+                    }
+                    cx.notify();
+                }
+            }
+            AutocompleteKind::Mention => {
+                let local = self.build_local_mention_candidates(&trigger.query);
+                let query = trigger.query.clone();
+                let req_gen = {
+                    let Some(comp) = self.composer.as_mut() else {
+                        return;
+                    };
+                    comp.autocomplete_req_gen = comp.autocomplete_req_gen.wrapping_add(1);
+                    let rgen = comp.autocomplete_req_gen;
+                    comp.autocomplete = Some(ComposerAutocompleteState {
+                        trigger: trigger.clone(),
+                        candidates: local.clone(),
+                        selected_index: 0,
+                        loading: true,
+                    });
+                    rgen
+                };
+                cx.notify();
+
+                let client = self.client.clone();
+                let tokio_rt = self.tokio_rt.clone();
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(180))
+                        .await;
+                    let still_valid = this
+                        .update(cx, |view, _| {
+                            view.composer
+                                .as_ref()
+                                .is_some_and(|c| c.autocomplete_req_gen == req_gen)
+                        })
+                        .unwrap_or(false);
+                    if !still_valid {
+                        return;
+                    }
+                    let res = spawn_tokio(&tokio_rt, async move {
+                        client
+                            .search_users_for_mention(&query, topic_id, category_id, 8)
+                            .await
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+                    let _ = this.update(cx, |view, cx| {
+                        let Some(comp) = view.composer.as_mut() else {
+                            return;
+                        };
+                        if comp.autocomplete_req_gen != req_gen {
+                            return;
+                        }
+                        if let Some(ac) = comp.autocomplete.as_mut() {
+                            ac.loading = false;
+                            if let Ok((users, groups)) = res {
+                                let mut merged = local;
+                                let mut seen: HashSet<String> = merged
+                                    .iter()
+                                    .map(|c| c.primary_label.to_ascii_lowercase())
+                                    .collect();
+                                for u in users {
+                                    let label = format!("@{}", u.username);
+                                    if seen.insert(label.to_ascii_lowercase()) {
+                                        merged.push(AutocompleteCandidate {
+                                            kind: AutocompleteKind::Mention,
+                                            insert_text: format!("{label} "),
+                                            primary_label: label,
+                                            secondary_label: u
+                                                .name
+                                                .filter(|n| !n.trim().is_empty()),
+                                            avatar_url: u.avatar_url,
+                                            badge_color: None,
+                                            glyph: None,
+                                        });
+                                    }
+                                    if merged.len() >= 8 {
+                                        break;
+                                    }
+                                }
+                                if merged.len() < 8 {
+                                    for g in groups {
+                                        let label = format!("@{}", g.name);
+                                        if seen.insert(label.to_ascii_lowercase()) {
+                                            merged.push(AutocompleteCandidate {
+                                                kind: AutocompleteKind::Mention,
+                                                insert_text: format!("{label} "),
+                                                primary_label: label,
+                                                secondary_label: g
+                                                    .full_name
+                                                    .filter(|n| !n.trim().is_empty())
+                                                    .or_else(|| Some("用户组".to_string())),
+                                                avatar_url: None,
+                                                badge_color: None,
+                                                glyph: None,
+                                            });
+                                        }
+                                        if merged.len() >= 8 {
+                                            break;
+                                        }
+                                    }
+                                }
+                                ac.candidates = merged;
+                                if ac.selected_index >= ac.candidates.len() {
+                                    ac.selected_index = 0;
+                                }
+                            }
+                            if ac.candidates.is_empty() {
+                                comp.autocomplete = None;
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            AutocompleteKind::Hashtag => {
+                let local = self.build_local_hashtag_candidates(&trigger.query);
+                let query = trigger.query.clone();
+                let need_remote = !query.trim().is_empty();
+                let req_gen = {
+                    let Some(comp) = self.composer.as_mut() else {
+                        return;
+                    };
+                    comp.autocomplete_req_gen = comp.autocomplete_req_gen.wrapping_add(1);
+                    let rgen = comp.autocomplete_req_gen;
+                    if !need_remote && local.is_empty() {
+                        comp.autocomplete = None;
+                    } else {
+                        comp.autocomplete = Some(ComposerAutocompleteState {
+                            trigger: trigger.clone(),
+                            candidates: local.clone(),
+                            selected_index: 0,
+                            loading: need_remote,
+                        });
+                    }
+                    rgen
+                };
+                cx.notify();
+
+                if !need_remote {
+                    return;
+                }
+                let client = self.client.clone();
+                let tokio_rt = self.tokio_rt.clone();
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(180))
+                        .await;
+                    let still_valid = this
+                        .update(cx, |view, _| {
+                            view.composer
+                                .as_ref()
+                                .is_some_and(|c| c.autocomplete_req_gen == req_gen)
+                        })
+                        .unwrap_or(false);
+                    if !still_valid {
+                        return;
+                    }
+                    let res =
+                        spawn_tokio(&tokio_rt, async move { client.search_hashtags(&query).await })
+                            .await
+                            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+                    let _ = this.update(cx, |view, cx| {
+                        let Some(comp) = view.composer.as_mut() else {
+                            return;
+                        };
+                        if comp.autocomplete_req_gen != req_gen {
+                            return;
+                        }
+                        if let Some(ac) = comp.autocomplete.as_mut() {
+                            ac.loading = false;
+                            if let Ok(remote) = res {
+                                let mut merged = local;
+                                let mut seen: HashSet<String> = merged
+                                    .iter()
+                                    .map(|c| c.primary_label.to_ascii_lowercase())
+                                    .collect();
+                                for item in remote {
+                                    let ref_tok = if item.ref_name.trim().is_empty() {
+                                        item.slug.clone()
+                                    } else {
+                                        item.ref_name.clone()
+                                    };
+                                    let label = format!("#{ref_tok}");
+                                    if seen.insert(label.to_ascii_lowercase()) {
+                                        merged.push(AutocompleteCandidate {
+                                            kind: AutocompleteKind::Hashtag,
+                                            insert_text: format!("{label} "),
+                                            primary_label: label,
+                                            secondary_label: Some(item.text),
+                                            avatar_url: None,
+                                            badge_color: item.color,
+                                            glyph: None,
+                                        });
+                                    }
+                                    if merged.len() >= 8 {
+                                        break;
+                                    }
+                                }
+                                ac.candidates = merged;
+                                if ac.selected_index >= ac.candidates.len() {
+                                    ac.selected_index = 0;
+                                }
+                            }
+                            if ac.candidates.is_empty() {
+                                comp.autocomplete = None;
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    pub(crate) fn apply_composer_autocomplete(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(comp) = self.composer.as_mut() else {
+            return false;
+        };
+        let Some(ac) = comp.autocomplete.take() else {
+            return false;
+        };
+        comp.autocomplete_req_gen = comp.autocomplete_req_gen.wrapping_add(1);
+        let Some(cand) = ac.candidates.get(index) else {
+            return false;
+        };
+        let trigger = ac.trigger;
+        let insert_text = cand.insert_text.clone();
+
+        let current_text = self.composer_body_input.read(cx).value().to_string();
+        let start = trigger.replace_start;
+        let end = trigger.replace_end;
+        if start > end
+            || end > current_text.len()
+            || !current_text.is_char_boundary(start)
+            || !current_text.is_char_boundary(end)
+        {
+            cx.notify();
+            return false;
+        }
+
+        let new_text = format!("{}{}{}", &current_text[..start], insert_text, &current_text[end..]);
+        let new_cursor_byte = start + insert_text.len();
+        let new_pos = byte_offset_to_input_position(&new_text, new_cursor_byte);
+
+        self.composer_body_input.update(cx, |s, cx| {
+            s.set_value(new_text, window, cx);
+            s.set_cursor_position(new_pos, window, cx);
+        });
+        self.handle_composer_text_changed(cx);
+        cx.notify();
+        true
     }
 
     fn handle_composer_text_changed(&mut self, cx: &mut Context<Self>) {
@@ -6250,6 +7449,308 @@ impl WorkspaceView {
         }
     }
 
+    pub(crate) fn is_details_block_open(
+        &self,
+        post_id: u64,
+        block_idx: usize,
+        default_open: bool,
+    ) -> bool {
+        default_open ^ self.toggled_details_blocks.contains(&(post_id, block_idx))
+    }
+
+    pub(crate) fn toggle_details_block(
+        &mut self,
+        post_id: u64,
+        block_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (post_id, block_idx);
+        if !self.toggled_details_blocks.remove(&key) {
+            self.toggled_details_blocks.insert(key);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_spoiler_block(
+        &mut self,
+        post_id: u64,
+        block_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (post_id, block_idx);
+        if !self.revealed_spoiler_blocks.remove(&key) {
+            self.revealed_spoiler_blocks.insert(key);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_poll_option_selection(
+        &mut self,
+        post_id: u64,
+        poll_name: String,
+        option_id: String,
+        max_choices: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (post_id, poll_name);
+        let selected = self.poll_pending_selections.entry(key).or_default();
+        if let Some(pos) = selected.iter().position(|id| id == &option_id) {
+            selected.remove(pos);
+        } else {
+            if let Some(max_c) = max_choices
+                && max_c > 0
+                && selected.len() >= max_c as usize
+            {
+                self.show_notice(format!("该投票最多可选 {max_c} 项"), cx);
+                return;
+            }
+            selected.push(option_id);
+        }
+        cx.notify();
+    }
+
+    fn apply_poll_update_in_place(
+        &mut self,
+        post_id: u64,
+        poll_name: &str,
+        updated_poll: PostPoll,
+        votes: Option<Vec<String>>,
+    ) {
+        let apply_to_post = |post: &mut TopicPost| {
+            if let Some(slot) = post.polls.iter_mut().find(|p| p.name == poll_name) {
+                *slot = updated_poll.clone();
+            } else {
+                post.polls.push(updated_poll.clone());
+            }
+            match &votes {
+                Some(v) => {
+                    post.polls_votes.insert(poll_name.to_string(), v.clone());
+                }
+                None => {
+                    post.polls_votes.remove(poll_name);
+                }
+            }
+        };
+
+        let mut cache_snapshot: Option<ActiveTopicDetail> = None;
+        if let Some(active) = self.detail.as_mut()
+            && let Some(rp) = active.rendered_posts.iter_mut().find(|r| r.post.id == post_id)
+        {
+            apply_to_post(&mut rp.post);
+            if let Some(raw_p) = active.data.posts.iter_mut().find(|p| p.id == post_id) {
+                apply_to_post(raw_p);
+            }
+            cache_snapshot = Some(active.clone());
+        }
+        if let Some(snapshot) = cache_snapshot {
+            self.cache_topic_detail(&snapshot);
+        } else {
+            for cached in self.topic_detail_cache.values_mut() {
+                if let Some(rp) = cached.rendered_posts.iter_mut().find(|r| r.post.id == post_id) {
+                    apply_to_post(&mut rp.post);
+                    if let Some(raw_p) = cached.data.posts.iter_mut().find(|p| p.id == post_id) {
+                        apply_to_post(raw_p);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn submit_poll_vote(
+        &mut self,
+        post_id: u64,
+        poll_name: String,
+        options: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.require_login("参与投票", cx) {
+            return;
+        }
+        if options.is_empty() {
+            self.show_notice("请至少选择一个投票选项", cx);
+            return;
+        }
+        let key = (post_id, poll_name.clone());
+        if !self.poll_voting_keys.insert(key.clone()) {
+            return;
+        }
+        cx.notify();
+
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let pname = poll_name.clone();
+            let opts = options.clone();
+            let res = spawn_tokio(&tokio_rt, async move {
+                client.vote_poll(post_id, &pname, &opts).await
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| {
+                view.poll_voting_keys.remove(&key);
+                match res {
+                    Ok((updated_poll, voted)) => {
+                        view.poll_pending_selections.remove(&key);
+                        view.apply_poll_update_in_place(post_id, &poll_name, updated_poll, Some(voted));
+                        view.show_notice("投票成功", cx);
+                    }
+                    Err(err) => {
+                        view.handle_discourse_error(&err, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn remove_post_poll_vote(
+        &mut self,
+        post_id: u64,
+        poll_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.require_login("撤销投票", cx) {
+            return;
+        }
+        let key = (post_id, poll_name.clone());
+        if !self.poll_voting_keys.insert(key.clone()) {
+            return;
+        }
+        cx.notify();
+
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let pname = poll_name.clone();
+            let res = spawn_tokio(&tokio_rt, async move {
+                client.remove_poll_vote(post_id, &pname).await
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| {
+                view.poll_voting_keys.remove(&key);
+                match res {
+                    Ok(updated_poll) => {
+                        view.poll_pending_selections.remove(&key);
+                        view.apply_poll_update_in_place(post_id, &poll_name, updated_poll, None);
+                        view.show_notice("已撤销投票", cx);
+                    }
+                    Err(err) => {
+                        view.handle_discourse_error(&err, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_post_context_menu(
+        &mut self,
+        post_id: u64,
+        post_number: u32,
+        username: String,
+        selected_text: String,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(topic_id) = self.detail.as_ref().map(|d| d.data.id) else {
+            return;
+        };
+        self.tab_context_menu = None;
+        self.rail_cat_context_menu = None;
+        self.post_more_menu = None;
+        self.hover_reaction_picker = None;
+        self.reaction_btn_hovered = None;
+        self.reaction_popup_hovered = false;
+        let normalized = selected_text
+            .trim()
+            .chars()
+            .take(800)
+            .collect::<String>();
+        let selected_opt = if normalized.is_empty() {
+            None
+        } else {
+            Some(normalized)
+        };
+        self.post_context_menu = Some(PostContextMenuState {
+            post_id,
+            post_number,
+            username,
+            topic_id,
+            selected_text: selected_opt,
+            position,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_post_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.post_context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn quote_selected_text_reply(
+        &mut self,
+        topic_id: u64,
+        post_number: u32,
+        username: String,
+        selected_text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.require_login("发表引用回复", cx) {
+            return;
+        }
+        let trimmed = selected_text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let quote_block = format!(
+            "[quote=\"{username}, post:{post_number}, topic:{topic_id}\"]\n{trimmed}\n[/quote]\n\n"
+        );
+        let reuse_same_topic = matches!(
+            &self.composer,
+            Some(ComposerState {
+                mode: ComposerMode::Reply { topic_id: tid, .. },
+                ..
+            }) if *tid == topic_id
+        );
+        if reuse_same_topic {
+            self.composer_minimized = false;
+            self.composer_body_input.update(cx, |s, cx| {
+                let cur = s.value().to_string();
+                let next = if cur.trim().is_empty() {
+                    quote_block
+                } else if cur.ends_with('\n') {
+                    format!("{cur}\n{quote_block}")
+                } else {
+                    format!("{cur}\n\n{quote_block}")
+                };
+                let end_pos = byte_offset_to_input_position(&next, next.len());
+                s.set_value(next, window, cx);
+                s.set_cursor_position(end_pos, window, cx);
+            });
+            self.handle_composer_text_changed(cx);
+            cx.notify();
+        } else {
+            self.open_reply_composer(Some(post_number), Some(username), window, cx);
+            if self.composer.is_some() {
+                let end_pos = byte_offset_to_input_position(&quote_block, quote_block.len());
+                self.composer_body_input.update(cx, |s, cx| {
+                    s.set_value(quote_block, window, cx);
+                    s.set_cursor_position(end_pos, window, cx);
+                });
+                self.handle_composer_text_changed(cx);
+                cx.notify();
+            }
+        }
+    }
+
     pub(crate) fn open_flag_post_dialog(
         &mut self,
         post_id: u64,
@@ -6830,6 +8331,146 @@ impl WorkspaceView {
         handle.focus(window, cx);
     }
 
+    pub(crate) fn toggle_search_advanced(&mut self, cx: &mut Context<Self>) {
+        self.search_overlay.advanced_open = !self.search_overlay.advanced_open;
+        cx.notify();
+    }
+
+    pub(crate) fn set_search_sort_order(
+        &mut self,
+        sort: SearchSortOrder,
+        cx: &mut Context<Self>,
+    ) {
+        if self.search_overlay.sort_order == sort {
+            return;
+        }
+        self.search_overlay.sort_order = sort;
+        if self.has_any_search_criteria(cx) {
+            self.execute_global_search(1, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_search_status_filter(
+        &mut self,
+        status: Option<SearchStatusFilter>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.search_overlay.status_filter == status {
+            return;
+        }
+        self.search_overlay.status_filter = status;
+        if self.has_any_search_criteria(cx) {
+            self.execute_global_search(1, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_search_time_range(
+        &mut self,
+        range: Option<SearchTimeRange>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.search_overlay.time_range == range {
+            return;
+        }
+        self.search_overlay.time_range = range;
+        if self.has_any_search_criteria(cx) {
+            self.execute_global_search(1, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_search_in_title_only(&mut self, cx: &mut Context<Self>) {
+        self.search_overlay.in_title_only = !self.search_overlay.in_title_only;
+        if self.has_any_search_criteria(cx) {
+            self.execute_global_search(1, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_search_category_slug(
+        &mut self,
+        slug: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.search_overlay.category_slug == slug {
+            return;
+        }
+        self.search_overlay.category_slug = slug;
+        if self.has_any_search_criteria(cx) {
+            self.execute_global_search(1, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn reset_search_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_overlay.type_filter = None;
+        self.search_overlay.sort_order = SearchSortOrder::Relevance;
+        self.search_overlay.status_filter = None;
+        self.search_overlay.time_range = None;
+        self.search_overlay.in_title_only = false;
+        self.search_overlay.category_slug = None;
+        self.search_author_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.search_tag_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        let raw_q = self.global_search_input.read(cx).value().trim().to_string();
+        if !raw_q.is_empty() {
+            self.execute_global_search(1, cx);
+        } else {
+            self.search_overlay.posts.clear();
+            self.search_overlay.users.clear();
+            self.search_overlay.last_query.clear();
+            self.search_overlay.has_more_posts = false;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn apply_search_history_item(
+        &mut self,
+        query: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.global_search_input
+            .update(cx, |s, cx| s.set_value(query, window, cx));
+        self.execute_global_search(1, cx);
+    }
+
+    pub(crate) fn remove_search_history_item(&mut self, query: String, cx: &mut Context<Self>) {
+        self.local_state.remove_search_history(&query);
+        self.persist_local_state_async();
+        cx.notify();
+    }
+
+    pub(crate) fn clear_search_history_now(&mut self, cx: &mut Context<Self>) {
+        if self.local_state.search_history.is_empty() {
+            return;
+        }
+        self.local_state.clear_search_history();
+        self.persist_local_state_async();
+        self.show_notice("已清空最近搜索历史", cx);
+        cx.notify();
+    }
+
+    fn has_any_search_criteria(&self, cx: &Context<Self>) -> bool {
+        let raw_q = self.global_search_input.read(cx).value();
+        let author = self.search_author_input.read(cx).value();
+        let tag = self.search_tag_input.read(cx).value();
+        !raw_q.trim().is_empty()
+            || !author.trim().is_empty()
+            || !tag.trim().is_empty()
+            || self.search_overlay.status_filter.is_some()
+            || self.search_overlay.time_range.is_some()
+            || self.search_overlay.category_slug.is_some()
+    }
+
     pub(crate) fn set_search_type_filter(
         &mut self,
         type_filter: Option<&'static str>,
@@ -6839,8 +8480,7 @@ impl WorkspaceView {
             return;
         }
         self.search_overlay.type_filter = type_filter;
-        let query = self.global_search_input.read(cx).value().trim().to_string();
-        if !query.is_empty() {
+        if self.has_any_search_criteria(cx) {
             self.execute_global_search(1, cx);
         } else {
             cx.notify();
@@ -6848,16 +8488,41 @@ impl WorkspaceView {
     }
 
     pub(crate) fn execute_global_search(&mut self, page: u32, cx: &mut Context<Self>) {
-        let query = self.global_search_input.read(cx).value().trim().to_string();
-        if query.is_empty() {
-            self.show_notice("请输入要搜索的关键词", cx);
+        let raw_query = self.global_search_input.read(cx).value().trim().to_string();
+        let author = self.search_author_input.read(cx).value().trim().to_string();
+        let tag = self.search_tag_input.read(cx).value().trim().to_string();
+        let after_date = self
+            .search_overlay
+            .time_range
+            .map(|r| format_utc_date_days_ago(r.days()));
+        let effective_query = compose_discourse_search_query(
+            &raw_query,
+            self.search_overlay.sort_order,
+            self.search_overlay.status_filter,
+            after_date.as_deref(),
+            self.search_overlay.in_title_only,
+            &author,
+            &tag,
+            self.search_overlay.category_slug.as_deref(),
+        );
+        if effective_query.is_empty() {
+            self.show_notice("请输入搜索关键词或高级筛选条件", cx);
             return;
         }
         let page = page.max(1);
+        if page == 1 {
+            let history_entry = if !raw_query.is_empty() {
+                raw_query.clone()
+            } else {
+                effective_query.clone()
+            };
+            self.local_state.record_search_history(&history_entry);
+            self.persist_local_state_async();
+        }
         self.search_overlay.req_gen = self.search_overlay.req_gen.wrapping_add(1);
         let req_gen = self.search_overlay.req_gen;
         let type_filter = self.search_overlay.type_filter;
-        self.search_overlay.last_query = query.clone();
+        self.search_overlay.last_query = effective_query.clone();
         if page == 1 {
             self.search_overlay.loading = true;
             self.search_overlay.loading_more = false;
@@ -6874,7 +8539,9 @@ impl WorkspaceView {
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let res = spawn_tokio(&tokio_rt, async move {
-                client.global_search(&query, page, type_filter).await
+                client
+                    .global_search(&effective_query, page, type_filter)
+                    .await
             })
             .await
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
@@ -7642,11 +9309,30 @@ impl WorkspaceView {
     }
 
     pub(crate) fn select_feed_filter(&mut self, filter: TopicFeedFilter, cx: &mut Context<Self>) {
+        if filter == TopicFeedFilter::Following && !self.require_login("查看关注动态", cx) {
+            return;
+        }
         if self.feed_filter == filter && !self.topics.is_empty() && self.cf_challenge_url.is_none() {
             return;
         }
         self.feed_filter = filter;
+        if filter == TopicFeedFilter::Following {
+            self.selected_category_id = None;
+            self.selected_tag = None;
+        }
         self.reload_topics(cx);
+    }
+
+    pub(crate) fn select_top_period(&mut self, period: TopPeriod, cx: &mut Context<Self>) {
+        if self.top_period == period {
+            return;
+        }
+        self.top_period = period;
+        if self.feed_filter == TopicFeedFilter::Top {
+            self.reload_topics(cx);
+        } else {
+            cx.notify();
+        }
     }
 
     pub(crate) fn select_category(&mut self, category_id: Option<u32>, cx: &mut Context<Self>) {
@@ -7657,6 +9343,9 @@ impl WorkspaceView {
             return;
         }
         self.selected_category_id = category_id;
+        if self.feed_filter == TopicFeedFilter::Following && category_id.is_some() {
+            self.feed_filter = TopicFeedFilter::Latest;
+        }
         self.reload_topics(cx);
     }
 
@@ -7665,6 +9354,9 @@ impl WorkspaceView {
             self.selected_tag = None;
         } else {
             self.selected_tag = Some(tag);
+            if self.feed_filter == TopicFeedFilter::Following {
+                self.feed_filter = TopicFeedFilter::Latest;
+            }
         }
         self.reload_topics(cx);
     }
@@ -7875,6 +9567,7 @@ impl WorkspaceView {
         self.topics_auto_load_queued = false;
         self.has_more_topics = false;
         self.next_topics_page = 1;
+        self.following_before_cursor = None;
         self.cf_challenge_url = None;
         self.clear_error_toast();
         self.topics.clear();
@@ -7882,6 +9575,8 @@ impl WorkspaceView {
         self.topic_list_state.reset(0);
 
         let filter = self.feed_filter;
+        let top_period = self.top_period;
+        let current_username = self.current_user.as_ref().map(|u| u.username.clone());
         let category = self.category_tuple();
         let tag = self.selected_tag.clone();
         let client = self.client.clone();
@@ -7889,13 +9584,60 @@ impl WorkspaceView {
 
         cx.notify();
 
+        if filter == TopicFeedFilter::Following {
+            let Some(uname) = current_username.filter(|s| !s.trim().is_empty()) else {
+                self.topics_loading = false;
+                self.feed_filter = TopicFeedFilter::Latest;
+                self.reload_topics(cx);
+                return;
+            };
+            cx.spawn(async move |this, cx| {
+                let res = spawn_tokio(&tokio_rt, async move {
+                    client.fetch_following_feed(&uname, None).await
+                })
+                .await
+                .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+                let _ = this.update(cx, |view, cx| {
+                    if view.topics_req_gen != req_gen {
+                        return;
+                    }
+                    view.topics_loading = false;
+                    match res {
+                        Ok(page) => {
+                            view.cf_challenge_url = None;
+                            view.cf_verify_phase = CfVerifyPhase::Idle;
+                            view.pending_cf_retry_topics = false;
+                            view.topics = page.topics;
+                            view.has_more_topics = page.has_more;
+                            view.following_before_cursor = page.next_before;
+                            view.recompute_filtered_indices();
+                            view.topic_list_state.reset_with_uniform_height(
+                                view.filtered_indices.len(),
+                                TOPIC_ROW_HEIGHT_HINT,
+                            );
+                        }
+                        Err(err) => {
+                            if matches!(err, DiscourseError::CfChallenge { .. }) {
+                                view.pending_cf_retry_topics = true;
+                            }
+                            view.handle_discourse_error(&err, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
         cx.spawn(async move |this, cx| {
             let res = spawn_tokio(&tokio_rt, async move {
                 let cat_ref = category
                     .as_ref()
                     .map(|(id, slug, pslug)| (*id, slug.as_str(), pslug.as_deref()));
                 client
-                    .fetch_topics(filter, cat_ref, tag.as_deref(), 0)
+                    .fetch_topics_with_period(filter, Some(top_period), cat_ref, tag.as_deref(), 0)
                     .await
             })
             .await
@@ -7946,11 +9688,14 @@ impl WorkspaceView {
         }
         let req_gen = self.topics_req_gen;
         let page = self.next_topics_page;
+        let before_cursor = self.following_before_cursor.clone();
         self.topics_loading_more = true;
         self.topics_load_more_failed = false;
         self.clear_error_toast();
 
         let filter = self.feed_filter;
+        let top_period = self.top_period;
+        let current_username = self.current_user.as_ref().map(|u| u.username.clone());
         let category = self.category_tuple();
         let tag = self.selected_tag.clone();
         let client = self.client.clone();
@@ -7958,13 +9703,80 @@ impl WorkspaceView {
 
         cx.notify();
 
+        if filter == TopicFeedFilter::Following {
+            let Some(uname) = current_username.filter(|s| !s.trim().is_empty()) else {
+                self.topics_loading_more = false;
+                self.has_more_topics = false;
+                cx.notify();
+                return;
+            };
+            cx.spawn(async move |this, cx| {
+                let res = spawn_tokio(&tokio_rt, async move {
+                    client
+                        .fetch_following_feed(&uname, before_cursor.as_deref())
+                        .await
+                })
+                .await
+                .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+                let _ = this.update(cx, |view, cx| {
+                    if view.topics_req_gen != req_gen {
+                        return;
+                    }
+                    view.topics_loading_more = false;
+                    match res {
+                        Ok(page_data) => {
+                            let prev_len = view.filtered_indices.len();
+                            let existing_keys: HashSet<(u64, Option<u32>)> = view
+                                .topics
+                                .iter()
+                                .map(|t| (t.id, t.jump_post_number))
+                                .collect();
+                            for topic in page_data.topics {
+                                if !existing_keys.contains(&(topic.id, topic.jump_post_number)) {
+                                    view.topics.push(topic);
+                                }
+                            }
+                            view.has_more_topics = page_data.has_more;
+                            view.following_before_cursor = page_data.next_before;
+                            view.recompute_filtered_indices();
+                            let new_len = view.filtered_indices.len();
+                            if view.search_query.trim().is_empty() && new_len > prev_len {
+                                view.topic_list_state
+                                    .splice(prev_len..prev_len, new_len - prev_len);
+                            } else if new_len != prev_len {
+                                view.topic_list_state
+                                    .reset_with_uniform_height(new_len, TOPIC_ROW_HEIGHT_HINT);
+                            }
+                        }
+                        Err(err) => {
+                            view.topics_load_more_failed = true;
+                            if matches!(err, DiscourseError::CfChallenge { .. }) {
+                                view.pending_cf_retry_topics = true;
+                            }
+                            view.handle_discourse_error(&err, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
         cx.spawn(async move |this, cx| {
             let res = spawn_tokio(&tokio_rt, async move {
                 let cat_ref = category
                     .as_ref()
                     .map(|(id, slug, pslug)| (*id, slug.as_str(), pslug.as_deref()));
                 client
-                    .fetch_topics(filter, cat_ref, tag.as_deref(), page)
+                    .fetch_topics_with_period(
+                        filter,
+                        Some(top_period),
+                        cat_ref,
+                        tag.as_deref(),
+                        page,
+                    )
                     .await
             })
             .await
@@ -8062,6 +9874,10 @@ impl WorkspaceView {
         self.detail_req_gen = self.detail_req_gen.wrapping_add(1);
         let req_gen = self.detail_req_gen;
 
+        if !self.nav_restoring && self.active_tab != Some(WorkspaceTabKind::Topic(topic_id)) {
+            self.record_nav_snapshot();
+        }
+
         self.active_tab = Some(WorkspaceTabKind::Topic(topic_id));
         self.selected_topic_id = Some(topic_id);
         self.message_bus.set_topic(Some(topic_id));
@@ -8078,10 +9894,14 @@ impl WorkspaceView {
         self.reaction_popup_hovered = false;
         self.reaction_hover_gen = self.reaction_hover_gen.wrapping_add(1);
         self.post_more_menu = None;
+        self.post_context_menu = None;
         self.flag_post_dialog = None;
         self.expanded_post_images.clear();
         self.expanded_post_replies.clear();
         self.loading_post_replies.clear();
+        self.toggled_details_blocks.clear();
+        self.revealed_spoiler_blocks.clear();
+        self.poll_pending_selections.clear();
         self.reaction_btn_bounds.borrow_mut().clear();
         self.pending_live_posts = None;
         self.live_post_batch_gen = self.live_post_batch_gen.wrapping_add(1);
@@ -9320,7 +11140,7 @@ impl WorkspaceView {
 
         if matches!(
             self.feed_filter,
-            TopicFeedFilter::Unread | TopicFeedFilter::New
+            TopicFeedFilter::Unread | TopicFeedFilter::New | TopicFeedFilter::Following
         ) {
             self.feed_filter = TopicFeedFilter::Latest;
         }
@@ -9494,6 +11314,18 @@ impl Render for WorkspaceView {
             .font_family(font_family)
             .bg(bg_color)
             .text_color(text_color)
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|view, _, _, cx| {
+                    view.navigate_back(cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|view, _, _, cx| {
+                    view.navigate_forward(cx);
+                }),
+            )
             .when(is_dragging_composer || is_scrubbing_timeline, |el| {
                 el.on_mouse_move(cx.listener(|view, ev: &MouseMoveEvent, _, cx| {
                     if ev.pressed_button != Some(MouseButton::Left) {
@@ -9570,6 +11402,168 @@ impl Render for WorkspaceView {
     }
 }
 
+async fn load_or_fetch_image_bytes(
+    media_cache: &Arc<DiskMediaCache>,
+    client: &DiscourseClient,
+    url: &str,
+) -> anyhow::Result<Vec<u8>> {
+    if let Some((_mime, bytes)) = media_cache.get(url) {
+        return Ok(bytes);
+    }
+    let (bytes, content_type) = client
+        .fetch_raw_bytes(url)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mime = content_type.as_deref().unwrap_or("image/png");
+    media_cache.put(url, mime, &bytes);
+    Ok(bytes)
+}
+
+fn transform_image_bytes(
+    raw: &[u8],
+    rotation_deg: u16,
+) -> anyhow::Result<(Vec<u8>, u32, u32, Vec<u8>)> {
+    let img = image::load_from_memory(raw).context("解码图片数据失败")?;
+    let transformed = match rotation_deg % 360 {
+        90 => img.rotate90(),
+        180 => img.rotate180(),
+        270 => img.rotate270(),
+        _ => img,
+    };
+    let rgba = transformed.to_rgba8();
+    let (w, h) = (rgba.width(), rgba.height());
+    let mut png_bytes = Vec::new();
+    image::DynamicImage::ImageRgba8(rgba.clone())
+        .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .context("编码旋转/剪贴板 PNG 图片失败")?;
+    Ok((png_bytes, w, h, rgba.into_raw()))
+}
+
+fn suggest_lightbox_filename(url: &str, force_png: bool) -> String {
+    let without_frag = url.split('#').next().unwrap_or(url);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+    let raw_name = without_query.rsplit('/').next().unwrap_or("").trim();
+    let sanitized: String = raw_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let base = if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
+        "linuxdo-image.png".to_string()
+    } else {
+        sanitized
+    };
+    if force_png {
+        let stem = base
+            .rsplit_once('.')
+            .map(|(s, _)| s)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&base);
+        format!("{stem}.png")
+    } else if !base.contains('.') {
+        format!("{base}.png")
+    } else {
+        base
+    }
+}
+
+fn format_utc_date_from_epoch_secs(now_secs: i64, days_ago: i64) -> String {
+    let target_days = now_secs.div_euclid(86_400) - days_ago;
+    let z = target_days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+fn format_utc_date_days_ago(days_ago: i64) -> String {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    format_utc_date_from_epoch_secs(now_secs, days_ago)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compose_discourse_search_query(
+    raw_query: &str,
+    sort: SearchSortOrder,
+    status: Option<SearchStatusFilter>,
+    after_date: Option<&str>,
+    in_title_only: bool,
+    author: &str,
+    tag: &str,
+    category_slug: Option<&str>,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let trimmed_raw = raw_query.trim();
+    if !trimmed_raw.is_empty() {
+        parts.push(trimmed_raw.to_string());
+    }
+    let raw_lower = trimmed_raw.to_ascii_lowercase();
+
+    if in_title_only && !raw_lower.contains("in:title") {
+        parts.push("in:title".to_string());
+    }
+    if let Some(st) = status
+        && !raw_lower.contains("status:")
+    {
+        parts.push(st.as_token().to_string());
+    }
+    if let Some(after) = after_date.map(str::trim).filter(|s| !s.is_empty())
+        && !raw_lower.contains("after:")
+    {
+        parts.push(format!("after:{after}"));
+    }
+    let clean_author = author.trim().trim_start_matches('@');
+    if !clean_author.is_empty() {
+        let token = format!("@{clean_author}");
+        if !raw_lower.contains(&token.to_ascii_lowercase()) {
+            parts.push(token);
+        }
+    }
+    if let Some(cat_slug) = category_slug
+        .map(|s| s.trim().trim_start_matches('#'))
+        .filter(|s| !s.is_empty())
+    {
+        let token = format!("#{cat_slug}");
+        if !raw_lower.contains(&token.to_ascii_lowercase()) {
+            parts.push(token);
+        }
+    }
+    let tag_tokens: Vec<&str> = tag
+        .split([',', ' ', '，'])
+        .map(|t| t.trim().trim_start_matches('#').trim_start_matches("tags:"))
+        .filter(|t| !t.is_empty())
+        .collect();
+    if !tag_tokens.is_empty() && !raw_lower.contains("tags:") {
+        parts.push(format!("tags:{}", tag_tokens.join(",")));
+    }
+
+    if parts.is_empty() {
+        return String::new();
+    }
+
+    if let Some(sort_tok) = sort.as_token()
+        && !raw_lower.contains("order:")
+    {
+        parts.push(sort_tok.to_string());
+    }
+
+    parts.join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use linuxdo_core::credentials::StoredCookie;
@@ -9632,6 +11626,7 @@ mod tests {
             unread_posts: 1,
             new_posts: 0,
             last_read_post_number: None,
+            jump_post_number: None,
             has_accepted_answer: false,
             tags: tags.iter().map(|s| (*s).to_string()).collect(),
         }
@@ -9950,6 +11945,8 @@ mod tests {
                 ios_device_name: None,
                 boosts: vec![],
                 can_boost: false,
+                polls: vec![],
+                polls_votes: std::collections::HashMap::new(),
             })
         };
 
@@ -10181,6 +12178,65 @@ mod tests {
 
         assert!(
             super::build_discourse_poll_markdown("", "regular", "always", "", "只有一项").is_err()
+        );
+    }
+
+    #[test]
+    fn composes_advanced_search_query_and_formats_utc_date_offset() {
+        // 1767225600 秒 = 2026-01-01 00:00:00 UTC；减去 7 天应为 2025-12-25
+        assert_eq!(
+            super::format_utc_date_from_epoch_secs(1_767_225_600, 7),
+            "2025-12-25"
+        );
+        // 2026-01-01 本身减去 0 天为 2026-01-01
+        assert_eq!(
+            super::format_utc_date_from_epoch_secs(1_767_225_600, 0),
+            "2026-01-01"
+        );
+
+        let full = super::compose_discourse_search_query(
+            "gpui",
+            super::SearchSortOrder::Likes,
+            Some(super::SearchStatusFilter::Solved),
+            Some("2026-11-25"),
+            true,
+            "@Alice",
+            "rust,桌面端",
+            Some("#develop"),
+        );
+        assert_eq!(
+            full,
+            "gpui in:title status:solved after:2026-11-25 @Alice #develop tags:rust,桌面端 order:likes"
+        );
+
+        // 无关键词也没有实质筛选时，即使排序非 Relevance 也不生成无效的孤立 order token
+        assert_eq!(
+            super::compose_discourse_search_query(
+                "   ",
+                super::SearchSortOrder::Latest,
+                None,
+                None,
+                false,
+                "",
+                "",
+                None,
+            ),
+            ""
+        );
+
+        // 已在原文中手动填写了同前缀 token 时不重复拼接
+        assert_eq!(
+            super::compose_discourse_search_query(
+                "rust status:open @bob order:views",
+                super::SearchSortOrder::Likes,
+                Some(super::SearchStatusFilter::Closed),
+                Some("2026-11-01"),
+                false,
+                "bob",
+                "",
+                None,
+            ),
+            "rust status:open @bob order:views after:2026-11-01"
         );
     }
 }

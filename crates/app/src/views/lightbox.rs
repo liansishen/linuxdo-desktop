@@ -1,8 +1,9 @@
 //! 原生图片缩放灯箱与引用原楼预览弹窗（Stage 2）。
 
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ObjectFit,
-    ParentElement as _, StatefulInteractiveElement as _, Styled, StyledImage as _,
+    AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ObjectFit, ParentElement as _, ScrollEvent, StatefulInteractiveElement as _,
+    Styled, StyledImage as _,
     assets::IconName as LucideIcon,
     component::{
         Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
@@ -20,7 +21,7 @@ use crate::{
 };
 
 impl WorkspaceView {
-    /// 渲染全屏原生图片缩放灯箱（50%~300% 缩放、多图切换、复制原图链接、默认浏览器打开）。
+    /// 渲染全屏原生图片缩放灯箱（50%~400% 滚轮/按钮缩放、拖拽平移、旋转、位图复制、另存为与多图缩略图栏）。
     pub(crate) fn render_lightbox_overlay(
         &self,
         palette: &ClaudePalette,
@@ -37,7 +38,18 @@ impl WorkspaceView {
             current.alt.clone()
         };
         let zoom = lb.zoom_percent;
+        let pan_x = lb.pan_x;
+        let pan_y = lb.pan_y;
+        let busy = lb.image_action_busy;
+        let dragging = lb.dragging;
+        let rotated_arc = lb
+            .rotated_image
+            .as_ref()
+            .filter(|(idx, deg, _)| *idx == lb.current_index && *deg == lb.rotation_deg)
+            .map(|(_, _, img_arc)| img_arc.clone());
         let can_step = total > 1;
+        let thumbs = lb.images.clone();
+        let current_idx = lb.current_index;
 
         Some(
             div()
@@ -47,7 +59,30 @@ impl WorkspaceView {
                 .bg(rgba(0x0B0B0CE8))
                 .flex()
                 .flex_col()
-                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .on_scroll(cx.listener(|view, ev: &ScrollEvent, _, cx| {
+                    cx.stop_propagation();
+                    let dy = f32::from(ev.delta.pixel_delta(px(20.)).y);
+                    if dy > 0.0 {
+                        view.lightbox_zoom(15, false, cx);
+                    } else if dy < 0.0 {
+                        view.lightbox_zoom(-15, false, cx);
+                    }
+                }))
+                .when(dragging, |el| {
+                    el.on_mouse_move(cx.listener(|view, ev: &MouseMoveEvent, _, cx| {
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            view.end_lightbox_drag(cx);
+                            return;
+                        }
+                        view.update_lightbox_drag(ev.position, cx);
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|view, _, _, cx| {
+                            view.end_lightbox_drag(cx);
+                        }),
+                    )
+                })
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|view, _, _, cx| {
@@ -107,7 +142,7 @@ impl WorkspaceView {
                                         .small()
                                         .disabled(zoom <= 50)
                                         .icon(LucideIcon::ZoomOut)
-                                        .tooltip("缩小图片")
+                                        .tooltip("缩小图片 (-)")
                                         .on_click(cx.listener(|view, _, _, cx| {
                                             view.lightbox_zoom(-25, false, cx);
                                         })),
@@ -131,9 +166,9 @@ impl WorkspaceView {
                                     Button::new("lightbox-zoom-in")
                                         .ghost()
                                         .small()
-                                        .disabled(zoom >= 300)
+                                        .disabled(zoom >= 400)
                                         .icon(LucideIcon::ZoomIn)
-                                        .tooltip("放大图片")
+                                        .tooltip("放大图片 (+)")
                                         .on_click(cx.listener(|view, _, _, cx| {
                                             view.lightbox_zoom(25, false, cx);
                                         })),
@@ -142,10 +177,54 @@ impl WorkspaceView {
                                     Button::new("lightbox-zoom-reset")
                                         .ghost()
                                         .small()
-                                        .icon(LucideIcon::RotateCcw)
-                                        .tooltip("重置缩放为 100%")
+                                        .label("1:1")
+                                        .tooltip("重置缩放与平移 (0)")
                                         .on_click(cx.listener(|view, _, _, cx| {
                                             view.lightbox_zoom(0, true, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("lightbox-rotate-left")
+                                        .ghost()
+                                        .small()
+                                        .disabled(busy)
+                                        .icon(LucideIcon::RotateCcw)
+                                        .tooltip("逆时针旋转 90°")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.rotate_lightbox(-90, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("lightbox-rotate-right")
+                                        .ghost()
+                                        .small()
+                                        .disabled(busy)
+                                        .icon(LucideIcon::RotateCw)
+                                        .tooltip("顺时针旋转 90° (R)")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.rotate_lightbox(90, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("lightbox-copy-image")
+                                        .ghost()
+                                        .small()
+                                        .disabled(busy)
+                                        .icon(LucideIcon::Image)
+                                        .tooltip("复制图片位图到剪贴板")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.copy_lightbox_image(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("lightbox-save-image")
+                                        .ghost()
+                                        .small()
+                                        .disabled(busy)
+                                        .icon(LucideIcon::Download)
+                                        .tooltip("另存图片到本地...")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.save_lightbox_image(cx);
                                         })),
                                 )
                                 .child(
@@ -184,51 +263,54 @@ impl WorkspaceView {
                                 ),
                         ),
                 )
-                // 中央图片视口（含左右切换按钮）
+                // 中央图片视口（支持滚轮缩放、左键拖拽平移、旋转显示及左右切换）
                 .child(
                     div()
                         .relative()
                         .flex_1()
                         .min_h_0()
                         .w_full()
+                        .overflow_hidden()
                         .flex()
                         .items_center()
                         .justify_center()
                         .p_4()
-                        .child(if zoom == 100 {
+                        .child({
+                            let rendered_img = match rotated_arc {
+                                Some(arc) => img(arc),
+                                None => img(img_url),
+                            };
+                            let styled_img = if zoom == 100 {
+                                rendered_img
+                                    .max_w(px(1140.))
+                                    .max_h(px(if can_step { 650. } else { 720. }))
+                                    .rounded(px(6.))
+                                    .object_fit(ObjectFit::Contain)
+                            } else {
+                                let scale = f32::from(zoom) / 100.0;
+                                rendered_img
+                                    .w(px(960.0 * scale))
+                                    .h(px(620.0 * scale))
+                                    .rounded(px(6.))
+                                    .object_fit(ObjectFit::Contain)
+                            };
                             div()
-                                .id("lightbox-stage-fit")
+                                .id("lightbox-stage-drag")
+                                .relative()
+                                .left(px(pan_x))
+                                .top(px(pan_y))
+                                .cursor_grab()
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .child(
-                                    img(img_url)
-                                        .max_w(px(1140.))
-                                        .max_h(px(720.))
-                                        .rounded(px(6.))
-                                        .object_fit(ObjectFit::Contain),
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|view, ev: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        view.begin_lightbox_drag(ev.position, cx);
+                                    }),
                                 )
-                                .into_any_element()
-                        } else {
-                            let scale = f32::from(zoom) / 100.0;
-                            let target_w = px(960.0 * scale);
-                            let target_h = px(640.0 * scale);
-                            div()
-                                .id("lightbox-stage-zoomed")
-                                .max_w_full()
-                                .max_h_full()
-                                .overflow_scroll()
-                                .p_2()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .child(
-                                    img(img_url)
-                                        .w(target_w)
-                                        .h(target_h)
-                                        .rounded(px(6.))
-                                        .object_fit(ObjectFit::Contain),
-                                )
-                                .into_any_element()
+                                .child(styled_img)
                         })
                         .when(can_step, |stage| {
                             stage
@@ -290,6 +372,52 @@ impl WorkspaceView {
                                 )
                         }),
                 )
+                // 多图底部缩略图导航条
+                .when(can_step, |root| {
+                    root.child(
+                        h_flex()
+                            .id("lightbox-thumb-strip")
+                            .w_full()
+                            .h(px(68.))
+                            .flex_shrink_0()
+                            .px_4()
+                            .items_center()
+                            .justify_center()
+                            .gap_2()
+                            .bg(rgba(0x161618DD))
+                            .border_t_1()
+                            .border_color(rgba(0xFFFFFF18))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .children(thumbs.into_iter().enumerate().map(|(idx, thumb)| {
+                                let is_cur = idx == current_idx;
+                                div()
+                                    .id(("lightbox-thumb", idx))
+                                    .w(px(48.))
+                                    .h(px(48.))
+                                    .flex_shrink_0()
+                                    .rounded(px(6.))
+                                    .overflow_hidden()
+                                    .cursor_pointer()
+                                    .bg(rgba(0x2A2A2ECC))
+                                    .border_2()
+                                    .border_color(if is_cur {
+                                        palette.accent
+                                    } else {
+                                        rgba(0xFFFFFF24).into()
+                                    })
+                                    .opacity(if is_cur { 1.0 } else { 0.65 })
+                                    .hover(|s| s.opacity(1.0))
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.lightbox_select_index(idx, cx);
+                                    }))
+                                    .child(
+                                        img(thumb.src)
+                                            .size_full()
+                                            .object_fit(ObjectFit::Cover),
+                                    )
+                            })),
+                    )
+                })
                 .into_any_element(),
         )
     }
@@ -308,7 +436,6 @@ impl WorkspaceView {
             .filter(|n| !n.trim().is_empty())
             .unwrap_or(&post.username);
         let post_no = post.post_number;
-        let post_id_usize = post.id as usize;
         let weak_view = cx.weak_entity();
 
         Some(
@@ -427,9 +554,9 @@ impl WorkspaceView {
                                         .max_h(px(360.))
                                         .overflow_y_scroll()
                                         .p_4()
-                                        .child(Self::render_post_content_blocks(
+                                        .child(self.render_post_content_blocks(
                                             "quoted-preview-block",
-                                            post_id_usize,
+                                            post,
                                             &preview.content_blocks,
                                             &preview.images,
                                             preview.topic_id,
