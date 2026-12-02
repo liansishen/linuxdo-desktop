@@ -27,11 +27,33 @@ impl FontPreset {
     }
 }
 
+/// 界面主题模式偏好。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeModePreference {
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeModePreference {
+    /// 返回面向用户展示的中文名称。
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::System => "跟随系统",
+            Self::Light => "暖阳浅色",
+            Self::Dark => "暖炭深色",
+        }
+    }
+}
+
 /// 持久化桌面端偏好设置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     pub dark_mode: bool,
+    pub theme_mode: Option<ThemeModePreference>,
+    pub pure_black_dark: bool,
     pub font_preset: FontPreset,
     pub custom_font_family: String,
     pub font_scale_percent: u16,
@@ -40,11 +62,24 @@ pub struct AppSettings {
     pub minimize_to_tray: bool,
     pub remember_tabs: bool,
     pub compact_card_density: bool,
+    pub card_title_font_size: u8,
     pub show_topic_avatar: bool,
+    pub show_topic_author_name: bool,
+    pub show_topic_created_time: bool,
     pub show_topic_tags: bool,
     pub show_topic_category: bool,
+    pub show_topic_stats_replies: bool,
+    pub show_topic_stats_likes: bool,
+    pub show_topic_stats_views: bool,
+    pub show_topic_excerpt: bool,
     pub auto_jump_last_read: bool,
     pub docked_composer: bool,
+    pub display_pangu_spacing: bool,
+    pub open_external_links_in_webview: bool,
+    pub auto_fetch_topic_updates: bool,
+    pub show_filtered_notice: bool,
+    pub clipboard_link_detection: bool,
+    pub clear_cache_on_exit: bool,
     pub anonymous_share_links: bool,
     pub auto_report_read_timings: bool,
     pub windows_toast_enabled: bool,
@@ -65,12 +100,21 @@ pub struct AppSettings {
     pub shortcut_prev_topic: String,
     pub shortcut_close_tab: String,
     pub shortcut_open_settings: String,
+    pub shortcut_toggle_rail: String,
+    pub shortcut_pin_tab: String,
+    pub shortcut_scroll_top: String,
+    pub shortcut_scroll_bottom: String,
+    pub shortcut_like_topic: String,
+    pub shortcut_bookmark_topic: String,
+    pub shortcut_toggle_theme: String,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             dark_mode: false,
+            theme_mode: None,
+            pure_black_dark: false,
             font_preset: FontPreset::WenkaiScreen,
             custom_font_family: String::new(),
             font_scale_percent: 100,
@@ -79,11 +123,24 @@ impl Default for AppSettings {
             minimize_to_tray: false,
             remember_tabs: true,
             compact_card_density: true,
+            card_title_font_size: 15,
             show_topic_avatar: true,
+            show_topic_author_name: true,
+            show_topic_created_time: true,
             show_topic_tags: true,
             show_topic_category: true,
+            show_topic_stats_replies: true,
+            show_topic_stats_likes: true,
+            show_topic_stats_views: true,
+            show_topic_excerpt: false,
             auto_jump_last_read: true,
             docked_composer: true,
+            display_pangu_spacing: false,
+            open_external_links_in_webview: false,
+            auto_fetch_topic_updates: true,
+            show_filtered_notice: true,
+            clipboard_link_detection: true,
+            clear_cache_on_exit: false,
             anonymous_share_links: false,
             auto_report_read_timings: true,
             windows_toast_enabled: true,
@@ -104,6 +161,13 @@ impl Default for AppSettings {
             shortcut_prev_topic: "K".to_string(),
             shortcut_close_tab: "Ctrl+W".to_string(),
             shortcut_open_settings: "Ctrl+,".to_string(),
+            shortcut_toggle_rail: "Ctrl+B".to_string(),
+            shortcut_pin_tab: "Ctrl+Shift+P".to_string(),
+            shortcut_scroll_top: "G".to_string(),
+            shortcut_scroll_bottom: "Shift+G".to_string(),
+            shortcut_like_topic: "L".to_string(),
+            shortcut_bookmark_topic: "B".to_string(),
+            shortcut_toggle_theme: "Ctrl+Shift+T".to_string(),
         }
     }
 }
@@ -120,11 +184,21 @@ pub struct SettingsBackupEnvelope {
 }
 
 impl AppSettings {
+    /// 返回生效的主题模式偏好；若旧版配置尚未写入 `theme_mode`，自动依据 `dark_mode` 迁移。
+    pub fn effective_theme_mode(&self) -> ThemeModePreference {
+        self.theme_mode.unwrap_or(if self.dark_mode {
+            ThemeModePreference::Dark
+        } else {
+            ThemeModePreference::Light
+        })
+    }
+
     /// 规范化所有数值范围与列表空白项。
     pub fn normalized(&self) -> Self {
         let mut out = self.clone();
         out.font_scale_percent = out.font_scale_percent.clamp(80, 150);
         out.body_font_scale_percent = out.body_font_scale_percent.clamp(80, 150);
+        out.card_title_font_size = out.card_title_font_size.clamp(13, 18);
         out.custom_font_family = out.custom_font_family.trim().to_string();
         out.proxy_url = out.proxy_url.trim().to_string();
         out.blocked_keywords = out
@@ -150,29 +224,27 @@ impl AppSettings {
         }
 
         let defaults = Self::default();
-        if out.shortcut_search.trim().is_empty() {
-            out.shortcut_search = defaults.shortcut_search;
-        }
-        if out.shortcut_refresh.trim().is_empty() {
-            out.shortcut_refresh = defaults.shortcut_refresh;
-        }
-        if out.shortcut_new_topic.trim().is_empty() {
-            out.shortcut_new_topic = defaults.shortcut_new_topic;
-        }
-        if out.shortcut_reply.trim().is_empty() {
-            out.shortcut_reply = defaults.shortcut_reply;
-        }
-        if out.shortcut_next_topic.trim().is_empty() {
-            out.shortcut_next_topic = defaults.shortcut_next_topic;
-        }
-        if out.shortcut_prev_topic.trim().is_empty() {
-            out.shortcut_prev_topic = defaults.shortcut_prev_topic;
-        }
-        if out.shortcut_close_tab.trim().is_empty() {
-            out.shortcut_close_tab = defaults.shortcut_close_tab;
-        }
-        if out.shortcut_open_settings.trim().is_empty() {
-            out.shortcut_open_settings = defaults.shortcut_open_settings;
+        let pairs: [(&mut String, String); 15] = [
+            (&mut out.shortcut_search, defaults.shortcut_search),
+            (&mut out.shortcut_refresh, defaults.shortcut_refresh),
+            (&mut out.shortcut_new_topic, defaults.shortcut_new_topic),
+            (&mut out.shortcut_reply, defaults.shortcut_reply),
+            (&mut out.shortcut_next_topic, defaults.shortcut_next_topic),
+            (&mut out.shortcut_prev_topic, defaults.shortcut_prev_topic),
+            (&mut out.shortcut_close_tab, defaults.shortcut_close_tab),
+            (&mut out.shortcut_open_settings, defaults.shortcut_open_settings),
+            (&mut out.shortcut_toggle_rail, defaults.shortcut_toggle_rail),
+            (&mut out.shortcut_pin_tab, defaults.shortcut_pin_tab),
+            (&mut out.shortcut_scroll_top, defaults.shortcut_scroll_top),
+            (&mut out.shortcut_scroll_bottom, defaults.shortcut_scroll_bottom),
+            (&mut out.shortcut_like_topic, defaults.shortcut_like_topic),
+            (&mut out.shortcut_bookmark_topic, defaults.shortcut_bookmark_topic),
+            (&mut out.shortcut_toggle_theme, defaults.shortcut_toggle_theme),
+        ];
+        for (target, fallback) in pairs {
+            if target.trim().is_empty() {
+                *target = fallback;
+            }
         }
         out
     }
@@ -209,29 +281,41 @@ pub fn import_settings_backup_json(raw: &str) -> Result<AppSettings> {
 
 #[cfg(test)]
 mod extended_settings_tests {
-    use super::{AppSettings, export_settings_backup_json, import_settings_backup_json};
+    use super::{
+        AppSettings, ThemeModePreference, export_settings_backup_json, import_settings_backup_json,
+    };
 
     #[test]
     fn missing_fields_fall_back_to_sensible_defaults() {
-        let minimal = r#"{"dark_mode":true,"font_scale_percent":220}"#;
+        let minimal = r#"{"dark_mode":true,"font_scale_percent":220,"card_title_font_size":99}"#;
         let parsed: AppSettings = serde_json::from_str(minimal).expect("反序列化最小 JSON");
         let norm = parsed.normalized();
         assert!(norm.dark_mode);
+        assert_eq!(norm.effective_theme_mode(), ThemeModePreference::Dark);
         assert_eq!(norm.font_scale_percent, 150);
         assert_eq!(norm.body_font_scale_percent, 100);
+        assert_eq!(norm.card_title_font_size, 18);
         assert!(norm.auto_jump_last_read);
         assert!(norm.docked_composer);
         assert!(norm.windows_toast_enabled);
         assert!(!norm.auto_load_on_startup);
+        assert!(norm.auto_fetch_topic_updates);
+        assert!(norm.clipboard_link_detection);
+        assert!(!norm.display_pangu_spacing);
         assert_eq!(norm.shortcut_search, "Ctrl+K");
+        assert_eq!(norm.shortcut_toggle_rail, "Ctrl+B");
+        assert_eq!(norm.shortcut_scroll_bottom, "Shift+G");
     }
 
     #[test]
     fn backup_export_and_import_round_trip() {
         let original = AppSettings {
             dark_mode: true,
+            theme_mode: Some(ThemeModePreference::System),
+            pure_black_dark: true,
             custom_font_family: "  JetBrains Mono ".to_string(),
             body_font_scale_percent: 60,
+            card_title_font_size: 8,
             blocked_keywords: vec![" 广告 ".to_string(), "".to_string()],
             blocked_usernames: vec!["@spammer".to_string()],
             proxy_enabled: true,
@@ -240,6 +324,9 @@ mod extended_settings_tests {
         };
         let exported = export_settings_backup_json(&original).expect("导出配置");
         let imported = import_settings_backup_json(&exported).expect("导入配置");
+        assert_eq!(imported.effective_theme_mode(), ThemeModePreference::System);
+        assert!(imported.pure_black_dark);
+        assert_eq!(imported.card_title_font_size, 13);
         assert_eq!(imported.custom_font_family, "JetBrains Mono");
         assert_eq!(imported.body_font_scale_percent, 80);
         assert_eq!(imported.blocked_keywords, vec!["广告"]);

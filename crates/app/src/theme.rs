@@ -3,10 +3,18 @@
 use std::{borrow::Cow, collections::HashSet};
 
 use gpui_kit::{
-    App, Global, Hsla, Rgba, SharedString, px, rgb, rgba,
+    App, Global, Hsla, Rgba, SharedString, WindowAppearance, px, rgb, rgba,
     component::{Theme, ThemeMode},
 };
 use linuxdo_core::settings::FontPreset;
+
+/// 根据系统窗口外观判断是否属于深色系。
+pub fn is_window_appearance_dark(appearance: WindowAppearance) -> bool {
+    matches!(
+        appearance,
+        WindowAppearance::Dark | WindowAppearance::VibrantDark
+    )
+}
 
 /// Claude 人文温润设计令牌。
 #[derive(Debug, Clone, Copy)]
@@ -35,7 +43,13 @@ impl Global for ClaudePalette {}
 
 impl ClaudePalette {
     /// 根据明暗模式构建对应的 Claude 设计令牌。
+    #[allow(dead_code)]
     pub fn resolve(dark: bool) -> Self {
+        Self::resolve_with_options(dark, false)
+    }
+
+    /// 根据明暗模式及纯黑（OLED）选项构建对应的 Claude 设计令牌。
+    pub fn resolve_with_options(dark: bool, pure_black: bool) -> Self {
         if !dark {
             Self {
                 dark: false,
@@ -56,6 +70,27 @@ impl ClaudePalette {
                 success: rgb(0x2E7D32).into(),
                 warning: rgb(0xD97706).into(),
                 error: rgb(0xC93B2B).into(),
+            }
+        } else if pure_black {
+            Self {
+                dark: true,
+                background: rgb(0x000000).into(),
+                surface1: rgb(0x0D0D0D).into(),
+                surface2: rgb(0x161616).into(),
+                surface3: rgb(0x222222).into(),
+                text_primary: rgb(0xF0EDE6).into(),
+                text_secondary: rgb(0xB8B0A5).into(),
+                text_muted: rgb(0x7D756C).into(),
+                border: rgb(0x262626).into(),
+                border_strong: rgb(0x3A3A3A).into(),
+                accent: rgb(0xE07A5F).into(),
+                accent_hover: rgb(0xEA8A70).into(),
+                accent_active: rgb(0xCF694E).into(),
+                accent_soft: rgba(0xE07A5F26).into(),
+                on_accent: rgb(0x000000).into(),
+                success: rgb(0x52B788).into(),
+                warning: rgb(0xE5A93C).into(),
+                error: rgb(0xE76F51).into(),
             }
         } else {
             Self {
@@ -184,9 +219,10 @@ pub fn resolve_ui_font_family(
     }
 }
 
-/// 运行时动态切换主题明暗、字体预设、自定义字体与全局字号缩放百分比。
+/// 运行时动态切换主题明暗、纯黑（OLED）选项、字体预设、自定义字体与全局字号缩放百分比。
 pub fn apply_appearance_settings(
     dark: bool,
+    pure_black: bool,
     font_preset: FontPreset,
     custom_font_family: &str,
     scale_percent: u16,
@@ -208,7 +244,7 @@ pub fn apply_appearance_settings(
         mono_font,
     });
 
-    apply_claude_theme(dark, cx);
+    apply_claude_theme(dark, pure_black, cx);
     let scale = f32::from(scale_percent.clamp(80, 150)) / 100.0;
     Theme::update(cx, |theme| {
         theme.font_size = px(15.5 * scale);
@@ -220,8 +256,8 @@ pub fn apply_appearance_settings(
 ///
 /// 必须先调用 [`Theme::change`] 切换明暗预设，再通过独立的 [`Theme::update`] 覆写色板，
 /// 避免预设重新覆盖自定义颜色与字体配置。
-pub fn apply_claude_theme(dark: bool, cx: &mut App) {
-    let palette = ClaudePalette::resolve(dark);
+pub fn apply_claude_theme(dark: bool, pure_black: bool, cx: &mut App) {
+    let palette = ClaudePalette::resolve_with_options(dark, pure_black);
     let font_cfg = cx.try_global::<UiFontConfig>().cloned();
     cx.set_global(palette);
 
@@ -413,5 +449,23 @@ mod tests {
             resolve_ui_font_family(FontPreset::WenkaiScreen, "   ", "LXGW WenKai Screen").as_ref(),
             "LXGW WenKai Screen"
         );
+    }
+
+    #[test]
+    fn pure_black_palette_overrides_dark_surfaces() {
+        let normal_dark = ClaudePalette::resolve_with_options(true, false);
+        let oled_dark = ClaudePalette::resolve_with_options(true, true);
+        let light_with_flag = ClaudePalette::resolve_with_options(false, true);
+
+        let oled_bg: gpui_kit::Hsla = gpui_kit::rgb(0x000000).into();
+        let oled_surface1: gpui_kit::Hsla = gpui_kit::rgb(0x0D0D0D).into();
+        let light_bg: gpui_kit::Hsla = gpui_kit::rgb(0xFAF8F5).into();
+
+        assert!(normal_dark.dark);
+        assert!(oled_dark.dark);
+        assert_eq!(oled_dark.background, oled_bg);
+        assert_eq!(oled_dark.surface1, oled_surface1);
+        assert_ne!(normal_dark.background, oled_dark.background);
+        assert_eq!(light_with_flag.background, light_bg);
     }
 }

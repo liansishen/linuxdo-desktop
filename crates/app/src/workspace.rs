@@ -16,7 +16,8 @@ use gpui_kit::{
     AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, KeystrokeEvent, ListAlignment, ListState, MouseButton,
     MouseMoveEvent, ParentElement as _, Pixels, Point, Render, ScrollHandle, SharedString,
-    Styled, Subscription, Window, WindowBounds, div, point, prelude::FluentBuilder as _, px,
+    Styled, Subscription, Window, WindowAppearance, WindowBounds, div, point,
+    prelude::FluentBuilder as _, px,
     component::{
         ActiveTheme as _, ResizableState, WindowExt as _, h_flex, h_resizable,
         input::{InputEvent, InputState, TextareaState},
@@ -36,12 +37,13 @@ use linuxdo_core::{
     local_state::{
         AccountProfileSlot, LocalAppState, WindowStateMode, save_local_state,
     },
-    paths::webview2_user_data_dir,
+    logging::read_recent_log_lines,
+    paths::{app_data_dir, logs_dir, webview2_user_data_dir},
     settings::{
-        AppSettings, FontPreset, export_settings_backup_json, import_settings_backup_json,
-        save_settings,
+        AppSettings, FontPreset, ThemeModePreference, export_settings_backup_json,
+        import_settings_backup_json, save_settings,
     },
-    shell::open_external_url,
+    shell::{open_external_url, open_local_directory},
 };
 use linuxdo_discourse::{
     BookmarkEntry, ChatMessageItem, CurrentUser, DiscourseClient, DiscourseError, MessageBusEvent,
@@ -52,13 +54,13 @@ use linuxdo_discourse::{
 };
 use linuxdo_media::{DiskMediaCache, MediaCacheStats};
 use linuxdo_richtext::{
-    CodeBlock, PostImage, TocEntry, extract_code_blocks, extract_html_toc, extract_post_images,
-    preprocess_discourse_html,
+    CodeBlock, PostImage, TocEntry, extract_code_blocks, extract_html_toc,
+    extract_internal_topic_id, extract_post_images, preprocess_discourse_html,
 };
 use tokio::{runtime::Runtime, sync::oneshot};
 use tracing::{debug, info, warn};
 
-use crate::theme::{ClaudePalette, apply_appearance_settings};
+use crate::theme::{ClaudePalette, apply_appearance_settings, is_window_appearance_dark};
 
 /// 站点根地址（支持统一传递给 HTML 预处理、WebView2、浏览器 OAuth 与 Discourse 客户端）。
 pub const SITE_ORIGIN: &str = "https://linux.do";
@@ -249,7 +251,7 @@ pub(crate) enum SettingsCategory {
     DataAbout,
 }
 
-/// 可自定义录键的全局快捷键动作。
+/// 可自定义录键的全局快捷键动作（15 项）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ShortcutAction {
     Search,
@@ -260,6 +262,13 @@ pub(crate) enum ShortcutAction {
     PrevTopic,
     CloseTab,
     OpenSettings,
+    ToggleRail,
+    PinTab,
+    ScrollTop,
+    ScrollBottom,
+    LikeTopic,
+    BookmarkTopic,
+    ToggleTheme,
 }
 
 impl ShortcutAction {
@@ -273,6 +282,13 @@ impl ShortcutAction {
             Self::PrevTopic => "选中上一篇帖子",
             Self::CloseTab => "关闭当前右侧标签页",
             Self::OpenSettings => "打开设置中心标签页",
+            Self::ToggleRail => "展开/收起左侧导航栏",
+            Self::PinTab => "固定/取消固定当前标签页",
+            Self::ScrollTop => "帖子详情滚动回顶部",
+            Self::ScrollBottom => "帖子详情直达底部",
+            Self::LikeTopic => "点赞当前话题主楼",
+            Self::BookmarkTopic => "收藏当前话题",
+            Self::ToggleTheme => "快速切换浅色/深色主题",
         }
     }
 }
@@ -388,6 +404,7 @@ pub(crate) struct ToastState {
     pub level: ToastLevel,
     pub message: String,
     pub action_cf: bool,
+    pub action_topic: Option<(u64, Option<u32>)>,
     pub persist: bool,
 }
 
@@ -775,13 +792,13 @@ fn build_ordered_categories(categories: &[SiteCategory]) -> Vec<OrderedCategory>
     ordered
 }
 
-/// 按输入关键词、标题屏蔽词与屏蔽用户名就地过滤已加载话题，返回匹配下标列表。
-fn filter_loaded_topics_with_rules(
+/// 按输入关键词、标题屏蔽词与屏蔽用户名就地过滤已加载话题，返回匹配下标与被规则屏蔽的条数。
+fn filter_loaded_topics_with_stats(
     topics: &[TopicListItem],
     query: &str,
     blocked_keywords: &[String],
     blocked_usernames: &[String],
-) -> Vec<usize> {
+) -> (Vec<usize>, usize) {
     let normalized = query.trim().to_ascii_lowercase();
     let terms: Vec<&str> = normalized.split_whitespace().collect();
     let kw_rules: Vec<String> = blocked_keywords
@@ -795,50 +812,66 @@ fn filter_loaded_topics_with_rules(
         .filter(|s| !s.is_empty())
         .collect();
 
-    topics
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, item)| {
-            let title = item.title.to_ascii_lowercase();
-            let author = item.author_username.to_ascii_lowercase();
-            let author_name = item
-                .author_name
-                .as_deref()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let excerpt = item
-                .excerpt
-                .as_deref()
-                .unwrap_or("")
-                .to_ascii_lowercase();
+    let mut blocked_count = 0usize;
+    let mut indices = Vec::with_capacity(topics.len());
 
-            if user_rules
-                .iter()
-                .any(|u| author == *u || (!author_name.is_empty() && author_name == *u))
-            {
-                return None;
-            }
-            if kw_rules
-                .iter()
-                .any(|kw| title.contains(kw) || excerpt.contains(kw))
-            {
-                return None;
-            }
+    for (idx, item) in topics.iter().enumerate() {
+        let title = item.title.to_ascii_lowercase();
+        let author = item.author_username.to_ascii_lowercase();
+        let author_name = item
+            .author_name
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let excerpt = item
+            .excerpt
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
 
-            if terms.is_empty() {
-                return Some(idx);
-            }
-            let tags_joined = item.tags.join(" ").to_ascii_lowercase();
-            let all_match = terms.iter().all(|term| {
-                title.contains(term)
-                    || author.contains(term)
-                    || author_name.contains(term)
-                    || excerpt.contains(term)
-                    || tags_joined.contains(term)
-            });
-            if all_match { Some(idx) } else { None }
-        })
-        .collect()
+        if user_rules
+            .iter()
+            .any(|u| author == *u || (!author_name.is_empty() && author_name == *u))
+        {
+            blocked_count += 1;
+            continue;
+        }
+        if kw_rules
+            .iter()
+            .any(|kw| title.contains(kw) || excerpt.contains(kw))
+        {
+            blocked_count += 1;
+            continue;
+        }
+
+        if terms.is_empty() {
+            indices.push(idx);
+            continue;
+        }
+        let tags_joined = item.tags.join(" ").to_ascii_lowercase();
+        let all_match = terms.iter().all(|term| {
+            title.contains(term)
+                || author.contains(term)
+                || author_name.contains(term)
+                || excerpt.contains(term)
+                || tags_joined.contains(term)
+        });
+        if all_match {
+            indices.push(idx);
+        }
+    }
+
+    (indices, blocked_count)
+}
+
+#[cfg(test)]
+fn filter_loaded_topics_with_rules(
+    topics: &[TopicListItem],
+    query: &str,
+    blocked_keywords: &[String],
+    blocked_usernames: &[String],
+) -> Vec<usize> {
+    filter_loaded_topics_with_stats(topics, query, blocked_keywords, blocked_usernames).0
 }
 
 #[cfg(test)]
@@ -928,6 +961,7 @@ pub struct WorkspaceView {
     // 中栏话题列表
     pub(crate) topics: Vec<TopicListItem>,
     pub(crate) filtered_indices: Vec<usize>,
+    pub(crate) blocked_filtered_count: usize,
     pub(crate) has_more_topics: bool,
     next_topics_page: u32,
     pub(crate) topics_loading: bool,
@@ -997,6 +1031,8 @@ pub struct WorkspaceView {
     pub(crate) settings_backup_input: Entity<TextareaState>,
     pub(crate) recording_shortcut: Option<ShortcutAction>,
     pending_settings_inputs_sync: bool,
+    last_detected_clipboard_text: Option<String>,
+    pub(crate) recent_logs_preview: String,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -1112,18 +1148,60 @@ impl WorkspaceView {
                 Self::on_settings_search_input_event,
             ),
             cx.observe_window_bounds(window, Self::on_window_bounds_changed),
+            cx.observe_window_appearance(window, Self::on_window_appearance_changed),
+            cx.observe_window_activation(window, Self::on_window_activation_changed),
+            cx.on_app_quit(|view, _cx| {
+                let mut layout_snapshot = view.local_state.clone();
+                layout_snapshot.layout = view.local_state.layout.normalized();
+                let clear_cache = view.app_settings.clear_cache_on_exit;
+                let media_cache = Arc::clone(&view.media_cache);
+                let tokio_rt = Arc::clone(&view.tokio_rt);
+                async move {
+                    let _ = spawn_blocking_io(&tokio_rt, move || {
+                        if let Err(err) = save_local_state(&layout_snapshot) {
+                            warn!("退出前持久化窗口布局失败: {err:#}");
+                        }
+                        if clear_cache {
+                            if let Err(err) = media_cache.clear_all() {
+                                warn!("退出自动清理图片缓存失败: {err:#}");
+                            } else {
+                                info!("已根据设置于退出前清理媒体缓存");
+                            }
+                        }
+                    })
+                    .await;
+                }
+            }),
             key_intercept_sub,
         ];
 
+        let initial_dark = Self::resolve_effective_dark(&initial_settings, window.appearance());
+        if initial_dark != initial_settings.dark_mode
+            || matches!(
+                initial_settings.effective_theme_mode(),
+                ThemeModePreference::System
+            )
+        {
+            apply_appearance_settings(
+                initial_dark,
+                initial_settings.pure_black_dark,
+                initial_settings.font_preset,
+                &initial_settings.custom_font_family,
+                initial_settings.font_scale_percent,
+                cx,
+            );
+        }
+
         let (message_bus, mb_rx) = spawn_message_bus(&tokio_rt, client.clone());
         let media_stats_cache = media_cache.stats();
+        let initial_logs_preview = read_recent_log_lines(60);
 
         let mut view = Self {
             tokio_rt,
             client,
             media_cache,
             media_stats_cache,
-            dark_mode: initial_settings.dark_mode,
+            dark_mode: initial_dark,
             app_settings: initial_settings.clone(),
             local_state: initial_local_state,
 
@@ -1165,6 +1243,7 @@ impl WorkspaceView {
                 level: ToastLevel::Info,
                 message: "正在加载本地会话与社区动态...".to_string(),
                 action_cf: false,
+                action_topic: None,
                 persist: true,
             }),
             toast_gen: 0,
@@ -1183,6 +1262,7 @@ impl WorkspaceView {
 
             topics: Vec::new(),
             filtered_indices: Vec::new(),
+            blocked_filtered_count: 0,
             has_more_topics: false,
             next_topics_page: 1,
             topics_loading: true,
@@ -1250,6 +1330,8 @@ impl WorkspaceView {
             settings_backup_input,
             recording_shortcut: None,
             pending_settings_inputs_sync: true,
+            last_detected_clipboard_text: None,
+            recent_logs_preview: initial_logs_preview,
 
             _subscriptions: subscriptions,
         };
@@ -1297,6 +1379,65 @@ impl WorkspaceView {
     fn on_window_bounds_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_layout_from_window(window);
         self.schedule_layout_persist(cx);
+    }
+
+    fn resolve_effective_dark(settings: &AppSettings, appearance: WindowAppearance) -> bool {
+        match settings.effective_theme_mode() {
+            ThemeModePreference::System => is_window_appearance_dark(appearance),
+            ThemeModePreference::Light => false,
+            ThemeModePreference::Dark => true,
+        }
+    }
+
+    fn on_window_appearance_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(
+            self.app_settings.effective_theme_mode(),
+            ThemeModePreference::System
+        ) {
+            return;
+        }
+        let next_dark = is_window_appearance_dark(window.appearance());
+        if self.dark_mode != next_dark {
+            self.dark_mode = next_dark;
+            self.app_settings.dark_mode = next_dark;
+            self.apply_and_persist_appearance(cx);
+            cx.notify();
+        }
+    }
+
+    fn on_window_activation_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.app_settings.clipboard_link_detection || !window.is_window_active() {
+            return;
+        }
+        let Some(text) = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .map(|s| s.trim().to_string())
+        else {
+            return;
+        };
+        if text.is_empty()
+            || text.contains('\n')
+            || text.contains('\r')
+            || !(text.starts_with("https://") || text.starts_with("http://"))
+        {
+            return;
+        }
+        if self.last_detected_clipboard_text.as_deref() == Some(text.as_str()) {
+            return;
+        }
+        let Some((topic_id, post_number)) = extract_internal_topic_id(&text, SITE_ORIGIN) else {
+            return;
+        };
+        self.last_detected_clipboard_text = Some(text);
+        if self.selected_topic_id == Some(topic_id) {
+            return;
+        }
+        let label = match post_number {
+            Some(p) => format!("检测到剪贴板中的 Linux.do 话题链接（#{topic_id} · {p} 楼）"),
+            None => format!("检测到剪贴板中的 Linux.do 话题链接（#{topic_id}）"),
+        };
+        self.push_clipboard_topic_toast(topic_id, post_number, label, cx);
     }
 
     fn schedule_layout_persist(&mut self, cx: &mut Context<Self>) {
@@ -1389,6 +1530,12 @@ impl WorkspaceView {
 
     pub(crate) fn scroll_detail_to_top(&mut self, cx: &mut Context<Self>) {
         self.detail_scroll_handle.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    pub(crate) fn scroll_detail_to_bottom(&mut self, cx: &mut Context<Self>) {
+        let max_y = f32::from(self.detail_scroll_handle.max_offset().y).max(0.0);
+        self.detail_scroll_handle.set_offset(point(px(0.), px(-max_y)));
         cx.notify();
     }
 
@@ -1802,6 +1949,21 @@ impl WorkspaceView {
         {
             return true;
         }
+        if matches_shortcut_spec(&self.app_settings.shortcut_toggle_rail, &event.keystroke) {
+            self.toggle_rail_expanded(cx);
+            return true;
+        }
+        if matches_shortcut_spec(&self.app_settings.shortcut_pin_tab, &event.keystroke)
+            && let Some(kind) = self.active_tab.clone()
+            && matches!(kind, WorkspaceTabKind::Topic(_))
+        {
+            self.toggle_pin_workspace_tab(&kind, cx);
+            return true;
+        }
+        if matches_shortcut_spec(&self.app_settings.shortcut_toggle_theme, &event.keystroke) {
+            self.toggle_theme(cx);
+            return true;
+        }
         if !focused_in_input {
             if matches_shortcut_spec(&self.app_settings.shortcut_next_topic, &event.keystroke) {
                 self.step_topic_selection(1, cx);
@@ -1811,12 +1973,37 @@ impl WorkspaceView {
                 self.step_topic_selection(-1, cx);
                 return true;
             }
-            if matches_shortcut_spec(&self.app_settings.shortcut_reply, &event.keystroke)
-                && self.detail.is_some()
-                && matches!(self.active_tab, None | Some(WorkspaceTabKind::Topic(_)))
-            {
-                self.open_reply_composer(None, None, window, cx);
-                return true;
+            let in_topic_detail =
+                self.detail.is_some() && matches!(self.active_tab, None | Some(WorkspaceTabKind::Topic(_)));
+            if in_topic_detail {
+                if matches_shortcut_spec(&self.app_settings.shortcut_scroll_bottom, &event.keystroke)
+                {
+                    self.scroll_detail_to_bottom(cx);
+                    return true;
+                }
+                if matches_shortcut_spec(&self.app_settings.shortcut_scroll_top, &event.keystroke) {
+                    self.scroll_detail_to_top(cx);
+                    return true;
+                }
+                if matches_shortcut_spec(&self.app_settings.shortcut_reply, &event.keystroke) {
+                    self.open_reply_composer(None, None, window, cx);
+                    return true;
+                }
+                if matches_shortcut_spec(&self.app_settings.shortcut_like_topic, &event.keystroke)
+                    && let Some(op_id) = self
+                        .detail
+                        .as_ref()
+                        .and_then(|d| d.rendered_posts.first())
+                        .map(|rp| rp.post.id)
+                {
+                    self.toggle_post_like(op_id, cx);
+                    return true;
+                }
+                if matches_shortcut_spec(&self.app_settings.shortcut_bookmark_topic, &event.keystroke)
+                {
+                    self.toggle_topic_bookmark(cx);
+                    return true;
+                }
             }
         }
         false
@@ -2233,6 +2420,7 @@ impl WorkspaceView {
         self.save_active_tab_scroll_and_cache();
         self.upsert_open_tab(WorkspaceTabKind::Settings, "设置中心", "settings");
         self.active_tab = Some(WorkspaceTabKind::Settings);
+        self.recent_logs_preview = read_recent_log_lines(60);
         self.refresh_media_cache_stats(cx);
         cx.notify();
     }
@@ -2276,12 +2464,208 @@ impl WorkspaceView {
     fn apply_and_persist_appearance(&self, cx: &mut Context<Self>) {
         apply_appearance_settings(
             self.dark_mode,
+            self.app_settings.pure_black_dark,
             self.app_settings.font_preset,
             &self.app_settings.custom_font_family,
             self.app_settings.font_scale_percent,
             cx,
         );
         self.persist_settings_async();
+    }
+
+    pub(crate) fn set_theme_mode(
+        &mut self,
+        mode: ThemeModePreference,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.app_settings.theme_mode = Some(mode);
+        let effective_dark = Self::resolve_effective_dark(&self.app_settings, window.appearance());
+        self.dark_mode = effective_dark;
+        if !matches!(mode, ThemeModePreference::System) {
+            self.app_settings.dark_mode = effective_dark;
+        }
+        self.apply_and_persist_appearance(cx);
+        self.show_notice(format!("主题模式已切换为：{}", mode.display_name()), cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_pure_black_dark(&mut self, cx: &mut Context<Self>) {
+        self.app_settings.pure_black_dark = !self.app_settings.pure_black_dark;
+        self.apply_and_persist_appearance(cx);
+        cx.notify();
+    }
+
+    fn toggle_bool_setting(
+        &mut self,
+        cx: &mut Context<Self>,
+        selector: impl FnOnce(&mut AppSettings) -> &mut bool,
+    ) {
+        let flag = selector(&mut self.app_settings);
+        *flag = !*flag;
+        self.persist_settings_async();
+        cx.notify();
+    }
+
+    pub(crate) fn set_card_title_font_size(&mut self, size_px: u8, cx: &mut Context<Self>) {
+        self.app_settings.card_title_font_size = size_px.clamp(13, 18);
+        self.persist_settings_async();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_show_topic_author_name(&mut self, cx: &mut Context<Self>) {
+        self.toggle_bool_setting(cx, |s| &mut s.show_topic_author_name);
+    }
+
+    pub(crate) fn toggle_show_topic_created_time(&mut self, cx: &mut Context<Self>) {
+        self.toggle_bool_setting(cx, |s| &mut s.show_topic_created_time);
+    }
+
+    pub(crate) fn toggle_show_topic_stats_replies(&mut self, cx: &mut Context<Self>) {
+        self.toggle_bool_setting(cx, |s| &mut s.show_topic_stats_replies);
+    }
+
+    pub(crate) fn toggle_show_topic_stats_likes(&mut self, cx: &mut Context<Self>) {
+        self.toggle_bool_setting(cx, |s| &mut s.show_topic_stats_likes);
+    }
+
+    pub(crate) fn toggle_show_topic_stats_views(&mut self, cx: &mut Context<Self>) {
+        self.toggle_bool_setting(cx, |s| &mut s.show_topic_stats_views);
+    }
+
+    pub(crate) fn toggle_show_topic_excerpt(&mut self, cx: &mut Context<Self>) {
+        self.toggle_bool_setting(cx, |s| &mut s.show_topic_excerpt);
+    }
+
+    pub(crate) fn reset_topic_card_style(&mut self, cx: &mut Context<Self>) {
+        let def = AppSettings::default();
+        self.app_settings.compact_card_density = def.compact_card_density;
+        self.app_settings.card_title_font_size = def.card_title_font_size;
+        self.app_settings.show_topic_avatar = def.show_topic_avatar;
+        self.app_settings.show_topic_author_name = def.show_topic_author_name;
+        self.app_settings.show_topic_created_time = def.show_topic_created_time;
+        self.app_settings.show_topic_category = def.show_topic_category;
+        self.app_settings.show_topic_tags = def.show_topic_tags;
+        self.app_settings.show_topic_stats_replies = def.show_topic_stats_replies;
+        self.app_settings.show_topic_stats_likes = def.show_topic_stats_likes;
+        self.app_settings.show_topic_stats_views = def.show_topic_stats_views;
+        self.app_settings.show_topic_excerpt = def.show_topic_excerpt;
+        self.persist_settings_async();
+        self.show_notice("已恢复话题卡片默认显示样式", cx);
+    }
+
+    pub(crate) fn toggle_display_pangu_spacing(&mut self, cx: &mut Context<Self>) {
+        self.toggle_bool_setting(cx, |s| &mut s.display_pangu_spacing);
+    }
+
+    pub(crate) fn toggle_open_external_links_in_webview(&mut self, cx: &mut Context<Self>) {
+        self.toggle_bool_setting(cx, |s| &mut s.open_external_links_in_webview);
+    }
+
+    pub(crate) fn toggle_auto_fetch_topic_updates(&mut self, cx: &mut Context<Self>) {
+        self.toggle_bool_setting(cx, |s| &mut s.auto_fetch_topic_updates);
+    }
+
+    pub(crate) fn toggle_show_filtered_notice(&mut self, cx: &mut Context<Self>) {
+        self.toggle_bool_setting(cx, |s| &mut s.show_filtered_notice);
+    }
+
+    pub(crate) fn toggle_clipboard_link_detection(&mut self, cx: &mut Context<Self>) {
+        self.toggle_bool_setting(cx, |s| &mut s.clipboard_link_detection);
+    }
+
+    pub(crate) fn toggle_clear_cache_on_exit(&mut self, cx: &mut Context<Self>) {
+        self.toggle_bool_setting(cx, |s| &mut s.clear_cache_on_exit);
+    }
+
+    pub(crate) fn toggle_auto_cf_verify(&mut self, cx: &mut Context<Self>) {
+        self.toggle_bool_setting(cx, |s| &mut s.auto_cf_verify);
+    }
+
+    pub(crate) fn refresh_recent_logs_preview(&mut self, cx: &mut Context<Self>) {
+        self.recent_logs_preview = read_recent_log_lines(60);
+        cx.notify();
+    }
+
+    pub(crate) fn open_logs_folder(&mut self, cx: &mut Context<Self>) {
+        let dir = logs_dir();
+        if let Err(err) = std::fs::create_dir_all(&dir).and_then(|()| {
+            open_local_directory(&dir).map_err(std::io::Error::other)
+        }) {
+            self.show_error(format!("打开日志目录失败: {err}"), false, cx);
+        }
+    }
+
+    pub(crate) fn open_data_folder(&mut self, cx: &mut Context<Self>) {
+        let dir = app_data_dir();
+        if let Err(err) = std::fs::create_dir_all(&dir).and_then(|()| {
+            open_local_directory(&dir).map_err(std::io::Error::other)
+        }) {
+            self.show_error(format!("打开本地数据目录失败: {err}"), false, cx);
+        }
+    }
+
+    /// 统一打开外部链接：支持按用户设置分流到内置 WebView2 浏览器或系统默认浏览器。
+    pub(crate) fn open_external_link(
+        &mut self,
+        raw_url: &str,
+        title: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = raw_url.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+            if let Err(err) = open_external_url(trimmed) {
+                self.show_error(format!("打开链接失败（{trimmed}）: {err:#}"), false, cx);
+            }
+            return;
+        }
+        if !self.app_settings.open_external_links_in_webview {
+            if let Err(err) = open_external_url(trimmed) {
+                self.show_error(format!("打开外部浏览器失败（{trimmed}）: {err:#}"), false, cx);
+            }
+            return;
+        }
+
+        let target_url = trimmed.to_string();
+        let window_title = title.into();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let url_clone = target_url.clone();
+            let res = spawn_blocking_io(&tokio_rt, move || {
+                let dir = webview2_user_data_dir();
+                let cancel = Arc::new(AtomicBool::new(false));
+                run_webview_auth_cancellable(
+                    SITE_ORIGIN,
+                    AuthMode::WebBrowser {
+                        url: url_clone,
+                        title: window_title,
+                    },
+                    &dir,
+                    cancel,
+                )
+            })
+            .await;
+
+            let failed = match res {
+                Ok(Ok(_)) => None,
+                Ok(Err(err)) => Some(format!("{err:#}")),
+                Err(err) => Some(format!("{err:#}")),
+            };
+            if let Some(err_msg) = failed {
+                warn!(url = %target_url, error = %err_msg, "内置 WebView2 浏览失败，回退至系统浏览器");
+                if let Err(ext_err) = open_external_url(&target_url) {
+                    let _ = this.update(cx, |view, cx| {
+                        view.show_error(
+                            format!("打开链接失败（{target_url}）: {ext_err:#}"),
+                            false,
+                            cx,
+                        );
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn set_settings_category(
@@ -2292,6 +2676,9 @@ impl WorkspaceView {
         if self.settings_category != category {
             self.settings_category = category;
             self.recording_shortcut = None;
+            if matches!(category, SettingsCategory::NetworkProxy) {
+                self.recent_logs_preview = read_recent_log_lines(60);
+            }
             cx.notify();
         }
     }
@@ -2591,6 +2978,13 @@ impl WorkspaceView {
             ShortcutAction::PrevTopic => self.app_settings.shortcut_prev_topic = combo,
             ShortcutAction::CloseTab => self.app_settings.shortcut_close_tab = combo,
             ShortcutAction::OpenSettings => self.app_settings.shortcut_open_settings = combo,
+            ShortcutAction::ToggleRail => self.app_settings.shortcut_toggle_rail = combo,
+            ShortcutAction::PinTab => self.app_settings.shortcut_pin_tab = combo,
+            ShortcutAction::ScrollTop => self.app_settings.shortcut_scroll_top = combo,
+            ShortcutAction::ScrollBottom => self.app_settings.shortcut_scroll_bottom = combo,
+            ShortcutAction::LikeTopic => self.app_settings.shortcut_like_topic = combo,
+            ShortcutAction::BookmarkTopic => self.app_settings.shortcut_bookmark_topic = combo,
+            ShortcutAction::ToggleTheme => self.app_settings.shortcut_toggle_theme = combo,
         }
         self.persist_settings_async();
         cx.notify();
@@ -2606,6 +3000,13 @@ impl WorkspaceView {
         self.app_settings.shortcut_prev_topic = def.shortcut_prev_topic;
         self.app_settings.shortcut_close_tab = def.shortcut_close_tab;
         self.app_settings.shortcut_open_settings = def.shortcut_open_settings;
+        self.app_settings.shortcut_toggle_rail = def.shortcut_toggle_rail;
+        self.app_settings.shortcut_pin_tab = def.shortcut_pin_tab;
+        self.app_settings.shortcut_scroll_top = def.shortcut_scroll_top;
+        self.app_settings.shortcut_scroll_bottom = def.shortcut_scroll_bottom;
+        self.app_settings.shortcut_like_topic = def.shortcut_like_topic;
+        self.app_settings.shortcut_bookmark_topic = def.shortcut_bookmark_topic;
+        self.app_settings.shortcut_toggle_theme = def.shortcut_toggle_theme;
         self.recording_shortcut = None;
         self.persist_settings_async();
         self.show_notice("已恢复全部默认快捷键", cx);
@@ -2665,7 +3066,7 @@ impl WorkspaceView {
         match import_settings_backup_json(raw) {
             Ok(imported) => {
                 let _ = self.client.set_proxy(imported.active_proxy_url());
-                self.dark_mode = imported.dark_mode;
+                self.dark_mode = Self::resolve_effective_dark(&imported, window.appearance());
                 self.reading_rail_visible = imported.show_reading_rail;
                 self.app_settings = imported;
                 self.sync_settings_inputs(window, cx);
@@ -3362,6 +3763,9 @@ impl WorkspaceView {
             && let Ok(tid) = tid_str.parse::<u64>()
             && self.selected_topic_id == Some(tid)
         {
+            if !self.app_settings.auto_fetch_topic_updates {
+                return;
+            }
             let kind = ev.data.get("type").and_then(|v| v.as_str()).unwrap_or("");
             if matches!(kind, "created" | "revised")
                 && let Some(post_id) = ev.data.get("id").and_then(|v| v.as_u64())
@@ -4578,13 +4982,44 @@ impl WorkspaceView {
         }
     }
 
-    /// 推送顶部居中 CFluxDo 语义胶囊提示；同文案防抖仅重置定时，不重复闪烁。
     pub(crate) fn push_toast(
         &mut self,
         level: ToastLevel,
         msg: impl Into<String>,
         action_cf: bool,
         persist: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_toast_with_topic(level, msg, action_cf, None, persist, 0, cx);
+    }
+
+    fn push_clipboard_topic_toast(
+        &mut self,
+        topic_id: u64,
+        post_number: Option<u32>,
+        msg: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_toast_with_topic(
+            ToastLevel::Info,
+            msg,
+            false,
+            Some((topic_id, post_number)),
+            false,
+            8,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_toast_with_topic(
+        &mut self,
+        level: ToastLevel,
+        msg: impl Into<String>,
+        action_cf: bool,
+        action_topic: Option<(u64, Option<u32>)>,
+        persist: bool,
+        custom_secs: u64,
         cx: &mut Context<Self>,
     ) {
         let message = msg.into();
@@ -4594,14 +5029,19 @@ impl WorkspaceView {
             level,
             message,
             action_cf,
+            action_topic,
             persist,
         });
         cx.notify();
 
         if !persist {
-            let secs = match level {
-                ToastLevel::Info | ToastLevel::Success => 3,
-                ToastLevel::Warning | ToastLevel::Error => 5,
+            let secs = if custom_secs > 0 {
+                custom_secs
+            } else {
+                match level {
+                    ToastLevel::Info | ToastLevel::Success => 3,
+                    ToastLevel::Warning | ToastLevel::Error => 5,
+                }
             };
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
@@ -5044,12 +5484,14 @@ impl WorkspaceView {
     }
 
     fn recompute_filtered_indices(&mut self) {
-        self.filtered_indices = filter_loaded_topics_with_rules(
+        let (indices, blocked_count) = filter_loaded_topics_with_stats(
             &self.topics,
             &self.search_query,
             &self.app_settings.blocked_keywords,
             &self.app_settings.blocked_usernames,
         );
+        self.filtered_indices = indices;
+        self.blocked_filtered_count = blocked_count;
     }
 
     fn category_tuple(&self) -> Option<(u32, String, Option<String>)> {
@@ -6284,6 +6726,11 @@ impl WorkspaceView {
     pub(crate) fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         self.dark_mode = !self.dark_mode;
         self.app_settings.dark_mode = self.dark_mode;
+        self.app_settings.theme_mode = Some(if self.dark_mode {
+            ThemeModePreference::Dark
+        } else {
+            ThemeModePreference::Light
+        });
         self.apply_and_persist_appearance(cx);
         cx.notify();
     }

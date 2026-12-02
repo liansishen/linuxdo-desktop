@@ -1,8 +1,8 @@
 //! 中栏 Master 话题列表面板（对齐图 1 紧凑卡片 + 变高自适应行 + 已读/未读高对比度 + 触底无感自动翻页）。
 
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    StatefulInteractiveElement as _, Styled, Window,
+    AnyElement, Context, ElementId, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Stateful, StatefulInteractiveElement as _, Styled, Window, Div,
     assets::IconName as LucideIcon,
     component::{
         Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
@@ -14,12 +14,17 @@ use gpui_kit::{
     },
     div, list, prelude::FluentBuilder as _, px,
 };
-use linuxdo_core::time::{TopicAgeBucket, format_relative_cn, format_topic_creation_time};
+use linuxdo_core::{
+    settings::AppSettings,
+    time::{TopicAgeBucket, format_relative_cn, format_topic_creation_time},
+};
+use linuxdo_discourse::{SiteCategory, TopicListItem};
+use linuxdo_richtext::apply_pangu_spacing;
 
 use super::components::{format_compact_count, render_round_avatar};
 use crate::{
     theme::{ClaudePalette, resolve_category_color},
-    workspace::{CfVerifyPhase, WorkspaceView},
+    workspace::{CfVerifyPhase, SettingsCategory, WorkspaceView},
 };
 
 impl WorkspaceView {
@@ -157,6 +162,46 @@ impl WorkspaceView {
             })
             // 3. 38px 快捷分类与激活标签胶囊行
             .child(self.render_category_chips_row(&palette, cx))
+            // 3b. P1 规则屏蔽轻提示条（统计已过滤关键字/用户数，并提供跳转管理入口）
+            .when(
+                self.app_settings.show_filtered_notice && self.blocked_filtered_count > 0,
+                |this| {
+                    let count = self.blocked_filtered_count;
+                    this.child(
+                        h_flex()
+                            .mx_2p5()
+                            .mt_1p5()
+                            .px_2p5()
+                            .py_1()
+                            .rounded(px(8.))
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .bg(palette.surface1)
+                            .border_1()
+                            .border_color(palette.border.opacity(0.8))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_size(px(12.))
+                                    .text_color(palette.text_muted)
+                                    .child(Icon::new(LucideIcon::ShieldAlert).size(px(12.5)))
+                                    .child(format!("已按屏蔽规则隐藏 {count} 篇话题")),
+                            )
+                            .child(
+                                Button::new("manage-filter-rules-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("管理规则")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.settings_category = SettingsCategory::ContentFilter;
+                                        view.open_settings_panel(cx);
+                                    })),
+                            ),
+                    )
+                },
+            )
             // 4. Cloudflare 挑战提醒横幅
             .when(
                 matches!(self.cf_verify_phase, CfVerifyPhase::AutoVerifying)
@@ -501,370 +546,437 @@ impl WorkspaceView {
         let is_fully_read =
             !topic.unseen && topic.unread_posts == 0 && topic.last_read_post_number.is_some();
         let dim_read = is_fully_read && !is_selected;
-
         let category = self.category_map.get(&topic.category_id);
-        let category_name = category
-            .map(|c| c.name.clone())
-            .unwrap_or_else(|| "默认".to_string());
-        let category_color = category
-            .map(|c| resolve_category_color(&c.color, palette.dark))
-            .unwrap_or(palette.accent);
-
-        let author_display_name = topic
-            .author_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&topic.author_username);
-
-        let replies_count = topic.posts_count.saturating_sub(1);
-        let last_reply_rel = format_relative_cn(&topic.last_posted_at);
-        let creation_badge = format_topic_creation_time(&topic.created_at);
-        let reply_hot = !dim_read && (has_unread || replies_count >= 15);
-
         let compact_density = self.app_settings.compact_card_density;
-        let show_avatar = self.app_settings.show_topic_avatar;
-        let show_category = self.app_settings.show_topic_category;
-        let show_tags = self.app_settings.show_topic_tags;
+
+        let card = render_topic_card_visual(
+            ("compact-topic-card", topic_id as usize),
+            topic,
+            category,
+            &self.app_settings,
+            &palette,
+            is_selected,
+            dim_read,
+            has_unread,
+        )
+        .cursor_pointer()
+        .when(!is_selected, |el| el.hover(|s| s.bg(palette.surface2)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|view, _, window, cx| {
+                view.focus_workspace_root(window, cx);
+            }),
+        )
+        .on_click(cx.listener(move |view, _, window, cx| {
+            view.focus_workspace_root(window, cx);
+            view.select_topic(topic_id, None, cx);
+        }));
 
         div()
             .w_full()
             .px_2p5()
             .when(compact_density, |d| d.pb_1p5())
             .when(!compact_density, |d| d.pb_2p5())
-            .child(
-                v_flex()
-                    .id(("compact-topic-card", topic_id as usize))
-                    .relative()
-                    .w_full()
-                    .when(compact_density, |c| c.gap_2().px_3().py_2p5())
-                    .when(!compact_density, |c| c.gap_2p5().px_3p5().py_3p5())
-                    .rounded(px(10.))
-                    .cursor_pointer()
-                    .bg(if is_selected {
-                        palette.accent_soft
-                    } else {
-                        palette.surface1
-                    })
-                    .when(!is_selected, |el| el.hover(|s| s.bg(palette.surface2)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|view, _, window, cx| {
-                            view.focus_workspace_root(window, cx);
-                        }),
-                    )
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.focus_workspace_root(window, cx);
-                        view.select_topic(topic_id, None, cx);
-                    }))
-                    .when(is_selected, |card| {
-                        card.child(
+            .child(card)
+            .into_any_element()
+    }
+}
+
+/// 共用话题卡片视觉渲染器（同时驱动中栏列表与设置中心实时预览）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_topic_card_visual(
+    dom_id: impl Into<ElementId>,
+    topic: &TopicListItem,
+    category: Option<&SiteCategory>,
+    settings: &AppSettings,
+    palette: &ClaudePalette,
+    is_selected: bool,
+    dim_read: bool,
+    has_unread: bool,
+) -> Stateful<Div> {
+    let category_name = category
+        .map(|c| c.name.clone())
+        .unwrap_or_else(|| "默认".to_string());
+    let category_color = category
+        .map(|c| resolve_category_color(&c.color, palette.dark))
+        .unwrap_or(palette.accent);
+
+    let author_display_name = topic
+        .author_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&topic.author_username);
+
+    let replies_count = topic.posts_count.saturating_sub(1);
+    let last_reply_rel = format_relative_cn(&topic.last_posted_at);
+    let creation_badge = format_topic_creation_time(&topic.created_at);
+    let reply_hot = !dim_read && (has_unread || replies_count >= 15);
+
+    let compact_density = settings.compact_card_density;
+    let title_px = f32::from(settings.card_title_font_size.clamp(13, 18));
+    let title_line_h = (title_px * 1.42).round();
+    let display_title = if settings.display_pangu_spacing {
+        apply_pangu_spacing(&topic.title)
+    } else {
+        topic.title.clone()
+    };
+    let excerpt_text = if settings.show_topic_excerpt {
+        topic.excerpt.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|s| {
+            if settings.display_pangu_spacing {
+                apply_pangu_spacing(s)
+            } else {
+                s.to_string()
+            }
+        })
+    } else {
+        None
+    };
+
+    let show_meta_top_row = settings.show_topic_author_name || settings.show_topic_created_time;
+    let show_any_stats = settings.show_topic_stats_views
+        || settings.show_topic_stats_likes
+        || settings.show_topic_stats_replies;
+
+    v_flex()
+        .id(dom_id)
+        .relative()
+        .w_full()
+        .when(compact_density, |c| c.gap_2().px_3().py_2p5())
+        .when(!compact_density, |c| c.gap_2p5().px_3p5().py_3p5())
+        .rounded(px(10.))
+        .bg(if is_selected {
+            palette.accent_soft
+        } else {
+            palette.surface1
+        })
+        .when(is_selected, |card| {
+            card.child(
+                div()
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(12.))
+                    .bottom(px(12.))
+                    .w(px(3.))
+                    .rounded_r_full()
+                    .bg(palette.accent),
+            )
+        })
+        // 上层：状态小标 + 自适应 1~2 行标题 + 右上角未读标记
+        .child(
+            h_flex()
+                .w_full()
+                .items_start()
+                .justify_between()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_start()
+                        .gap_1p5()
+                        .when(topic.pinned, |row| {
+                            row.child(
+                                div().mt(px(3.)).flex_shrink_0().child(
+                                    Icon::new(LucideIcon::Pin)
+                                        .size(px(14.))
+                                        .text_color(if dim_read {
+                                            palette.text_muted
+                                        } else {
+                                            palette.accent
+                                        }),
+                                ),
+                            )
+                        })
+                        .when(topic.has_accepted_answer, |row| {
+                            row.child(
+                                div().mt(px(3.)).flex_shrink_0().child(
+                                    Icon::new(LucideIcon::SquareCheck)
+                                        .size(px(15.))
+                                        .text_color(if dim_read {
+                                            palette.success.opacity(0.45)
+                                        } else {
+                                            palette.success
+                                        }),
+                                ),
+                            )
+                        })
+                        .when(topic.closed, |row| {
+                            row.child(
+                                div().mt(px(3.)).flex_shrink_0().child(
+                                    Icon::new(LucideIcon::Lock)
+                                        .size(px(14.))
+                                        .text_color(if dim_read {
+                                            palette.text_muted
+                                        } else {
+                                            palette.text_secondary
+                                        }),
+                                ),
+                            )
+                        })
+                        .child(
                             div()
-                                .absolute()
-                                .left(px(0.))
-                                .top(px(12.))
-                                .bottom(px(12.))
-                                .w(px(3.))
-                                .rounded_r_full()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(title_px))
+                                .line_height(px(title_line_h))
+                                .max_h(px(title_line_h * 2.0))
+                                .overflow_hidden()
+                                .when(!dim_read, |el| el.font_semibold())
+                                .text_color(if dim_read {
+                                    palette.text_muted
+                                } else {
+                                    palette.text_primary
+                                })
+                                .child(display_title),
+                        ),
+                )
+                .when(has_unread, |row| {
+                    if topic.unread_posts > 0 {
+                        row.child(
+                            div()
+                                .mt(px(2.))
+                                .px_1p5()
+                                .py(px(1.))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(palette.accent_soft)
+                                .text_size(px(11.5))
+                                .font_semibold()
+                                .text_color(palette.accent)
+                                .child(topic.unread_posts.to_string()),
+                        )
+                    } else {
+                        row.child(
+                            div()
+                                .mt(px(6.))
+                                .w(px(7.))
+                                .h(px(7.))
+                                .flex_shrink_0()
+                                .rounded_full()
                                 .bg(palette.accent),
                         )
+                    }
+                }),
+        )
+        // 可选 2 行正文摘要
+        .when_some(excerpt_text, |card, excerpt| {
+            let excerpt_px = (title_px - 2.5).max(11.5);
+            let excerpt_lh = (excerpt_px * 1.45).round();
+            card.child(
+                div()
+                    .w_full()
+                    .text_size(px(excerpt_px))
+                    .line_height(px(excerpt_lh))
+                    .max_h(px(excerpt_lh * 2.0))
+                    .overflow_hidden()
+                    .text_color(if dim_read {
+                        palette.text_muted.opacity(0.75)
+                    } else {
+                        palette.text_muted
                     })
-                    // 上层：状态小标 + 自适应 1~2 行标题 + 右上角未读标记
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_start()
-                            .justify_between()
-                            .gap_2()
-                            .child(
+                    .child(excerpt),
+            )
+        })
+        // 下层：可选 36px 圆形发帖人头像 + 右侧两小行（昵称+时间 / 板块+标签+统计）
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap_2p5()
+                .when(settings.show_topic_avatar, |row| {
+                    row.child(
+                        div()
+                            .opacity(if dim_read { 0.62 } else { 1.0 })
+                            .child(render_round_avatar(
+                                topic.author_avatar_url.as_deref(),
+                                author_display_name,
+                                px(36.),
+                                palette,
+                                None,
+                                false,
+                            )),
+                    )
+                })
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(3.))
+                        // 上小行：左 = 发帖人昵称，右 = 发帖时间着色 · 最后回复相对时间
+                        .when(show_meta_top_row, |col| {
+                            col.child(
                                 h_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .items_start()
-                                    .gap_1p5()
-                                    .when(topic.pinned, |row| {
-                                        row.child(
-                                            div().mt(px(3.)).flex_shrink_0().child(
-                                                Icon::new(LucideIcon::Pin)
-                                                    .size(px(14.))
-                                                    .text_color(if dim_read {
-                                                        palette.text_muted
-                                                    } else {
-                                                        palette.accent
-                                                    }),
-                                            ),
-                                        )
-                                    })
-                                    .when(topic.has_accepted_answer, |row| {
-                                        row.child(
-                                            div().mt(px(3.)).flex_shrink_0().child(
-                                                Icon::new(LucideIcon::SquareCheck)
-                                                    .size(px(15.))
-                                                    .text_color(if dim_read {
-                                                        palette.success.opacity(0.45)
-                                                    } else {
-                                                        palette.success
-                                                    }),
-                                            ),
-                                        )
-                                    })
-                                    .when(topic.closed, |row| {
-                                        row.child(
-                                            div().mt(px(3.)).flex_shrink_0().child(
-                                                Icon::new(LucideIcon::Lock)
-                                                    .size(px(14.))
-                                                    .text_color(if dim_read {
-                                                        palette.text_muted
-                                                    } else {
-                                                        palette.text_secondary
-                                                    }),
-                                            ),
-                                        )
-                                    })
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .text_size(px(15.5))
-                                            .line_height(px(22.))
-                                            .max_h(px(44.))
-                                            .overflow_hidden()
+                                            .truncate()
+                                            .text_size(px(13.5))
                                             .when(!dim_read, |el| el.font_semibold())
                                             .text_color(if dim_read {
                                                 palette.text_muted
                                             } else {
                                                 palette.text_primary
                                             })
-                                            .child(topic.title.clone()),
-                                    ),
+                                            .when(settings.show_topic_author_name, |el| {
+                                                el.child(author_display_name.to_string())
+                                            }),
+                                    )
+                                    .when(settings.show_topic_created_time, |row| {
+                                        row.child(
+                                            h_flex()
+                                                .flex_shrink_0()
+                                                .items_center()
+                                                .gap_1()
+                                                .text_size(px(12.5))
+                                                .text_color(palette.text_muted)
+                                                .map(|times| match creation_badge {
+                                                    Some((ref age_text, bucket)) => {
+                                                        let age_color = match bucket {
+                                                            TopicAgeBucket::Today => palette.accent,
+                                                            TopicAgeBucket::WithinWeek => {
+                                                                palette.success
+                                                            }
+                                                            TopicAgeBucket::WithinMonth => {
+                                                                palette.text_secondary
+                                                            }
+                                                            TopicAgeBucket::Older => {
+                                                                palette.text_muted
+                                                            }
+                                                        };
+                                                        let final_age_color = if dim_read {
+                                                            age_color.opacity(0.65)
+                                                        } else {
+                                                            age_color
+                                                        };
+                                                        times
+                                                            .child(
+                                                                div()
+                                                                    .text_color(final_age_color)
+                                                                    .child(age_text.clone()),
+                                                            )
+                                                            .child("·")
+                                                            .child(last_reply_rel)
+                                                    }
+                                                    None => times.child(last_reply_rel),
+                                                }),
+                                        )
+                                    }),
                             )
-                            .when(has_unread, |row| {
-                                if topic.unread_posts > 0 {
-                                    row.child(
-                                        div()
-                                            .mt(px(2.))
-                                            .px_1p5()
-                                            .py(px(1.))
-                                            .flex_shrink_0()
-                                            .rounded_full()
-                                            .bg(palette.accent_soft)
-                                            .text_size(px(11.5))
-                                            .font_semibold()
-                                            .text_color(palette.accent)
-                                            .child(topic.unread_posts.to_string()),
-                                    )
-                                } else {
-                                    row.child(
-                                        div()
-                                            .mt(px(6.))
-                                            .w(px(7.))
-                                            .h(px(7.))
-                                            .flex_shrink_0()
-                                            .rounded_full()
-                                            .bg(palette.accent),
-                                    )
-                                }
-                            }),
-                    )
-                    // 下层：可选 36px 圆形发帖人头像 + 右侧两小行（昵称+时间 / 板块+标签+三项统计）
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap_2p5()
-                            .when(show_avatar, |row| {
-                                row.child(
-                                    div()
-                                        .opacity(if dim_read { 0.62 } else { 1.0 })
-                                        .child(render_round_avatar(
-                                            topic.author_avatar_url.as_deref(),
-                                            author_display_name,
-                                            px(36.),
-                                            &palette,
-                                            None,
-                                            false,
-                                        )),
-                                )
-                            })
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(px(3.))
-                                    // 上小行：左 = 发帖人昵称，右 = 发帖时间着色 · 最后回复相对时间
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_size(px(13.5))
-                                                    .when(!dim_read, |el| el.font_semibold())
-                                                    .text_color(if dim_read {
-                                                        palette.text_muted
-                                                    } else {
-                                                        palette.text_primary
-                                                    })
-                                                    .child(author_display_name.to_string()),
-                                            )
-                                            .child(
+                        })
+                        // 下小行：左 = 8x8 板块小方色块/名称 + 纯文字 #标签，右 = 浏览/点赞/回复
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .overflow_hidden()
+                                        .when(settings.show_topic_category, |row| {
+                                            row.child(
                                                 h_flex()
-                                                    .flex_shrink_0()
                                                     .items_center()
                                                     .gap_1()
+                                                    .flex_shrink_0()
+                                                    .child(
+                                                        div()
+                                                            .w(px(8.))
+                                                            .h(px(8.))
+                                                            .rounded(px(2.))
+                                                            .bg(if dim_read {
+                                                                category_color.opacity(0.55)
+                                                            } else {
+                                                                category_color
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.5))
+                                                            .text_color(if dim_read {
+                                                                palette.text_muted
+                                                            } else {
+                                                                palette.text_secondary
+                                                            })
+                                                            .child(category_name),
+                                                    ),
+                                            )
+                                        })
+                                        .when(settings.show_topic_tags, |row| {
+                                            row.children(topic.tags.iter().take(4).map(|tag| {
+                                                div()
+                                                    .flex_shrink_0()
                                                     .text_size(px(12.5))
                                                     .text_color(palette.text_muted)
-                                                    .map(|times| match creation_badge {
-                                                        Some((ref age_text, bucket)) => {
-                                                            let age_color = match bucket {
-                                                                TopicAgeBucket::Today => {
-                                                                    palette.accent
-                                                                }
-                                                                TopicAgeBucket::WithinWeek => {
-                                                                    palette.success
-                                                                }
-                                                                TopicAgeBucket::WithinMonth => {
-                                                                    palette.text_secondary
-                                                                }
-                                                                TopicAgeBucket::Older => {
-                                                                    palette.text_muted
-                                                                }
-                                                            };
-                                                            let final_age_color = if dim_read {
-                                                                age_color.opacity(0.65)
-                                                            } else {
-                                                                age_color
-                                                            };
-                                                            times
-                                                                .child(
-                                                                    div()
-                                                                        .text_color(final_age_color)
-                                                                        .child(age_text.clone()),
-                                                                )
-                                                                .child("·")
-                                                                .child(last_reply_rel)
-                                                        }
-                                                        None => times.child(last_reply_rel),
-                                                    }),
-                                            ),
-                                    )
-                                    // 下小行：左 = 8x8 板块小方色块/名称 + 纯文字 #标签，右 = 浏览/点赞/回复
-                                    .child(
+                                                    .child(format!("#{tag}"))
+                                            }))
+                                        }),
+                                )
+                                .when(show_any_stats, |row| {
+                                    row.child(
                                         h_flex()
-                                            .w_full()
+                                            .flex_shrink_0()
                                             .items_center()
-                                            .justify_between()
                                             .gap_2()
-                                            .child(
-                                                h_flex()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .items_center()
-                                                    .gap_1p5()
-                                                    .overflow_hidden()
-                                                    .when(show_category, |row| {
-                                                        row.child(
-                                                            h_flex()
-                                                                .items_center()
-                                                                .gap_1()
-                                                                .flex_shrink_0()
-                                                                .child(
-                                                                    div()
-                                                                        .w(px(8.))
-                                                                        .h(px(8.))
-                                                                        .rounded(px(2.))
-                                                                        .bg(if dim_read {
-                                                                            category_color
-                                                                                .opacity(0.55)
-                                                                        } else {
-                                                                            category_color
-                                                                        }),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .text_size(px(12.5))
-                                                                        .text_color(if dim_read {
-                                                                            palette.text_muted
-                                                                        } else {
-                                                                            palette.text_secondary
-                                                                        })
-                                                                        .child(category_name),
-                                                                ),
-                                                        )
-                                                    })
-                                                    .when(show_tags, |row| {
-                                                        row.children(topic.tags.iter().take(4).map(
-                                                            |tag| {
-                                                                div()
-                                                                    .flex_shrink_0()
-                                                                    .text_size(px(12.5))
-                                                                    .text_color(palette.text_muted)
-                                                                    .child(format!("#{tag}"))
-                                                            },
-                                                        ))
-                                                    }),
-                                            )
-                                            .child(
-                                                h_flex()
-                                                    .flex_shrink_0()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .text_size(px(12.5))
-                                                    .child(
-                                                        h_flex()
-                                                            .items_center()
-                                                            .gap_0p5()
-                                                            .text_color(palette.text_muted)
-                                                            .child(
-                                                                Icon::new(LucideIcon::Eye)
-                                                                    .size(px(13.)),
-                                                            )
-                                                            .child(format_compact_count(
-                                                                topic.views,
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        h_flex()
-                                                            .items_center()
-                                                            .gap_0p5()
-                                                            .text_color(palette.text_muted)
-                                                            .child(
-                                                                Icon::new(LucideIcon::Heart)
-                                                                    .size(px(13.)),
-                                                            )
-                                                            .child(format_compact_count(
-                                                                topic.like_count,
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        h_flex()
-                                                            .items_center()
-                                                            .gap_0p5()
-                                                            .text_color(if reply_hot {
-                                                                palette.accent
-                                                            } else {
-                                                                palette.text_muted
-                                                            })
-                                                            .child(
-                                                                Icon::new(
-                                                                    LucideIcon::MessageSquare,
-                                                                )
+                                            .text_size(px(12.5))
+                                            .when(settings.show_topic_stats_views, |stats| {
+                                                stats.child(
+                                                    h_flex()
+                                                        .items_center()
+                                                        .gap_0p5()
+                                                        .text_color(palette.text_muted)
+                                                        .child(
+                                                            Icon::new(LucideIcon::Eye)
                                                                 .size(px(13.)),
-                                                            )
-                                                            .child(format_compact_count(
-                                                                replies_count,
-                                                            )),
-                                                    ),
-                                            ),
-                                    ),
-                            ),
-                    ),
-            )
-            .into_any_element()
-    }
+                                                        )
+                                                        .child(format_compact_count(topic.views)),
+                                                )
+                                            })
+                                            .when(settings.show_topic_stats_likes, |stats| {
+                                                stats.child(
+                                                    h_flex()
+                                                        .items_center()
+                                                        .gap_0p5()
+                                                        .text_color(palette.text_muted)
+                                                        .child(
+                                                            Icon::new(LucideIcon::Heart)
+                                                                .size(px(13.)),
+                                                        )
+                                                        .child(format_compact_count(
+                                                            topic.like_count,
+                                                        )),
+                                                )
+                                            })
+                                            .when(settings.show_topic_stats_replies, |stats| {
+                                                stats.child(
+                                                    h_flex()
+                                                        .items_center()
+                                                        .gap_0p5()
+                                                        .text_color(if reply_hot {
+                                                            palette.accent
+                                                        } else {
+                                                            palette.text_muted
+                                                        })
+                                                        .child(
+                                                            Icon::new(LucideIcon::MessageSquare)
+                                                                .size(px(13.)),
+                                                        )
+                                                        .child(format_compact_count(replies_count)),
+                                                )
+                                            }),
+                                    )
+                                }),
+                        ),
+                ),
+        )
 }

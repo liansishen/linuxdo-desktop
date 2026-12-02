@@ -16,9 +16,11 @@ use gpui_kit::{
     },
     div, img, prelude::FluentBuilder as _, px, rgba,
 };
-use linuxdo_core::{shell::open_external_url, time::format_relative_cn};
+use linuxdo_core::time::format_relative_cn;
 use linuxdo_discourse::TopicDetailData;
-use linuxdo_richtext::{CodeBlock, extract_internal_topic_id};
+use linuxdo_richtext::{
+    CodeBlock, apply_pangu_spacing, apply_pangu_spacing_html, extract_internal_topic_id,
+};
 
 use super::components::{format_compact_count, render_category_icon, render_round_avatar};
 use crate::{
@@ -286,6 +288,9 @@ impl WorkspaceView {
                                                                             let highlighted = self
                                                                                 .highlighted_post_number
                                                                                 == Some(rp.post.post_number);
+                                                                            let pangu_on = self
+                                                                                .app_settings
+                                                                                .display_pangu_spacing;
                                                                             Self::render_post_item(
                                                                                 detail.id,
                                                                                 rp,
@@ -293,6 +298,7 @@ impl WorkspaceView {
                                                                                 picker_open,
                                                                                 highlighted,
                                                                                 body_font_px,
+                                                                                pangu_on,
                                                                                 &palette,
                                                                                 weak_view.clone(),
                                                                             )
@@ -804,6 +810,12 @@ impl WorkspaceView {
         let replies_count = detail.posts_count.saturating_sub(1);
         let topic_web_url = format!("{SITE_ORIGIN}/t/{}/{}", detail.slug, detail.id);
 
+        let display_detail_title = if self.app_settings.display_pangu_spacing {
+            apply_pangu_spacing(&detail.title)
+        } else {
+            detail.title.clone()
+        };
+
         v_flex()
             .pb_4()
             .gap_2p5()
@@ -823,7 +835,7 @@ impl WorkspaceView {
                             .line_height(px(30.))
                             .font_bold()
                             .text_color(palette.text_primary)
-                            .child(detail.title.clone()),
+                            .child(display_detail_title),
                     )
                     .child(
                         h_flex()
@@ -964,13 +976,11 @@ impl WorkspaceView {
                                         .small()
                                         .icon(IconName::ExternalLink)
                                         .on_click(cx.listener(move |view, _, _, cx| {
-                                            if let Err(err) = open_external_url(&topic_web_url) {
-                                                view.show_error(
-                                                    format!("打开外部浏览器失败: {err:#}"),
-                                                    false,
-                                                    cx,
-                                                );
-                                            }
+                                            view.open_external_link(
+                                                &topic_web_url,
+                                                "话题原文 - Linux.do",
+                                                cx,
+                                            );
                                         })),
                                 )
                             })
@@ -1176,6 +1186,7 @@ impl WorkspaceView {
         reaction_picker_open: bool,
         highlighted: bool,
         body_font_px: f32,
+        pangu_spacing: bool,
         palette: &ClaudePalette,
         weak_view: WeakEntity<Self>,
     ) -> impl IntoElement {
@@ -1379,8 +1390,16 @@ impl WorkspaceView {
                     ),
             )
             // 2. 通透舒适的正文区
-            .child(
-                TextView::html(("post-body", post_id_usize), rendered.clean_html.clone())
+            .child({
+                let display_html: SharedString = if pangu_spacing {
+                    apply_pangu_spacing_html(rendered.clean_html.as_ref()).into()
+                } else {
+                    rendered.clean_html.clone()
+                };
+                TextView::html(
+                    ("post-body", post_id_usize * 2 + usize::from(pangu_spacing)),
+                    display_html,
+                )
                     .w_full()
                     .text_size(px(body_font_px))
                     .line_height(px(body_font_px * 1.65))
@@ -1391,8 +1410,8 @@ impl WorkspaceView {
                             tracing::debug!(topic_id, url = %url, "点击楼层正文链接");
                             Self::handle_post_link_click(url.as_ref(), &weak_view, cx);
                         }
-                    }),
-            )
+                    })
+            })
             // 2b. 附图缩略预览条（点击任意图打开原生放大灯箱）
             .when(!rendered.images.is_empty(), |post_col| {
                 let all_imgs = rendered.images.clone();
@@ -2178,13 +2197,7 @@ impl WorkspaceView {
                         Icon::new(IconName::ExternalLink).size(px(15.)),
                         palette,
                         cx.listener(move |view, _, _, cx| {
-                            if let Err(err) = open_external_url(&topic_web_url) {
-                                view.show_error(
-                                    format!("打开外部浏览器失败: {err:#}"),
-                                    false,
-                                    cx,
-                                );
-                            }
+                            view.open_external_link(&topic_web_url, "话题原文 - Linux.do", cx);
                         }),
                     ))
                     .child(Self::render_rail_bottom_icon(
@@ -2285,12 +2298,9 @@ impl WorkspaceView {
             raw_url.to_string()
         };
 
-        if let Err(err) = open_external_url(&resolved) {
-            let err_msg = format!("打开链接失败（{resolved}）: {err:#}");
-            let _ = weak_view.update(cx, |view, cx| {
-                view.show_error(err_msg, false, cx);
-            });
-        }
+        let _ = weak_view.update(cx, |view, cx| {
+            view.open_external_link(&resolved, "外链浏览 - Linux.do", cx);
+        });
     }
 }
 

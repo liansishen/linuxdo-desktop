@@ -827,6 +827,18 @@ impl WorkspaceView {
                                     })),
                             )
                         })
+                        .when_some(toast.action_topic, |row, (tid, post_no)| {
+                            row.child(
+                                Button::new("toast-open-topic-btn")
+                                    .primary()
+                                    .small()
+                                    .label("打开话题")
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.select_topic(tid, post_no, cx);
+                                        view.clear_toast(cx);
+                                    })),
+                            )
+                        })
                         .child(
                             Button::new("toast-close-btn")
                                 .ghost()

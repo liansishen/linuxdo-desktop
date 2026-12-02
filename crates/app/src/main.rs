@@ -18,14 +18,14 @@ use linuxdo_core::{
     deeplink::{is_discourse_auth_callback, start_deeplink_listener, try_forward_deeplink},
     local_state::{WindowLayoutState, WindowStateMode, load_local_state},
     paths::media_cache_dir,
-    settings::load_settings,
+    settings::{ThemeModePreference, load_settings},
 };
 use linuxdo_discourse::DiscourseClient;
 use linuxdo_media::DiskMediaCache;
 
 use crate::{
     http_adapter::DiscourseGpuiHttpClient,
-    theme::{apply_appearance_settings, init_ui_fonts},
+    theme::{apply_appearance_settings, init_ui_fonts, is_window_appearance_dark},
     workspace::{SITE_ORIGIN, WorkspaceView},
 };
 
@@ -126,8 +126,14 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             init_ui_fonts(cx);
+            let initial_dark = match initial_settings.effective_theme_mode() {
+                ThemeModePreference::System => is_window_appearance_dark(cx.window_appearance()),
+                ThemeModePreference::Light => false,
+                ThemeModePreference::Dark => true,
+            };
             apply_appearance_settings(
-                initial_settings.dark_mode,
+                initial_dark,
+                initial_settings.pure_black_dark,
                 initial_settings.font_preset,
                 &initial_settings.custom_font_family,
                 initial_settings.font_scale_percent,

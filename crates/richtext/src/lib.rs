@@ -1,6 +1,7 @@
 //! 富文本解析、HTML 清洗预处理与文档大纲提取模块。
 
 pub mod html;
+pub mod pangu;
 
 use serde::{Deserialize, Serialize};
 
@@ -8,6 +9,7 @@ pub use html::{
     CodeBlock, PostImage, extract_code_blocks, extract_html_toc, extract_internal_topic_id,
     extract_post_images, preprocess_discourse_html,
 };
+pub use pangu::{apply_pangu_spacing, apply_pangu_spacing_html};
 
 /// 文档大纲目录条目。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

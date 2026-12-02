@@ -13,7 +13,7 @@ use gpui_kit::{
     },
     div, img, prelude::FluentBuilder as _, px, rgb, rgba,
 };
-use linuxdo_core::{shell::open_external_url, time::format_relative_cn};
+use linuxdo_core::time::format_relative_cn;
 
 use super::components::render_round_avatar;
 use crate::{
@@ -162,13 +162,11 @@ impl WorkspaceView {
                                         .small()
                                         .icon(IconName::ExternalLink)
                                         .on_click(cx.listener(move |view, _, _, cx| {
-                                            if let Err(err) = open_external_url(&open_url) {
-                                                view.show_error(
-                                                    format!("在浏览器打开图片失败: {err:#}"),
-                                                    false,
-                                                    cx,
-                                                );
-                                            }
+                                            view.open_external_link(
+                                                &open_url,
+                                                "图片预览 - Linux.do",
+                                                cx,
+                                            );
                                         })),
                                 )
                                 .child(

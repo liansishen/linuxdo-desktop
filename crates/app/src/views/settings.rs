@@ -1,11 +1,11 @@
-//! 右侧标签页双栏可搜索设置中心：左侧 210px 分类目录 + 顶部实时跨类搜索 + 右侧分组详情。
+//! 右侧标签页宽屏双栏可搜索设置中心：左侧 236px 分类目录 + 顶部居中搜索 + 960px 内容画布。
 
 use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled,
     assets::IconName as LucideIcon,
     component::{
-        Icon, IconName, Sizable as _, StyledExt as _,
+        Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
         button::{Button, ButtonVariants as _},
         h_flex,
         input::{Input, Textarea},
@@ -13,22 +13,75 @@ use gpui_kit::{
     },
     div, prelude::FluentBuilder as _, px, rgba,
 };
-use linuxdo_core::settings::FontPreset;
+use linuxdo_core::settings::{FontPreset, ThemeModePreference};
+use linuxdo_discourse::{SiteCategory, TopicListItem};
+use linuxdo_richtext::apply_pangu_spacing;
 
+use super::topic_list::render_topic_card_visual;
 use crate::{
     theme::ClaudePalette,
-    workspace::{SettingsCategory, ShortcutAction, WorkspaceView},
+    workspace::{CfVerifyPhase, SettingsCategory, ShortcutAction, WorkspaceView},
 };
 
 struct CategoryNavMeta {
     category: SettingsCategory,
     label: &'static str,
+    desc: &'static str,
     icon: Icon,
     keywords: &'static str,
 }
 
+/// 生成设置页"列表与卡片"卡片实时预览所需的拟真样例数据。
+fn preview_sample_topic_and_category() -> (TopicListItem, SiteCategory) {
+    let category = SiteCategory {
+        id: 4,
+        name: "开发调优".to_string(),
+        slug: "develop".to_string(),
+        color: "0088CC".to_string(),
+        text_color: "FFFFFF".to_string(),
+        topic_count: 1024,
+        parent_category_id: None,
+        position: 1,
+        description_text: None,
+        has_children: false,
+        read_restricted: false,
+        uploaded_logo_url: None,
+        icon: None,
+    };
+    let topic = TopicListItem {
+        id: 999_001,
+        title: "使用Rust与GPUI开发LinuxDo原生桌面客户端2026实践指南".to_string(),
+        slug: "rust-gpui-linuxdo-desktop".to_string(),
+        category_id: 4,
+        posts_count: 37,
+        reply_count: 36,
+        views: 2480,
+        like_count: 89,
+        excerpt: Some(
+            "本文分享基于GPUI硬件加速渲染引擎打造Linux.do桌面客户端的架构经验，包括Markdown与HTML混排、WebView2静默过盾及系统通知集成。"
+                .to_string(),
+        ),
+        created_at: "2026-12-01T10:00:00Z".to_string(),
+        last_posted_at: "2026-12-02T03:30:00Z".to_string(),
+        author_username: "rustacean".to_string(),
+        author_name: Some("Claude工程师".to_string()),
+        author_avatar_url: None,
+        last_poster_username: Some("rustacean".to_string()),
+        pinned: true,
+        closed: false,
+        archived: false,
+        unseen: false,
+        unread_posts: 3,
+        new_posts: 0,
+        last_read_post_number: None,
+        has_accepted_answer: true,
+        tags: vec!["Rust".to_string(), "GPUI".to_string(), "开源分享".to_string()],
+    };
+    (topic, category)
+}
+
 impl WorkspaceView {
-    /// 渲染右侧工作区内的双栏可搜索设置中心标签页。
+    /// 渲染右侧工作区内的宽屏双栏可搜索设置中心标签页。
     pub(crate) fn render_settings_tab_view(
         &self,
         palette: &ClaudePalette,
@@ -46,50 +99,58 @@ impl WorkspaceView {
             CategoryNavMeta {
                 category: SettingsCategory::Appearance,
                 label: "外观与字体",
+                desc: "主题模式 / 纯黑 / 字体缩放",
                 icon: Icon::new(LucideIcon::Palette),
-                keywords: "外观 主题 暗黑 深色 浅色 暖羊皮 暖炭黑 字体 霞鹜文楷 雅黑 自定义 缩放 字号 正文",
+                keywords: "外观 主题 跟随系统 暗黑 深色 浅色 纯黑 oled 暖羊皮 暖炭黑 字体 霞鹜文楷 雅黑 自定义 缩放 字号 正文",
             },
             CategoryNavMeta {
                 category: SettingsCategory::ListCards,
                 label: "列表与卡片",
+                desc: "即时预览 / 密度 / 显隐字段",
                 icon: Icon::new(IconName::LayoutDashboard),
-                keywords: "列表 卡片 紧凑 密度 头像 分类 板块 标签",
+                keywords: "列表 卡片 紧凑 宽松 密度 字号 头像 用户名 作者 时间 板块 分类 标签 回复 点赞 浏览 摘要 预览 重置",
             },
             CategoryNavMeta {
                 category: SettingsCategory::ReadingComposer,
                 label: "阅读与编辑",
+                desc: "排版 / 外链打开 / 实时拉新",
                 icon: Icon::new(LucideIcon::BookOpen),
-                keywords: "阅读 自动跳转 上次 续读 停靠 编辑器 浮层 匿名 分享 进度 上报 时间轴 启动 标签 托盘",
+                keywords: "阅读 盘古 空格 中英文 外链 webview 内置浏览器 自动跳转 上次 续读 停靠 编辑器 实时 更新 messagebus 阅读轨 上报",
             },
             CategoryNavMeta {
                 category: SettingsCategory::Notifications,
-                label: "通知与系统弹窗",
+                label: "通知与隐私",
+                desc: "系统弹窗 / 匿名 / 剪贴板",
                 icon: Icon::new(LucideIcon::Bell),
-                keywords: "通知 windows 系统 弹窗 toast 消息 聊天 测试",
+                keywords: "通知 windows 系统 弹窗 toast 消息 聊天 测试 匿名 分享 剪贴板 链接 检测 识别",
             },
             CategoryNavMeta {
                 category: SettingsCategory::ContentFilter,
                 label: "内容过滤与屏蔽",
+                desc: "屏蔽词 / 黑名单 / 隐藏提示",
                 icon: Icon::new(LucideIcon::ShieldAlert),
-                keywords: "屏蔽 过滤 关键词 黑名单 用户 隐藏",
+                keywords: "屏蔽 过滤 关键词 黑名单 用户 隐藏 提示条",
             },
             CategoryNavMeta {
                 category: SettingsCategory::NetworkProxy,
-                label: "网络与代理",
+                label: "网络、过盾与日志",
+                desc: "自动过盾 / 代理 / 日志诊断",
                 icon: Icon::new(LucideIcon::Globe),
-                keywords: "代理 网络 http https socks5 端口 热更新",
+                keywords: "代理 网络 http https socks5 端口 热更新 过盾 cloudflare cf 自动 静默 日志 诊断 文件夹",
             },
             CategoryNavMeta {
                 category: SettingsCategory::Shortcuts,
                 label: "全局快捷键",
+                desc: "15 项按键绑定与录制",
                 icon: Icon::new(LucideIcon::Command),
-                keywords: "快捷键 键盘 录键 搜索 刷新 发帖 回复 标签 设置 恢复默认",
+                keywords: "快捷键 键盘 录键 搜索 刷新 发帖 回复 导航 固定 顶部 底部 点赞 收藏 主题 标签 设置 恢复默认",
             },
             CategoryNavMeta {
                 category: SettingsCategory::DataAbout,
                 label: "数据、备份与关于",
+                desc: "启动 / 缓存 / 备份与目录",
                 icon: Icon::new(IconName::Settings),
-                keywords: "缓存 媒体 清理 历史 备份 导出 导入 json 关于 版本 多账号",
+                keywords: "启动 加载 记住 标签 托盘 缓存 媒体 清理 退出 数据目录 历史 备份 导出 导入 json 关于 版本 多账号",
             },
         ];
 
@@ -98,6 +159,7 @@ impl WorkspaceView {
                 .iter()
                 .filter(|c| {
                     c.label.to_ascii_lowercase().contains(&query)
+                        || c.desc.to_ascii_lowercase().contains(&query)
                         || c.keywords.to_ascii_lowercase().contains(&query)
                 })
                 .map(|c| c.category)
@@ -106,16 +168,19 @@ impl WorkspaceView {
             vec![self.settings_category]
         };
 
-        h_flex()
+        div()
             .id("settings-tab-root")
+            .flex()
+            .flex_row()
+            .items_stretch()
             .flex_1()
             .size_full()
             .min_h_0()
             .bg(palette.background)
-            // 1. 左侧固定 210px 分类目录栏
+            // 1. 左侧固定 236px 分类目录栏（满高贴合 + 快捷目录直达）
             .child(
                 v_flex()
-                    .w(px(210.))
+                    .w(px(236.))
                     .flex_shrink_0()
                     .h_full()
                     .bg(palette.surface1)
@@ -130,69 +195,91 @@ impl WorkspaceView {
                             .gap_0p5()
                             .child(
                                 div()
-                                    .text_size(px(15.5))
+                                    .text_size(px(16.))
                                     .font_bold()
                                     .text_color(palette.text_primary)
                                     .child("设置中心"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(12.))
                                     .text_color(palette.text_muted)
-                                    .child("支持左侧分类与跨类搜索"),
+                                    .child("分类导航与实时跨组搜索"),
                             ),
                     )
                     .child(
-                        v_flex()
+                        div()
+                            .id("settings-nav-scroll")
                             .flex_1()
-                            .gap_1()
-                            .children(categories.into_iter().enumerate().map(|(idx, meta)| {
-                                let cat = meta.category;
-                                let active = !searching && self.settings_category == cat;
-                                h_flex()
-                                    .id(("settings-nav-cat", idx))
-                                    .w_full()
-                                    .px_2p5()
-                                    .py_2()
-                                    .gap_2()
-                                    .items_center()
-                                    .rounded(px(8.))
-                                    .cursor_pointer()
-                                    .bg(if active {
-                                        palette.accent_soft
-                                    } else {
-                                        rgba(0x00000000).into()
-                                    })
-                                    .hover(|s| {
-                                        if active {
-                                            s
-                                        } else {
-                                            s.bg(palette.surface2)
-                                        }
-                                    })
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        view.set_settings_category(cat, cx);
-                                    }))
-                                    .child(meta.icon.size(px(15.)).text_color(if active {
-                                        palette.accent
-                                    } else {
-                                        palette.text_secondary
-                                    }))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(px(13.))
-                                            .when(active, |d| d.font_semibold())
-                                            .text_color(if active {
-                                                palette.accent
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .children(categories.into_iter().enumerate().map(|(idx, meta)| {
+                                        let cat = meta.category;
+                                        let active = !searching && self.settings_category == cat;
+                                        h_flex()
+                                            .id(("settings-nav-cat", idx))
+                                            .w_full()
+                                            .px_2p5()
+                                            .py_2()
+                                            .gap_2p5()
+                                            .items_center()
+                                            .rounded(px(8.))
+                                            .cursor_pointer()
+                                            .bg(if active {
+                                                palette.accent_soft
                                             } else {
-                                                palette.text_primary
+                                                rgba(0x00000000).into()
                                             })
-                                            .child(meta.label),
-                                    )
-                            })),
+                                            .hover(|s| {
+                                                if active {
+                                                    s
+                                                } else {
+                                                    s.bg(palette.surface2)
+                                                }
+                                            })
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                view.set_settings_category(cat, cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_color(if active {
+                                                        palette.accent
+                                                    } else {
+                                                        palette.text_secondary
+                                                    })
+                                                    .child(meta.icon.size(px(16.))),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .gap(px(1.))
+                                                    .child(
+                                                        div()
+                                                            .truncate()
+                                                            .text_size(px(13.))
+                                                            .when(active, |d| d.font_semibold())
+                                                            .text_color(if active {
+                                                                palette.accent
+                                                            } else {
+                                                                palette.text_primary
+                                                            })
+                                                            .child(meta.label),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .truncate()
+                                                            .text_size(px(11.))
+                                                            .text_color(palette.text_muted)
+                                                            .child(meta.desc),
+                                                    ),
+                                            )
+                                    })),
+                            ),
                     )
                     .child(
                         v_flex()
@@ -200,6 +287,26 @@ impl WorkspaceView {
                             .border_t_1()
                             .border_color(palette.border.opacity(0.6))
                             .gap_1()
+                            .child(
+                                Button::new("settings-nav-data-dir-btn")
+                                    .ghost()
+                                    .small()
+                                    .icon(LucideIcon::Database)
+                                    .label("打开本地数据目录")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.open_data_folder(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("settings-nav-log-dir-btn")
+                                    .ghost()
+                                    .small()
+                                    .icon(LucideIcon::FileText)
+                                    .label("打开运行日志目录")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.open_logs_folder(cx);
+                                    })),
+                            )
                             .child(
                                 Button::new("settings-nav-profile-btn")
                                     .ghost()
@@ -212,7 +319,7 @@ impl WorkspaceView {
                             ),
                     ),
             )
-            // 2. 右侧顶部搜索栏 + 分组卡片滚动体
+            // 2. 右侧顶部居中搜索栏 + 960px 居中分组卡片画布
             .child(
                 v_flex()
                     .flex_1()
@@ -220,40 +327,52 @@ impl WorkspaceView {
                     .h_full()
                     .min_h_0()
                     .child(
-                        h_flex()
+                        div()
+                            .w_full()
                             .px_6()
                             .py_3()
-                            .gap_2()
-                            .items_center()
                             .border_b_1()
                             .border_color(palette.border)
                             .bg(palette.surface1.opacity(0.45))
+                            .flex()
+                            .justify_center()
                             .child(
-                                div()
-                                    .flex_1()
+                                h_flex()
+                                    .w_full()
+                                    .max_w(px(960.))
                                     .min_w_0()
-                                    .child(Input::new(&self.settings_search_input).small()),
-                            )
-                            .when(searching, |row| {
-                                row.child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(palette.text_muted)
-                                        .child(format!("命中 {} 个分组", visible_sections.len())),
-                                )
-                                .child(
-                                    Button::new("settings-clear-search-btn")
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::Close)
-                                        .label("清空搜索")
-                                        .on_click(cx.listener(|view, _, window, cx| {
-                                            view.settings_search_input
-                                                .update(cx, |s, cx| s.set_value("", window, cx));
-                                            cx.notify();
-                                        })),
-                                )
-                            }),
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(Input::new(&self.settings_search_input).small()),
+                                    )
+                                    .when(searching, |row| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(12.))
+                                                .text_color(palette.text_muted)
+                                                .child(format!("命中 {} 个分组", visible_sections.len())),
+                                        )
+                                        .child(
+                                            Button::new("settings-clear-search-btn")
+                                                .ghost()
+                                                .small()
+                                                .icon(IconName::Close)
+                                                .label("清空搜索")
+                                                .on_click(cx.listener(|view, _, window, cx| {
+                                                    view.settings_search_input.update(
+                                                        cx,
+                                                        |s, cx| s.set_value("", window, cx),
+                                                    );
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    }),
+                            ),
                     )
                     .child(
                         div()
@@ -263,32 +382,35 @@ impl WorkspaceView {
                             .w_full()
                             .overflow_y_scroll()
                             .child(
-                                v_flex()
-                                    .w_full()
-                                    .max_w(px(780.))
-                                    .p_6()
-                                    .gap_4()
-                                    .child(if visible_sections.is_empty() {
-                                        v_flex()
-                                            .py_12()
-                                            .items_center()
-                                            .gap_2()
-                                            .text_size(px(13.5))
-                                            .text_color(palette.text_muted)
-                                            .child(Icon::new(IconName::Search).size(px(26.)))
-                                            .child(format!("未找到与“{query}”相关的设置项"))
-                                            .into_any_element()
-                                    } else {
-                                        v_flex()
-                                            .w_full()
-                                            .gap_4()
-                                            .children(visible_sections.into_iter().map(|cat| {
-                                                self.render_settings_category_section(
-                                                    cat, palette, cx,
-                                                )
-                                            }))
-                                            .into_any_element()
-                                    }),
+                                div().w_full().flex().justify_center().child(
+                                    v_flex()
+                                        .w_full()
+                                        .max_w(px(960.))
+                                        .min_w_0()
+                                        .p_6()
+                                        .gap_4()
+                                        .child(if visible_sections.is_empty() {
+                                            v_flex()
+                                                .py_12()
+                                                .items_center()
+                                                .gap_2()
+                                                .text_size(px(13.5))
+                                                .text_color(palette.text_muted)
+                                                .child(Icon::new(IconName::Search).size(px(26.)))
+                                                .child(format!("未找到与“{query}”相关的设置项"))
+                                                .into_any_element()
+                                        } else {
+                                            v_flex()
+                                                .w_full()
+                                                .gap_4()
+                                                .children(visible_sections.into_iter().map(|cat| {
+                                                    self.render_settings_category_section(
+                                                        cat, palette, cx,
+                                                    )
+                                                }))
+                                                .into_any_element()
+                                        }),
+                                ),
                             ),
                     ),
             )
@@ -303,547 +425,105 @@ impl WorkspaceView {
     ) -> AnyElement {
         let s = &self.app_settings;
         match category {
-            SettingsCategory::Appearance => {
-                const FONT_OPTIONS: [FontPreset; 3] = [
-                    FontPreset::WenkaiScreen,
-                    FontPreset::YaHei,
-                    FontPreset::SystemDefault,
-                ];
-                const GLOBAL_SCALES: [u16; 6] = [85, 90, 100, 110, 125, 140];
-                const BODY_SCALES: [u16; 6] = [85, 95, 100, 110, 125, 140];
-
-                Self::render_settings_card(
-                    "外观、字体与排版字号",
-                    "自定义主色板风格、全局 UI 字体及帖子阅读正文字号比例",
-                    palette,
-                    vec![
-                        Self::render_action_row(
-                            "主题色调",
-                            "在温润浅色（暖羊皮）与深色阅读（暖炭黑）之间一键切换",
-                            Button::new("set-theme-btn")
-                                .ghost()
-                                .small()
-                                .icon(if s.dark_mode {
-                                    IconName::Moon
-                                } else {
-                                    IconName::Sun
-                                })
-                                .label(if s.dark_mode {
-                                    "当前：暖炭黑（深色）"
-                                } else {
-                                    "当前：暖羊皮（浅色）"
-                                })
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.toggle_theme(cx);
-                                }))
-                                .into_any_element(),
-                            palette,
-                        ),
-                        v_flex()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_medium()
-                                    .text_color(palette.text_primary)
-                                    .child("预设界面字体"),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_1p5()
-                                    .flex_wrap()
-                                    .children(FONT_OPTIONS.into_iter().enumerate().map(
-                                        |(idx, preset)| {
-                                            let active = s.font_preset == preset
-                                                && s.custom_font_family.trim().is_empty();
-                                            Self::render_chip_btn(
-                                                ("set-font", idx),
-                                                preset.display_name(),
-                                                active,
-                                                palette,
-                                                cx.listener(move |view, _, _, cx| {
-                                                    view.update_font_preset(preset, cx);
-                                                }),
-                                            )
-                                        },
-                                    )),
-                            )
-                            .into_any_element(),
-                        v_flex()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_medium()
-                                    .text_color(palette.text_primary)
-                                    .child("自定义字体族名称（优先级高于预设，留空回退预设）"),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(Input::new(&self.settings_custom_font_input).small()),
-                                    )
-                                    .child(
-                                        Button::new("set-apply-custom-font-btn")
-                                            .primary()
-                                            .small()
-                                            .label("应用字体")
-                                            .on_click(cx.listener(|view, _, _, cx| {
-                                                view.apply_custom_font_from_input(cx);
-                                            })),
-                                    )
-                                    .when(!s.custom_font_family.is_empty(), |row| {
-                                        row.child(
-                                            Button::new("set-clear-custom-font-btn")
-                                                .ghost()
-                                                .small()
-                                                .label("清除")
-                                                .on_click(cx.listener(|view, _, window, cx| {
-                                                    view.clear_custom_font(window, cx);
-                                                })),
-                                        )
-                                    }),
-                            )
-                            .into_any_element(),
-                        Self::render_scale_selector(
-                            "全局界面字号缩放",
-                            "set-gscale",
-                            &GLOBAL_SCALES,
-                            s.font_scale_percent,
-                            palette,
-                            |view, pct, cx| view.update_font_scale(pct, cx),
-                            cx,
-                        ),
-                        Self::render_scale_selector(
-                            "帖子正文字号独立缩放",
-                            "set-bscale",
-                            &BODY_SCALES,
-                            s.body_font_scale_percent,
-                            palette,
-                            |view, pct, cx| view.update_body_font_scale(pct, cx),
-                            cx,
-                        ),
-                    ],
-                )
-            }
-            SettingsCategory::ListCards => Self::render_settings_card(
-                "中栏话题列表与卡片显示项",
-                "按阅读喜好定制话题卡片信息密度与元元素显隐（即时生效）",
-                palette,
-                vec![
-                    Self::render_toggle_row(
-                        "set-compact-density",
-                        "紧凑卡片密度",
-                        "开启时收紧上下内边距，同屏展示更多话题；关闭切换宽松舒适间距",
-                        s.compact_card_density,
-                        palette,
-                        cx.listener(|view, _, _, cx| view.toggle_compact_card_density(cx)),
-                    ),
-                    Self::render_toggle_row(
-                        "set-show-avatar",
-                        "显示发帖人头像",
-                        "控制中栏话题卡片左下角是否显示作者圆形头像",
-                        s.show_topic_avatar,
-                        palette,
-                        cx.listener(|view, _, _, cx| view.toggle_show_topic_avatar(cx)),
-                    ),
-                    Self::render_toggle_row(
-                        "set-show-category",
-                        "显示板块分类徽标",
-                        "在卡片底部元数据栏中显示所属板块颜色块与名称",
-                        s.show_topic_category,
-                        palette,
-                        cx.listener(|view, _, _, cx| view.toggle_show_topic_category(cx)),
-                    ),
-                    Self::render_toggle_row(
-                        "set-show-tags",
-                        "显示话题 #标签",
-                        "显示或隐藏帖子所带的最多 4 个社区话题标签",
-                        s.show_topic_tags,
-                        palette,
-                        cx.listener(|view, _, _, cx| view.toggle_show_topic_tags(cx)),
-                    ),
-                ],
-            ),
-            SettingsCategory::ReadingComposer => Self::render_settings_card(
-                "阅读习惯、编辑器与窗口行为",
-                "管理自动续读跳转、停靠写贴抽屉、匿名分享与启动策略",
-                palette,
-                vec![
-                    Self::render_toggle_row(
-                        "set-auto-jump-last-read",
-                        "点开已读帖子自动跳回上次阅读楼层",
-                        "开启后进入看过的帖子会自动直达之前读到的楼层，支持向上加载前序内容",
-                        s.auto_jump_last_read,
-                        palette,
-                        cx.listener(|view, _, _, cx| view.toggle_auto_jump_last_read(cx)),
-                    ),
-                    Self::render_toggle_row(
-                        "set-docked-composer",
-                        "非阻塞底部停靠编辑器（推荐）",
-                        "写回复/新帖时内嵌在右栏底部，可边滚读复制原帖内容；关闭则改用居中模态窗",
-                        s.docked_composer,
-                        palette,
-                        cx.listener(|view, _, _, cx| view.toggle_docked_composer(cx)),
-                    ),
-                    Self::render_toggle_row(
-                        "set-anonymous-share",
-                        "匿名纯净分享链接",
-                        "开启后复制帖子或楼层链接时不携带 ?u=你的用户名 参数",
-                        s.anonymous_share_links,
-                        palette,
-                        cx.listener(|view, _, _, cx| view.toggle_anonymous_share_links(cx)),
-                    ),
-                    Self::render_toggle_row(
-                        "set-auto-report-timings",
-                        "自动上报阅读时长与已读进度",
-                        "浏览话题后向站点同步已读楼层位置（关闭后变为纯本地浏览）",
-                        s.auto_report_read_timings,
-                        palette,
-                        cx.listener(|view, _, _, cx| view.toggle_auto_report_read_timings(cx)),
-                    ),
-                    Self::render_toggle_row(
-                        "set-reading-rail",
-                        "显示右侧悬浮阅读时间轴与大纲",
-                        "关闭后阅读区更宽阔纯粹，可在顶部随时重新呼出",
-                        s.show_reading_rail,
-                        palette,
-                        cx.listener(|view, _, _, cx| view.toggle_reading_rail(cx)),
-                    ),
-                    Self::render_toggle_row(
-                        "set-auto-load-startup",
-                        "启动应用后自动打开首条话题详情",
-                        "默认关闭以减少启动噪音；开启后刷新首页会主动展读第一篇帖子",
-                        s.auto_load_on_startup,
-                        palette,
-                        cx.listener(|view, _, _, cx| view.toggle_auto_load_on_startup(cx)),
-                    ),
-                    Self::render_toggle_row(
-                        "set-remember-tabs",
-                        "多标签会话记忆偏好",
-                        "保留当前浏览标签工作状态设置标识",
-                        s.remember_tabs,
-                        palette,
-                        cx.listener(|view, _, _, cx| view.toggle_remember_tabs_pref(cx)),
-                    ),
-                    Self::render_toggle_row(
-                        "set-tray-pref",
-                        "关闭窗口时隐藏到系统托盘（保留开关）",
-                        "记录桌面驻留偏好设置",
-                        s.minimize_to_tray,
-                        palette,
-                        cx.listener(|view, _, _, cx| view.toggle_minimize_to_tray_pref(cx)),
-                    ),
-                ],
-            ),
-            SettingsCategory::Notifications => Self::render_settings_card(
-                "Windows 原生系统弹窗通知",
-                "使用 Windows WinRT Toast 通道推送新提醒与聊天动态，支持逐项独立开关",
-                palette,
-                vec![
-                    Self::render_toggle_row(
-                        "set-win-toast-all",
-                        "启用 Windows 系统桌面通知总开关",
-                        "关闭后所有 MessageBus 推送均仅在应用内静默更新数字角标",
-                        s.windows_toast_enabled,
-                        palette,
-                        cx.listener(|view, _, _, cx| view.toggle_windows_toast_enabled(cx)),
-                    ),
-                    Self::render_toggle_row(
-                        "set-win-toast-notifs",
-                        "社区新通知触发系统弹窗",
-                        "当收到新回复、提及、点赞或私信提醒时弹出系统级消息卡片",
-                        s.windows_toast_for_notifications,
-                        palette,
-                        cx.listener(|view, _, _, cx| view.toggle_windows_toast_notifications(cx)),
-                    ),
-                    Self::render_toggle_row(
-                        "set-win-toast-chat",
-                        "聊天室新消息触发系统弹窗",
-                        "当监听频道收到其他坛友发送的新消息时触发 Windows 系统弹窗",
-                        s.windows_toast_for_chat,
-                        palette,
-                        cx.listener(|view, _, _, cx| view.toggle_windows_toast_chat(cx)),
-                    ),
-                    Self::render_action_row(
-                        "弹窗通道测试",
-                        "立刻通过当前 AUMID 向 Windows 系统通知中心投递一条测试消息",
-                        Button::new("set-test-win-toast-btn")
-                            .primary()
-                            .small()
-                            .icon(LucideIcon::Bell)
-                            .label("发送测试系统弹窗")
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.send_test_windows_toast(cx);
-                            }))
-                            .into_any_element(),
-                        palette,
-                    ),
-                ],
-            ),
-            SettingsCategory::ContentFilter => Self::render_settings_card(
-                "标题关键词与用户内容屏蔽",
-                "即时隐藏话题列表中匹配关键词的标题/摘要或来自屏蔽用户的帖子",
-                palette,
-                vec![
-                    v_flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .font_medium()
-                                .text_color(palette.text_primary)
-                                .child("屏蔽标题 / 摘要关键词（不区分大小写）"),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(Input::new(&self.settings_blocked_keyword_input).small()),
-                                )
-                                .child(
-                                    Button::new("set-add-kw-btn")
-                                        .primary()
-                                        .small()
-                                        .icon(IconName::Plus)
-                                        .label("添加关键词")
-                                        .on_click(cx.listener(|view, _, window, cx| {
-                                            view.add_blocked_keyword(window, cx);
-                                        })),
-                                ),
-                        )
-                        .child(Self::render_removable_chips(
-                            "set-kw-chip",
-                            &s.blocked_keywords,
-                            "当前未设置屏蔽关键词",
-                            palette,
-                            |view, idx, cx| view.remove_blocked_keyword(idx, cx),
-                            cx,
-                        ))
-                        .into_any_element(),
-                    v_flex()
-                        .pt_2()
-                        .border_t_1()
-                        .border_color(palette.border.opacity(0.6))
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .font_medium()
-                                .text_color(palette.text_primary)
-                                .child("屏蔽指定作者用户名"),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(Input::new(&self.settings_blocked_user_input).small()),
-                                )
-                                .child(
-                                    Button::new("set-add-user-btn")
-                                        .primary()
-                                        .small()
-                                        .icon(IconName::Plus)
-                                        .label("屏蔽用户")
-                                        .on_click(cx.listener(|view, _, window, cx| {
-                                            view.add_blocked_username(window, cx);
-                                        })),
-                                ),
-                        )
-                        .child(Self::render_removable_chips(
-                            "set-user-chip",
-                            &s.blocked_usernames,
-                            "当前未屏蔽任何用户",
-                            palette,
-                            |view, idx, cx| view.remove_blocked_username(idx, cx),
-                            cx,
-                        ))
-                        .into_any_element(),
-                ],
-            ),
-            SettingsCategory::NetworkProxy => Self::render_settings_card(
-                "自定义 HTTP / SOCKS5 网络代理",
-                "运行时热切换后台 REST 与图片加载通道（支持 http://、https://、socks5://）",
-                palette,
-                vec![
-                    Self::render_toggle_row(
-                        "set-proxy-toggle",
-                        "启用自定义代理路由",
-                        "关闭时沿用系统默认代理设置与直连通道",
-                        s.proxy_enabled,
-                        palette,
-                        cx.listener(|view, _, _, cx| view.toggle_proxy_enabled(cx)),
-                    ),
-                    v_flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .font_medium()
-                                .text_color(palette.text_primary)
-                                .child("代理服务地址"),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(Input::new(&self.settings_proxy_input).small()),
-                                )
-                                .child(
-                                    Button::new("set-apply-proxy-btn")
-                                        .primary()
-                                        .small()
-                                        .icon(IconName::Check)
-                                        .label("应用代理")
-                                        .on_click(cx.listener(|view, _, _, cx| {
-                                            view.apply_proxy_from_input(cx);
-                                        })),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(palette.text_muted)
-                                .child(match s.active_proxy_url() {
-                                    Some(url) => format!("当前生效代理：{url}"),
-                                    None => "当前连接模式：系统代理 / 直接连接".to_string(),
-                                }),
-                        )
-                        .into_any_element(),
-                ],
-            ),
-            SettingsCategory::Shortcuts => {
-                let items = [
-                    (ShortcutAction::Search, &s.shortcut_search),
-                    (ShortcutAction::Refresh, &s.shortcut_refresh),
-                    (ShortcutAction::NewTopic, &s.shortcut_new_topic),
-                    (ShortcutAction::Reply, &s.shortcut_reply),
-                    (ShortcutAction::NextTopic, &s.shortcut_next_topic),
-                    (ShortcutAction::PrevTopic, &s.shortcut_prev_topic),
-                    (ShortcutAction::CloseTab, &s.shortcut_close_tab),
-                    (ShortcutAction::OpenSettings, &s.shortcut_open_settings),
-                ];
-
-                Self::render_settings_card(
-                    "全局键盘快捷键（点击「录制」后直接按键）",
-                    "聚焦在文本输入框内时单字母快捷键自动放行；带 Ctrl / Alt 修饰组合全局有效",
-                    palette,
-                    vec![
-                        h_flex()
-                            .justify_end()
-                            .child(
-                                Button::new("set-reset-shortcuts-btn")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::RefreshCw)
-                                    .label("恢复全部默认快捷键")
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.reset_all_shortcuts(cx);
-                                    })),
-                            )
-                            .into_any_element(),
-                        v_flex()
-                            .gap_2()
-                            .children(items.into_iter().enumerate().map(|(idx, (action, combo))| {
-                                let recording = self.recording_shortcut == Some(action);
-                                h_flex()
-                                    .p_2p5()
-                                    .rounded(px(9.))
-                                    .bg(palette.background)
-                                    .border_1()
-                                    .border_color(if recording {
-                                        palette.accent
-                                    } else {
-                                        palette.border.opacity(0.65)
-                                    })
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_3()
-                                    .child(
-                                        div()
-                                            .text_size(px(13.))
-                                            .text_color(palette.text_primary)
-                                            .child(action.label()),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .px_2p5()
-                                                    .py(px(3.))
-                                                    .rounded(px(6.))
-                                                    .bg(palette.surface2)
-                                                    .text_size(px(12.))
-                                                    .font_semibold()
-                                                    .text_color(palette.text_primary)
-                                                    .child(combo.clone()),
-                                            )
-                                            .child(
-                                                Button::new(("set-rec-sc", idx))
-                                                    .ghost()
-                                                    .small()
-                                                    .label(if recording {
-                                                        "请按键 (Esc取消)..."
-                                                    } else {
-                                                        "点击录制"
-                                                    })
-                                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                                        view.begin_shortcut_recording(action, cx);
-                                                    })),
-                                            ),
-                                    )
-                            }))
-                            .into_any_element(),
-                    ],
-                )
-            }
+            SettingsCategory::Appearance => self.render_appearance_section(palette, cx),
+            SettingsCategory::ListCards => self.render_list_cards_section(palette, cx),
+            SettingsCategory::ReadingComposer => self.render_reading_composer_section(palette, cx),
+            SettingsCategory::Notifications => self.render_notifications_section(palette, cx),
+            SettingsCategory::ContentFilter => self.render_content_filter_section(palette, cx),
+            SettingsCategory::NetworkProxy => self.render_network_proxy_section(palette, cx),
+            SettingsCategory::Shortcuts => self.render_shortcuts_section(palette, cx),
             SettingsCategory::DataAbout => {
                 let stats = self.media_stats_cache;
-                let mem_mb = (stats.mem_bytes as f64) / (1024.0 * 1024.0);
-                let disk_mb = (stats.disk_bytes as f64) / (1024.0 * 1024.0);
-
+                let mb = (stats.disk_bytes as f64) / (1024.0 * 1024.0);
                 Self::render_settings_card(
-                    "缓存清理、配置 JSON 备份与关于",
-                    "管理磁盘缓存、历史记录以及配置跨设备迁移导入/导出",
+                    "数据、缓存、备份与关于",
+                    "管理启动加载策略、磁盘图片缓存、配置 JSON 导入导出与目录快捷访问",
                     palette,
                     vec![
+                        Self::render_toggle_row(
+                            "set-auto-load-startup-btn",
+                            "启动后自动拉取最新话题流",
+                            "关闭时启动仅加载站点结构与账号信息，点击首页或分类时按需拉取（节省请求）",
+                            s.auto_load_on_startup,
+                            palette,
+                            cx.listener(|view, _, _, cx| {
+                                view.toggle_auto_load_on_startup(cx);
+                            }),
+                        ),
+                        Self::render_toggle_row(
+                            "set-remember-tabs-btn",
+                            "自动恢复上次浏览标签页",
+                            "重启桌面端后尝试保留最近打开的话题标签页结构",
+                            s.remember_tabs,
+                            palette,
+                            cx.listener(|view, _, _, cx| {
+                                view.toggle_remember_tabs_pref(cx);
+                            }),
+                        ),
+                        Self::render_toggle_row(
+                            "set-tray-btn",
+                            "关闭窗口时最小化到系统托盘",
+                            "记录托盘常驻偏好（完整系统托盘常驻服务正在迭代）",
+                            s.minimize_to_tray,
+                            palette,
+                            cx.listener(|view, _, _, cx| {
+                                view.toggle_minimize_to_tray_pref(cx);
+                            }),
+                        ),
+                        Self::render_toggle_row(
+                            "set-clear-cache-exit-btn",
+                            "退出应用时自动清理图片缓存",
+                            "开启后每次正常退出桌面客户端时自动清空磁盘图片与表情缓存以控制占用",
+                            s.clear_cache_on_exit,
+                            palette,
+                            cx.listener(|view, _, _, cx| {
+                                view.toggle_clear_cache_on_exit(cx);
+                            }),
+                        ),
                         Self::render_action_row(
-                            "本地图片与文件缓存",
+                            "媒体磁盘缓存",
                             &format!(
-                                "内存占用 {mem_mb:.2} MB（{} 条） · 磁盘缓存 {disk_mb:.2} MB（{} 文件）",
-                                stats.mem_entries, stats.disk_entries
+                                "磁盘已缓存 {} 个文件，约占用 {mb:.2} MB（内存 {} 条）",
+                                stats.disk_entries, stats.mem_entries
                             ),
-                            Button::new("set-clear-cache-btn")
-                                .ghost()
-                                .small()
-                                .icon(IconName::Delete)
-                                .label("清空全部缓存")
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.clear_media_cache_now(cx);
-                                }))
-                                .into_any_element(),
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("set-open-data-dir-btn")
+                                        .ghost()
+                                        .small()
+                                        .icon(LucideIcon::Database)
+                                        .label("打开数据目录")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.open_data_folder(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("set-refresh-cache-btn")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::RefreshCw)
+                                        .label("刷新统计")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.refresh_media_cache_stats(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("set-clear-cache-btn")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Delete)
+                                        .label("清空缓存")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.clear_media_cache_now(cx);
+                                        })),
+                                ),
                             palette,
                         ),
                         Self::render_action_row(
-                            "本地浏览历史记录",
+                            "本地阅读历史与稍后再看",
                             &format!(
-                                "已记录 {} 条本地浏览足迹 · {} 条稍后阅读",
+                                "当前已保存 {} 条浏览记录、{} 篇稍后再看",
                                 self.local_state.history.len(),
                                 self.local_state.read_later.len()
                             ),
@@ -851,35 +531,32 @@ impl WorkspaceView {
                                 .ghost()
                                 .small()
                                 .icon(IconName::Delete)
-                                .label("清空浏览历史")
+                                .label("清空本地历史")
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     view.clear_local_history_now(cx);
-                                }))
-                                .into_any_element(),
+                                })),
                             palette,
                         ),
                         v_flex()
-                            .pt_2()
-                            .border_t_1()
-                            .border_color(palette.border.opacity(0.6))
                             .gap_2()
+                            .pt_1()
                             .child(
                                 div()
                                     .text_size(px(13.))
                                     .font_medium()
                                     .text_color(palette.text_primary)
-                                    .child("设置配置备份（JSON 导入 / 导出）"),
+                                    .child("配置 JSON 导出与导入备份"),
                             )
                             .child(
                                 h_flex()
                                     .gap_2()
                                     .flex_wrap()
                                     .child(
-                                        Button::new("set-export-json-btn")
+                                        Button::new("set-export-backup-btn")
                                             .primary()
                                             .small()
                                             .icon(LucideIcon::Copy)
-                                            .label("导出设置到剪贴板并回填")
+                                            .label("导出设置并复制 JSON")
                                             .on_click(cx.listener(|view, _, window, cx| {
                                                 view.export_settings_backup(window, cx);
                                             })),
@@ -927,13 +604,1080 @@ impl WorkspaceView {
                                 div()
                                     .text_size(px(12.5))
                                     .text_color(palette.text_muted)
-                                    .child("Rust + GPUI 原生桌面客户端 · 集成 WebView2 CF 盾验证、Windows WinRT 系统通知、Windows 凭据管理器加密会话及完整 Discourse 交互。"),
+                                    .child("Rust + GPUI 原生桌面客户端 · 集成 WebView2 隐蔽自动过盾与外链浏览、Windows WinRT 系统通知、Windows 凭据管理器加密会话及完整 Discourse 交互。"),
                             )
                             .into_any_element(),
                     ],
                 )
             }
         }
+    }
+
+    fn render_appearance_section(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        const FONT_OPTIONS: [FontPreset; 3] = [
+            FontPreset::WenkaiScreen,
+            FontPreset::YaHei,
+            FontPreset::SystemDefault,
+        ];
+        let theme_modes: [(ThemeModePreference, Icon, &str); 3] = [
+            (ThemeModePreference::System, Icon::new(LucideIcon::Monitor), "跟随系统"),
+            (ThemeModePreference::Light, Icon::new(IconName::Sun), "暖阳浅色"),
+            (ThemeModePreference::Dark, Icon::new(IconName::Moon), "暖炭深色"),
+        ];
+
+        let s = &self.app_settings;
+        let current_mode = s.effective_theme_mode();
+        let body_scale = f32::from(s.body_font_scale_percent.clamp(80, 150)) / 100.0;
+        let sample_title_raw = "Linux.do Desktop与GPUI字体渲染效果预览2026";
+        let sample_body_raw = "正在预览Rust驱动的Warm Parchment / Warm Charcoal主题与盘古之白中英文自动排版效果。";
+        let (sample_title, sample_body) = if s.display_pangu_spacing {
+            (
+                apply_pangu_spacing(sample_title_raw),
+                apply_pangu_spacing(sample_body_raw),
+            )
+        } else {
+            (sample_title_raw.to_string(), sample_body_raw.to_string())
+        };
+
+        Self::render_settings_card(
+            "外观、字体与视觉缩放",
+            "自定义明暗主题跟随策略、OLED 纯黑深色、字体族、界面与正文独立比例缩放",
+            palette,
+            vec![
+                v_flex()
+                    .gap_1p5()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_medium()
+                                    .text_color(palette.text_primary)
+                                    .child("主题模式"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(palette.text_muted)
+                                    .child(if self.dark_mode {
+                                        if s.pure_black_dark {
+                                            "当前生效：纯黑 OLED 深色"
+                                        } else {
+                                            "当前生效：暖炭深色"
+                                        }
+                                    } else {
+                                        "当前生效：暖羊皮浅色"
+                                    }),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .children(theme_modes.into_iter().enumerate().map(
+                                |(idx, (mode, icon_el, label))| {
+                                    let active = current_mode == mode;
+                                    Button::new(("set-theme-mode-chip", idx))
+                                        .ghost()
+                                        .small()
+                                        .icon(icon_el)
+                                        .label(label)
+                                        .when(active, |b| b.primary())
+                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                            view.set_theme_mode(mode, window, cx);
+                                        }))
+                                },
+                            )),
+                    )
+                    .into_any_element(),
+                Self::render_toggle_row(
+                    "set-pure-black-btn",
+                    "OLED 纯黑深色背景",
+                    "深色模式下启用 #000000 纯黑背景与高对比卡片层，夜间阅读更省电",
+                    s.pure_black_dark,
+                    palette,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_pure_black_dark(cx);
+                    }),
+                ),
+                v_flex()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_medium()
+                            .text_color(palette.text_primary)
+                            .child("字体预设（自定义名称非空时优先生效）"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .children(FONT_OPTIONS.into_iter().enumerate().map(|(idx, preset)| {
+                                let active =
+                                    s.custom_font_family.trim().is_empty() && s.font_preset == preset;
+                                Self::render_chip_btn(
+                                    ("set-font-preset", idx),
+                                    preset.display_name(),
+                                    active,
+                                    palette,
+                                    cx.listener(move |view, _, _, cx| {
+                                        view.update_font_preset(preset, cx);
+                                    }),
+                                )
+                            })),
+                    )
+                    .into_any_element(),
+                v_flex()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_medium()
+                            .text_color(palette.text_primary)
+                            .child("自定义字体名称（Font Family）"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.settings_custom_font_input).small()),
+                            )
+                            .child(
+                                Button::new("set-apply-custom-font-btn")
+                                    .primary()
+                                    .small()
+                                    .label("应用字体")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.apply_custom_font_from_input(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("set-clear-custom-font-btn")
+                                    .ghost()
+                                    .small()
+                                    .label("清除")
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.clear_custom_font(window, cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element(),
+                Self::render_scale_selector(
+                    "全局界面文字缩放",
+                    "set-ui-scale",
+                    &[90, 100, 110, 120, 130],
+                    s.font_scale_percent,
+                    palette,
+                    |view, pct, cx| view.update_font_scale(pct, cx),
+                    cx,
+                ),
+                Self::render_scale_selector(
+                    "帖子详情正文缩放",
+                    "set-body-scale",
+                    &[90, 100, 110, 120, 135],
+                    s.body_font_scale_percent,
+                    palette,
+                    |view, pct, cx| view.update_body_font_scale(pct, cx),
+                    cx,
+                ),
+                // 实时排版与字号预览样例卡片
+                v_flex()
+                    .p_4()
+                    .gap_2()
+                    .rounded(px(10.))
+                    .bg(palette.background)
+                    .border_1()
+                    .border_color(palette.border)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_semibold()
+                                    .text_color(palette.accent)
+                                    .child("实时字体与正文排版样例"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(palette.text_muted)
+                                    .child(format!(
+                                        "全局 {}% · 正文 {}%{}",
+                                        s.font_scale_percent,
+                                        s.body_font_scale_percent,
+                                        if s.display_pangu_spacing {
+                                            " · 盘古空格开启"
+                                        } else {
+                                            ""
+                                        }
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(16. * body_scale))
+                            .font_bold()
+                            .text_color(palette.text_primary)
+                            .child(sample_title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(15. * body_scale))
+                            .line_height(px(15. * body_scale * 1.6))
+                            .text_color(palette.text_secondary)
+                            .child(sample_body),
+                    )
+                    .into_any_element(),
+            ],
+        )
+    }
+
+    fn render_list_cards_section(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        const TITLE_SIZES: [u8; 6] = [13, 14, 15, 16, 17, 18];
+        let s = &self.app_settings;
+        let (sample_topic, sample_cat) = preview_sample_topic_and_category();
+
+        Self::render_settings_card(
+            "中栏话题列表与卡片定制",
+            "调整下方开关与标题字号时，上方预览卡片会实时响应效果（所见即所得）",
+            palette,
+            vec![
+                v_flex()
+                    .gap_2()
+                    .p_3()
+                    .rounded(px(10.))
+                    .bg(palette.background)
+                    .border_1()
+                    .border_color(palette.border)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_semibold()
+                                    .text_color(palette.accent)
+                                    .child("实时卡片样式预览"),
+                            )
+                            .child(
+                                Button::new("set-reset-card-style-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(LucideIcon::RotateCcw)
+                                    .label("恢复默认样式")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.reset_topic_card_style(cx);
+                                    })),
+                            ),
+                    )
+                    .child(render_topic_card_visual(
+                        "settings-preview-topic-card",
+                        &sample_topic,
+                        Some(&sample_cat),
+                        s,
+                        palette,
+                        false,
+                        false,
+                        true,
+                    ))
+                    .into_any_element(),
+                v_flex()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_medium()
+                            .text_color(palette.text_primary)
+                            .child(format!(
+                                "卡片标题字号（当前 {} px）",
+                                s.card_title_font_size
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .flex_wrap()
+                            .children(TITLE_SIZES.into_iter().enumerate().map(|(idx, size_px)| {
+                                Self::render_chip_btn(
+                                    ("set-card-title-px", idx),
+                                    format!("{size_px} px"),
+                                    s.card_title_font_size == size_px,
+                                    palette,
+                                    cx.listener(move |view, _, _, cx| {
+                                        view.set_card_title_font_size(size_px, cx);
+                                    }),
+                                )
+                            })),
+                    )
+                    .into_any_element(),
+                Self::render_toggle_row(
+                    "set-compact-density-btn",
+                    "紧凑型话题卡片",
+                    "减少行内边距与卡片外距，同等窗口高度展示更多主题帖",
+                    s.compact_card_density,
+                    palette,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_compact_card_density(cx);
+                    }),
+                ),
+                Self::render_toggle_row(
+                    "set-show-excerpt-btn",
+                    "显示话题正文摘要（最多 2 行）",
+                    "在卡片标题下方预览列表接口返回的前两行首楼摘要",
+                    s.show_topic_excerpt,
+                    palette,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_show_topic_excerpt(cx);
+                    }),
+                ),
+                Self::render_toggle_row(
+                    "set-show-avatar-btn",
+                    "显示发帖人圆形头像",
+                    "在话题卡片左侧显示 36px 圆形作者头像",
+                    s.show_topic_avatar,
+                    palette,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_show_topic_avatar(cx);
+                    }),
+                ),
+                Self::render_toggle_row(
+                    "set-show-author-name-btn",
+                    "显示发帖人昵称",
+                    "控制卡片元信息左上方的作者昵称展示",
+                    s.show_topic_author_name,
+                    palette,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_show_topic_author_name(cx);
+                    }),
+                ),
+                Self::render_toggle_row(
+                    "set-show-created-time-btn",
+                    "显示发布与活跃时间",
+                    "控制卡片右上方的发帖时段着色与最后回复相对时间",
+                    s.show_topic_created_time,
+                    palette,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_show_topic_created_time(cx);
+                    }),
+                ),
+                Self::render_toggle_row(
+                    "set-show-category-btn",
+                    "显示所属板块标记",
+                    "在卡片底部展示板块颜色方标与分类名称",
+                    s.show_topic_category,
+                    palette,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_show_topic_category(cx);
+                    }),
+                ),
+                Self::render_toggle_row(
+                    "set-show-tags-btn",
+                    "显示话题标签",
+                    "在卡片底部展示最多 4 个 #标签 徽章",
+                    s.show_topic_tags,
+                    palette,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_show_topic_tags(cx);
+                    }),
+                ),
+                Self::render_toggle_row(
+                    "set-show-stats-replies-btn",
+                    "显示回复数统计",
+                    "在卡片右下角展示话题总回复条数与热议高亮色",
+                    s.show_topic_stats_replies,
+                    palette,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_show_topic_stats_replies(cx);
+                    }),
+                ),
+                Self::render_toggle_row(
+                    "set-show-stats-likes-btn",
+                    "显示点赞数统计",
+                    "在卡片右下角展示主楼/话题总点赞数量",
+                    s.show_topic_stats_likes,
+                    palette,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_show_topic_stats_likes(cx);
+                    }),
+                ),
+                Self::render_toggle_row(
+                    "set-show-stats-views-btn",
+                    "显示浏览量统计",
+                    "在卡片右下角展示话题累计浏览次数",
+                    s.show_topic_stats_views,
+                    palette,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_show_topic_stats_views(cx);
+                    }),
+                ),
+            ],
+        )
+    }
+
+    fn render_reading_composer_section(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let s = &self.app_settings;
+        Self::render_settings_card(
+            "阅读体验、排版与发帖交互",
+            "控制楼层续读、盘古之白自动空格、外链打开方式、实时推流与非模态编辑器行为",
+            palette,
+            vec![
+                Self::render_toggle_row(
+                    "set-reading-rail-btn",
+                    "默认展开右侧阅读时间轴",
+                    "展示楼层进度的悬浮时间轴，支持目录和楼层跳转",
+                    s.show_reading_rail,
+                    palette,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_reading_rail(cx);
+                    }),
+                ),
+                Self::render_toggle_row(
+                    "set-pangu-spacing-btn",
+                    "盘古之白（中英文混排自动加空格）",
+                    "在帖子标题、摘要与正文的中文与英文字母/数字间自动插入可读空格（跳过代码块与网址）",
+                    s.display_pangu_spacing,
+                    palette,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_display_pangu_spacing(cx);
+                    }),
+                ),
+                Self::render_toggle_row(
+                    "set-external-webview-btn",
+                    "使用内置 WebView2 窗口打开外部链接",
+                    "开启后点击文章外链/原帖链接用内置浏览窗打开；OAuth 账号授权仍始终调用系统浏览器",
+                    s.open_external_links_in_webview,
+                    palette,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_open_external_links_in_webview(cx);
+                    }),
+                ),
+                Self::render_toggle_row(
+                    "set-auto-fetch-updates-btn",
+                    "自动拉取当前话题实时新回复",
+                    "开启时当 MessageBus 推送新楼层或编辑事件后自动拉取最新楼层；关闭则保持阅读位置静默",
+                    s.auto_fetch_topic_updates,
+                    palette,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_auto_fetch_topic_updates(cx);
+                    }),
+                ),
+                Self::render_toggle_row(
+                    "set-auto-jump-btn",
+                    "点开已读帖子自动跳至上次阅读位置",
+                    "打开已有阅读进度的话题时，自动平滑滚动到上次停留的楼层",
+                    s.auto_jump_last_read,
+                    palette,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_auto_jump_last_read(cx);
+                    }),
+                ),
+                Self::render_toggle_row(
+                    "set-docked-composer-btn",
+                    "底部非模态停靠发帖/回复框",
+                    "回复与发帖支持悬浮于右下角并可拖拽调节高度，边看楼层复制内容边撰写",
+                    s.docked_composer,
+                    palette,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_docked_composer(cx);
+                    }),
+                ),
+                Self::render_toggle_row(
+                    "set-read-timings-btn",
+                    "自动同步阅读时长与已读楼层进度",
+                    "向 Discourse 上报阅读进度（/topics/timings）以同步全平台已读徽章",
+                    s.auto_report_read_timings,
+                    palette,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_auto_report_read_timings(cx);
+                    }),
+                ),
+            ],
+        )
+    }
+
+    fn render_notifications_section(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let s = &self.app_settings;
+        Self::render_settings_card(
+            "Windows 系统通知与隐私便捷能力",
+            "配置 Windows 原生弹窗推送策略、匿名分享与剪贴板链接快速识别",
+            palette,
+            vec![
+                Self::render_toggle_row(
+                    "set-win-toast-btn",
+                    "启用 Windows 原生桌面通知弹窗",
+                    "总开关：收到实时推送时通过 Windows 通知中心弹出横幅提醒",
+                    s.windows_toast_enabled,
+                    palette,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_windows_toast_enabled(cx);
+                    }),
+                ),
+                Self::render_toggle_row(
+                    "set-win-notif-toast-btn",
+                    "论坛回复 / 提及 / 站内通知触发系统弹窗",
+                    "当被他人回复、@提及或收到私信提醒时推送 Windows 通知",
+                    s.windows_toast_for_notifications,
+                    palette,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_windows_toast_notifications(cx);
+                    }),
+                ),
+                Self::render_toggle_row(
+                    "set-win-chat-toast-btn",
+                    "Discourse Chat 新聊天消息触发系统弹窗",
+                    "在频道或私聊收到新聊天消息时弹窗提醒（不会自发自收刷屏）",
+                    s.windows_toast_for_chat,
+                    palette,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_windows_toast_chat(cx);
+                    }),
+                ),
+                Self::render_action_row(
+                    "测试 Windows 桌面通知",
+                    "立即向 Windows 系统发送一条示例弹窗以验证通知权限",
+                    Button::new("set-test-win-toast-btn")
+                        .primary()
+                        .small()
+                        .icon(LucideIcon::Bell)
+                        .label("发送测试弹窗")
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.send_test_windows_toast(cx);
+                        })),
+                    palette,
+                ),
+                Self::render_toggle_row(
+                    "set-anon-share-btn",
+                    "默认复制匿名分享链接",
+                    "开启后复制帖子链接不再附带 ?u=你的用户名 参数，更好保护个人隐私",
+                    s.anonymous_share_links,
+                    palette,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_anonymous_share_links(cx);
+                    }),
+                ),
+                Self::render_toggle_row(
+                    "set-clipboard-link-btn",
+                    "剪贴板 Linux.do 链接自动检测",
+                    "切回主窗口时自动识别剪贴板中以 https://linux.do/t/ 开头的链接并弹出「打开话题」直达提示",
+                    s.clipboard_link_detection,
+                    palette,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_clipboard_link_detection(cx);
+                    }),
+                ),
+            ],
+        )
+    }
+
+    fn render_content_filter_section(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let s = &self.app_settings;
+        Self::render_settings_card(
+            "内容过滤与屏蔽规则",
+            "命中以下规则的话题将在中栏话题流实时隐藏（支持标题/摘要关键字与精确用户名）",
+            palette,
+            vec![
+                Self::render_toggle_row(
+                    "set-show-filtered-notice-btn",
+                    "在列表顶部显示“已屏蔽 N 篇话题”轻提示",
+                    "当有话题被关键字或黑名单过滤时，在中栏顶部分类条下方展示隐藏计数与快捷规则入口",
+                    s.show_filtered_notice,
+                    palette,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_show_filtered_notice(cx);
+                    }),
+                ),
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_medium()
+                            .text_color(palette.text_primary)
+                            .child("屏蔽话题关键词（不区分大小写）"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.settings_blocked_keyword_input).small()),
+                            )
+                            .child(
+                                Button::new("set-add-kw-btn")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::Plus)
+                                    .label("添加关键词")
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.add_blocked_keyword(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(Self::render_removable_chips(
+                        "set-kw-chip",
+                        &s.blocked_keywords,
+                        "当前未设置屏蔽关键词",
+                        palette,
+                        |view, idx, cx| view.remove_blocked_keyword(idx, cx),
+                        cx,
+                    ))
+                    .into_any_element(),
+                v_flex()
+                    .gap_2()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(palette.border.opacity(0.6))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_medium()
+                            .text_color(palette.text_primary)
+                            .child("屏蔽用户名（作者匹配将自动隐藏）"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.settings_blocked_user_input).small()),
+                            )
+                            .child(
+                                Button::new("set-add-user-btn")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::Plus)
+                                    .label("添加屏蔽用户")
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.add_blocked_username(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(Self::render_removable_chips(
+                        "set-user-chip",
+                        &s.blocked_usernames,
+                        "当前未设置屏蔽用户",
+                        palette,
+                        |view, idx, cx| view.remove_blocked_username(idx, cx),
+                        cx,
+                    ))
+                    .into_any_element(),
+            ],
+        )
+    }
+
+    fn render_network_proxy_section(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let s = &self.app_settings;
+        let cf_label = match self.cf_verify_phase {
+            CfVerifyPhase::AutoVerifying => "后台自动过盾中...",
+            CfVerifyPhase::ManualRequired => "等待手动过盾",
+            CfVerifyPhase::Idle if self.cf_challenge_url.is_some() => "需要过盾校验",
+            CfVerifyPhase::Idle => "正常直通",
+        };
+        let cf_color = match self.cf_verify_phase {
+            CfVerifyPhase::AutoVerifying => palette.accent,
+            CfVerifyPhase::ManualRequired => palette.warning,
+            CfVerifyPhase::Idle if self.cf_challenge_url.is_some() => palette.warning,
+            CfVerifyPhase::Idle => palette.success,
+        };
+        let auth_label = match &self.current_user {
+            Some(u) => format!("已登录 @{}", u.username),
+            None => "未登录（访客）".to_string(),
+        };
+        let proxy_status_label = match s.active_proxy_url() {
+            Some(url) => format!("已启用自定义代理：{url}"),
+            None => "当前使用系统默认直连".to_string(),
+        };
+        let logs_preview_text = if self.recent_logs_preview.trim().is_empty() {
+            "（今天暂无已落盘日志文件，或在首次错误/网络请求后点击上方「刷新日志」）".to_string()
+        } else {
+            self.recent_logs_preview.clone()
+        };
+
+        Self::render_settings_card(
+            "网络、自动过盾与日志诊断",
+            "实时查看站内连通健康态、自动/手动 WebView2 过盾、代理热更新及运行日志诊断",
+            palette,
+            vec![
+                // 网络健康与状态概览条
+                h_flex()
+                    .p_3()
+                    .rounded(px(10.))
+                    .bg(palette.background)
+                    .border_1()
+                    .border_color(palette.border)
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .flex_wrap()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_3()
+                            .flex_wrap()
+                            .child(Self::render_status_pill(
+                                Icon::new(LucideIcon::User),
+                                &auth_label,
+                                if self.current_user.is_some() {
+                                    palette.success
+                                } else {
+                                    palette.text_muted
+                                },
+                                palette,
+                            ))
+                            .child(Self::render_status_pill(
+                                Icon::new(LucideIcon::Shield),
+                                cf_label,
+                                cf_color,
+                                palette,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(palette.text_muted)
+                                    .child(proxy_status_label),
+                            ),
+                    )
+                    .child(
+                        Button::new("set-manual-cf-btn")
+                            .primary()
+                            .small()
+                            .disabled(self.auth_in_flight)
+                            .icon(LucideIcon::ShieldAlert)
+                            .label("立即手动过盾")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.trigger_cf_shield_click(cx);
+                            })),
+                    )
+                    .into_any_element(),
+                Self::render_toggle_row(
+                    "set-auto-cf-verify-btn",
+                    "触发 Cloudflare 时尝试后台隐藏自动过盾",
+                    "开启后遇到 403/503 CF 挑战先启动离屏 WebView2 无感通过；若失败或冷却中再弹出手动过盾提示",
+                    s.auto_cf_verify,
+                    palette,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_auto_cf_verify(cx);
+                    }),
+                ),
+                Self::render_toggle_row(
+                    "set-proxy-enabled-btn",
+                    "启用自定义网络代理",
+                    "关闭时清空定制代理并沿用操作系统环境代理设置",
+                    s.proxy_enabled,
+                    palette,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_proxy_enabled(cx);
+                    }),
+                ),
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_medium()
+                            .text_color(palette.text_primary)
+                            .child("代理服务器地址（支持 http:// 或 socks5://）"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.settings_proxy_input).small()),
+                            )
+                            .child(
+                                Button::new("set-apply-proxy-btn")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::Check)
+                                    .label("应用并热更新")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.apply_proxy_from_input(cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element(),
+                // 本地磁盘运行日志诊断卡
+                v_flex()
+                    .gap_2()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(palette.border.opacity(0.6))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_size(px(13.))
+                                    .font_semibold()
+                                    .text_color(palette.text_primary)
+                                    .child(Icon::new(LucideIcon::Terminal).size(px(14.)))
+                                    .child("本地运行日志诊断（最近 60 行）"),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("set-refresh-logs-btn")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::RefreshCw)
+                                            .label("刷新日志")
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.refresh_recent_logs_preview(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("set-open-logs-dir-btn")
+                                            .ghost()
+                                            .small()
+                                            .icon(LucideIcon::FileText)
+                                            .label("打开日志目录")
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.open_logs_folder(cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("settings-logs-preview-scroll")
+                            .w_full()
+                            .h(px(220.))
+                            .p_3()
+                            .rounded(px(8.))
+                            .bg(palette.background)
+                            .border_1()
+                            .border_color(palette.border)
+                            .overflow_y_scroll()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .line_height(px(17.))
+                                    .text_color(palette.text_secondary)
+                                    .child(logs_preview_text),
+                            ),
+                    )
+                    .into_any_element(),
+            ],
+        )
+    }
+
+    fn render_shortcuts_section(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let s = &self.app_settings;
+        let groups: [(&str, Vec<(ShortcutAction, &str)>); 3] = [
+            (
+                "全局与导航",
+                vec![
+                    (ShortcutAction::Search, s.shortcut_search.as_str()),
+                    (ShortcutAction::OpenSettings, s.shortcut_open_settings.as_str()),
+                    (ShortcutAction::ToggleRail, s.shortcut_toggle_rail.as_str()),
+                    (ShortcutAction::ToggleTheme, s.shortcut_toggle_theme.as_str()),
+                    (ShortcutAction::Refresh, s.shortcut_refresh.as_str()),
+                ],
+            ),
+            (
+                "标签页与列表",
+                vec![
+                    (ShortcutAction::CloseTab, s.shortcut_close_tab.as_str()),
+                    (ShortcutAction::PinTab, s.shortcut_pin_tab.as_str()),
+                    (ShortcutAction::NextTopic, s.shortcut_next_topic.as_str()),
+                    (ShortcutAction::PrevTopic, s.shortcut_prev_topic.as_str()),
+                    (ShortcutAction::NewTopic, s.shortcut_new_topic.as_str()),
+                ],
+            ),
+            (
+                "帖子阅读与互动（非输入框激活）",
+                vec![
+                    (ShortcutAction::Reply, s.shortcut_reply.as_str()),
+                    (ShortcutAction::ScrollTop, s.shortcut_scroll_top.as_str()),
+                    (
+                        ShortcutAction::ScrollBottom,
+                        s.shortcut_scroll_bottom.as_str(),
+                    ),
+                    (ShortcutAction::LikeTopic, s.shortcut_like_topic.as_str()),
+                    (
+                        ShortcutAction::BookmarkTopic,
+                        s.shortcut_bookmark_topic.as_str(),
+                    ),
+                ],
+            ),
+        ];
+
+        let mut rows: Vec<AnyElement> = vec![
+            Self::render_action_row(
+                "快捷键自定义录制（共 15 项）",
+                "点击任意按键徽章进入录制模式后直接按下新组合键（Esc 取消，单键不干扰输入框打字）",
+                Button::new("set-reset-shortcuts-btn")
+                    .ghost()
+                    .small()
+                    .icon(IconName::RefreshCw)
+                    .label("恢复全部默认")
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.reset_all_shortcuts(cx);
+                    })),
+                palette,
+            ),
+        ];
+
+        let mut row_idx = 0usize;
+        for (group_title, items) in groups {
+            rows.push(
+                div()
+                    .pt_2()
+                    .text_size(px(12.))
+                    .font_semibold()
+                    .text_color(palette.accent)
+                    .child(group_title)
+                    .into_any_element(),
+            );
+            for (action, combo) in items {
+                let recording = self.recording_shortcut == Some(action);
+                let idx = row_idx;
+                row_idx += 1;
+                rows.push(
+                    h_flex()
+                        .id(("set-shortcut-row", idx))
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.))
+                        .bg(palette.background)
+                        .border_1()
+                        .border_color(if recording {
+                            palette.accent
+                        } else {
+                            palette.border.opacity(0.75)
+                        })
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(palette.text_primary)
+                                .child(action.label()),
+                        )
+                        .child(
+                            div()
+                                .id(("set-shortcut-btn", idx))
+                                .px_3()
+                                .py_1()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .bg(if recording {
+                                    palette.accent_soft
+                                } else {
+                                    palette.surface1
+                                })
+                                .border_1()
+                                .border_color(if recording {
+                                    palette.accent
+                                } else {
+                                    palette.border
+                                })
+                                .text_size(px(12.5))
+                                .font_semibold()
+                                .text_color(if recording {
+                                    palette.accent
+                                } else {
+                                    palette.text_secondary
+                                })
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.begin_shortcut_recording(action, cx);
+                                }))
+                                .child(if recording {
+                                    "请按键（Esc 取消）".to_string()
+                                } else {
+                                    combo.to_string()
+                                }),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+
+        Self::render_settings_card(
+            "全局键盘快捷键",
+            "支持自定义修改任意快捷键并立即生效，持久化到本地设置文件",
+            palette,
+            rows,
+        )
+    }
+
+    fn render_status_pill(
+        icon_el: Icon,
+        label: &str,
+        color: gpui_kit::Hsla,
+        palette: &ClaudePalette,
+    ) -> AnyElement {
+        h_flex()
+            .px_2p5()
+            .py_1()
+            .gap_1p5()
+            .items_center()
+            .rounded_full()
+            .bg(color.opacity(0.14))
+            .border_1()
+            .border_color(color.opacity(0.35))
+            .text_size(px(12.))
+            .font_medium()
+            .text_color(palette.text_primary)
+            .child(icon_el.size(px(13.)).text_color(color))
+            .child(label.to_string())
+            .into_any_element()
     }
 
     fn render_settings_card(
@@ -943,6 +1687,7 @@ impl WorkspaceView {
         rows: Vec<AnyElement>,
     ) -> AnyElement {
         v_flex()
+            .w_full()
             .p_5()
             .gap_3p5()
             .rounded(px(12.))
@@ -957,7 +1702,7 @@ impl WorkspaceView {
                     .gap(px(2.))
                     .child(
                         div()
-                            .text_size(px(15.))
+                            .text_size(px(15.5))
                             .font_bold()
                             .text_color(palette.text_primary)
                             .child(title),
@@ -976,7 +1721,7 @@ impl WorkspaceView {
     fn render_action_row(
         label: &'static str,
         desc: &str,
-        action: AnyElement,
+        action: impl IntoElement,
         palette: &ClaudePalette,
     ) -> AnyElement {
         h_flex()
