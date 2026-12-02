@@ -15,11 +15,11 @@ use std::{
 use anyhow::Context as _;
 use futures::{StreamExt as _, channel::mpsc};
 use gpui_kit::{
-    AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable as _,
-    InteractiveElement as _, IntoElement, KeystrokeEvent, ListAlignment, ListState, MouseButton,
-    MouseMoveEvent, ParentElement as _, Pixels, Point, Render, ScrollHandle, SharedString,
-    Styled, Subscription, Window, WindowAppearance, WindowBounds, div, point,
-    prelude::FluentBuilder as _, px,
+    AppContext as _, Bounds, ClipboardEntry, ClipboardItem, Context, Entity, ExternalPaths,
+    FocusHandle, Focusable as _, InteractiveElement as _, IntoElement, KeystrokeEvent,
+    ListAlignment, ListState, MouseButton, MouseMoveEvent, ParentElement as _, PathPromptOptions,
+    Pixels, Point, Render, ScrollHandle, SharedString, Styled, Subscription, Window,
+    WindowAppearance, WindowBounds, div, point, prelude::FluentBuilder as _, px,
     component::{
         ActiveTheme as _, ResizableState, WindowExt as _, h_flex, h_resizable,
         input::{InputEvent, InputState, TextareaState},
@@ -48,11 +48,12 @@ use linuxdo_core::{
     shell::{open_external_url, open_local_directory},
 };
 use linuxdo_discourse::{
-    BookmarkEntry, ChatMessageItem, CurrentUser, DiscourseClient, DiscourseError, MessageBusEvent,
-    MessageBusHandle, MyChatChannels, NotificationItem, PostReaction, RateLimitConfig,
-    SearchPostHit, SearchUserHit, SiteCategory, SiteInfo, TopicAiSummary, TopicDetailData,
-    TopicFeedFilter, TopicListItem, TopicListPage, TopicPost, UserProfile, UserSummaryStats,
-    parse_topic_ai_summary_value, resolve_avatar_url, spawn_message_bus,
+    BookmarkEntry, ChatMessageItem, ComposerLengthKind, CurrentUser, DiscourseClient,
+    DiscourseError, MessageBusEvent, MessageBusHandle, MyChatChannels, NotificationItem,
+    PostBoost, PostReaction, RateLimitConfig, SearchPostHit, SearchUserHit, SiteCategory,
+    SiteInfo, SitePostLimits, TopicAiSummary, TopicDetailData, TopicFeedFilter, TopicListItem,
+    TopicListPage, TopicPost, UserProfile, UserSummaryStats, parse_topic_ai_summary_value,
+    resolve_avatar_url, resolve_composer_min_length, resolve_topic_title_limits, spawn_message_bus,
 };
 use linuxdo_media::{DiskMediaCache, MediaCacheStats};
 use linuxdo_richtext::{
@@ -62,7 +63,10 @@ use linuxdo_richtext::{
 use tokio::{runtime::Runtime, sync::oneshot};
 use tracing::{debug, info, warn};
 
-use crate::theme::{ClaudePalette, apply_appearance_settings, is_window_appearance_dark};
+use crate::{
+    crypto_toolbox::{CryptoAlgorithmKind, decrypt_with_algorithm, encrypt_with_algorithm},
+    theme::{ClaudePalette, apply_appearance_settings, is_window_appearance_dark},
+};
 
 /// 站点根地址（支持统一传递给 HTML 预处理、WebView2、浏览器 OAuth 与 Discourse 客户端）。
 pub const SITE_ORIGIN: &str = "https://linux.do";
@@ -177,7 +181,7 @@ pub(crate) enum ComposerMode {
     },
 }
 
-/// 编辑器浮层状态（含双端防抖草稿与 409 冲突标记）。
+/// 编辑器浮层状态（含双端防抖草稿、409 冲突标记与上传/面板态）。
 pub(crate) struct ComposerState {
     pub mode: ComposerMode,
     pub preview_mode: bool,
@@ -187,6 +191,8 @@ pub(crate) struct ComposerState {
     pub draft_conflict: bool,
     pub draft_status: Option<String>,
     pub selected_category_id: Option<u32>,
+    pub uploading_count: usize,
+    pub emoji_picker_open: bool,
 }
 
 /// 举报楼层弹窗状态。
@@ -196,6 +202,28 @@ pub(crate) struct FlagPostDialogState {
     pub username: String,
     pub selected_reason_id: u32,
     pub submitting: bool,
+}
+
+/// Boost 微反应发布弹窗状态。
+pub(crate) struct BoostDialogState {
+    pub post_id: u64,
+    pub post_number: u32,
+    pub username: String,
+    pub submitting: bool,
+}
+
+/// 编辑器投票构建弹窗状态。
+pub(crate) struct PollDialogState {
+    pub poll_type: &'static str,
+    pub results_mode: &'static str,
+}
+
+/// 编辑器加密工具箱弹窗状态。
+pub(crate) struct CryptoDialogState {
+    pub algorithm: CryptoAlgorithmKind,
+    pub output_preview: String,
+    pub error_msg: Option<String>,
+    pub include_hint: bool,
 }
 
 /// 时间轴拖动定位目标分析结果。
@@ -507,6 +535,9 @@ pub(crate) struct ActiveTopicDetail {
     pub data: TopicDetailData,
     pub rendered_posts: Vec<RenderedPost>,
     pub loaded_post_ids: HashSet<u64>,
+    pub last_read_divider_post: Option<u32>,
+    pub last_synced_at: Instant,
+    pub reported_read_posts: HashSet<u32>,
 }
 
 impl ActiveTopicDetail {
@@ -521,10 +552,21 @@ impl ActiveTopicDetail {
                 build_rendered_post(p.clone())
             })
             .collect();
+        let mut reported_read_posts = HashSet::new();
+        if let Some(last_read) = data.last_read_post_number {
+            for p in &data.posts {
+                if p.post_number <= last_read {
+                    reported_read_posts.insert(p.post_number);
+                }
+            }
+        }
         Self {
             data,
             rendered_posts,
             loaded_post_ids,
+            last_read_divider_post: None,
+            last_synced_at: Instant::now(),
+            reported_read_posts,
         }
     }
 
@@ -704,8 +746,188 @@ fn should_close_composer_for_tabs(
         .any(|t| t.kind == WorkspaceTabKind::Topic(reply_tid))
 }
 
+fn guess_mime_and_image_flag(filename: &str, fallback_mime: Option<&str>) -> (String, bool) {
+    let ext = filename
+        .trim()
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_image = matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "avif" | "svg"
+    );
+    if let Some(m) = fallback_mime.map(str::trim).filter(|s| !s.is_empty()) {
+        return (m.to_string(), is_image || m.starts_with("image/"));
+    }
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "svg" => "image/svg+xml",
+        "avif" => "image/avif",
+        "pdf" => "application/pdf",
+        "txt" | "log" => "text/plain",
+        "md" => "text/markdown",
+        "json" => "application/json",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    };
+    (mime.to_string(), is_image)
+}
+
+pub(crate) fn build_discourse_poll_markdown(
+    existing_body: &str,
+    poll_type: &str,
+    results_mode: &str,
+    title: &str,
+    options_raw: &str,
+) -> Result<String, String> {
+    let existing_polls = existing_body.matches("[poll").count();
+    let name_attr = if existing_polls > 0 {
+        format!(" name=poll{}", existing_polls + 1)
+    } else {
+        String::new()
+    };
+    let clean_type = match poll_type {
+        "multiple" | "number" => poll_type,
+        _ => "regular",
+    };
+    let clean_results = match results_mode {
+        "on_vote" | "on_close" => results_mode,
+        _ => "always",
+    };
+
+    let mut header = format!(
+        "[poll{name_attr} type={clean_type} results={clean_results} public=true"
+    );
+    let opts: Vec<String> = if clean_type == "number" {
+        header.push_str(" min=1 max=10 step=1]");
+        Vec::new()
+    } else {
+        let collected: Vec<String> = options_raw
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                s.strip_prefix("* ")
+                    .or_else(|| s.strip_prefix("- "))
+                    .unwrap_or(s)
+                    .trim()
+                    .to_string()
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        if collected.len() < 2 {
+            return Err("单选或多选投票请至少填写 2 个非空选项（每行一个）".to_string());
+        }
+        if clean_type == "multiple" {
+            header.push_str(&format!(" min=1 max={}", collected.len()));
+        }
+        header.push_str(" chartType=bar]");
+        collected
+    };
+
+    let mut out = String::new();
+    out.push_str(&header);
+    out.push('\n');
+    let clean_title = title.trim();
+    if !clean_title.is_empty() {
+        out.push_str("# ");
+        out.push_str(clean_title);
+        out.push('\n');
+    }
+    for opt in opts {
+        out.push_str("* ");
+        out.push_str(&opt);
+        out.push('\n');
+    }
+    out.push_str("[/poll]");
+    Ok(out)
+}
+
 fn draft_fingerprint(draft_key: &str, data_json: &str) -> String {
     format!("{draft_key}\n{data_json}")
+}
+
+/// 联动标记同 `(topic_id, post_number)` 的未读通知，返回 `(本地新已读数, 需补发已读接口的关联 ID 列表上限 4 条)`。
+fn mark_linked_notifications_read(
+    items: &mut [NotificationItem],
+    clicked_id: u64,
+    topic_id: Option<u64>,
+    post_number: Option<u32>,
+) -> (u32, Vec<u64>) {
+    const MAX_LINKED_MARK_READ: usize = 4;
+    let mut newly_read = 0u32;
+    let mut extra_ids = Vec::new();
+    let link_key = topic_id.zip(post_number);
+    for row in items.iter_mut() {
+        let is_clicked = row.id == clicked_id;
+        let is_linked = link_key
+            .is_some_and(|(tid, pno)| row.topic_id == Some(tid) && row.post_number == Some(pno));
+        if (is_clicked || is_linked) && !row.read {
+            row.read = true;
+            newly_read = newly_read.saturating_add(1);
+            if !is_clicked && extra_ids.len() < MAX_LINKED_MARK_READ {
+                extra_ids.push(row.id);
+            }
+        }
+    }
+    (newly_read, extra_ids)
+}
+
+/// 按每批最多 20 个楼层切分阅读计时参数，避免截断丢弃后续楼层已读上报。
+fn chunk_reading_timings(post_numbers: &[u32], elapsed_ms: u64) -> Vec<Vec<(u32, u64)>> {
+    let mut sorted: Vec<u32> = post_numbers.iter().copied().filter(|&n| n > 0).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    if sorted.is_empty() {
+        return Vec::new();
+    }
+    sorted
+        .chunks(20)
+        .map(|chunk| {
+            let per_post_ms = (elapsed_ms / (chunk.len() as u64).max(1)).clamp(800, 60_000);
+            chunk.iter().map(|&n| (n, per_post_ms)).collect()
+        })
+        .collect()
+}
+
+/// 将阅读到达的最高楼层进度写回本地话题列表，及时刷新未读角标与标题灰显。
+fn apply_topic_read_progress(
+    topics: &mut [TopicListItem],
+    topic_id: u64,
+    max_read_post: u32,
+) -> bool {
+    if max_read_post == 0 {
+        return false;
+    }
+    let mut changed = false;
+    for topic in topics.iter_mut() {
+        if topic.id != topic_id {
+            continue;
+        }
+        let prev_last = topic.last_read_post_number.unwrap_or(0);
+        let next_last = prev_last
+            .max(max_read_post)
+            .min(topic.posts_count.max(max_read_post));
+        let next_unread = topic.posts_count.saturating_sub(next_last);
+        if topic.unseen
+            || topic.last_read_post_number != Some(next_last)
+            || topic.unread_posts != next_unread
+            || topic.new_posts != 0
+        {
+            topic.unseen = false;
+            topic.last_read_post_number = Some(next_last);
+            topic.unread_posts = next_unread;
+            topic.new_posts = 0;
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// 解析时间轴拖动或点击比例落点，优先命中已加载区间内楼层，避免不必要网络请求。
@@ -1200,6 +1422,15 @@ pub struct WorkspaceView {
     pub(crate) post_more_menu: Option<(u64, u32, Point<Pixels>)>,
     pub(crate) flag_post_dialog: Option<FlagPostDialogState>,
     pub(crate) flag_reason_input: Entity<InputState>,
+    pub(crate) boost_dialog: Option<BoostDialogState>,
+    pub(crate) boost_input: Entity<InputState>,
+    pub(crate) poll_dialog: Option<PollDialogState>,
+    pub(crate) poll_title_input: Entity<InputState>,
+    pub(crate) poll_options_input: Entity<TextareaState>,
+    pub(crate) crypto_dialog: Option<CryptoDialogState>,
+    pub(crate) crypto_text_input: Entity<TextareaState>,
+    pub(crate) crypto_password_input: Entity<InputState>,
+    upload_seq: u64,
 
     // 会话、OAuth、MessageBus 与安全校验状态
     pub(crate) current_user: Option<CurrentUser>,
@@ -1308,6 +1539,11 @@ pub struct WorkspaceView {
     pub(crate) pending_scroll_y: Option<f32>,
     pub(crate) post_scroll_queued: bool,
     topic_opened_at: Option<(u64, Instant, Vec<u32>)>,
+    pub(crate) site_post_limits: SitePostLimits,
+    pub(crate) user_premium_min_post_length: Option<u32>,
+    preloaded_config_fetched_at: Option<Instant>,
+    topic_sync_in_flight: HashSet<u64>,
+    last_bottom_sync_at: Option<(u64, Instant)>,
     pub(crate) topic_ai_summary: Option<TopicAiSummary>,
     pub(crate) ai_summary_topic_id: Option<u64>,
     pub(crate) ai_summary_loading: bool,
@@ -1402,6 +1638,25 @@ impl WorkspaceView {
         });
         let flag_reason_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("请补充举报说明（选择「其他问题」时需填写）...")
+        });
+        let boost_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入简短 Boost 评价（最多 16 字）...")
+        });
+        let poll_title_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("投票标题（可选，如：你更喜欢哪种方案？）")
+        });
+        let poll_options_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(4, 8)
+                .placeholder("每行填写一个投票选项，至少 2 行...")
+        });
+        let crypto_text_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(4, 8)
+                .placeholder("输入要加密的明文，或粘贴 ENC1: / U2FsdGVkX1... 密文进行解密...")
+        });
+        let crypto_password_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入对称加解密口令（Base64/Hex 等免填）")
         });
         let settings_backup_input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -1531,6 +1786,15 @@ impl WorkspaceView {
             post_more_menu: None,
             flag_post_dialog: None,
             flag_reason_input,
+            boost_dialog: None,
+            boost_input,
+            poll_dialog: None,
+            poll_title_input,
+            poll_options_input,
+            crypto_dialog: None,
+            crypto_text_input,
+            crypto_password_input,
+            upload_seq: 0,
 
             current_user: None,
             unread_notifications_count: 0,
@@ -1641,6 +1905,11 @@ impl WorkspaceView {
             pending_scroll_y: None,
             post_scroll_queued: false,
             topic_opened_at: None,
+            site_post_limits: SitePostLimits::default(),
+            user_premium_min_post_length: None,
+            preloaded_config_fetched_at: None,
+            topic_sync_in_flight: HashSet::new(),
+            last_bottom_sync_at: None,
             topic_ai_summary: None,
             ai_summary_topic_id: None,
             ai_summary_loading: false,
@@ -1833,6 +2102,9 @@ impl WorkspaceView {
         self.reaction_hover_gen = self.reaction_hover_gen.wrapping_add(1);
         self.post_more_menu = None;
         self.flag_post_dialog = None;
+        self.boost_dialog = None;
+        self.poll_dialog = None;
+        self.crypto_dialog = None;
         self.tab_context_menu = None;
         self.rail_cat_context_menu = None;
     }
@@ -2378,13 +2650,7 @@ impl WorkspaceView {
             return true;
         }
         if matches_shortcut_spec(&self.app_settings.shortcut_refresh, &event.keystroke) {
-            if self.selected_topic_id.is_some()
-                && matches!(self.active_tab, Some(WorkspaceTabKind::Topic(_)))
-            {
-                self.refresh_current_topic(cx);
-            } else {
-                self.reload_topics(cx);
-            }
+            self.refresh_active_tab(cx);
             return true;
         }
         if matches_shortcut_spec(&self.app_settings.shortcut_new_topic, &event.keystroke) {
@@ -3705,6 +3971,7 @@ impl WorkspaceView {
                     view.chat_overlay.active_channel_id = None;
                     view.chat_overlay.messages.clear();
                     view.refresh_chat_unread_silent(cx);
+                    view.schedule_preloaded_config_fetch(true, cx);
                     view.refresh_all(cx);
                     if view.selected_topic_id.is_some() {
                         view.refresh_current_topic(cx);
@@ -3955,6 +4222,7 @@ impl WorkspaceView {
                         .collect();
                     self.detail = Some(cached);
                     self.topic_opened_at = Some((topic_id, Instant::now(), post_numbers));
+                    self.sync_active_topic_new_posts(topic_id, cx);
                     cx.notify();
                 } else {
                     self.select_topic(topic_id, None, cx);
@@ -4399,6 +4667,8 @@ impl WorkspaceView {
             draft_conflict: false,
             draft_status: None,
             selected_category_id: default_cat,
+            uploading_count: 0,
+            emoji_picker_open: false,
         });
         let handle = self.composer_title_input.read(cx).focus_handle(cx);
         handle.focus(window, cx);
@@ -4441,6 +4711,8 @@ impl WorkspaceView {
             draft_conflict: false,
             draft_status: None,
             selected_category_id: None,
+            uploading_count: 0,
+            emoji_picker_open: false,
         });
         let handle = self.composer_body_input.read(cx).focus_handle(cx);
         handle.focus(window, cx);
@@ -4490,6 +4762,8 @@ impl WorkspaceView {
                 "正在拉取该楼层 Markdown 源码...".to_string()
             }),
             selected_category_id: None,
+            uploading_count: 0,
+            emoji_picker_open: false,
         });
         let handle = self.composer_body_input.read(cx).focus_handle(cx);
         handle.focus(window, cx);
@@ -4648,6 +4922,593 @@ impl WorkspaceView {
         });
         let handle = self.composer_body_input.read(cx).focus_handle(cx);
         handle.focus(window, cx);
+    }
+
+    pub(crate) fn toggle_composer_emoji_picker(&mut self, cx: &mut Context<Self>) {
+        if let Some(comp) = self.composer.as_mut() {
+            comp.emoji_picker_open = !comp.emoji_picker_open;
+            cx.notify();
+        }
+    }
+
+    /// 用 `prefix` / `suffix` 包裹当前选区；若无选区则插入带占位符的模板文本。
+    pub(crate) fn wrap_composer_selection(
+        &mut self,
+        prefix: &str,
+        suffix: &str,
+        placeholder: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let p = prefix.to_string();
+        let s = suffix.to_string();
+        let ph = placeholder.to_string();
+        self.composer_body_input.update(cx, |state, cx| {
+            let range = state.selected_range();
+            let current = state.value();
+            if !range.is_empty()
+                && let Some(selected) = current.get(range)
+                && !selected.is_empty()
+            {
+                state.replace(format!("{p}{selected}{s}"), window, cx);
+            } else {
+                state.insert(format!("{p}{ph}{s}"), window, cx);
+            }
+        });
+        let handle = self.composer_body_input.read(cx).focus_handle(cx);
+        handle.focus(window, cx);
+    }
+
+    /// 计算当前编辑模式下的 `(正文最小字数, 正文最大字数, 可选标题(最小, 最大))`。
+    pub(crate) fn composer_length_requirements(&self) -> (usize, usize, Option<(usize, usize)>) {
+        let Some(comp) = self.composer.as_ref() else {
+            return (1, self.site_post_limits.max_post_length.max(1) as usize, None);
+        };
+        match &comp.mode {
+            ComposerMode::NewTopic => {
+                let cat = comp
+                    .selected_category_id
+                    .and_then(|cid| self.category_map.get(&cid));
+                let (min_b, max_b) = resolve_composer_min_length(
+                    ComposerLengthKind::NewTopic,
+                    &self.site_post_limits,
+                    cat,
+                    self.user_premium_min_post_length,
+                );
+                let title_lim = resolve_topic_title_limits(false, &self.site_post_limits);
+                (min_b, max_b, Some(title_lim))
+            }
+            ComposerMode::Reply { topic_id, .. } => {
+                let cat_id = self
+                    .detail
+                    .as_ref()
+                    .filter(|d| d.data.id == *topic_id)
+                    .map(|d| d.data.category_id)
+                    .or_else(|| {
+                        self.topics
+                            .iter()
+                            .find(|t| t.id == *topic_id)
+                            .map(|t| t.category_id)
+                    });
+                let cat = cat_id.and_then(|cid| self.category_map.get(&cid));
+                let (min_b, max_b) = resolve_composer_min_length(
+                    ComposerLengthKind::Reply,
+                    &self.site_post_limits,
+                    cat,
+                    self.user_premium_min_post_length,
+                );
+                (min_b, max_b, None)
+            }
+            ComposerMode::EditPost {
+                topic_id,
+                post_number,
+                ..
+            } => {
+                let cat_id = self
+                    .detail
+                    .as_ref()
+                    .filter(|d| d.data.id == *topic_id)
+                    .map(|d| d.data.category_id)
+                    .or_else(|| {
+                        self.topics
+                            .iter()
+                            .find(|t| t.id == *topic_id)
+                            .map(|t| t.category_id)
+                    });
+                let cat = cat_id.and_then(|cid| self.category_map.get(&cid));
+                let (min_b, max_b) = resolve_composer_min_length(
+                    ComposerLengthKind::EditPost {
+                        is_first_post: *post_number == 1,
+                    },
+                    &self.site_post_limits,
+                    cat,
+                    self.user_premium_min_post_length,
+                );
+                (min_b, max_b, None)
+            }
+        }
+    }
+
+    pub(crate) fn pick_and_upload_composer_files(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.require_login("上传图片或附件", cx) {
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("选择要上传到帖子的图片或文件".into()),
+        });
+        let win_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && !paths.is_empty()
+            {
+                let _ = cx.update_window(win_handle, |_, window, cx| {
+                    let _ = this.update(cx, |view, cx| {
+                        view.upload_composer_paths(paths, window, cx);
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn handle_composer_paste(
+        &mut self,
+        item: &ClipboardItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut has_image = false;
+        let mut pasted_images: Vec<(String, String, Vec<u8>)> = Vec::new();
+        let mut pasted_paths: Vec<std::path::PathBuf> = Vec::new();
+
+        for entry in item.entries() {
+            match entry {
+                ClipboardEntry::Image(img) => {
+                    has_image = true;
+                    let ext = img.format.extension();
+                    let mime = img.format.mime_type().to_string();
+                    let filename = format!("pasted-image.{ext}");
+                    pasted_images.push((filename, mime, img.bytes.clone()));
+                }
+                ClipboardEntry::ExternalPaths(ext_paths) => {
+                    for p in &ext_paths.0 {
+                        pasted_paths.push(p.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if !has_image && pasted_paths.is_empty() {
+            return false;
+        }
+
+        for (filename, mime, bytes) in pasted_images {
+            self.upload_composer_bytes_with_placeholder(
+                filename,
+                Some(mime),
+                bytes,
+                window,
+                cx,
+            );
+        }
+        if !pasted_paths.is_empty() {
+            self.upload_composer_paths(pasted_paths, window, cx);
+        }
+        true
+    }
+
+    pub(crate) fn handle_composer_drop_paths(
+        &mut self,
+        paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.composer.is_none() || paths.0.is_empty() {
+            return;
+        }
+        let collected: Vec<std::path::PathBuf> = paths.0.iter().cloned().collect();
+        self.upload_composer_paths(collected, window, cx);
+    }
+
+    fn upload_composer_paths(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.require_login("上传图片或附件", cx) {
+            return;
+        }
+        let tokio_rt = self.tokio_rt.clone();
+        let win_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let loaded = spawn_blocking_io(&tokio_rt, move || {
+                let mut files = Vec::new();
+                for path in paths {
+                    let meta = std::fs::metadata(&path);
+                    if !meta.as_ref().is_ok_and(|m| m.is_file()) {
+                        continue;
+                    }
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("attachment.bin")
+                        .to_string();
+                    match std::fs::read(&path) {
+                        Ok(bytes) => files.push((name, bytes)),
+                        Err(err) => {
+                            return Err(format!("读取文件 {name} 失败: {err}"));
+                        }
+                    }
+                }
+                Ok(files)
+            })
+            .await;
+
+            let _ = cx.update_window(win_handle, |_, window, cx| {
+                let _ = this.update(cx, |view, cx| match loaded {
+                    Ok(Ok(files)) => {
+                        for (name, bytes) in files {
+                            view.upload_composer_bytes_with_placeholder(name, None, bytes, window, cx);
+                        }
+                    }
+                    Ok(Err(msg)) => view.show_error(msg, false, cx),
+                    Err(err) => view.show_error(format!("读取文件失败: {err}"), false, cx),
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn upload_composer_bytes_with_placeholder(
+        &mut self,
+        filename: String,
+        explicit_mime: Option<String>,
+        bytes: Vec<u8>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.composer.is_none() || !self.require_login("上传图片或附件", cx) {
+            return;
+        }
+        let (mime, is_image) = guess_mime_and_image_flag(&filename, explicit_mime.as_deref());
+        let allowed = &self.site_post_limits.authorized_extensions;
+        if !allowed.is_empty() && !allowed.iter().any(|e| e == "*" || e.eq_ignore_ascii_case("all")) {
+            let ext = filename
+                .trim()
+                .rsplit('.')
+                .next()
+                .unwrap_or("")
+                .trim_start_matches('.')
+                .to_ascii_lowercase();
+            if ext.is_empty() || !allowed.iter().any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(&ext)) {
+                self.show_error(
+                    format!("当前站点不支持上传该格式文件：{filename}"),
+                    false,
+                    cx,
+                );
+                return;
+            }
+        }
+        let max_kb = if is_image {
+            self.site_post_limits.max_image_size_kb
+        } else {
+            self.site_post_limits.max_attachment_size_kb
+        };
+        let max_bytes = (max_kb as usize).saturating_mul(1024);
+        if max_bytes > 0 && bytes.len() > max_bytes {
+            self.show_error(
+                format!(
+                    "{} 超过大小限制（最大 {} KB）",
+                    filename, max_kb
+                ),
+                false,
+                cx,
+            );
+            return;
+        }
+
+        self.upload_seq = self.upload_seq.wrapping_add(1);
+        let token = self.upload_seq;
+        let clean_name = filename.replace(['<', '>', '\n', '\r'], "_");
+        let placeholder = format!("<!-- uploading:{token}:{clean_name} -->");
+
+        if let Some(comp) = self.composer.as_mut() {
+            comp.uploading_count = comp.uploading_count.saturating_add(1);
+        }
+        let insert_snippet = format!("{placeholder}\n");
+        self.composer_body_input.update(cx, |state, cx| {
+            state.insert(insert_snippet, window, cx);
+        });
+        cx.notify();
+
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        let win_handle = window.window_handle();
+        let placeholder_clone = placeholder.clone();
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move {
+                client.upload_composer_bytes(&filename, &mime, bytes).await
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = cx.update_window(win_handle, |_, window, cx| {
+                let _ = this.update(cx, |view, cx| {
+                    if let Some(comp) = view.composer.as_mut() {
+                        comp.uploading_count = comp.uploading_count.saturating_sub(1);
+                    }
+                    let replacement = match &res {
+                        Ok(uploaded) => uploaded.to_markdown(),
+                        Err(_) => String::new(),
+                    };
+                    view.replace_composer_placeholder(&placeholder_clone, &replacement, window, cx);
+                    match res {
+                        Ok(uploaded) => {
+                            view.show_notice(
+                                format!("已上传并插入：{}", uploaded.original_filename),
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            view.handle_discourse_error(&err, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn replace_composer_placeholder(
+        &mut self,
+        placeholder: &str,
+        replacement: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer_body_input.update(cx, |state, cx| {
+            let current = state.value().to_string();
+            let target_with_nl = format!("{placeholder}\n");
+            let (match_idx, match_len, rep_owned) = if let Some(idx) = current.find(&target_with_nl)
+            {
+                if replacement.is_empty() {
+                    (idx, target_with_nl.len(), String::new())
+                } else {
+                    (idx, target_with_nl.len(), format!("{replacement}\n"))
+                }
+            } else if let Some(idx) = current.find(placeholder) {
+                (idx, placeholder.len(), replacement.to_string())
+            } else {
+                return;
+            };
+
+            let old_sel = state.selected_range();
+            let old_cursor = old_sel.end;
+            state.set_selected_range(match_idx..match_idx + match_len, cx);
+            state.replace(rep_owned.clone(), window, cx);
+
+            if old_cursor > match_idx + match_len {
+                let delta = rep_owned.len() as isize - match_len as isize;
+                let adjusted = ((old_cursor as isize) + delta).max(0) as usize;
+                let max_bytes = state.value().len();
+                let clamped = adjusted.min(max_bytes);
+                state.set_selected_range(clamped..clamped, cx);
+            }
+        });
+    }
+
+    // ---------- 投票构建器与加密工具箱弹窗 ----------
+
+    pub(crate) fn open_poll_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer.is_none() {
+            return;
+        }
+        self.poll_title_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.poll_options_input
+            .update(cx, |s, cx| s.set_value("选项 A\n选项 B\n", window, cx));
+        self.poll_dialog = Some(PollDialogState {
+            poll_type: "regular",
+            results_mode: "always",
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_poll_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.poll_dialog.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn cycle_poll_type(&mut self, cx: &mut Context<Self>) {
+        if let Some(d) = self.poll_dialog.as_mut() {
+            d.poll_type = match d.poll_type {
+                "regular" => "multiple",
+                "multiple" => "number",
+                _ => "regular",
+            };
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn cycle_poll_results_mode(&mut self, cx: &mut Context<Self>) {
+        if let Some(d) = self.poll_dialog.as_mut() {
+            d.results_mode = match d.results_mode {
+                "always" => "on_vote",
+                "on_vote" => "on_close",
+                _ => "always",
+            };
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn submit_poll_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.poll_dialog.as_ref() else {
+            return;
+        };
+        let poll_type = dialog.poll_type;
+        let results_mode = dialog.results_mode;
+        let title = self.poll_title_input.read(cx).value().to_string();
+        let options_raw = self.poll_options_input.read(cx).value().to_string();
+        let existing_body = self.composer_body_input.read(cx).value().to_string();
+
+        match build_discourse_poll_markdown(&existing_body, poll_type, results_mode, &title, &options_raw) {
+            Ok(bbcode) => {
+                self.poll_dialog = None;
+                self.insert_markdown_snippet(&format!("\n{bbcode}\n"), window, cx);
+                self.show_notice("已插入投票 Markdown 语法", cx);
+            }
+            Err(msg) => {
+                self.show_error(msg, false, cx);
+            }
+        }
+    }
+
+    pub(crate) fn open_crypto_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer.is_none() {
+            return;
+        }
+        let selected_text = {
+            let state = self.composer_body_input.read(cx);
+            let range = state.selected_range();
+            let current = state.value();
+            if !range.is_empty() {
+                current.get(range).unwrap_or("").to_string()
+            } else {
+                String::new()
+            }
+        };
+        self.crypto_text_input
+            .update(cx, |s, cx| s.set_value(selected_text, window, cx));
+        self.crypto_password_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.crypto_dialog = Some(CryptoDialogState {
+            algorithm: CryptoAlgorithmKind::Enc1Aes256Gcm,
+            output_preview: String::new(),
+            error_msg: None,
+            include_hint: true,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_crypto_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.crypto_dialog.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn select_crypto_algorithm(
+        &mut self,
+        algo: CryptoAlgorithmKind,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(d) = self.crypto_dialog.as_mut() {
+            d.algorithm = algo;
+            d.error_msg = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_crypto_include_hint(&mut self, cx: &mut Context<Self>) {
+        if let Some(d) = self.crypto_dialog.as_mut() {
+            d.include_hint = !d.include_hint;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn preview_crypto_encrypt(&mut self, cx: &mut Context<Self>) {
+        let Some(d) = self.crypto_dialog.as_mut() else {
+            return;
+        };
+        let input = self.crypto_text_input.read(cx).value().to_string();
+        if input.is_empty() {
+            d.error_msg = Some("请输入需要加密或编码的原文".to_string());
+            cx.notify();
+            return;
+        }
+        let pw = self.crypto_password_input.read(cx).value().to_string();
+        match encrypt_with_algorithm(d.algorithm, &input, &pw) {
+            Ok(cipher) => {
+                d.output_preview = cipher;
+                d.error_msg = None;
+            }
+            Err(err) => {
+                d.error_msg = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn preview_crypto_decrypt(&mut self, cx: &mut Context<Self>) {
+        let Some(d) = self.crypto_dialog.as_mut() else {
+            return;
+        };
+        let input = self.crypto_text_input.read(cx).value().to_string();
+        if input.trim().is_empty() {
+            d.error_msg = Some("请输入或粘贴需要解密的密文".to_string());
+            cx.notify();
+            return;
+        }
+        let pw = self.crypto_password_input.read(cx).value().to_string();
+        match decrypt_with_algorithm(d.algorithm, &input, &pw) {
+            Ok(plain) => {
+                d.output_preview = plain;
+                d.error_msg = None;
+            }
+            Err(err) => {
+                d.error_msg = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn insert_crypto_into_composer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(d) = self.crypto_dialog.as_mut() else {
+            return;
+        };
+        let algo = d.algorithm;
+        let include_hint = d.include_hint;
+        let mut cipher = d.output_preview.trim().to_string();
+        if cipher.is_empty() {
+            let input = self.crypto_text_input.read(cx).value().to_string();
+            if input.is_empty() {
+                d.error_msg = Some("请输入要加密的内容".to_string());
+                cx.notify();
+                return;
+            }
+            let pw = self.crypto_password_input.read(cx).value().to_string();
+            match encrypt_with_algorithm(algo, &input, &pw) {
+                Ok(out) => cipher = out,
+                Err(err) => {
+                    d.error_msg = Some(err);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+
+        let formatted = if include_hint {
+            format!("\n```\n{cipher}\n```\n> *使用 {} 加密*\n", algo.label())
+        } else {
+            format!("\n{cipher}\n")
+        };
+        self.crypto_dialog = None;
+        self.insert_markdown_snippet(&formatted, window, cx);
+        self.show_notice("已将加密结果插入编辑器", cx);
     }
 
     fn on_composer_input_event(
@@ -4870,15 +5731,39 @@ impl WorkspaceView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(comp) = self.composer.as_mut() else {
+        let Some(comp) = self.composer.as_ref() else {
             return;
         };
         if comp.submitting {
             return;
         }
+        if comp.uploading_count > 0 {
+            self.show_error("仍有图片或附件正在上传，请等待上传完成后再发送", false, cx);
+            return;
+        }
         let body_raw = self.composer_body_input.read(cx).value().to_string();
-        if body_raw.trim().is_empty() {
+        let body_trimmed = body_raw.trim();
+        if body_trimmed.is_empty() {
             self.show_notice("正文内容不能为空", cx);
+            return;
+        }
+
+        let (min_body_len, max_body_len, title_limits) = self.composer_length_requirements();
+        let body_chars = body_trimmed.chars().count();
+        if body_chars < min_body_len {
+            self.show_error(
+                format!("正文至少需要 {min_body_len} 个字（当前 {body_chars} 字）"),
+                false,
+                cx,
+            );
+            return;
+        }
+        if body_chars > max_body_len {
+            self.show_error(
+                format!("正文超出最大限制 {max_body_len} 字（当前 {body_chars} 字）"),
+                false,
+                cx,
+            );
             return;
         }
 
@@ -4889,8 +5774,22 @@ impl WorkspaceView {
 
         if matches!(mode, ComposerMode::NewTopic) {
             let title = self.composer_title_input.read(cx).value().trim().to_string();
-            if title.chars().count() < 4 {
-                self.show_notice("标题长度请至少保留 4 个字符", cx);
+            let (min_t, max_t) = title_limits.unwrap_or((15, 255));
+            let title_chars = title.chars().count();
+            if title_chars < min_t {
+                self.show_error(
+                    format!("标题至少需要 {min_t} 个字符（当前 {title_chars} 字符）"),
+                    false,
+                    cx,
+                );
+                return;
+            }
+            if title_chars > max_t {
+                self.show_error(
+                    format!("标题超出最大限制 {max_t} 字符（当前 {title_chars} 字符）"),
+                    false,
+                    cx,
+                );
                 return;
             }
             if selected_cat.is_none() {
@@ -4989,13 +5888,21 @@ impl WorkspaceView {
                                 && let Some(active) = view.detail.as_mut()
                             {
                                 active.upsert_post(new_post);
+                                active.last_read_divider_post = None;
+                                active.reported_read_posts.insert(new_no);
                                 active.data.posts_count =
                                     active.data.posts_count.max(new_no);
+                                active.data.highest_post_number =
+                                    active.data.highest_post_number.max(new_no);
+                                active.data.last_read_post_number = Some(
+                                    active.data.last_read_post_number.unwrap_or(0).max(new_no),
+                                );
                                 if let Some(seq) = out.draft_sequence {
                                     active.data.draft_sequence = seq;
                                 }
                                 let snapshot = active.clone();
                                 view.cache_topic_detail(&snapshot);
+                                apply_topic_read_progress(&mut view.topics, tid, new_no);
                                 view.highlighted_post_number = Some(new_no);
                                 view.pending_scroll_post = Some(new_no);
                                 view.show_notice(format!("回复成功（#{new_no} 楼）"), cx);
@@ -5385,6 +6292,149 @@ impl WorkspaceView {
                     if let Some(d) = view.flag_post_dialog.as_mut() {
                         d.submitting = false;
                     }
+                    view.handle_discourse_error(&err, cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_boost_dialog(
+        &mut self,
+        post_id: u64,
+        post_number: u32,
+        username: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.require_login("发送 Boost 评价", cx) {
+            return;
+        }
+        self.close_floating_overlays_only();
+        self.boost_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.boost_dialog = Some(BoostDialogState {
+            post_id,
+            post_number,
+            username,
+            submitting: false,
+        });
+        let handle = self.boost_input.read(cx).focus_handle(cx);
+        handle.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn close_boost_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.boost_dialog.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn submit_post_boost(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.boost_dialog.as_ref() else {
+            return;
+        };
+        if dialog.submitting {
+            return;
+        }
+        let post_id = dialog.post_id;
+        let post_no = dialog.post_number;
+        let raw = self.boost_input.read(cx).value().trim().to_string();
+        let char_count = raw.chars().count();
+        if char_count == 0 {
+            self.show_error("Boost 内容不能为空", false, cx);
+            return;
+        }
+        if char_count > 16 {
+            self.show_error(
+                format!("Boost 最多允许 16 个字符（当前 {char_count} 字符）"),
+                false,
+                cx,
+            );
+            return;
+        }
+
+        if let Some(d) = self.boost_dialog.as_mut() {
+            d.submitting = true;
+        }
+        cx.notify();
+
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        let my_uid = self.current_user.as_ref().map(|u| u.id as i64);
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move {
+                client.create_post_boost(post_id, &raw).await
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(mut boost) => {
+                    if !boost.can_delete && my_uid.is_some_and(|uid| boost.user_id == uid) {
+                        boost.can_delete = true;
+                    }
+                    view.apply_boost_added_to_post(post_id, boost);
+                    view.boost_dialog = None;
+                    view.show_notice(format!("已在 #{post_no} 楼发送 Boost 气泡"), cx);
+                    cx.notify();
+                }
+                Err(err) => {
+                    if let Some(d) = view.boost_dialog.as_mut() {
+                        d.submitting = false;
+                    }
+                    view.handle_discourse_error(&err, cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn apply_boost_added_to_post(&mut self, post_id: u64, boost: PostBoost) {
+        if let Some(active) = self.detail.as_mut() {
+            active.update_post_in_place(post_id, |post| {
+                if !post.boosts.iter().any(|b| b.id == boost.id) {
+                    post.boosts.push(boost.clone());
+                }
+            });
+            let snapshot = active.clone();
+            self.cache_topic_detail(&snapshot);
+        }
+    }
+
+    pub(crate) fn delete_post_boost(
+        &mut self,
+        post_id: u64,
+        boost_id: i64,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.require_login("删除 Boost 评价", cx) {
+            return;
+        }
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move {
+                client.delete_post_boost(boost_id).await
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(()) => {
+                    if let Some(active) = view.detail.as_mut() {
+                        active.update_post_in_place(post_id, |post| {
+                            post.boosts.retain(|b| b.id != boost_id);
+                        });
+                        let snapshot = active.clone();
+                        view.cache_topic_detail(&snapshot);
+                    }
+                    view.show_notice("已删除 Boost 气泡", cx);
+                    cx.notify();
+                }
+                Err(err) => {
                     view.handle_discourse_error(&err, cx);
                     cx.notify();
                 }
@@ -5929,17 +6979,37 @@ impl WorkspaceView {
         item: NotificationItem,
         cx: &mut Context<Self>,
     ) {
-        if !item.read {
-            for row in &mut self.notifications_panel.items {
-                if row.id == item.id {
-                    row.read = true;
-                }
-            }
-            self.unread_notifications_count = self.unread_notifications_count.saturating_sub(1);
+        let was_unread = !item.read;
+        let (newly_read, extra_ids) = mark_linked_notifications_read(
+            &mut self.notifications_panel.items,
+            item.id,
+            item.topic_id,
+            item.post_number,
+        );
+        if newly_read > 0 {
+            self.unread_notifications_count =
+                self.unread_notifications_count.saturating_sub(newly_read);
             let client = self.client.clone();
             let nid = item.id;
             self.tokio_rt.spawn(async move {
-                let _ = client.mark_notifications_read(Some(nid)).await;
+                if was_unread
+                    && let Err(
+                        DiscourseError::CfChallenge { .. }
+                        | DiscourseError::RateLimited { .. },
+                    ) = client.mark_notifications_read(Some(nid)).await
+                {
+                    return;
+                }
+                for extra_id in extra_ids {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    if let Err(
+                        DiscourseError::CfChallenge { .. }
+                        | DiscourseError::RateLimited { .. },
+                    ) = client.mark_notifications_read(Some(extra_id)).await
+                    {
+                        break;
+                    }
+                }
             });
         }
         self.notifications_panel.open = false;
@@ -6234,6 +7304,7 @@ impl WorkspaceView {
                 self.handle_discourse_error(&err, cx);
             }
         }
+        self.schedule_preloaded_config_fetch(false, cx);
 
         if let Ok(site) = site_res {
             self.apply_site_info(site);
@@ -6582,6 +7653,176 @@ impl WorkspaceView {
         self.reload_topics(cx);
     }
 
+    pub(crate) fn is_active_tab_loading(&self) -> bool {
+        match &self.active_tab {
+            Some(WorkspaceTabKind::Topic(_)) => self.detail_loading,
+            Some(WorkspaceTabKind::Profile(_)) => {
+                self.profile_panel.loading_header || self.profile_panel.loading_list
+            }
+            Some(WorkspaceTabKind::Settings) | None => self.topics_loading,
+        }
+    }
+
+    /// 根据当前激活标签上下文精准刷新内容，避免在读帖时误刷整个话题列表。
+    pub(crate) fn refresh_active_tab(&mut self, cx: &mut Context<Self>) {
+        match self.active_tab.clone() {
+            Some(WorkspaceTabKind::Topic(tid)) => {
+                self.selected_topic_id = Some(tid);
+                self.refresh_current_topic(cx);
+            }
+            Some(WorkspaceTabKind::Profile(target_opt)) => {
+                if let Some(uname) = target_opt
+                    .or_else(|| self.current_user.as_ref().map(|u| u.username.clone()))
+                {
+                    self.load_profile_target_data(uname, cx);
+                } else {
+                    self.refresh_all(cx);
+                }
+            }
+            Some(WorkspaceTabKind::Settings) => {
+                self.refresh_media_cache_stats(cx);
+                self.show_notice("设置与本地缓存统计已刷新", cx);
+                cx.notify();
+            }
+            None => self.refresh_all(cx),
+        }
+    }
+
+    /// 错峰延迟 2.5 秒拉取首页 `data-preloaded` 配置，同步字数限制与 MessageBus 参数。
+    fn schedule_preloaded_config_fetch(&mut self, force: bool, cx: &mut Context<Self>) {
+        if !force
+            && self
+                .preloaded_config_fetched_at
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(300))
+        {
+            return;
+        }
+        let tokio_rt = self.tokio_rt.clone();
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(2500))
+                .await;
+            let should_skip = this
+                .update(cx, |view, _| {
+                    view.auth_in_flight
+                        || view.cf_challenge_url.is_some()
+                        || matches!(
+                            view.cf_verify_phase,
+                            CfVerifyPhase::AutoVerifying | CfVerifyPhase::ManualRequired
+                        )
+                        || view.client.is_cf_or_rate_limited()
+                })
+                .unwrap_or(true);
+            if should_skip {
+                return;
+            }
+            let res = spawn_tokio(&tokio_rt, async move {
+                client.fetch_preloaded_site_config().await
+            })
+            .await;
+            if let Ok(Ok(cfg)) = res {
+                let _ = this.update(cx, |view, cx| {
+                    view.site_post_limits = cfg.limits;
+                    view.user_premium_min_post_length = cfg.user_premium_min_post_length;
+                    view.preloaded_config_fetched_at = Some(Instant::now());
+                    view.message_bus
+                        .configure(cfg.long_polling_base_url, cfg.shared_session_key);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// 切回已缓存话题标签页时静默增量同步尾楼新回复（不重置当前滚动位置）。
+    fn sync_active_topic_new_posts(&mut self, topic_id: u64, cx: &mut Context<Self>) {
+        if self.auth_in_flight
+            || self.detail_loading
+            || self.cf_challenge_url.is_some()
+            || matches!(
+                self.cf_verify_phase,
+                CfVerifyPhase::AutoVerifying | CfVerifyPhase::ManualRequired
+            )
+            || self.client.is_cf_or_rate_limited()
+            || self.topic_sync_in_flight.contains(&topic_id)
+        {
+            return;
+        }
+        let Some(active) = self.detail.as_ref().filter(|d| d.data.id == topic_id) else {
+            return;
+        };
+        let list_has_more = self
+            .topics
+            .iter()
+            .find(|t| t.id == topic_id)
+            .is_some_and(|t| t.posts_count > active.data.posts_count);
+        let elapsed = active.last_synced_at.elapsed();
+        let should_sync =
+            (list_has_more && elapsed >= Duration::from_secs(5)) || elapsed >= Duration::from_secs(30);
+        if !should_sync {
+            return;
+        }
+
+        self.topic_sync_in_flight.insert(topic_id);
+        let near_post = active.data.highest_post_number.max(1);
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move {
+                client.fetch_topic_detail(topic_id, Some(near_post)).await
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| {
+                view.topic_sync_in_flight.remove(&topic_id);
+                let Ok(fresh) = res else {
+                    return;
+                };
+                let fresh_posts_count = fresh.posts_count;
+                let fresh_highest = fresh.highest_post_number;
+                let fresh_stream = fresh.stream_post_ids;
+                let fresh_posts = fresh.posts;
+
+                let mut added_count = 0usize;
+                let apply_sync = |target: &mut ActiveTopicDetail| -> usize {
+                    let before_len = target.rendered_posts.len();
+                    target.data.posts_count = target.data.posts_count.max(fresh_posts_count);
+                    target.data.highest_post_number =
+                        target.data.highest_post_number.max(fresh_highest);
+                    if fresh_stream.len() >= target.data.stream_post_ids.len() {
+                        target.data.stream_post_ids = fresh_stream.clone();
+                    }
+                    target.append_posts(fresh_posts.clone());
+                    target.last_synced_at = Instant::now();
+                    target.rendered_posts.len().saturating_sub(before_len)
+                };
+
+                if let Some(active) = view.detail.as_mut().filter(|d| d.data.id == topic_id) {
+                    added_count = apply_sync(active);
+                    let snapshot = active.clone();
+                    view.cache_topic_detail(&snapshot);
+                } else if let Some(cached) = view.topic_detail_cache.get_mut(&topic_id) {
+                    added_count = apply_sync(cached);
+                }
+
+                if let Some(topic) = view.topics.iter_mut().find(|t| t.id == topic_id)
+                    && fresh_posts_count > topic.posts_count
+                {
+                    topic.posts_count = fresh_posts_count;
+                    topic.reply_count = fresh_posts_count.saturating_sub(1);
+                }
+
+                if added_count > 0 && view.selected_topic_id == Some(topic_id) {
+                    view.show_notice(format!("已自动同步 {added_count} 条新回复"), cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn reload_topics(&mut self, cx: &mut Context<Self>) {
         self.topics_req_gen = self.topics_req_gen.wrapping_add(1);
         let req_gen = self.topics_req_gen;
@@ -6753,7 +7994,13 @@ impl WorkspaceView {
         post_number: Option<u32>,
         cx: &mut Context<Self>,
     ) {
-        self.select_topic_internal(topic_id, post_number, post_number.is_none(), cx);
+        self.select_topic_internal(
+            topic_id,
+            post_number,
+            post_number.is_none(),
+            post_number.is_none(),
+            cx,
+        );
     }
 
     fn select_topic_internal(
@@ -6761,6 +8008,7 @@ impl WorkspaceView {
         topic_id: u64,
         explicit_or_resolved_post: Option<u32>,
         allow_detail_resume_fallback: bool,
+        allow_last_read_divider: bool,
         cx: &mut Context<Self>,
     ) {
         self.flush_reading_timings();
@@ -6800,7 +8048,6 @@ impl WorkspaceView {
         self.pending_scroll_y = None;
         if let Some(topic) = self.topics.iter_mut().find(|t| t.id == topic_id) {
             topic.unseen = false;
-            topic.unread_posts = 0;
             topic.new_posts = 0;
         }
         self.detail_loading = true;
@@ -6841,9 +8088,9 @@ impl WorkspaceView {
                         view.cf_verify_phase = CfVerifyPhase::Idle;
                         view.pending_cf_retry_topic = None;
                         if let Some(topic) = view.topics.iter_mut().find(|t| t.id == topic_id)
-                            && data.last_read_post_number.is_some()
+                            && let Some(lr) = data.last_read_post_number
                         {
-                            topic.last_read_post_number = data.last_read_post_number;
+                            apply_topic_read_progress(std::slice::from_mut(topic), topic_id, lr);
                         }
 
                         if allow_detail_resume_fallback
@@ -6854,7 +8101,13 @@ impl WorkspaceView {
                             let in_loaded_window =
                                 data.posts.iter().any(|p| p.post_number == resume_no);
                             if !in_loaded_window {
-                                view.select_topic_internal(topic_id, Some(resume_no), false, cx);
+                                view.select_topic_internal(
+                                    topic_id,
+                                    Some(resume_no),
+                                    false,
+                                    allow_last_read_divider,
+                                    cx,
+                                );
                                 return;
                             }
                             view.highlighted_post_number = Some(resume_no);
@@ -6872,7 +8125,13 @@ impl WorkspaceView {
                         );
                         view.close_orphaned_topic_composer(None, cx);
                         view.record_topic_visit(tid, &data.title, &data.slug, data.category_id);
-                        let active = ActiveTopicDetail::from_data(data);
+                        let mut active = ActiveTopicDetail::from_data(data);
+                        if allow_last_read_divider {
+                            active.last_read_divider_post = active
+                                .data
+                                .last_read_post_number
+                                .filter(|&n| n > 1 && n < active.data.highest_post_number);
+                        }
                         view.cache_topic_detail(&active);
                         view.detail = Some(active);
                         view.topic_opened_at = Some((tid, Instant::now(), post_numbers));
@@ -6894,7 +8153,7 @@ impl WorkspaceView {
     pub(crate) fn refresh_current_topic(&mut self, cx: &mut Context<Self>) {
         if let Some(tid) = self.selected_topic_id {
             self.topic_detail_cache.remove(&tid);
-            self.select_topic_internal(tid, None, true, cx);
+            self.select_topic_internal(tid, None, true, false, cx);
         }
     }
 
@@ -7027,33 +8286,197 @@ impl WorkspaceView {
         .detach();
     }
 
+    fn dispatch_reading_timings_batches(
+        &self,
+        topic_id: u64,
+        elapsed_ms: u64,
+        unreported_posts: &[u32],
+    ) {
+        if !self.app_settings.auto_report_read_timings
+            || self.current_user.is_none()
+            || !self.client.has_auth_token()
+            || unreported_posts.is_empty()
+            || self.client.is_cf_or_rate_limited()
+        {
+            return;
+        }
+        let batches = chunk_reading_timings(unreported_posts, elapsed_ms);
+        if batches.is_empty() {
+            return;
+        }
+        let client = self.client.clone();
+        self.tokio_rt.spawn(async move {
+            for (idx, timings) in batches.into_iter().enumerate() {
+                if idx > 0 {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+                match client.report_timings(topic_id, elapsed_ms, &timings).await {
+                    Ok(()) => {}
+                    Err(
+                        err @ (DiscourseError::CfChallenge { .. }
+                        | DiscourseError::RateLimited { .. }),
+                    ) => {
+                        debug!("阅读进度上报遇限流或挑战，提前终止剩余分批: {err}");
+                        break;
+                    }
+                    Err(err) => {
+                        debug!("静默上报阅读进度未成功（忽略）: {err}");
+                    }
+                }
+            }
+        });
+    }
+
+    fn collect_and_writeback_read_progress(
+        &mut self,
+        topic_id: u64,
+        fallback_posts: &[u32],
+    ) -> (Vec<u32>, bool) {
+        let mut to_report = Vec::new();
+        let mut max_read = fallback_posts.iter().copied().max().unwrap_or(0);
+
+        if let Some(active) = self.detail.as_mut().filter(|d| d.data.id == topic_id) {
+            for rp in &active.rendered_posts {
+                let no = rp.post.post_number;
+                if active.reported_read_posts.insert(no) {
+                    to_report.push(no);
+                }
+                max_read = max_read.max(no);
+            }
+            for &no in fallback_posts {
+                if active.reported_read_posts.insert(no) {
+                    to_report.push(no);
+                }
+            }
+            if max_read > 0 {
+                let next_lr = active.data.last_read_post_number.unwrap_or(0).max(max_read);
+                active.data.last_read_post_number = Some(next_lr);
+                max_read = max_read.max(next_lr);
+            }
+            let snapshot = active.clone();
+            self.cache_topic_detail(&snapshot);
+        } else if let Some(cached) = self.topic_detail_cache.get_mut(&topic_id) {
+            for rp in &cached.rendered_posts {
+                let no = rp.post.post_number;
+                if cached.reported_read_posts.insert(no) {
+                    to_report.push(no);
+                }
+                max_read = max_read.max(no);
+            }
+            for &no in fallback_posts {
+                if cached.reported_read_posts.insert(no) {
+                    to_report.push(no);
+                }
+            }
+            if max_read > 0 {
+                let next_lr = cached.data.last_read_post_number.unwrap_or(0).max(max_read);
+                cached.data.last_read_post_number = Some(next_lr);
+                max_read = max_read.max(next_lr);
+            }
+        }
+
+        let changed = apply_topic_read_progress(&mut self.topics, topic_id, max_read);
+        (to_report, changed)
+    }
+
+    pub(crate) fn has_unsynced_loaded_read_progress(&self) -> bool {
+        let Some(active) = self.detail.as_ref() else {
+            return false;
+        };
+        if active.later_remaining_count() > 0 {
+            return false;
+        }
+        let max_loaded = active
+            .rendered_posts
+            .iter()
+            .map(|rp| rp.post.post_number)
+            .max()
+            .unwrap_or(0);
+        if max_loaded == 0 {
+            return false;
+        }
+        let tid = active.data.id;
+        if let Some((last_tid, last_at)) = self.last_bottom_sync_at
+            && last_tid == tid
+            && last_at.elapsed() < Duration::from_secs(2)
+        {
+            return false;
+        }
+        let has_unreported = active
+            .rendered_posts
+            .iter()
+            .any(|rp| !active.reported_read_posts.contains(&rp.post.post_number));
+        let list_needs_update = self.topics.iter().any(|t| {
+            t.id == tid
+                && (t.unseen
+                    || t.unread_posts > 0
+                    || t.new_posts > 0
+                    || t.last_read_post_number.unwrap_or(0) < max_loaded.min(t.posts_count.max(1)))
+        });
+        has_unreported || list_needs_update
+    }
+
+    pub(crate) fn sync_loaded_bottom_read_progress(&mut self, cx: &mut Context<Self>) {
+        let Some(active) = self.detail.as_ref() else {
+            return;
+        };
+        if active.later_remaining_count() > 0 {
+            return;
+        }
+        let tid = active.data.id;
+        if let Some((last_tid, last_at)) = self.last_bottom_sync_at
+            && last_tid == tid
+            && last_at.elapsed() < Duration::from_secs(2)
+        {
+            return;
+        }
+        let Some((opened_tid, opened_at, _)) = &self.topic_opened_at else {
+            return;
+        };
+        if *opened_tid != tid {
+            return;
+        }
+        let elapsed = opened_at.elapsed();
+        if elapsed < Duration::from_secs(2) {
+            self.last_bottom_sync_at = Some((tid, Instant::now()));
+            let wait_ms = (2100_u128.saturating_sub(elapsed.as_millis())).max(100) as u64;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(wait_ms))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.selected_topic_id == Some(tid)
+                        && view.has_unsynced_loaded_read_progress()
+                    {
+                        view.sync_loaded_bottom_read_progress(cx);
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+
+        self.last_bottom_sync_at = Some((tid, Instant::now()));
+        let elapsed_ms = (elapsed.as_millis() as u64).clamp(1000, 300_000);
+        let (unreported, changed) = self.collect_and_writeback_read_progress(tid, &[]);
+        self.dispatch_reading_timings_batches(tid, elapsed_ms, &unreported);
+        if changed {
+            cx.notify();
+        }
+    }
+
     fn flush_reading_timings(&mut self) {
         let Some((topic_id, opened_at, post_numbers)) = self.topic_opened_at.take() else {
             return;
         };
-        if !self.app_settings.auto_report_read_timings
-            || self.current_user.is_none()
-            || !self.client.has_auth_token()
-            || post_numbers.is_empty()
-            || opened_at.elapsed() < Duration::from_secs(2)
-        {
+        let elapsed = opened_at.elapsed();
+        if post_numbers.is_empty() || elapsed < Duration::from_secs(2) {
             return;
         }
-        let elapsed_ms = (opened_at.elapsed().as_millis() as u64).clamp(1000, 300_000);
-        let per_post_ms =
-            (elapsed_ms / (post_numbers.len().min(20) as u64).max(1)).clamp(800, 60_000);
-        let timings: Vec<(u32, u64)> = post_numbers
-            .into_iter()
-            .take(20)
-            .map(|n| (n, per_post_ms))
-            .collect();
-
-        let client = self.client.clone();
-        self.tokio_rt.spawn(async move {
-            if let Err(err) = client.report_timings(topic_id, elapsed_ms, &timings).await {
-                debug!("静默上报阅读进度未成功（忽略）: {err}");
-            }
-        });
+        let (unreported, _changed) =
+            self.collect_and_writeback_read_progress(topic_id, &post_numbers);
+        let elapsed_ms = (elapsed.as_millis() as u64).clamp(1000, 300_000);
+        self.dispatch_reading_timings_batches(topic_id, elapsed_ms, &unreported);
     }
 
     /// 发起系统默认浏览器 OAuth（User API Key + OTP）一键授权登录。
@@ -7239,6 +8662,7 @@ impl WorkspaceView {
                             view.sync_self_profile_tab_after_auth(cx);
                             view.persist_current_account_slot();
                             view.refresh_chat_unread_silent(cx);
+                            view.schedule_preloaded_config_fetch(true, cx);
                             view.show_notice(
                                 if save_err_msg.is_none() {
                                     format!(
@@ -7520,11 +8944,16 @@ impl WorkspaceView {
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty());
 
+        let final_accept_language = result
+            .accept_language
+            .filter(|s| !s.trim().is_empty())
+            .or(prev_snapshot.accept_language);
         let temp_session = PersistedSession {
             site_origin: SITE_ORIGIN.to_string(),
             username: prev_snapshot.username,
             user_agent: final_ua,
             csrf_token: prev_snapshot.csrf_token,
+            accept_language: final_accept_language,
             cookies: final_cookies,
         };
         client.apply_session(&temp_session);
@@ -7644,6 +9073,9 @@ impl WorkspaceView {
 
         if should_refresh_list {
             self.refresh_all(cx);
+        }
+        if !is_cf_mode && verified_user.is_some() {
+            self.schedule_preloaded_config_fetch(true, cx);
         }
         if !is_cf_mode {
             if let Some((tid, post_no)) = retry_topic {
@@ -8116,6 +9548,10 @@ mod tests {
             read_restricted: false,
             uploaded_logo_url: None,
             icon: None,
+            minimum_required_tags: 0,
+            min_post_length: None,
+            min_first_post_length: None,
+            custom_fields: serde_json::Value::Null,
         }
     }
 
@@ -8459,6 +9895,8 @@ mod tests {
                 accepted_answer: false,
                 read: true,
                 ios_device_name: None,
+                boosts: vec![],
+                can_boost: false,
             })
         };
 
@@ -8583,5 +10021,113 @@ mod tests {
             Ok(())
         );
         assert!(circuit_until.is_none());
+    }
+
+    #[test]
+    fn linked_notifications_same_post_are_marked_read_with_cap() {
+        use linuxdo_discourse::NotificationItem;
+
+        let make_notif = |id: u64, tid: Option<u64>, pno: Option<u32>, read: bool| NotificationItem {
+            id,
+            notification_type: 5,
+            read,
+            created_at: "2026-12-02T00:00:00Z".into(),
+            topic_id: tid,
+            post_number: pno,
+            slug: None,
+            topic_title: None,
+            acting_username: None,
+            avatar_url: None,
+            excerpt: None,
+        };
+
+        let mut items = vec![
+            make_notif(1, Some(100), Some(3), false),
+            make_notif(2, Some(100), Some(3), false),
+            make_notif(3, Some(100), Some(3), false),
+            make_notif(4, Some(100), Some(3), false),
+            make_notif(5, Some(100), Some(3), false),
+            make_notif(6, Some(100), Some(3), false),
+            make_notif(7, Some(100), Some(4), false), // 同帖不同楼层不联动
+            make_notif(8, Some(200), Some(3), false), // 不同帖不联动
+        ];
+
+        let (newly_read, extra_ids) =
+            super::mark_linked_notifications_read(&mut items, 1, Some(100), Some(3));
+
+        assert_eq!(newly_read, 6);
+        assert!(items[0..6].iter().all(|n| n.read));
+        assert!(!items[6].read);
+        assert!(!items[7].read);
+        // 除主通知 1 之外最多补发 4 条关联请求
+        assert_eq!(extra_ids, vec![2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn reading_timings_chunk_all_posts_and_writeback_dims_fully_read_topic() {
+        let posts: Vec<u32> = (1..=45).collect();
+        let batches = super::chunk_reading_timings(&posts, 12_000);
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[0].len(), 20);
+        assert_eq!(batches[1].len(), 20);
+        assert_eq!(batches[2].len(), 5);
+        assert_eq!(batches[2].last().map(|p| p.0), Some(45));
+
+        let mut list = vec![sample_topic(77, "长贴测试", "alice", &[])];
+        list[0].posts_count = 45;
+        list[0].unread_posts = 45;
+        assert!(!crate::views::topic_list::is_topic_fully_read(&list[0]));
+
+        // 读完前 20 楼后尚未全已读，标题不变灰
+        assert!(super::apply_topic_read_progress(&mut list, 77, 20));
+        assert_eq!(list[0].last_read_post_number, Some(20));
+        assert_eq!(list[0].unread_posts, 25);
+        assert!(!crate::views::topic_list::is_topic_fully_read(&list[0]));
+
+        // 读到第 45 楼后全部未读清零且标题变灰
+        assert!(super::apply_topic_read_progress(&mut list, 77, 45));
+        assert_eq!(list[0].last_read_post_number, Some(45));
+        assert_eq!(list[0].unread_posts, 0);
+        assert!(crate::views::topic_list::is_topic_fully_read(&list[0]));
+    }
+
+    #[test]
+    fn builds_discourse_poll_bbcode_with_unique_names() {
+        let regular = super::build_discourse_poll_markdown(
+            "普通正文",
+            "regular",
+            "always",
+            "晚饭吃什么",
+            "火锅\n烧烤\n",
+        )
+        .unwrap();
+        assert!(regular.starts_with("[poll type=regular results=always public=true chartType=bar]"));
+        assert!(regular.contains("# 晚饭吃什么\n* 火锅\n* 烧烤\n[/poll]"));
+
+        // 已有投票时自动生成唯一 poll2 标识，且支持多选与数值评分
+        let second = super::build_discourse_poll_markdown(
+            &regular,
+            "multiple",
+            "on_vote",
+            "",
+            "* A\n- B\nC",
+        )
+        .unwrap();
+        assert!(
+            second.starts_with(
+                "[poll name=poll2 type=multiple results=on_vote public=true min=1 max=3 chartType=bar]"
+            )
+        );
+        assert!(second.contains("* A\n* B\n* C\n[/poll]"));
+
+        let num = super::build_discourse_poll_markdown("", "number", "on_close", "评分", "").unwrap();
+        assert_eq!(
+            num,
+            "[poll type=number results=on_close public=true min=1 max=10 step=1]\n# 评分\n[/poll]"
+        );
+
+        assert!(
+            super::build_discourse_poll_markdown("", "regular", "always", "", "只有一项").is_err()
+        );
     }
 }

@@ -244,6 +244,7 @@ impl WorkspaceView {
                                         .ghost()
                                         .small()
                                         .icon(IconName::Close)
+                                        .tooltip("关闭命令面板 (Esc)")
                                         .on_click(cx.listener(|view, _, _, cx| {
                                             view.command_palette_open = false;
                                             cx.notify();

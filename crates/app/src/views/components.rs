@@ -1,14 +1,23 @@
 //! 公共桌面 UI 原语：真圆形头像、板块图标映射与紧凑数字缩写。
 
 use gpui_kit::{
-    AnyElement, Hsla, IntoElement, ObjectFit, ParentElement as _, Pixels, Styled, StyledImage as _,
+    AnyElement, AnyView, App, Hsla, IntoElement, ObjectFit, ParentElement as _, Pixels,
+    SharedString, Styled, StyledImage as _, Window,
     assets::IconName as LucideIcon,
-    component::{Icon, StyledExt as _},
+    component::{Icon, StyledExt as _, tooltip::Tooltip},
     div, img, px, rgb,
 };
 use linuxdo_discourse::SiteCategory;
 
 use crate::theme::ClaudePalette;
+
+/// 构造复用于自定义可点击图标元素（`div().id(...)`）的纯文本悬浮提示闭包。
+pub(crate) fn build_text_tooltip(
+    text: impl Into<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let tip: SharedString = text.into();
+    move |window, cx| Tooltip::new(tip.clone()).build(window, cx)
+}
 
 /// 渲染真圆形头像：在 `img()` 本身叠加 `.rounded_full().object_fit(ObjectFit::Cover)` 确保 GPU 圆角裁切。
 pub(crate) fn render_round_avatar(

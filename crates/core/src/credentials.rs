@@ -39,6 +39,8 @@ pub struct PersistedSession {
     pub username: Option<String>,
     pub user_agent: String,
     pub csrf_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accept_language: Option<String>,
     pub cookies: Vec<StoredCookie>,
 }
 
@@ -261,6 +263,7 @@ mod tests {
             username: Some("tester".to_string()),
             user_agent: "Mozilla/5.0 Test".to_string(),
             csrf_token: Some("csrf123".to_string()),
+            accept_language: None,
             cookies: vec![
                 mk_cookie("_t", &"a".repeat(256)),
                 mk_cookie("cf_clearance", &"b".repeat(256)),
@@ -284,6 +287,7 @@ mod tests {
             username: None,
             user_agent: "UA".to_string(),
             csrf_token: None,
+            accept_language: None,
             cookies: vec![mk_cookie("_t", &"x".repeat(3000))],
         };
 
@@ -297,6 +301,7 @@ mod tests {
             username: Some("liansishen".to_string()),
             user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36".to_string(),
             csrf_token: Some("should_be_stripped_on_storage".to_string()),
+            accept_language: Some("ja-JP,ja;q=0.9,en;q=0.8".to_string()),
             cookies: vec![
                 mk_cookie("_t", &"t".repeat(420)),
                 mk_cookie("cf_clearance", &"c".repeat(420)),

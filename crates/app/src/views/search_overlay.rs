@@ -104,6 +104,7 @@ impl WorkspaceView {
                                         .ghost()
                                         .small()
                                         .icon(IconName::Close)
+                                        .tooltip("关闭全站搜索 (Esc)")
                                         .on_click(cx.listener(|view, _, _, cx| {
                                             view.close_search_overlay(cx);
                                         })),

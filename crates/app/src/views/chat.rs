@@ -679,6 +679,7 @@ impl WorkspaceView {
                                                 .small()
                                                 .disabled(chat.loading_channels)
                                                 .icon(IconName::RefreshCw)
+                                                .tooltip("刷新聊天室频道列表")
                                                 .on_click(cx.listener(|view, _, _, cx| {
                                                     view.load_chat_channels(false, cx);
                                                 })),
@@ -845,6 +846,7 @@ impl WorkspaceView {
                                                 .ghost()
                                                 .small()
                                                 .icon(IconName::Close)
+                                                .tooltip("收起聊天室侧栏")
                                                 .on_click(cx.listener(|view, _, _, cx| {
                                                     view.close_chat_panel(cx);
                                                 })),
@@ -969,6 +971,7 @@ impl WorkspaceView {
                                                             .ghost()
                                                             .small()
                                                             .icon(IconName::Close)
+                                                            .tooltip("取消引用回复")
                                                             .on_click(cx.listener(|view, _, _, cx| {
                                                                 view.set_chat_reply_target(None, cx);
                                                             })),

@@ -116,6 +116,7 @@ impl WorkspaceView {
                                                 .small()
                                                 .icon(IconName::Check)
                                                 .label("全部已读")
+                                                .tooltip("将全部通知标为已读")
                                                 .on_click(cx.listener(|view, _, _, cx| {
                                                     view.mark_all_notifications_read(cx);
                                                 })),
@@ -126,6 +127,7 @@ impl WorkspaceView {
                                                 .small()
                                                 .disabled(state.loading)
                                                 .icon(IconName::RefreshCw)
+                                                .tooltip("刷新通知列表")
                                                 .on_click(cx.listener(|view, _, _, cx| {
                                                     view.load_notifications(cx);
                                                 })),
@@ -135,6 +137,7 @@ impl WorkspaceView {
                                                 .ghost()
                                                 .small()
                                                 .icon(IconName::Close)
+                                                .tooltip("关闭通知中心")
                                                 .on_click(cx.listener(|view, _, _, cx| {
                                                     view.close_notifications_panel(cx);
                                                 })),

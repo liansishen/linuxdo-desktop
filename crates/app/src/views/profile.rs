@@ -719,6 +719,7 @@ impl WorkspaceView {
                             .ghost()
                             .small()
                             .icon(IconName::Close)
+                            .tooltip("移除该账号")
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.remove_saved_account(uname_remove.clone(), cx);
                             })),
@@ -862,6 +863,7 @@ impl WorkspaceView {
                                     .ghost()
                                     .small()
                                     .icon(IconName::Close)
+                                    .tooltip("从稍后阅读中移除")
                                     .on_click(cx.listener(move |view, _, _, cx| {
                                         view.toggle_read_later_topic(tid, &title, &slug, cx);
                                     })),

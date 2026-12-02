@@ -98,6 +98,14 @@ pub struct SiteCategory {
     pub uploaded_logo_url: Option<String>,
     #[serde(default)]
     pub icon: Option<String>,
+    #[serde(default)]
+    pub minimum_required_tags: u32,
+    #[serde(default)]
+    pub min_post_length: Option<u32>,
+    #[serde(default)]
+    pub min_first_post_length: Option<u32>,
+    #[serde(default)]
+    pub custom_fields: serde_json::Value,
 }
 
 fn default_cat_color() -> String {
@@ -156,6 +164,149 @@ pub struct TopicListPage {
 pub struct PostReaction {
     pub id: String,
     pub count: u32,
+}
+
+/// 帖子 Boost（微反应气泡，来自 `discourse-boosts` 插件）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostBoost {
+    pub id: i64,
+    #[serde(default)]
+    pub user_id: i64,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub avatar_template: Option<String>,
+    #[serde(default)]
+    pub cooked: String,
+    #[serde(default)]
+    pub raw: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub can_delete: bool,
+}
+
+/// 站点字数与附件上传限制（解析自页面预加载 `siteSettings`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SitePostLimits {
+    pub min_post_length: u32,
+    pub min_first_post_length: u32,
+    pub min_personal_message_post_length: u32,
+    pub min_topic_title_length: u32,
+    pub max_topic_title_length: u32,
+    pub min_personal_message_title_length: u32,
+    pub max_post_length: u32,
+    pub max_attachment_size_kb: u32,
+    pub max_image_size_kb: u32,
+    #[serde(default)]
+    pub authorized_extensions: Vec<String>,
+    #[serde(default)]
+    pub enable_direct_s3_uploads: bool,
+}
+
+impl Default for SitePostLimits {
+    fn default() -> Self {
+        Self {
+            min_post_length: 20,
+            min_first_post_length: 20,
+            min_personal_message_post_length: 10,
+            min_topic_title_length: 15,
+            max_topic_title_length: 255,
+            min_personal_message_title_length: 2,
+            max_post_length: 32000,
+            max_attachment_size_kb: 4096,
+            max_image_size_kb: 4096,
+            authorized_extensions: Vec::new(),
+            enable_direct_s3_uploads: false,
+        }
+    }
+}
+
+/// 编辑器正文长度校验场景分类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposerLengthKind {
+    NewTopic,
+    Reply,
+    EditPost { is_first_post: bool },
+    PrivateMessage { non_human_user: bool },
+}
+
+/// 从首页 HTML `data-preloaded` 提取的站点设置与推送通道配置。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PreloadedSiteConfig {
+    pub limits: SitePostLimits,
+    pub long_polling_base_url: Option<String>,
+    pub shared_session_key: Option<String>,
+    pub user_premium_min_post_length: Option<u32>,
+}
+
+/// 编辑器图片与附件上传成功结果（`/uploads.json` 或 S3 直传合并响应）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadResult {
+    pub id: Option<i64>,
+    pub url: String,
+    pub short_url: Option<String>,
+    pub original_filename: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub filesize: Option<u64>,
+    pub human_filesize: Option<String>,
+}
+
+impl UploadResult {
+    /// 生成与 Discourse / CFluxDo 一致的 Markdown 插入文本。
+    pub fn to_markdown(&self) -> String {
+        let target = self
+            .short_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.url.trim());
+        let safe_name = sanitize_markdown_alt(&self.original_filename);
+        let is_image = (self.width.is_some() && self.height.is_some())
+            || is_image_filename(&self.original_filename);
+
+        if is_image {
+            match (self.width, self.height) {
+                (Some(w), Some(h)) if w > 0 && h > 0 => format!("![{safe_name}|{w}x{h}]({target})"),
+                _ => format!("![{safe_name}]({target})"),
+            }
+        } else if let Some(human) = self
+            .human_filesize
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            format!("[{safe_name}|attachment]({target}) ({human})")
+        } else {
+            format!("[{safe_name}|attachment]({target})")
+        }
+    }
+}
+
+fn sanitize_markdown_alt(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "image".to_string();
+    }
+    trimmed
+        .replace('[', "\\[")
+        .replace(']', "\\]")
+        .replace('|', " ")
+}
+
+fn is_image_filename(filename: &str) -> bool {
+    let Some(ext) = filename.trim().rsplit('.').next() else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "ico" | "avif" | "svg"
+    )
 }
 
 /// 被回复人摘要信息（对应 Discourse `reply_to_user`）。
@@ -252,6 +403,10 @@ pub struct TopicPost {
     pub read: bool,
     #[serde(default)]
     pub ios_device_name: Option<String>,
+    #[serde(default)]
+    pub boosts: Vec<PostBoost>,
+    #[serde(default)]
+    pub can_boost: bool,
 }
 
 /// 话题参与者概要信息（来自 `details.participants`）。
@@ -571,6 +726,14 @@ struct RawSiteCategory {
     uploaded_logo: Option<RawUploadedLogo>,
     #[serde(default)]
     icon: Option<String>,
+    #[serde(default)]
+    minimum_required_tags: u32,
+    #[serde(default)]
+    min_post_length: Option<serde_json::Value>,
+    #[serde(default)]
+    min_first_post_length: Option<serde_json::Value>,
+    #[serde(default)]
+    custom_fields: serde_json::Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -686,6 +849,41 @@ struct RawPostReaction {
     count: u32,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct RawBoostUser {
+    #[serde(default)]
+    id: i64,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    avatar_template: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawPostBoost {
+    id: i64,
+    #[serde(default)]
+    user_id: i64,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    avatar_template: Option<String>,
+    #[serde(default)]
+    user: Option<RawBoostUser>,
+    #[serde(default)]
+    cooked: String,
+    #[serde(default)]
+    raw: String,
+    #[serde(default)]
+    created_at: String,
+    #[serde(default)]
+    can_delete: bool,
+}
+
 #[derive(Debug, Deserialize)]
 struct RawReplyToUser {
     #[serde(default)]
@@ -747,6 +945,10 @@ struct RawPostItem {
     current_user_reaction: Option<RawPostReaction>,
     #[serde(default)]
     raw: Option<String>,
+    #[serde(default)]
+    boosts: Vec<RawPostBoost>,
+    #[serde(default)]
+    can_boost: bool,
 }
 
 fn default_post_type() -> u32 {
@@ -858,6 +1060,44 @@ fn clean_optional_str(raw: Option<String>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// 从 JSON 值（整数、浮点数或数字字符串）提取正整数限制。
+fn parse_positive_u32(val: &serde_json::Value) -> Option<u32> {
+    if let Some(n) = val.as_u64() {
+        return u32::try_from(n).ok().filter(|&v| v > 0);
+    }
+    if let Some(n) = val.as_i64() {
+        return u32::try_from(n).ok().filter(|&v| v > 0);
+    }
+    if let Some(n) = val.as_f64()
+        && n.is_finite()
+        && n > 0.0
+    {
+        let truncated = n.trunc() as u64;
+        return u32::try_from(truncated).ok().filter(|&v| v > 0);
+    }
+    val.as_str()
+        .map(str::trim)
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&v| v > 0)
+}
+
+fn read_category_min_field(
+    direct: Option<&serde_json::Value>,
+    custom_fields: &serde_json::Value,
+    cf_keys: &[&str],
+) -> Option<u32> {
+    if let Some(v) = direct.and_then(parse_positive_u32) {
+        return Some(v);
+    }
+    let obj = custom_fields.as_object()?;
+    for key in cf_keys {
+        if let Some(v) = obj.get(*key).and_then(parse_positive_u32) {
+            return Some(v);
+        }
+    }
+    None
+}
+
 /// 解析 `/site.json` 响应体。
 pub fn parse_site_info_json(json: &str, base_url: &str) -> Result<SiteInfo, serde_json::Error> {
     let raw: SiteJsonEnvelope = serde_json::from_str(json)?;
@@ -868,6 +1108,16 @@ pub fn parse_site_info_json(json: &str, base_url: &str) -> Result<SiteInfo, serd
             let uploaded_logo_url = c
                 .uploaded_logo
                 .and_then(|logo| resolve_site_url(&logo.url, base_url));
+            let min_post_length = read_category_min_field(
+                c.min_post_length.as_ref(),
+                &c.custom_fields,
+                &["warden_min_post_length", "min_post_length"],
+            );
+            let min_first_post_length = read_category_min_field(
+                c.min_first_post_length.as_ref(),
+                &c.custom_fields,
+                &["warden_min_first_post_length", "min_first_post_length"],
+            );
             SiteCategory {
                 id: c.id,
                 name: c.name,
@@ -882,6 +1132,10 @@ pub fn parse_site_info_json(json: &str, base_url: &str) -> Result<SiteInfo, serd
                 read_restricted: c.read_restricted,
                 uploaded_logo_url,
                 icon: clean_optional_str(c.icon),
+                minimum_required_tags: c.minimum_required_tags,
+                min_post_length,
+                min_first_post_length,
+                custom_fields: c.custom_fields,
             }
         })
         .collect();
@@ -1993,6 +2247,44 @@ pub fn parse_topic_ai_summary_value(val: &serde_json::Value) -> Option<TopicAiSu
     })
 }
 
+fn convert_raw_boost(raw: RawPostBoost, base_url: &str) -> PostBoost {
+    let user_id = raw
+        .user
+        .as_ref()
+        .map(|u| u.id)
+        .filter(|&id| id != 0)
+        .unwrap_or(raw.user_id);
+    let username = if !raw.username.trim().is_empty() {
+        raw.username
+    } else {
+        raw.user
+            .as_ref()
+            .map(|u| u.username.clone())
+            .unwrap_or_default()
+    };
+    let name = clean_optional_str(raw.name.or_else(|| raw.user.as_ref().and_then(|u| u.name.clone())));
+    let avatar_template = clean_optional_str(
+        raw.avatar_template
+            .or_else(|| raw.user.as_ref().map(|u| u.avatar_template.clone())),
+    );
+    let avatar_url = avatar_template
+        .as_deref()
+        .and_then(|tpl| resolve_avatar_url(tpl, base_url, 48));
+
+    PostBoost {
+        id: raw.id,
+        user_id,
+        username,
+        name,
+        avatar_url,
+        avatar_template,
+        cooked: raw.cooked,
+        raw: raw.raw,
+        created_at: raw.created_at,
+        can_delete: raw.can_delete,
+    }
+}
+
 fn convert_raw_post(raw: RawPostItem, base_url: &str) -> TopicPost {
     let like_item = raw.actions_summary.iter().find(|a| a.id == 2);
     let like_from_summary = like_item.map(|a| a.count).unwrap_or(0);
@@ -2021,6 +2313,11 @@ fn convert_raw_post(raw: RawPostItem, base_url: &str) -> TopicPost {
             name: clean_optional_str(u.name),
             avatar_url: resolve_avatar_url(&u.avatar_template, base_url, 64),
         });
+    let boosts = raw
+        .boosts
+        .into_iter()
+        .map(|b| convert_raw_boost(b, base_url))
+        .collect();
 
     TopicPost {
         id: raw.id,
@@ -2048,6 +2345,8 @@ fn convert_raw_post(raw: RawPostItem, base_url: &str) -> TopicPost {
         accepted_answer: raw.accepted_answer,
         read: raw.read,
         ios_device_name: clean_optional_str(raw.ios_device_name),
+        boosts,
+        can_boost: raw.can_boost,
     }
 }
 
@@ -2085,6 +2384,376 @@ fn clean_excerpt_text(raw: &str) -> String {
         .replace("&#39;", "'")
         .trim()
         .to_string()
+}
+
+/// 解析 3 层优先级下的编辑器正文字数上下限（对齐 CFluxDo `ComposerMinLengthResolver`）。
+///
+/// 优先级：
+/// 1. 与非真人用户的私信返回 `1`；普通私信采用 `min_personal_message_post_length`；
+/// 2. 服务端针对当前用户下发的专属回复下限 `user_override`（`premium_min_post_length`）
+///    仅在非首帖、非私信场景生效，且优先级高于通用分类 warden 规则；
+/// 3. 分类配置（首帖优先读 `min_first_post_length` / `warden_min_first_post_length`，
+///    回复优先读 `min_post_length` / `warden_min_post_length`），结果不超过 `max_post_length`。
+pub fn resolve_composer_min_length(
+    kind: ComposerLengthKind,
+    limits: &SitePostLimits,
+    category: Option<&SiteCategory>,
+    user_override: Option<u32>,
+) -> (usize, usize) {
+    let max_len = limits.max_post_length.max(1);
+    let min_len = match kind {
+        ComposerLengthKind::PrivateMessage { non_human_user: true } => 1,
+        ComposerLengthKind::PrivateMessage {
+            non_human_user: false,
+        } => limits.min_personal_message_post_length.max(1),
+        ComposerLengthKind::NewTopic
+        | ComposerLengthKind::EditPost {
+            is_first_post: true,
+        } => {
+            let base = limits.min_first_post_length.max(1);
+            let cat_min = category.and_then(|c| {
+                c.min_first_post_length.filter(|&v| v > 0).or_else(|| {
+                    read_category_min_field(
+                        None,
+                        &c.custom_fields,
+                        &["warden_min_first_post_length", "min_first_post_length"],
+                    )
+                })
+            });
+            cat_min.map(|v| v.min(max_len)).unwrap_or(base)
+        }
+        ComposerLengthKind::Reply
+        | ComposerLengthKind::EditPost {
+            is_first_post: false,
+        } => {
+            if let Some(u) = user_override.filter(|&v| v > 0) {
+                u.min(max_len)
+            } else {
+                let base = limits.min_post_length.max(1);
+                let cat_min = category.and_then(|c| {
+                    c.min_post_length.filter(|&v| v > 0).or_else(|| {
+                        read_category_min_field(
+                            None,
+                            &c.custom_fields,
+                            &["warden_min_post_length", "min_post_length"],
+                        )
+                    })
+                });
+                cat_min.map(|v| v.min(max_len)).unwrap_or(base)
+            }
+        }
+    };
+    let clamped_max = max_len.max(min_len);
+    (min_len as usize, clamped_max as usize)
+}
+
+/// 返回新话题或私信标题的最小与最大字符数限制。
+pub fn resolve_topic_title_limits(is_private_message: bool, limits: &SitePostLimits) -> (usize, usize) {
+    let min_len = if is_private_message {
+        limits.min_personal_message_title_length.max(1)
+    } else {
+        limits.min_topic_title_length.max(1)
+    };
+    let max_len = limits.max_topic_title_length.max(min_len);
+    (min_len as usize, max_len as usize)
+}
+
+fn unescape_html_entities_basic(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(idx) = rest.find('&') {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx..];
+        if let Some(semi) = after[..after.len().min(12)].find(';') {
+            let entity = &after[..=semi];
+            let decoded = match entity {
+                "&quot;" | "&#34;" | "&#x22;" => Some('"'),
+                "&apos;" | "&#39;" | "&#x27;" | "&#X27;" => Some('\''),
+                "&lt;" | "&#60;" | "&#x3c;" | "&#x3C;" => Some('<'),
+                "&gt;" | "&#62;" | "&#x3e;" | "&#x3E;" => Some('>'),
+                "&amp;" | "&#38;" | "&#x26;" => Some('&'),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = &after[1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn extract_html_attr_ci(tag: &str, attr_name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let needle = attr_name.to_ascii_lowercase();
+    let mut offset = 0usize;
+    while let Some(pos) = lower[offset..].find(&needle) {
+        let start = offset + pos;
+        let before_ok = start == 0
+            || !lower[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        let after = &tag[start + needle.len()..];
+        let trimmed = after.trim_start();
+        if before_ok && let Some(eq_rest) = trimmed.strip_prefix('=') {
+            let val_part = eq_rest.trim_start();
+            let quote = val_part.chars().next()?;
+            if quote == '"' || quote == '\'' {
+                let inner = &val_part[quote.len_utf8()..];
+                if let Some(end_q) = inner.find(quote) {
+                    return Some(unescape_html_entities_basic(&inner[..end_q]));
+                }
+            }
+        }
+        offset = start + needle.len();
+    }
+    None
+}
+
+fn extract_preloaded_json_str(html: &str) -> Option<String> {
+    // 1. 优先匹配新版 <script ... id="data-preloaded" ...>{...}</script>
+    let lower = html.to_ascii_lowercase();
+    let mut scan = 0usize;
+    while let Some(pos) = lower[scan..].find("<script") {
+        let open_start = scan + pos;
+        let Some(tag_end_rel) = lower[open_start..].find('>') else {
+            break;
+        };
+        let open_tag = &html[open_start..open_start + tag_end_rel + 1];
+        if extract_html_attr_ci(open_tag, "id").as_deref() == Some("data-preloaded") {
+            let content_start = open_start + tag_end_rel + 1;
+            if let Some(close_rel) = lower[content_start..].find("</script") {
+                let body = html[content_start..content_start + close_rel].trim();
+                if !body.is_empty() {
+                    return Some(body.to_string());
+                }
+            }
+        }
+        scan = open_start + 7;
+    }
+
+    // 2. 回退旧版属性形态：<div id="data-preloaded" data-preloaded="...">
+    let mut attr_scan = 0usize;
+    while let Some(pos) = lower[attr_scan..].find("data-preloaded") {
+        let idx = attr_scan + pos;
+        let line_start = html[..idx].rfind('<').unwrap_or(idx);
+        let snippet_end = html[idx..].find('>').map(|e| idx + e + 1).unwrap_or(html.len());
+        if let Some(val) = extract_html_attr_ci(&html[line_start..snippet_end], "data-preloaded")
+            && !val.trim().is_empty()
+        {
+            return Some(val);
+        }
+        attr_scan = idx + "data-preloaded".len();
+    }
+
+    None
+}
+
+fn extract_meta_content(html: &str, meta_name: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut scan = 0usize;
+    while let Some(pos) = lower[scan..].find("<meta") {
+        let start = scan + pos;
+        let Some(end_rel) = html[start..].find('>') else {
+            break;
+        };
+        let tag = &html[start..start + end_rel + 1];
+        if extract_html_attr_ci(tag, "name").as_deref() == Some(meta_name) {
+            return extract_html_attr_ci(tag, "content")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
+        scan = start + 5;
+    }
+    None
+}
+
+fn decode_embedded_json_value(val: Option<&serde_json::Value>) -> Option<serde_json::Value> {
+    let val = val?;
+    match val {
+        serde_json::Value::Object(_) | serde_json::Value::Array(_) => Some(val.clone()),
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                serde_json::from_str::<serde_json::Value>(trimmed).ok()
+            }
+        }
+        _ => None,
+    }
+}
+
+/// 从 Discourse 首页 HTML 解析 `data-preloaded` 中的站点限制与 MessageBus 配置。
+pub fn parse_preloaded_site_config_html(html: &str) -> Result<PreloadedSiteConfig, String> {
+    let shared_session_key_meta = extract_meta_content(html, "shared_session_key");
+    let raw_preloaded = extract_preloaded_json_str(html)
+        .ok_or_else(|| "首页 HTML 中未找到 data-preloaded 节点".to_string())?;
+    let root: serde_json::Value = serde_json::from_str(&raw_preloaded)
+        .map_err(|e| format!("解析 data-preloaded 顶层 JSON 失败: {e}"))?;
+
+    let site_settings = decode_embedded_json_value(root.get("siteSettings"));
+    let current_user = decode_embedded_json_value(root.get("currentUser"));
+
+    let mut limits = SitePostLimits::default();
+    let mut long_polling_base_url: Option<String> = None;
+
+    if let Some(settings) = site_settings.as_ref() {
+        if let Some(v) = settings.get("min_post_length").and_then(parse_positive_u32) {
+            limits.min_post_length = v;
+        }
+        if let Some(v) = settings
+            .get("min_first_post_length")
+            .and_then(parse_positive_u32)
+        {
+            limits.min_first_post_length = v;
+        }
+        if let Some(v) = settings
+            .get("min_personal_message_post_length")
+            .and_then(parse_positive_u32)
+        {
+            limits.min_personal_message_post_length = v;
+        }
+        if let Some(v) = settings
+            .get("min_topic_title_length")
+            .and_then(parse_positive_u32)
+        {
+            limits.min_topic_title_length = v;
+        }
+        if let Some(v) = settings
+            .get("max_topic_title_length")
+            .and_then(parse_positive_u32)
+        {
+            limits.max_topic_title_length = v;
+        }
+        if let Some(v) = settings
+            .get("min_personal_message_title_length")
+            .and_then(parse_positive_u32)
+        {
+            limits.min_personal_message_title_length = v;
+        }
+        if let Some(v) = settings.get("max_post_length").and_then(parse_positive_u32) {
+            limits.max_post_length = v;
+        }
+        if let Some(v) = settings
+            .get("max_attachment_size_kb")
+            .and_then(parse_positive_u32)
+        {
+            limits.max_attachment_size_kb = v;
+        }
+        if let Some(v) = settings
+            .get("max_image_size_kb")
+            .and_then(parse_positive_u32)
+        {
+            limits.max_image_size_kb = v;
+        }
+        if let Some(b) = settings
+            .get("enable_direct_s3_uploads")
+            .and_then(|v| v.as_bool())
+        {
+            limits.enable_direct_s3_uploads = b;
+        }
+        if let Some(ext_val) = settings.get("authorized_extensions") {
+            if let Some(raw_str) = ext_val.as_str() {
+                limits.authorized_extensions = raw_str
+                    .split(['|', ','])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            } else if let Some(arr) = ext_val.as_array() {
+                limits.authorized_extensions = arr
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            }
+        }
+        long_polling_base_url = settings
+            .get("long_polling_base_url")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+    }
+
+    let user_premium_min_post_length = current_user
+        .as_ref()
+        .and_then(|u| u.get("premium_min_post_length"))
+        .and_then(parse_positive_u32);
+
+    let shared_session_key = shared_session_key_meta.or_else(|| {
+        root.get("shared_session_key")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+
+    Ok(PreloadedSiteConfig {
+        limits,
+        long_polling_base_url,
+        shared_session_key,
+        user_premium_min_post_length,
+    })
+}
+
+/// 解析 `/discourse-boosts/...` 创建或查询返回的单条 Boost JSON。
+pub fn parse_post_boost_json(json: &str, base_url: &str) -> Result<PostBoost, serde_json::Error> {
+    let val: serde_json::Value = serde_json::from_str(json)?;
+    let target = val.get("boost").cloned().unwrap_or(val);
+    let raw: RawPostBoost = serde_json::from_value(target)?;
+    Ok(convert_raw_boost(raw, base_url))
+}
+
+/// 解析 `/uploads.json` 或 S3 `complete-multipart.json` 响应体。
+pub fn parse_upload_result_json(
+    json: &str,
+    fallback_filename: &str,
+    base_url: &str,
+) -> Result<UploadResult, serde_json::Error> {
+    #[derive(Debug, Deserialize)]
+    struct RawUploadResult {
+        #[serde(default)]
+        id: Option<i64>,
+        #[serde(default)]
+        url: String,
+        #[serde(default)]
+        short_url: Option<String>,
+        #[serde(default)]
+        original_filename: Option<String>,
+        #[serde(default)]
+        width: Option<u32>,
+        #[serde(default)]
+        height: Option<u32>,
+        #[serde(default)]
+        filesize: Option<u64>,
+        #[serde(default)]
+        human_filesize: Option<String>,
+    }
+
+    let val: serde_json::Value = serde_json::from_str(json)?;
+    let target = val.get("upload").cloned().unwrap_or(val);
+    let raw: RawUploadResult = serde_json::from_value(target)?;
+    let resolved_url = resolve_site_url(&raw.url, base_url).unwrap_or(raw.url);
+    let short_url = clean_optional_str(raw.short_url);
+    let original_filename = clean_optional_str(raw.original_filename)
+        .unwrap_or_else(|| fallback_filename.trim().to_string());
+    Ok(UploadResult {
+        id: raw.id,
+        url: resolved_url,
+        short_url,
+        original_filename,
+        width: raw.width,
+        height: raw.height,
+        filesize: raw.filesize,
+        human_filesize: clean_optional_str(raw.human_filesize),
+    })
 }
 
 #[cfg(test)]
@@ -2577,6 +3246,196 @@ mod tests {
         assert_eq!(
             target.avatar_url.as_deref(),
             Some("https://linux.do/user_avatar/linux.do/bob/64/20.png")
+        );
+    }
+
+    #[test]
+    fn parses_preloaded_html_for_site_limits_and_message_bus_config() {
+        let legacy_html = r#"
+            <html><head>
+              <meta name="shared_session_key" content="sess-xyz-123" />
+            </head><body>
+              <div id="data-preloaded" data-preloaded="{&quot;siteSettings&quot;:&quot;{\&quot;min_post_length\&quot;:20,\&quot;min_first_post_length\&quot;:25,\&quot;min_personal_message_post_length\&quot;:10,\&quot;min_topic_title_length\&quot;:15,\&quot;max_topic_title_length\&quot;:255,\&quot;min_personal_message_title_length\&quot;:2,\&quot;max_post_length\&quot;:32000,\&quot;max_attachment_size_kb\&quot;:8192,\&quot;max_image_size_kb\&quot;:4096,\&quot;authorized_extensions\&quot;:\&quot;png|jpg|pdf\&quot;,\&quot;enable_direct_s3_uploads\&quot;:true,\&quot;long_polling_base_url\&quot;:\&quot;https://mb.linux.do/\&quot;}&quot;,&quot;currentUser&quot;:&quot;{\&quot;id\&quot;:1,\&quot;premium_min_post_length\&quot;:4}&quot;}"></div>
+            </body></html>
+        "#;
+        let cfg = parse_preloaded_site_config_html(legacy_html).expect("解析旧版 preloaded HTML");
+        assert_eq!(cfg.limits.min_post_length, 20);
+        assert_eq!(cfg.limits.min_first_post_length, 25);
+        assert_eq!(cfg.limits.min_personal_message_post_length, 10);
+        assert_eq!(cfg.limits.max_attachment_size_kb, 8192);
+        assert!(cfg.limits.enable_direct_s3_uploads);
+        assert_eq!(
+            cfg.limits.authorized_extensions,
+            vec!["png".to_string(), "jpg".to_string(), "pdf".to_string()]
+        );
+        assert_eq!(
+            cfg.long_polling_base_url.as_deref(),
+            Some("https://mb.linux.do")
+        );
+        assert_eq!(cfg.shared_session_key.as_deref(), Some("sess-xyz-123"));
+        assert_eq!(cfg.user_premium_min_post_length, Some(4));
+
+        let script_html = r#"
+            <html><head>
+              <script type="application/json" id="data-preloaded">
+                {"siteSettings":{"min_post_length":12,"max_post_length":10000},"currentUser":{"premium_min_post_length":5}}
+              </script>
+            </head></html>
+        "#;
+        let cfg2 = parse_preloaded_site_config_html(script_html).expect("解析新版 script preloaded");
+        assert_eq!(cfg2.limits.min_post_length, 12);
+        assert_eq!(cfg2.limits.max_post_length, 10000);
+        assert_eq!(cfg2.user_premium_min_post_length, Some(5));
+    }
+
+    #[test]
+    fn resolves_composer_min_length_across_all_three_tiers() {
+        let limits = SitePostLimits {
+            min_post_length: 20,
+            min_first_post_length: 30,
+            min_personal_message_post_length: 10,
+            max_post_length: 32000,
+            ..Default::default()
+        };
+        let warden_cat = SiteCategory {
+            id: 4,
+            name: "开发".into(),
+            slug: "dev".into(),
+            color: "0088CC".into(),
+            text_color: "FFFFFF".into(),
+            topic_count: 10,
+            parent_category_id: None,
+            position: 0,
+            description_text: None,
+            has_children: false,
+            read_restricted: false,
+            uploaded_logo_url: None,
+            icon: None,
+            minimum_required_tags: 0,
+            min_post_length: Some(50),
+            min_first_post_length: Some(80),
+            custom_fields: serde_json::json!({
+                "warden_min_post_length": "50",
+                "warden_min_first_post_length": "80"
+            }),
+        };
+
+        // 首帖：分类 warden 覆盖站点默认，但不受用户回复优惠（4 字）影响
+        assert_eq!(
+            resolve_composer_min_length(
+                ComposerLengthKind::NewTopic,
+                &limits,
+                Some(&warden_cat),
+                Some(4)
+            ),
+            (80, 32000)
+        );
+        // 回复无专属优惠：采纳分类 warden（50）
+        assert_eq!(
+            resolve_composer_min_length(
+                ComposerLengthKind::Reply,
+                &limits,
+                Some(&warden_cat),
+                None
+            ),
+            (50, 32000)
+        );
+        // 回复有专属优惠：user_override（4）优先级高于分类 warden（50）
+        assert_eq!(
+            resolve_composer_min_length(
+                ComposerLengthKind::Reply,
+                &limits,
+                Some(&warden_cat),
+                Some(4)
+            ),
+            (4, 32000)
+        );
+        // 私信与机器人私信
+        assert_eq!(
+            resolve_composer_min_length(
+                ComposerLengthKind::PrivateMessage {
+                    non_human_user: false
+                },
+                &limits,
+                Some(&warden_cat),
+                Some(4)
+            ),
+            (10, 32000)
+        );
+        assert_eq!(
+            resolve_composer_min_length(
+                ComposerLengthKind::PrivateMessage {
+                    non_human_user: true
+                },
+                &limits,
+                Some(&warden_cat),
+                Some(4)
+            ),
+            (1, 32000)
+        );
+    }
+
+    #[test]
+    fn parses_boosts_and_formats_upload_markdown() {
+        let post_json = r#"{
+            "id": 42,
+            "post_number": 3,
+            "username": "alice",
+            "cooked": "<p>正文</p>",
+            "can_boost": true,
+            "boosts": [
+                {
+                    "id": 701,
+                    "cooked": "<p>赞一个</p>",
+                    "can_delete": true,
+                    "user": {
+                        "id": 88,
+                        "username": "bob",
+                        "name": "Bob",
+                        "avatar_template": "/user_avatar/linux.do/bob/{size}/12.png"
+                    }
+                }
+            ]
+        }"#;
+        let post = parse_single_post_json(post_json, "https://linux.do").unwrap();
+        assert!(post.can_boost);
+        assert_eq!(post.boosts.len(), 1);
+        assert_eq!(post.boosts[0].id, 701);
+        assert_eq!(post.boosts[0].username, "bob");
+        assert!(post.boosts[0].can_delete);
+        assert_eq!(
+            post.boosts[0].avatar_url.as_deref(),
+            Some("https://linux.do/user_avatar/linux.do/bob/48/12.png")
+        );
+
+        let img = parse_upload_result_json(
+            r#"{
+                "id": 11,
+                "url": "/uploads/default/original/1X/abc.png",
+                "short_url": "upload://abc123.png",
+                "original_filename": "demo.png",
+                "width": 640,
+                "height": 480
+            }"#,
+            "fallback.png",
+            "https://linux.do",
+        )
+        .unwrap();
+        assert_eq!(img.to_markdown(), "![demo.png|640x480](upload://abc123.png)");
+
+        let file = UploadResult {
+            id: Some(12),
+            url: "https://linux.do/uploads/short-url/xyz.zip".into(),
+            short_url: Some("upload://xyz.zip".into()),
+            original_filename: "logs.zip".into(),
+            width: None,
+            height: None,
+            filesize: Some(2048),
+            human_filesize: Some("2 KB".into()),
+        };
+        assert_eq!(
+            file.to_markdown(),
+            "[logs.zip|attachment](upload://xyz.zip) (2 KB)"
         );
     }
 }

@@ -1,8 +1,8 @@
 //! 原生 Markdown 编辑器：默认采用非阻塞底部停靠抽屉（支持高度调节与折叠最小化），可选设置切换回模态浮层。
 
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement as _, StatefulInteractiveElement as _, Styled,
+    AnyElement, Context, ExternalPaths, InteractiveElement as _, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement as _, StatefulInteractiveElement as _, Styled,
     assets::IconName as LucideIcon,
     component::{
         Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
@@ -100,6 +100,7 @@ impl WorkspaceView {
                                             .small()
                                             .icon(IconName::ChevronUp)
                                             .label("展开编辑")
+                                            .tooltip("展开编辑器")
                                             .on_click(cx.listener(|view, _, _, cx| {
                                                 view.toggle_composer_minimized(cx);
                                             })),
@@ -109,6 +110,7 @@ impl WorkspaceView {
                                             .ghost()
                                             .small()
                                             .icon(IconName::Close)
+                                            .tooltip("关闭编辑器")
                                             .on_click(cx.listener(|view, _, window, cx| {
                                                 view.close_composer(cx);
                                                 view.focus_workspace_root(window, cx);
@@ -323,15 +325,32 @@ impl WorkspaceView {
         let Some(state) = self.composer.as_ref() else {
             return div().into_any_element();
         };
+        let body_value = self.composer_body_input.read(cx).value().to_string();
         let body_preview_source = if state.preview_mode {
-            self.composer_body_input.read(cx).value().to_string()
+            body_value.clone()
         } else {
             String::new()
         };
+        let (min_body_len, max_body_len, title_limits) = self.composer_length_requirements();
+        let body_chars = body_value.trim().chars().count();
+        let body_invalid = body_chars < min_body_len || body_chars > max_body_len;
+        let title_chars = self
+            .composer_title_input
+            .read(cx)
+            .value()
+            .trim()
+            .chars()
+            .count();
+        let title_invalid = title_limits
+            .is_some_and(|(min_t, max_t)| title_chars < min_t || title_chars > max_t);
         let is_new_topic = matches!(state.mode, ComposerMode::NewTopic);
+        let uploading_count = state.uploading_count;
+        let emoji_picker_open = state.emoji_picker_open;
         let selected_cat = state.selected_category_id;
         let auto_draft_enabled = self.app_settings.composer_auto_save_draft;
         let weak_view = cx.weak_entity();
+        let weak_paste = cx.weak_entity();
+        let weak_drop = cx.weak_entity();
         let slot_cell = self.composer_body_slot_height.clone();
         let weak_measure = cx.weak_entity();
 
@@ -412,6 +431,7 @@ impl WorkspaceView {
                                         .small()
                                         .icon(IconName::ChevronDown)
                                         .label("折叠")
+                                        .tooltip("折叠到右下角")
                                         .on_click(cx.listener(|view, _, window, cx| {
                                             view.toggle_composer_minimized(cx);
                                             view.focus_workspace_root(window, cx);
@@ -428,6 +448,11 @@ impl WorkspaceView {
                                     } else {
                                         "实时预览"
                                     })
+                                    .tooltip(if state.preview_mode {
+                                        "返回 Markdown 编辑"
+                                    } else {
+                                        "切换实时预览"
+                                    })
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         view.toggle_composer_preview(cx);
                                     })),
@@ -437,6 +462,7 @@ impl WorkspaceView {
                                     .ghost()
                                     .small()
                                     .icon(IconName::Close)
+                                    .tooltip("关闭编辑器")
                                     .on_click(cx.listener(|view, _, window, cx| {
                                         view.close_composer(cx);
                                         view.focus_workspace_root(window, cx);
@@ -514,54 +540,173 @@ impl WorkspaceView {
                         .child(Input::new(&self.composer_tags_input).small()),
                 )
             })
-            // 3. Markdown 快捷工具栏
+            // 3. Markdown 快捷工具栏（对齐 CFluxDo 工具布局）
             .when(!state.preview_mode, |col| {
-                const SNIPPETS: [(&str, &str, &str); 8] = [
-                    ("b", "B 粗体", "**粗体文本**"),
-                    ("i", "I 斜体", "*斜体文本*"),
-                    ("c", "</> 代码", "`代码`"),
-                    ("blk", "代码块", "\n```rust\n\n```\n"),
-                    ("q", "引用", "\n> 引用内容\n"),
-                    ("lnk", "链接", "[链接标题](https://)"),
+                const FORMAT_TOOLS: [(&str, LucideIcon, &str, &str, &str, &str); 12] = [
+                    ("b", LucideIcon::Bold, "**", "**", "粗体文本", "粗体"),
+                    ("i", LucideIcon::Italic, "*", "*", "斜体文本", "斜体"),
+                    ("s", LucideIcon::Strikethrough, "~~", "~~", "删除文本", "删除线"),
+                    ("h", LucideIcon::Heading, "\n## ", "", "二级标题", "标题"),
+                    ("c", LucideIcon::Code, "`", "`", "code", "行内代码"),
+                    ("blk", LucideIcon::SquareCode, "\n```\n", "\n```\n", "代码片段", "代码块"),
+                    ("q", LucideIcon::Quote, "\n> ", "", "引用内容", "引用"),
+                    ("ul", LucideIcon::List, "\n- ", "", "列表项", "无序列表"),
+                    ("ol", LucideIcon::ListOrdered, "\n1. ", "", "列表项", "有序列表"),
+                    ("lnk", LucideIcon::Link, "[", "](https://)", "链接文字", "插入链接"),
                     (
                         "det",
-                        "折叠",
-                        "\n<details><summary>展开详情</summary>\n\n</details>\n",
+                        LucideIcon::ChevronRight,
+                        "\n<details><summary>展开详情</summary>\n\n",
+                        "\n</details>\n",
+                        "折叠内容",
+                        "折叠块 [details]",
                     ),
-                    ("sp", "剧透", "[spoiler]剧透内容[/spoiler]"),
+                    ("sp", LucideIcon::EyeOff, "[spoiler]", "[/spoiler]", "剧透内容", "剧透遮罩 [spoiler]"),
                 ];
+                const QUICK_EMOJIS: [(&str, &str); 14] = [
+                    ("👍 ", "赞同"),
+                    ("❤️ ", "喜欢"),
+                    ("😄 ", "大笑"),
+                    ("🎉 ", "庆祝"),
+                    ("🚀 ", "起飞"),
+                    ("🔥 ", "火热"),
+                    ("💡 ", "灵感"),
+                    ("🤔 ", "思考"),
+                    ("👀 ", "围观"),
+                    ("🙏 ", "感谢"),
+                    ("👏 ", "鼓掌"),
+                    ("✅ ", "通过"),
+                    ("😭 ", "哭泣"),
+                    ("🥳 ", "开心"),
+                ];
+
                 col.child(
-                    h_flex()
+                    v_flex()
                         .flex_shrink_0()
-                        .px_4()
-                        .py_1()
-                        .gap_1()
-                        .flex_wrap()
                         .bg(palette.background)
                         .border_b_1()
                         .border_color(palette.border.opacity(0.6))
-                        .children(SNIPPETS.into_iter().enumerate().map(
-                            |(idx, (_key, label, snippet))| {
-                                Button::new(("composer-fmt", idx))
-                                    .ghost()
-                                    .small()
-                                    .label(label)
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.insert_markdown_snippet(snippet, window, cx);
-                                    }))
-                            },
-                        )),
+                        .child(
+                            h_flex()
+                                .px_4()
+                                .py_1()
+                                .gap_0p5()
+                                .flex_wrap()
+                                .items_center()
+                                .children(FORMAT_TOOLS.into_iter().enumerate().map(
+                                    |(idx, (_id, icon, prefix, suffix, placeholder, tip))| {
+                                        Button::new(("composer-fmt-btn", idx))
+                                            .ghost()
+                                            .small()
+                                            .icon(icon)
+                                            .tooltip(tip)
+                                            .on_click(cx.listener(move |view, _, window, cx| {
+                                                view.wrap_composer_selection(
+                                                    prefix,
+                                                    suffix,
+                                                    placeholder,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                    },
+                                ))
+                                .child(div().w(px(1.)).h(px(16.)).mx_1().bg(palette.border))
+                                .child(
+                                    Button::new("composer-upload-img-btn")
+                                        .ghost()
+                                        .small()
+                                        .icon(LucideIcon::Image)
+                                        .tooltip("上传图片（支持 Ctrl+V 粘贴或拖入）")
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.pick_and_upload_composer_files(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("composer-upload-file-btn")
+                                        .ghost()
+                                        .small()
+                                        .icon(LucideIcon::Paperclip)
+                                        .tooltip("上传附件")
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.pick_and_upload_composer_files(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("composer-emoji-btn")
+                                        .ghost()
+                                        .small()
+                                        .icon(LucideIcon::HeartPlus)
+                                        .tooltip("常用表情符号")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.toggle_composer_emoji_picker(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("composer-poll-btn")
+                                        .ghost()
+                                        .small()
+                                        .icon(LucideIcon::Vote)
+                                        .tooltip("插入投票 [poll]")
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.open_poll_dialog(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("composer-crypto-btn")
+                                        .ghost()
+                                        .small()
+                                        .icon(LucideIcon::Lock)
+                                        .tooltip("加解密与编码工具箱 (ENC1 / OpenSSL)")
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.open_crypto_dialog(window, cx);
+                                        })),
+                                ),
+                        )
+                        .when(emoji_picker_open, |bar| {
+                            bar.child(
+                                h_flex()
+                                    .px_4()
+                                    .py_1()
+                                    .gap_1()
+                                    .flex_wrap()
+                                    .border_t_1()
+                                    .border_color(palette.border.opacity(0.45))
+                                    .children(QUICK_EMOJIS.into_iter().enumerate().map(
+                                        |(e_idx, (glyph, tip))| {
+                                            Button::new(("composer-emoji-pick", e_idx))
+                                                .ghost()
+                                                .small()
+                                                .label(glyph)
+                                                .tooltip(tip)
+                                                .on_click(cx.listener(
+                                                    move |view, _, window, cx| {
+                                                        view.insert_markdown_snippet(
+                                                            glyph, window, cx,
+                                                        );
+                                                    },
+                                                ))
+                                        },
+                                    )),
+                            )
+                        }),
                 )
             })
             // 4. 正文编辑区或实时 Markdown 预览区（高度跟随实测槽位高度动态匹配，不被底栏遮挡）
             .child(
                 div()
+                    .id("composer-body-dropzone")
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .px_4()
                     .py_2()
                     .overflow_hidden()
+                    .on_drop::<ExternalPaths>(move |paths, window, app| {
+                        let _ = weak_drop.update(app, |view, cx| {
+                            view.handle_composer_drop_paths(paths, window, cx);
+                        });
+                    })
                     .child(if state.preview_mode {
                         div()
                             .id("composer-preview-scroll")
@@ -598,10 +743,17 @@ impl WorkspaceView {
                         Textarea::new(&self.composer_body_input)
                             .w_full()
                             .h(px(body_height_px))
+                            .on_paste(move |item, window, app| {
+                                weak_paste
+                                    .update(app, |view, cx| {
+                                        view.handle_composer_paste(item, window, cx)
+                                    })
+                                    .unwrap_or(false)
+                            })
                             .into_any_element()
                     }),
             )
-            // 5. 底栏：草稿状态 / 409 冲突确认 + 取消 / 提交按钮
+            // 5. 底栏：实时字数校验 / 上传状态 / 草稿状态 + 取消 / 提交按钮
             .child(
                 h_flex()
                     .flex_shrink_0()
@@ -615,25 +767,58 @@ impl WorkspaceView {
                     .child(
                         h_flex()
                             .items_center()
-                            .gap_2()
+                            .gap_2p5()
                             .min_w_0()
                             .flex_1()
+                            .when_some(title_limits, |row, (min_t, max_t)| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(11.5))
+                                        .font_medium()
+                                        .text_color(if title_invalid {
+                                            palette.error
+                                        } else {
+                                            palette.text_secondary
+                                        })
+                                        .child(format!("标题 {title_chars}/{min_t}..{max_t}")),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(11.5))
+                                    .font_medium()
+                                    .text_color(if body_invalid {
+                                        palette.error
+                                    } else {
+                                        palette.text_secondary
+                                    })
+                                    .child(format!("正文 {body_chars}/{min_body_len}..{max_body_len}")),
+                            )
                             .child(
                                 div()
                                     .truncate()
                                     .text_size(px(12.))
                                     .text_color(if state.draft_conflict {
                                         palette.error
+                                    } else if uploading_count > 0 {
+                                        palette.accent
                                     } else {
                                         palette.text_muted
                                     })
-                                    .child(state.draft_status.clone().unwrap_or_else(|| {
-                                        if auto_draft_enabled {
-                                            "Ctrl+Enter 发送 · 停顿 8 秒保守同步云端草稿".to_string()
-                                        } else {
-                                            "Ctrl+Enter 发送 · 已关闭自动保存云端草稿".to_string()
-                                        }
-                                    })),
+                                    .child(if uploading_count > 0 {
+                                        format!("正在上传 {uploading_count} 个文件，完成后可发送...")
+                                    } else {
+                                        state.draft_status.clone().unwrap_or_else(|| {
+                                            if auto_draft_enabled {
+                                                "Ctrl+Enter 发送 · 停顿 8 秒保守同步云端草稿 · 支持 Ctrl+V / 拖拽上传"
+                                                    .to_string()
+                                            } else {
+                                                "Ctrl+Enter 发送 · 支持 Ctrl+V / 拖拽上传".to_string()
+                                            }
+                                        })
+                                    }),
                             )
                             .when(state.draft_conflict, |row| {
                                 row.child(
@@ -641,6 +826,7 @@ impl WorkspaceView {
                                         .ghost()
                                         .small()
                                         .label("强制覆盖云端草稿")
+                                        .tooltip("忽略版本冲突并强行用本地内容覆盖云端草稿")
                                         .on_click(cx.listener(|view, _, _, cx| {
                                             view.force_save_composer_draft(cx);
                                         })),
@@ -658,6 +844,7 @@ impl WorkspaceView {
                                     .small()
                                     .disabled(state.submitting)
                                     .label("放弃并关闭")
+                                    .tooltip("关闭编辑器（Ctrl+W）")
                                     .on_click(cx.listener(|view, _, window, cx| {
                                         view.close_composer(cx);
                                         view.focus_workspace_root(window, cx);
@@ -667,7 +854,7 @@ impl WorkspaceView {
                                 Button::new("composer-submit-btn")
                                     .primary()
                                     .small()
-                                    .disabled(state.submitting)
+                                    .disabled(state.submitting || uploading_count > 0)
                                     .icon(if state.submitting {
                                         IconName::LoaderCircle
                                     } else {
@@ -675,9 +862,12 @@ impl WorkspaceView {
                                     })
                                     .label(if state.submitting {
                                         "正在发送...".to_string()
+                                    } else if uploading_count > 0 {
+                                        format!("上传中({uploading_count})...")
                                     } else {
                                         format!("{submit_label} (Ctrl+Enter)")
                                     })
+                                    .tooltip("提交发布（Ctrl+Enter）")
                                     .on_click(cx.listener(|view, _, window, cx| {
                                         view.submit_composer(window, cx);
                                     })),

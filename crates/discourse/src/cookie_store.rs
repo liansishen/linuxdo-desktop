@@ -1,10 +1,13 @@
-//! 线程安全的 `reqwest::cookie::CookieStore` 实现，支持与持久化会话双向同步。
+//! 线程安全的 `wreq::cookie::CookieStore` 实现，支持与持久化会话双向同步。
 
 use std::sync::RwLock;
 
 use linuxdo_core::credentials::{StoredCookie, filter_essential_cookies};
-use reqwest::{cookie::CookieStore, header::HeaderValue};
-use url::Url;
+use wreq::{
+    Uri, Version,
+    cookie::{CookieStore, Cookies},
+    header::HeaderValue,
+};
 
 /// 共享 Cookie 存储器：承载登录态（`_t`）、过盾凭据（`cf_clearance`）与服务端轮换 Cookie。
 #[derive(Debug, Default)]
@@ -75,8 +78,8 @@ impl SharedCookieStore {
 }
 
 impl CookieStore for SharedCookieStore {
-    fn set_cookies(&self, cookie_headers: &mut dyn Iterator<Item = &HeaderValue>, url: &Url) {
-        let Some(host) = url.host_str() else {
+    fn set_cookies(&self, cookie_headers: &mut dyn Iterator<Item = &HeaderValue>, uri: &Uri) {
+        let Some(host) = uri.host() else {
             return;
         };
         let Ok(mut guard) = self.cookies.write() else {
@@ -99,13 +102,19 @@ impl CookieStore for SharedCookieStore {
         }
     }
 
-    fn cookies(&self, url: &Url) -> Option<HeaderValue> {
-        let host = url.host_str()?;
-        let req_path = url.path();
-        let is_https = url.scheme().eq_ignore_ascii_case("https");
+    fn cookies(&self, uri: &Uri, version: Version) -> Cookies {
+        let Some(host) = uri.host() else {
+            return Cookies::Empty;
+        };
+        let req_path = uri.path();
+        let is_https = uri
+            .scheme_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("https"));
 
-        let guard = self.cookies.read().ok()?;
-        let pairs: Vec<String> = guard
+        let Ok(guard) = self.cookies.read() else {
+            return Cookies::Empty;
+        };
+        let matched: Vec<(&str, &str)> = guard
             .iter()
             .filter(|c| {
                 !c.value.is_empty()
@@ -113,13 +122,30 @@ impl CookieStore for SharedCookieStore {
                     && domain_matches(host, &c.domain)
                     && path_matches(req_path, &c.path)
             })
-            .map(|c| format!("{}={}", c.name, c.value))
+            .map(|c| (c.name.as_str(), c.value.as_str()))
             .collect();
 
-        if pairs.is_empty() {
-            return None;
+        if matched.is_empty() {
+            return Cookies::Empty;
         }
-        HeaderValue::from_str(&pairs.join("; ")).ok()
+        if matches!(version, Version::HTTP_2 | Version::HTTP_3) {
+            let list: Vec<HeaderValue> = matched
+                .into_iter()
+                .filter_map(|(k, v)| HeaderValue::from_str(&format!("{k}={v}")).ok())
+                .collect();
+            return if list.is_empty() {
+                Cookies::Empty
+            } else {
+                Cookies::Uncompressed(list)
+            };
+        }
+        let pairs: Vec<String> = matched
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        HeaderValue::from_str(&pairs.join("; "))
+            .map(Cookies::Compressed)
+            .unwrap_or(Cookies::Empty)
     }
 }
 
@@ -243,7 +269,7 @@ mod tests {
     #[test]
     fn stores_matches_and_rotates_cookies() {
         let store = SharedCookieStore::new();
-        let url = Url::parse("https://linux.do/latest.json").unwrap();
+        let url: Uri = "https://linux.do/latest.json".parse().unwrap();
 
         let h1 = HeaderValue::from_static("_t=token_v1; Path=/; HttpOnly; Secure");
         let h2 =
@@ -253,27 +279,39 @@ mod tests {
         assert!(store.has_auth_token());
         assert!(store.has_cf_clearance());
 
-        let sent = store.cookies(&url).unwrap();
+        let Cookies::Compressed(sent) = store.cookies(&url, Version::HTTP_11) else {
+            panic!("预期 HTTP/1.1 返回合并后的 Compressed Cookie");
+        };
         let sent_str = sent.to_str().unwrap();
         assert!(sent_str.contains("_t=token_v1"));
         assert!(sent_str.contains("cf_clearance=cf_ok"));
 
+        let Cookies::Uncompressed(h2_cookies) = store.cookies(&url, Version::HTTP_2) else {
+            panic!("预期 HTTP/2 返回独立的 Uncompressed Cookies");
+        };
+        assert_eq!(h2_cookies.len(), 2);
+
         // 测试同域 Set-Cookie 轮换覆盖
         let h3 = HeaderValue::from_static("_t=token_v2; Path=/; HttpOnly; Secure");
         store.set_cookies(&mut [h3].iter(), &url);
-        let updated = store.cookies(&url).unwrap();
+        let Cookies::Compressed(updated) = store.cookies(&url, Version::HTTP_11) else {
+            panic!("预期更新后 Cookie");
+        };
         assert!(updated.to_str().unwrap().contains("_t=token_v2"));
         assert!(!updated.to_str().unwrap().contains("token_v1"));
 
         // 测试不同无关域名不发 Cookie
-        let other = Url::parse("https://example.com/").unwrap();
-        assert!(store.cookies(&other).is_none());
+        let other: Uri = "https://example.com/".parse().unwrap();
+        assert!(matches!(
+            store.cookies(&other, Version::HTTP_11),
+            Cookies::Empty
+        ));
     }
 
     #[test]
     fn removes_cookie_when_max_age_zero() {
         let store = SharedCookieStore::new();
-        let url = Url::parse("https://linux.do/").unwrap();
+        let url: Uri = "https://linux.do/".parse().unwrap();
         let h1 = HeaderValue::from_static("_t=abc; Path=/; Secure");
         store.set_cookies(&mut [h1].iter(), &url);
         assert!(store.has_auth_token());

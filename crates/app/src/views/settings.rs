@@ -47,6 +47,10 @@ fn preview_sample_topic_and_category() -> (TopicListItem, SiteCategory) {
         read_restricted: false,
         uploaded_logo_url: None,
         icon: None,
+        minimum_required_tags: 0,
+        min_post_length: None,
+        min_first_post_length: None,
+        custom_fields: serde_json::Value::Null,
     };
     let topic = TopicListItem {
         id: 999_001,

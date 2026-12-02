@@ -6,28 +6,30 @@ use std::{
 };
 
 use linuxdo_core::credentials::PersistedSession;
-use reqwest::{
+use serde::Deserialize;
+use tracing::{debug, error, info, warn};
+use url::Url;
+use wreq::{
     Client, Method,
     header::{
         ACCEPT, ACCEPT_LANGUAGE, HeaderMap, HeaderValue, ORIGIN, REFERER, USER_AGENT,
     },
 };
-use serde::Deserialize;
-use tracing::{debug, error, warn};
-use url::Url;
+use wreq_util::{Emulation, Platform, Profile};
 
 use crate::{
     api_models::{
         BookmarkEntry, ChatMessagesPage, CreatePostOutcome, CurrentUser, GlobalSearchResult,
-        MessageBusEvent, MyChatChannels, NotificationListData, ReactionToggleResult, SiteInfo,
-        TopicAiSummary, TopicDetailData, TopicFeedFilter, TopicListPage, TopicPost, UserProfile,
-        UserSummaryStats, parse_chat_messages_json, parse_create_post_response,
-        parse_current_session_json, parse_global_search_json, parse_message_bus_events,
-        parse_my_chat_channels_json, parse_notifications_json, parse_post_replies_json,
-        parse_post_stream_json, parse_reaction_toggle_json, parse_single_post_json,
-        parse_site_info_json, parse_topic_ai_summary_value, parse_topic_detail_json,
-        parse_topic_list_json, parse_user_bookmarks_json, parse_user_profile_json,
-        parse_user_summary_json,
+        MessageBusEvent, MyChatChannels, NotificationListData, PostBoost, PreloadedSiteConfig,
+        ReactionToggleResult, SiteInfo, TopicAiSummary, TopicDetailData, TopicFeedFilter,
+        TopicListPage, TopicPost, UploadResult, UserProfile, UserSummaryStats,
+        parse_chat_messages_json, parse_create_post_response, parse_current_session_json,
+        parse_global_search_json, parse_message_bus_events, parse_my_chat_channels_json,
+        parse_notifications_json, parse_post_boost_json, parse_post_replies_json,
+        parse_post_stream_json, parse_preloaded_site_config_html, parse_reaction_toggle_json,
+        parse_single_post_json, parse_site_info_json, parse_topic_ai_summary_value,
+        parse_topic_detail_json, parse_topic_list_json, parse_upload_result_json,
+        parse_user_bookmarks_json, parse_user_profile_json, parse_user_summary_json,
     },
     cf::is_cf_challenge,
     cookie_store::SharedCookieStore,
@@ -45,14 +47,23 @@ struct ClientInner {
     http_long_poll: RwLock<Client>,
     cookie_store: Arc<SharedCookieStore>,
     user_agent: RwLock<String>,
+    accept_language: RwLock<String>,
+    active_profile: RwLock<Profile>,
+    proxy_url: RwLock<Option<String>>,
     csrf_token: RwLock<Option<String>>,
     scheduler: Arc<RequestScheduler>,
 }
 
 enum RequestPayload {
     Form(Vec<(String, String)>),
-    #[allow(dead_code)]
     Json(serde_json::Value),
+    Multipart {
+        fields: Vec<(String, String)>,
+        file_field: String,
+        filename: String,
+        content_type: String,
+        bytes: Vec<u8>,
+    },
 }
 
 /// 线程安全、可廉价 Clone 的 Discourse API 客户端。
@@ -67,23 +78,110 @@ struct CsrfResponse {
     csrf: String,
 }
 
+fn parse_ua_major(ua: &str, token: &str) -> Option<u32> {
+    let idx = ua.find(token)?;
+    let rest = &ua[idx + token.len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u32>().ok()
+    }
+}
+
+/// 根据真实浏览器 User-Agent 主版本选择最接近的 BoringSSL + HTTP/2 指纹预设。
+pub fn resolve_browser_emulation(user_agent: &str) -> Profile {
+    if let Some(v) = parse_ua_major(user_agent, "Edg/") {
+        return match v {
+            148.. => Profile::Edge148,
+            147 => Profile::Edge147,
+            146 => Profile::Edge146,
+            145 => Profile::Edge145,
+            144 => Profile::Edge144,
+            143 => Profile::Edge143,
+            142 => Profile::Edge142,
+            141 => Profile::Edge141,
+            140 => Profile::Edge140,
+            139 => Profile::Edge139,
+            138 => Profile::Edge138,
+            137 => Profile::Edge137,
+            136 => Profile::Edge136,
+            135 => Profile::Edge135,
+            134 => Profile::Edge134,
+            131..=133 => Profile::Edge131,
+            127..=130 => Profile::Edge127,
+            122..=126 => Profile::Edge122,
+            _ => Profile::Edge101,
+        };
+    }
+    if let Some(v) = parse_ua_major(user_agent, "Chrome/") {
+        return match v {
+            149.. => Profile::Chrome149,
+            148 => Profile::Chrome148,
+            147 => Profile::Chrome147,
+            146 => Profile::Chrome146,
+            145 => Profile::Chrome145,
+            144 => Profile::Chrome144,
+            143 => Profile::Chrome143,
+            142 => Profile::Chrome142,
+            141 => Profile::Chrome141,
+            140 => Profile::Chrome140,
+            139 => Profile::Chrome139,
+            138 => Profile::Chrome138,
+            137 => Profile::Chrome137,
+            136 => Profile::Chrome136,
+            135 => Profile::Chrome135,
+            134 => Profile::Chrome134,
+            133 => Profile::Chrome133,
+            132 => Profile::Chrome132,
+            131 => Profile::Chrome131,
+            130 => Profile::Chrome130,
+            129 => Profile::Chrome129,
+            128 => Profile::Chrome128,
+            127 => Profile::Chrome127,
+            126 => Profile::Chrome126,
+            124..=125 => Profile::Chrome124,
+            123 => Profile::Chrome123,
+            120..=122 => Profile::Chrome120,
+            _ => Profile::Chrome119,
+        };
+    }
+    Profile::Edge148
+}
+
+fn build_emulation_for_profile(profile: Profile) -> Emulation {
+    let platform = if cfg!(target_os = "windows") {
+        Platform::Windows
+    } else if cfg!(target_os = "macos") {
+        Platform::MacOS
+    } else {
+        Platform::Linux
+    };
+    Emulation::builder()
+        .profile(profile)
+        .platform(platform)
+        .build()
+}
+
 fn build_single_client(
     cookie_store: Arc<SharedCookieStore>,
     timeout_secs: u64,
     disable_redirect: bool,
     proxy_url: Option<&str>,
+    profile: Profile,
 ) -> Result<Client, DiscourseError> {
     let mut builder = Client::builder()
+        .emulation(build_emulation_for_profile(profile))
         .cookie_provider(cookie_store)
         .timeout(Duration::from_secs(timeout_secs))
         .connect_timeout(Duration::from_secs(10));
     if disable_redirect {
-        builder = builder.redirect(reqwest::redirect::Policy::none());
+        builder = builder.redirect(wreq::redirect::Policy::none());
     }
     if let Some(raw) = proxy_url {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
-            let proxy = reqwest::Proxy::all(trimmed)
+            let proxy = wreq::Proxy::all(trimmed)
                 .map_err(|e| DiscourseError::Network(format!("代理配置无效: {e}")))?;
             builder = builder.proxy(proxy);
         }
@@ -96,10 +194,11 @@ fn build_single_client(
 fn build_http_clients(
     cookie_store: &Arc<SharedCookieStore>,
     proxy_url: Option<&str>,
+    profile: Profile,
 ) -> Result<(Client, Client, Client), DiscourseError> {
-    let http = build_single_client(cookie_store.clone(), 20, false, proxy_url)?;
-    let http_no_redirect = build_single_client(cookie_store.clone(), 20, true, proxy_url)?;
-    let http_long_poll = build_single_client(cookie_store.clone(), 45, false, proxy_url)?;
+    let http = build_single_client(cookie_store.clone(), 20, false, proxy_url, profile)?;
+    let http_no_redirect = build_single_client(cookie_store.clone(), 20, true, proxy_url, profile)?;
+    let http_long_poll = build_single_client(cookie_store.clone(), 45, false, proxy_url, profile)?;
     Ok((http, http_no_redirect, http_long_poll))
 }
 
@@ -108,8 +207,10 @@ impl DiscourseClient {
     pub fn new(base_url: impl Into<String>) -> anyhow::Result<Self> {
         let base_url = base_url.into().trim_end_matches('/').to_string();
         let cookie_store = Arc::new(SharedCookieStore::new());
+        let initial_profile = resolve_browser_emulation(DEFAULT_USER_AGENT);
         let (http, http_no_redirect, http_long_poll) =
-            build_http_clients(&cookie_store, None).map_err(|e| anyhow::anyhow!("{e}"))?;
+            build_http_clients(&cookie_store, None, initial_profile)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
 
         Ok(Self {
             inner: Arc::new(ClientInner {
@@ -119,6 +220,9 @@ impl DiscourseClient {
                 http_long_poll: RwLock::new(http_long_poll),
                 cookie_store,
                 user_agent: RwLock::new(DEFAULT_USER_AGENT.to_string()),
+                accept_language: RwLock::new(DEFAULT_ACCEPT_LANGUAGE.to_string()),
+                active_profile: RwLock::new(initial_profile),
+                proxy_url: RwLock::new(None),
                 csrf_token: RwLock::new(None),
                 scheduler: RequestScheduler::new(RateLimitConfig::default()),
             }),
@@ -182,8 +286,14 @@ impl DiscourseClient {
     /// 运行时热更新网络代理（支持 HTTP/HTTPS/SOCKS5；传 `None` 或空串恢复直连与系统代理）。
     pub fn set_proxy(&self, proxy_url: Option<&str>) -> Result<(), DiscourseError> {
         let normalized = proxy_url.map(str::trim).filter(|s| !s.is_empty());
+        let profile = self
+            .inner
+            .active_profile
+            .read()
+            .map(|p| *p)
+            .unwrap_or(Profile::Edge148);
         let (http, http_no_redirect, http_long_poll) =
-            build_http_clients(&self.inner.cookie_store, normalized)?;
+            build_http_clients(&self.inner.cookie_store, normalized, profile)?;
         *self.inner.http.write().expect("HTTP 客户端写锁被污染") = http;
         *self
             .inner
@@ -195,7 +305,27 @@ impl DiscourseClient {
             .http_long_poll
             .write()
             .expect("HTTP 长轮询客户端写锁被污染") = http_long_poll;
+        *self.inner.proxy_url.write().expect("代理写锁被污染") =
+            normalized.map(str::to_string);
         Ok(())
+    }
+
+    /// 热更新与 WebView2 系统区域对齐的 `Accept-Language` 头。
+    pub fn set_accept_language(&self, lang: &str) {
+        let trimmed = lang.trim();
+        if !trimmed.is_empty()
+            && let Ok(mut guard) = self.inner.accept_language.write()
+        {
+            *guard = trimmed.to_string();
+        }
+    }
+
+    fn accept_language(&self) -> String {
+        self.inner
+            .accept_language
+            .read()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| DEFAULT_ACCEPT_LANGUAGE.to_string())
     }
 
     pub fn base_url(&self) -> &str {
@@ -210,15 +340,62 @@ impl DiscourseClient {
         self.inner.cookie_store.has_cf_clearance()
     }
 
-    /// 将持久化会话恢复到当前客户端（覆盖 Cookie、User-Agent 与 CSRF）。
+    /// 将持久化会话恢复到当前客户端（覆盖 Cookie、User-Agent、Accept-Language 与 CSRF，并同步 TLS 指纹）。
     pub fn apply_session(&self, session: &PersistedSession) {
         self.inner
             .cookie_store
             .replace_all(session.cookies.clone());
-        if !session.user_agent.trim().is_empty()
-            && let Ok(mut ua) = self.inner.user_agent.write()
-        {
-            *ua = session.user_agent.clone();
+        if let Some(ref lang) = session.accept_language {
+            self.set_accept_language(lang);
+        }
+        if !session.user_agent.trim().is_empty() {
+            if let Ok(mut ua) = self.inner.user_agent.write() {
+                *ua = session.user_agent.clone();
+            }
+            let target_profile = resolve_browser_emulation(&session.user_agent);
+            let current_profile = self
+                .inner
+                .active_profile
+                .read()
+                .map(|p| *p)
+                .unwrap_or(Profile::Edge148);
+            if target_profile != current_profile {
+                let proxy_snapshot = self
+                    .inner
+                    .proxy_url
+                    .read()
+                    .ok()
+                    .and_then(|p| p.clone());
+                match build_http_clients(
+                    &self.inner.cookie_store,
+                    proxy_snapshot.as_deref(),
+                    target_profile,
+                ) {
+                    Ok((http, http_no_redirect, http_long_poll)) => {
+                        *self.inner.http.write().expect("HTTP 客户端写锁被污染") = http;
+                        *self
+                            .inner
+                            .http_no_redirect
+                            .write()
+                            .expect("HTTP 无重定向客户端写锁被污染") = http_no_redirect;
+                        *self
+                            .inner
+                            .http_long_poll
+                            .write()
+                            .expect("HTTP 长轮询客户端写锁被污染") = http_long_poll;
+                        if let Ok(mut guard) = self.inner.active_profile.write() {
+                            *guard = target_profile;
+                        }
+                        info!(
+                            ?target_profile,
+                            "已按 WebView2 真实 UA 同步浏览器 TLS/HTTP2 指纹"
+                        );
+                    }
+                    Err(err) => {
+                        warn!("按 UA 更新浏览器 TLS 指纹客户端失败（保留现有实例）: {err}");
+                    }
+                }
+            }
         }
         if let Ok(mut csrf) = self.inner.csrf_token.write() {
             *csrf = session.csrf_token.clone();
@@ -239,11 +416,19 @@ impl DiscourseClient {
             .read()
             .ok()
             .and_then(|c| c.clone());
+        let accept_language = self
+            .inner
+            .accept_language
+            .read()
+            .ok()
+            .map(|s| s.clone())
+            .filter(|s| !s.is_empty());
         PersistedSession {
             site_origin: self.inner.base_url.clone(),
             username: current_user.as_ref().map(|u| u.username.clone()),
             user_agent,
             csrf_token,
+            accept_language,
             cookies: self.inner.cookie_store.export_essential(),
         }
     }
@@ -301,12 +486,13 @@ impl DiscourseClient {
             .map(|s| s.clone())
             .unwrap_or_else(|_| DEFAULT_USER_AGENT.to_string());
 
+        let accept_lang = self.accept_language();
         let http_no_redirect = self.http_no_redirect();
         let mut builder = http_no_redirect
             .post(&url)
             .header(USER_AGENT, ua)
             .header(ACCEPT, "application/json, text/javascript, */*; q=0.01")
-            .header(ACCEPT_LANGUAGE, DEFAULT_ACCEPT_LANGUAGE)
+            .header(ACCEPT_LANGUAGE, accept_lang)
             .header("X-Requested-With", "XMLHttpRequest")
             .header("X-CSRF-Token", csrf);
 
@@ -933,10 +1119,27 @@ impl DiscourseClient {
         channels: &[(String, i64)],
         seq: u64,
     ) -> Result<Vec<MessageBusEvent>, DiscourseError> {
+        self.poll_message_bus_with_config(client_id, channels, seq, None, None)
+            .await
+    }
+
+    /// 带可选独立 `long_polling_base_url` 与跨域 `shared_session_key` 的 MessageBus 长轮询。
+    pub async fn poll_message_bus_with_config(
+        &self,
+        client_id: &str,
+        channels: &[(String, i64)],
+        seq: u64,
+        long_polling_base_url: Option<&str>,
+        shared_session_key: Option<&str>,
+    ) -> Result<Vec<MessageBusEvent>, DiscourseError> {
         if channels.is_empty() {
             return Ok(Vec::new());
         }
-        let url = format!("{}/message-bus/{client_id}/poll", self.inner.base_url);
+        let poll_base = long_polling_base_url
+            .map(|s| s.trim().trim_end_matches('/'))
+            .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+            .unwrap_or(self.inner.base_url.as_str());
+        let url = format!("{poll_base}/message-bus/{client_id}/poll");
         let mut form: Vec<(String, String)> = Vec::with_capacity(channels.len() + 1);
         for (channel, last_id) in channels {
             form.push((channel.clone(), last_id.to_string()));
@@ -946,6 +1149,11 @@ impl DiscourseClient {
         let mut extra = HeaderMap::new();
         extra.insert("X-SILENCE-LOGGER", HeaderValue::from_static("true"));
         extra.insert("Dont-Chunk", HeaderValue::from_static("true"));
+        if let Some(key) = shared_session_key.map(str::trim).filter(|s| !s.is_empty())
+            && let Ok(val) = HeaderValue::from_str(key)
+        {
+            extra.insert("X-Shared-Session-Key", val);
+        }
 
         let long_poll = self.http_long_poll();
         let (_status, text) = self
@@ -1301,6 +1509,369 @@ impl DiscourseClient {
         Ok(None)
     }
 
+    /// 拉取首页 HTML 并提取 `data-preloaded` 站点限制与 MessageBus 配置。
+    pub async fn fetch_preloaded_site_config(&self) -> Result<PreloadedSiteConfig, DiscourseError> {
+        let url = format!("{}/", self.inner.base_url);
+        let mut extra = HeaderMap::new();
+        extra.insert(
+            ACCEPT,
+            HeaderValue::from_static(
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            ),
+        );
+        let (_status, html) = self
+            .send_text_with_priority(
+                Method::GET,
+                &url,
+                Some(extra),
+                None,
+                &[],
+                Some(RequestPriority::Low),
+            )
+            .await?;
+        parse_preloaded_site_config_html(&html).map_err(DiscourseError::Parse)
+    }
+
+    /// 给指定楼层发送一条 Boost 微反应气泡（`POST /discourse-boosts/posts/{post_id}/boosts.json`）。
+    pub async fn create_post_boost(
+        &self,
+        post_id: u64,
+        raw: &str,
+    ) -> Result<PostBoost, DiscourseError> {
+        self.ensure_csrf_for_write().await?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(DiscourseError::HttpStatus {
+                status: 422,
+                body_preview: "Boost 内容不能为空".to_string(),
+            });
+        }
+        let url = format!(
+            "{}/discourse-boosts/posts/{post_id}/boosts.json",
+            self.inner.base_url
+        );
+        let form = vec![("raw".to_string(), trimmed.to_string())];
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::POST, &url, None, Some(form), &[])
+            .await?;
+        parse_post_boost_json(&text, &self.inner.base_url)
+            .map_err(|e| DiscourseError::Parse(e.to_string()))
+    }
+
+    /// 删除指定 Boost（`DELETE /discourse-boosts/boosts/{boost_id}.json`）。
+    pub async fn delete_post_boost(&self, boost_id: i64) -> Result<(), DiscourseError> {
+        self.ensure_csrf_for_write().await?;
+        let url = format!(
+            "{}/discourse-boosts/boosts/{boost_id}.json",
+            self.inner.base_url
+        );
+        let _ = self
+            .send_text_allow_statuses(Method::DELETE, &url, None, None, &[])
+            .await?;
+        Ok(())
+    }
+
+    /// 上传编辑器图片或附件字节流：优先走 `/uploads.json?client_id=...`，必要时自动回退 S3 直传。
+    pub async fn upload_composer_bytes(
+        &self,
+        filename: &str,
+        content_type: &str,
+        bytes: Vec<u8>,
+    ) -> Result<UploadResult, DiscourseError> {
+        self.ensure_csrf_for_write().await?;
+        let clean_name = if filename.trim().is_empty() {
+            "attachment.bin"
+        } else {
+            filename.trim()
+        };
+        let upload_client_id = uuid::Uuid::new_v4().simple().to_string();
+        let url = format!(
+            "{}/uploads.json?client_id={upload_client_id}",
+            self.inner.base_url
+        );
+
+        let http = self.http();
+        let standard_res = self
+            .send_request_with_client(
+                &http,
+                Method::POST,
+                &url,
+                None,
+                Some(RequestPayload::Multipart {
+                    fields: vec![
+                        ("upload_type".to_string(), "composer".to_string()),
+                        ("synchronous".to_string(), "true".to_string()),
+                    ],
+                    file_field: "file".to_string(),
+                    filename: clean_name.to_string(),
+                    content_type: content_type.to_string(),
+                    bytes: bytes.clone(),
+                }),
+                &[],
+                Some(RequestPriority::Normal),
+            )
+            .await;
+
+        match standard_res {
+            Ok((_status, text)) => parse_upload_result_json(&text, clean_name, &self.inner.base_url)
+                .map_err(|e| DiscourseError::Parse(e.to_string())),
+            Err(err @ DiscourseError::HttpStatus { status: 404 | 422, .. }) => {
+                debug!(
+                    filename = %clean_name,
+                    "常规 /uploads.json 返回 404/422，尝试 S3 直传回退"
+                );
+                match self
+                    .upload_s3_presigned_or_multipart(clean_name, content_type, &bytes)
+                    .await
+                {
+                    Ok(res) => Ok(res),
+                    Err(s3_err) => {
+                        warn!(error = %s3_err, "S3 直传回退失败，返回原始上传错误");
+                        Err(err)
+                    }
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn post_upload_control_json(
+        &self,
+        action: &str,
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value, DiscourseError> {
+        let url = format!("{}/uploads/{action}.json", self.inner.base_url);
+        let http = self.http();
+        let (_status, text) = self
+            .send_request_with_client(
+                &http,
+                Method::POST,
+                &url,
+                None,
+                Some(RequestPayload::Json(body)),
+                &[],
+                Some(RequestPriority::Normal),
+            )
+            .await?;
+        serde_json::from_str::<serde_json::Value>(&text)
+            .map_err(|e| DiscourseError::Parse(format!("解析 /uploads/{action}.json 失败: {e}")))
+    }
+
+    fn build_storage_put_client(&self) -> Result<Client, DiscourseError> {
+        let proxy_url = self
+            .inner
+            .proxy_url
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        let mut builder = Client::builder()
+            .redirect(wreq::redirect::Policy::none())
+            .timeout(Duration::from_secs(120))
+            .connect_timeout(Duration::from_secs(30));
+        if let Some(raw) = proxy_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let proxy = wreq::Proxy::all(raw)
+                .map_err(|e| DiscourseError::Network(format!("存储直传代理无效: {e}")))?;
+            builder = builder.proxy(proxy);
+        }
+        builder
+            .build()
+            .map_err(|e| DiscourseError::Network(format!("创建存储直传客户端失败: {e}")))
+    }
+
+    async fn put_presigned_s3_bytes(
+        storage: &Client,
+        raw_url: &str,
+        content_type: &str,
+        bytes: Vec<u8>,
+    ) -> Result<Option<String>, DiscourseError> {
+        let parsed = Url::parse(raw_url).map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        if parsed.scheme() != "https"
+            || parsed.host_str().is_none_or(str::is_empty)
+            || !parsed.username().is_empty()
+            || parsed.fragment().is_some()
+        {
+            return Err(DiscourseError::Parse("无效的预签名上传地址".to_string()));
+        }
+        let mime = if content_type.trim().is_empty() {
+            "application/octet-stream"
+        } else {
+            content_type.trim()
+        };
+        let resp = storage
+            .put(parsed.as_str())
+            .header("Content-Type", mime)
+            .header("Content-Length", bytes.len().to_string())
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|e| DiscourseError::Network(format!("直传对象存储失败: {e}")))?;
+        let status = resp.status().as_u16();
+        let etag = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if !(200..300).contains(&status) {
+            let preview: String = resp
+                .text()
+                .await
+                .unwrap_or_default()
+                .chars()
+                .take(160)
+                .collect();
+            return Err(DiscourseError::HttpStatus {
+                status,
+                body_preview: preview,
+            });
+        }
+        Ok(etag)
+    }
+
+    async fn upload_s3_presigned_or_multipart(
+        &self,
+        filename: &str,
+        content_type: &str,
+        bytes: &[u8],
+    ) -> Result<UploadResult, DiscourseError> {
+        let storage = self.build_storage_put_client()?;
+        let size = bytes.len();
+
+        // 1. 优先单文件 presigned PUT（< 5 MiB 常见形态）
+        if size < 5 * 1024 * 1024
+            && let Ok(presigned) = self
+                .post_upload_control_json(
+                    "generate-presigned-put",
+                    serde_json::json!({
+                        "file_name": filename,
+                        "file_size": size,
+                        "type": "composer",
+                    }),
+                )
+                .await
+            && let (Some(put_url), Some(uid)) = (
+                presigned.get("url").and_then(|v| v.as_str()),
+                presigned.get("unique_identifier").and_then(|v| v.as_str()),
+            )
+        {
+            Self::put_presigned_s3_bytes(&storage, put_url, content_type, bytes.to_vec()).await?;
+            let completed = self
+                .post_upload_control_json(
+                    "complete-external-upload",
+                    serde_json::json!({ "unique_identifier": uid }),
+                )
+                .await?;
+            let text = serde_json::to_string(&completed)
+                .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+            return parse_upload_result_json(&text, filename, &self.inner.base_url)
+                .map_err(|e| DiscourseError::Parse(e.to_string()));
+        }
+
+        // 2. 分片直传（create-multipart -> batch-presign-multipart-parts -> PUT -> complete-multipart）
+        let part_size = if size >= 500 * 1024 * 1024 {
+            20 * 1024 * 1024
+        } else if size >= 100 * 1024 * 1024 {
+            10 * 1024 * 1024
+        } else {
+            5 * 1024 * 1024
+        };
+        let part_count = size.max(1).div_ceil(part_size);
+        let created = self
+            .post_upload_control_json(
+                "create-multipart",
+                serde_json::json!({
+                    "file_name": filename,
+                    "file_size": size,
+                    "upload_type": "composer",
+                }),
+            )
+            .await?;
+        let external_id = created
+            .get("external_upload_identifier")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DiscourseError::Parse("缺少 external_upload_identifier".to_string()))?
+            .to_string();
+        let unique_id = created
+            .get("unique_identifier")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DiscourseError::Parse("缺少 unique_identifier".to_string()))?
+            .to_string();
+
+        let multipart_res: Result<serde_json::Value, DiscourseError> = async {
+            let mut parts_payload = Vec::with_capacity(part_count);
+            for batch_start in (1..=part_count).step_by(5) {
+                let batch_end = (batch_start + 5).min(part_count + 1);
+                let part_numbers: Vec<usize> = (batch_start..batch_end).collect();
+                let signed = self
+                    .post_upload_control_json(
+                        "batch-presign-multipart-parts",
+                        serde_json::json!({
+                            "unique_identifier": unique_id,
+                            "part_numbers": part_numbers,
+                        }),
+                    )
+                    .await?;
+                let urls = signed
+                    .get("presigned_urls")
+                    .and_then(|v| v.as_object())
+                    .ok_or_else(|| DiscourseError::Parse("缺少分片签名 presigned_urls".to_string()))?;
+                for number in part_numbers {
+                    let key = number.to_string();
+                    let put_url = urls
+                        .get(&key)
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| DiscourseError::Parse(format!("缺少第 {number} 片签名地址")))?;
+                    let offset = (number - 1) * part_size;
+                    let end = (offset + part_size).min(size);
+                    let chunk = bytes.get(offset..end).unwrap_or(&[]).to_vec();
+                    let etag = Self::put_presigned_s3_bytes(
+                        &storage,
+                        put_url,
+                        "application/octet-stream",
+                        chunk,
+                    )
+                    .await?
+                    .ok_or_else(|| DiscourseError::Parse("分片上传响应缺少 ETag".to_string()))?;
+                    parts_payload.push(serde_json::json!({
+                        "part_number": number,
+                        "etag": etag,
+                    }));
+                }
+            }
+            self.post_upload_control_json(
+                "complete-multipart",
+                serde_json::json!({
+                    "unique_identifier": unique_id,
+                    "parts": parts_payload,
+                }),
+            )
+            .await
+        }
+        .await;
+
+        match multipart_res {
+            Ok(completed) => {
+                let text = serde_json::to_string(&completed)
+                    .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+                parse_upload_result_json(&text, filename, &self.inner.base_url)
+                    .map_err(|e| DiscourseError::Parse(e.to_string()))
+            }
+            Err(err) => {
+                let _ = self
+                    .post_upload_control_json(
+                        "abort-multipart",
+                        serde_json::json!({
+                            "external_upload_identifier": external_id,
+                        }),
+                    )
+                    .await;
+                Err(err)
+            }
+        }
+    }
+
     /// 通用二进制资源拉取（供 GPUI 图片代理加载带认证/过盾的站内图与头像）。
     pub async fn fetch_raw_resource(
         &self,
@@ -1313,11 +1884,12 @@ impl DiscourseClient {
             .map(|s| s.clone())
             .unwrap_or_else(|_| DEFAULT_USER_AGENT.to_string());
 
+        let accept_lang = self.accept_language();
         let http = self.http();
         let mut req = http
             .get(url)
             .header(USER_AGENT, ua)
-            .header(ACCEPT_LANGUAGE, DEFAULT_ACCEPT_LANGUAGE);
+            .header(ACCEPT_LANGUAGE, accept_lang);
 
         if url.starts_with(&self.inner.base_url)
             && let Ok(ref_val) = HeaderValue::from_str(&format!("{}/", self.inner.base_url))
@@ -1433,17 +2005,33 @@ impl DiscourseClient {
             .read()
             .map(|s| s.clone())
             .unwrap_or_else(|_| DEFAULT_USER_AGENT.to_string());
+        let accept_lang = self.accept_language();
+
+        let is_html_doc = extra_headers
+            .as_ref()
+            .and_then(|h| h.get(ACCEPT))
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.contains("text/html"));
 
         let mut builder = http_client
             .request(method.clone(), url)
             .header(USER_AGENT, ua)
             .header(ACCEPT, "application/json, text/javascript, */*; q=0.01")
-            .header(ACCEPT_LANGUAGE, DEFAULT_ACCEPT_LANGUAGE)
-            .header("X-Requested-With", "XMLHttpRequest")
-            .header("Sec-Fetch-Dest", "empty")
-            .header("Sec-Fetch-Mode", "cors")
+            .header(ACCEPT_LANGUAGE, accept_lang)
+            .header(
+                "Sec-Fetch-Dest",
+                if is_html_doc { "document" } else { "empty" },
+            )
+            .header(
+                "Sec-Fetch-Mode",
+                if is_html_doc { "navigate" } else { "cors" },
+            )
             .header("Sec-Fetch-Site", "same-origin")
             .header("Discourse-Present", "true");
+
+        if !is_html_doc {
+            builder = builder.header("X-Requested-With", "XMLHttpRequest");
+        }
 
         if let Ok(ref_val) = HeaderValue::from_str(&format!("{}/", self.inner.base_url)) {
             builder = builder.header(REFERER, ref_val);
@@ -1470,6 +2058,26 @@ impl DiscourseClient {
             }
             Some(RequestPayload::Json(json_val)) => {
                 builder = builder.json(&json_val);
+            }
+            Some(RequestPayload::Multipart {
+                fields,
+                file_field,
+                filename,
+                content_type,
+                bytes,
+            }) => {
+                let mut form = wreq::multipart::Form::new();
+                for (k, v) in fields {
+                    form = form.text(k, v);
+                }
+                let mut part = wreq::multipart::Part::bytes(bytes).file_name(filename);
+                if !content_type.trim().is_empty() {
+                    part = part
+                        .mime_str(content_type.trim())
+                        .map_err(|e| DiscourseError::Network(format!("无效 MIME 类型: {e}")))?;
+                }
+                form = form.part(file_field, part);
+                builder = builder.multipart(form);
             }
             None => {}
         }
@@ -1579,7 +2187,7 @@ fn sanitize_url_for_log(raw: &str) -> String {
     }
 }
 
-fn extract_response_meta(resp: &reqwest::Response) -> (Option<String>, Option<String>, Option<u64>) {
+fn extract_response_meta(resp: &wreq::Response) -> (Option<String>, Option<String>, Option<u64>) {
     let cf_mitigated = resp
         .headers()
         .get("cf-mitigated")
@@ -1596,4 +2204,32 @@ fn extract_response_meta(resp: &reqwest::Response) -> (Option<String>, Option<St
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok());
     (cf_mitigated, content_type, retry_after)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_closest_edge_or_chrome_emulation_from_ua() {
+        assert_eq!(
+            resolve_browser_emulation(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
+            ),
+            Profile::Edge131
+        );
+        assert_eq!(
+            resolve_browser_emulation(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36 Edg/145.0.2799.0"
+            ),
+            Profile::Edge145
+        );
+        assert_eq!(
+            resolve_browser_emulation(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+            ),
+            Profile::Chrome144
+        );
+        assert_eq!(resolve_browser_emulation(""), Profile::Edge148);
+    }
 }

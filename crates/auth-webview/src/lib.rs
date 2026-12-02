@@ -78,6 +78,9 @@ pub struct AuthResult {
     /// 本次过盾是否实际采集到与初始快照不同的全新 `cf_clearance`。
     #[serde(default)]
     pub cf_clearance_refreshed: bool,
+    /// 与 WebView2 环境匹配的 `Accept-Language` 请求头（如 `ja-JP,ja;q=0.9,en;q=0.8`）。
+    #[serde(default)]
+    pub accept_language: Option<String>,
 }
 
 /// 返回站点默认的 Cloudflare 安全校验网页入口（`/challenge`）。

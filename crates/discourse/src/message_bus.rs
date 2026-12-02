@@ -33,6 +33,11 @@ pub enum MessageBusCommand {
     SetAiSummaryTopic(Option<u64>),
     /// 过盾或刷新会话后恢复被 CF 挑战暂停的轮询。
     ResumeAfterCf,
+    /// 更新 MessageBus 长轮询基础地址与跨域 `shared_session_key`。
+    Configure {
+        long_polling_base_url: Option<String>,
+        shared_session_key: Option<String>,
+    },
     /// 停止后台轮询循环。
     Stop,
 }
@@ -71,6 +76,18 @@ impl MessageBusHandle {
     /// WebView2 过盾完成后恢复实时推送。
     pub fn resume_after_cf(&self) {
         let _ = self.cmd_tx.send(MessageBusCommand::ResumeAfterCf);
+    }
+
+    /// 同步预加载配置里的跨域长轮询域名与 `shared_session_key`。
+    pub fn configure(
+        &self,
+        long_polling_base_url: Option<String>,
+        shared_session_key: Option<String>,
+    ) {
+        let _ = self.cmd_tx.send(MessageBusCommand::Configure {
+            long_polling_base_url,
+            shared_session_key,
+        });
     }
 
     /// 请求安全退出后台推送循环。
@@ -144,11 +161,30 @@ fn replace_prefixed_channel(
     true
 }
 
-fn apply_command(
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct MessageBusRuntimeConfig {
+    long_polling_base_url: Option<String>,
+    shared_session_key: Option<String>,
+}
+
+fn normalize_non_empty_trimmed(raw: Option<String>, trim_slash: bool) -> Option<String> {
+    raw.map(|s| {
+        let trimmed = s.trim();
+        if trim_slash {
+            trimmed.trim_end_matches('/').to_string()
+        } else {
+            trimmed.to_string()
+        }
+    })
+    .filter(|s| !s.is_empty())
+}
+
+fn apply_command_internal(
     cmd: MessageBusCommand,
     channels: &mut HashMap<String, i64>,
     paused_by_cf: &mut bool,
     stopped: &mut bool,
+    runtime_config: &mut MessageBusRuntimeConfig,
 ) -> bool {
     match cmd {
         MessageBusCommand::SetUser(user_id) => {
@@ -173,6 +209,16 @@ fn apply_command(
                 false
             }
         }
+        MessageBusCommand::Configure {
+            long_polling_base_url,
+            shared_session_key,
+        } => {
+            runtime_config.long_polling_base_url =
+                normalize_non_empty_trimmed(long_polling_base_url, true);
+            runtime_config.shared_session_key =
+                normalize_non_empty_trimmed(shared_session_key, false);
+            false
+        }
         MessageBusCommand::Stop => {
             if !*stopped {
                 *stopped = true;
@@ -184,6 +230,18 @@ fn apply_command(
     }
 }
 
+#[cfg(test)]
+fn apply_command(
+    cmd: MessageBusCommand,
+    channels: &mut HashMap<String, i64>,
+    paused_by_cf: &mut bool,
+    stopped: &mut bool,
+) -> bool {
+    let mut dummy = MessageBusRuntimeConfig::default();
+    apply_command_internal(cmd, channels, paused_by_cf, stopped, &mut dummy)
+}
+
+#[cfg(test)]
 fn apply_command_with_delay(
     cmd: MessageBusCommand,
     channels: &mut HashMap<String, i64>,
@@ -191,15 +249,34 @@ fn apply_command_with_delay(
     stopped: &mut bool,
     wait_until: &mut Option<tokio::time::Instant>,
 ) {
+    let mut dummy = MessageBusRuntimeConfig::default();
+    apply_command_with_delay_and_config(
+        cmd,
+        channels,
+        paused_by_cf,
+        stopped,
+        wait_until,
+        &mut dummy,
+    );
+}
+
+fn apply_command_with_delay_and_config(
+    cmd: MessageBusCommand,
+    channels: &mut HashMap<String, i64>,
+    paused_by_cf: &mut bool,
+    stopped: &mut bool,
+    wait_until: &mut Option<tokio::time::Instant>,
+    runtime_config: &mut MessageBusRuntimeConfig,
+) {
     let extra_delay = match &cmd {
         MessageBusCommand::ResumeAfterCf => Some(RESUME_AFTER_CF_DELAY),
         MessageBusCommand::SetUser(_)
         | MessageBusCommand::SetTopic(_)
         | MessageBusCommand::SetChatChannel(_)
         | MessageBusCommand::SetAiSummaryTopic(_) => Some(CHANNEL_CHANGE_DEBOUNCE),
-        MessageBusCommand::Stop => None,
+        MessageBusCommand::Configure { .. } | MessageBusCommand::Stop => None,
     };
-    let changed = apply_command(cmd, channels, paused_by_cf, stopped);
+    let changed = apply_command_internal(cmd, channels, paused_by_cf, stopped, runtime_config);
     if !changed {
         return;
     }
@@ -228,15 +305,17 @@ async fn run_loop(
     let mut paused_by_cf = false;
     let mut stopped = false;
     let mut wait_until: Option<tokio::time::Instant> = None;
+    let mut runtime_config = MessageBusRuntimeConfig::default();
 
     while !stopped {
         while let Ok(cmd) = cmd_rx.try_recv() {
-            apply_command_with_delay(
+            apply_command_with_delay_and_config(
                 cmd,
                 &mut channels,
                 &mut paused_by_cf,
                 &mut stopped,
                 &mut wait_until,
+                &mut runtime_config,
             );
         }
         if stopped {
@@ -245,12 +324,13 @@ async fn run_loop(
 
         if channels.is_empty() || paused_by_cf {
             match cmd_rx.recv().await {
-                Some(cmd) => apply_command_with_delay(
+                Some(cmd) => apply_command_with_delay_and_config(
                     cmd,
                     &mut channels,
                     &mut paused_by_cf,
                     &mut stopped,
                     &mut wait_until,
+                    &mut runtime_config,
                 ),
                 None => break,
             }
@@ -265,12 +345,13 @@ async fn run_loop(
                 match select(cmd_fut, sleep_fut).await {
                     Either::Left((cmd, _)) => {
                         match cmd {
-                            Some(c) => apply_command_with_delay(
+                            Some(c) => apply_command_with_delay_and_config(
                                 c,
                                 &mut channels,
                                 &mut paused_by_cf,
                                 &mut stopped,
                                 &mut wait_until,
+                                &mut runtime_config,
                             ),
                             None => stopped = true,
                         }
@@ -287,19 +368,28 @@ async fn run_loop(
 
         seq = seq.wrapping_add(1);
         let snapshot: Vec<(String, i64)> = channels.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        let poll_base_owned = runtime_config.long_polling_base_url.clone();
+        let poll_key_owned = runtime_config.shared_session_key.clone();
 
         let outcome = {
             let cmd_fut = pin!(cmd_rx.recv());
-            let poll_fut = pin!(client.poll_message_bus(&client_id, &snapshot, seq));
+            let poll_fut = pin!(client.poll_message_bus_with_config(
+                &client_id,
+                &snapshot,
+                seq,
+                poll_base_owned.as_deref(),
+                poll_key_owned.as_deref(),
+            ));
             match select(cmd_fut, poll_fut).await {
                 Either::Left((cmd, _)) => {
                     match cmd {
-                        Some(c) => apply_command_with_delay(
+                        Some(c) => apply_command_with_delay_and_config(
                             c,
                             &mut channels,
                             &mut paused_by_cf,
                             &mut stopped,
                             &mut wait_until,
+                            &mut runtime_config,
                         ),
                         None => stopped = true,
                     }
@@ -524,6 +614,28 @@ mod tests {
                 &mut wait_until,
             );
             assert_eq!(channels.get("/topic/999"), Some(&-1));
+            assert_eq!(wait_until, Some(long_backoff));
+
+            let mut runtime_config = MessageBusRuntimeConfig::default();
+            apply_command_with_delay_and_config(
+                MessageBusCommand::Configure {
+                    long_polling_base_url: Some(" https://poll.linux.do/ ".to_string()),
+                    shared_session_key: Some(" key-abc ".to_string()),
+                },
+                &mut channels,
+                &mut paused,
+                &mut stopped,
+                &mut wait_until,
+                &mut runtime_config,
+            );
+            assert_eq!(
+                runtime_config.long_polling_base_url.as_deref(),
+                Some("https://poll.linux.do")
+            );
+            assert_eq!(
+                runtime_config.shared_session_key.as_deref(),
+                Some("key-abc")
+            );
             assert_eq!(wait_until, Some(long_backoff));
         });
     }

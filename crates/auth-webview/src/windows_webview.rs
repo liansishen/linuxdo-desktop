@@ -25,6 +25,7 @@ use webview2_com::{
 use windows::{
     Win32::{
         Foundation::{E_POINTER, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Globalization::GetUserDefaultLocaleName,
         Graphics::Gdi::UpdateWindow,
         System::{
             Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
@@ -87,6 +88,7 @@ struct PopupState {
     controller: ICoreWebView2Controller,
     webview: ICoreWebView2,
     user_agent: String,
+    accept_language: String,
     initial_t: Option<String>,
     initial_cf: Option<String>,
     navigations_completed: u32,
@@ -241,6 +243,7 @@ impl PopupState {
                     cookies,
                     completed_automatically: true,
                     cf_clearance_refreshed,
+                    accept_language: Some(s.accept_language.clone()),
                 };
                 s.finished = Some(Ok(result));
                 let hwnd = s.hwnd;
@@ -260,6 +263,7 @@ impl PopupState {
                         cookies,
                         completed_automatically: false,
                         cf_clearance_refreshed,
+                        accept_language: Some(s.accept_language.clone()),
                     })
                 } else {
                     Err(anyhow::anyhow!("用户关闭了 WebView2 窗口且未获取到有效 Cookie"))
@@ -318,6 +322,7 @@ pub(crate) fn run_webview_auth_win32(
     let user_agent = read_user_agent(&webview).unwrap_or_else(|| {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0".to_string()
     });
+    let accept_language = detect_system_accept_language();
 
     // 读取初始 Cookie 快照，确保只在登录或过盾取得新凭据后自动关闭
     let (initial_cookies, initial_t, initial_cf) = if matches!(mode, AuthMode::WebBrowser { .. }) {
@@ -342,6 +347,7 @@ pub(crate) fn run_webview_auth_win32(
         controller,
         webview: webview.clone(),
         user_agent,
+        accept_language,
         initial_t,
         initial_cf,
         navigations_completed: 0,
@@ -678,6 +684,29 @@ fn read_user_agent(webview: &ICoreWebView2) -> Option<String> {
     }
 }
 
+fn detect_system_accept_language() -> String {
+    let mut buf = [0_u16; 85];
+    let len = unsafe { GetUserDefaultLocaleName(&mut buf) };
+    if len > 1 {
+        let raw = String::from_utf16_lossy(&buf[..(len as usize - 1)]);
+        let locale = raw.trim().replace('_', "-");
+        if !locale.is_empty() {
+            let lang = locale.split('-').next().unwrap_or("");
+            if lang.eq_ignore_ascii_case("en") {
+                return if locale.eq_ignore_ascii_case("en-US") {
+                    "en-US,en;q=0.9".to_string()
+                } else {
+                    format!("{locale},en-US;q=0.9,en;q=0.8")
+                };
+            }
+            if !lang.is_empty() {
+                return format!("{locale},{lang};q=0.9,en-US;q=0.8,en;q=0.7");
+            }
+        }
+    }
+    "zh-CN,zh;q=0.9,en;q=0.8".to_string()
+}
+
 fn read_webview_source(webview: &ICoreWebView2) -> String {
     let mut uri = PWSTR::null();
     if unsafe { webview.Source(&mut uri) }.is_ok() {
@@ -905,6 +934,7 @@ extern "system" fn auth_window_proc(
                                 cookies: Vec::new(),
                                 completed_automatically: false,
                                 cf_clearance_refreshed: false,
+                                accept_language: Some(s.accept_language.clone()),
                             }));
                         }
                     }

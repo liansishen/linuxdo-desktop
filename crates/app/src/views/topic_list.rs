@@ -27,6 +27,14 @@ use crate::{
     workspace::{CfVerifyPhase, SettingsCategory, WorkspaceView},
 };
 
+/// 判定帖子列表卡片是否应展示为“全楼层已读”次要灰色样式。
+pub(crate) fn is_topic_fully_read(topic: &TopicListItem) -> bool {
+    !topic.unseen
+        && topic.unread_posts == 0
+        && topic.new_posts == 0
+        && topic.last_read_post_number.unwrap_or(0) >= topic.posts_count.max(1)
+}
+
 impl WorkspaceView {
     /// 渲染中栏 Master 话题流面板。
     pub(crate) fn render_topic_list_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -64,6 +72,7 @@ impl WorkspaceView {
                                     .ghost()
                                     .small()
                                     .icon(IconName::Menu)
+                                    .tooltip("展开全部分类与标签抽屉")
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         view.toggle_drawer(cx);
                                     })),
@@ -113,6 +122,7 @@ impl WorkspaceView {
                                     .ghost()
                                     .small()
                                     .icon(IconName::Search)
+                                    .tooltip("搜索本地列表或全站话题 (Ctrl+F)")
                                     .on_click(cx.listener(|view, _, window, cx| {
                                         view.toggle_search(window, cx);
                                     })),
@@ -123,6 +133,7 @@ impl WorkspaceView {
                                     .small()
                                     .disabled(self.topics_loading)
                                     .icon(IconName::RefreshCw)
+                                    .tooltip("刷新帖子列表")
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         view.reload_topics(cx);
                                     })),
@@ -153,6 +164,7 @@ impl WorkspaceView {
                                 .small()
                                 .icon(IconName::Search)
                                 .label("全站")
+                                .tooltip("打开全站高级搜索")
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     let q = view.search_query.clone();
                                     view.open_global_search_with_query(q, window, cx);
@@ -194,6 +206,7 @@ impl WorkspaceView {
                                     .ghost()
                                     .xsmall()
                                     .label("管理规则")
+                                    .tooltip("打开内容屏蔽与关键词规则设置")
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         view.settings_category = SettingsCategory::ContentFilter;
                                         view.open_settings_panel(cx);
@@ -543,8 +556,7 @@ impl WorkspaceView {
         let topic_id = topic.id;
         let is_selected = self.selected_topic_id == Some(topic_id);
         let has_unread = topic.unseen || topic.unread_posts > 0 || topic.new_posts > 0;
-        let is_fully_read =
-            !topic.unseen && topic.unread_posts == 0 && topic.last_read_post_number.is_some();
+        let is_fully_read = is_topic_fully_read(topic);
         let dim_read = is_fully_read && !is_selected;
         let category = self.category_map.get(&topic.category_id);
         let compact_density = self.app_settings.compact_card_density;

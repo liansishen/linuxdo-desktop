@@ -28,7 +28,9 @@ use linuxdo_richtext::{
     CodeBlock, apply_pangu_spacing, apply_pangu_spacing_html, extract_internal_topic_id,
 };
 
-use super::components::{format_compact_count, render_category_icon, render_round_avatar};
+use super::components::{
+    build_text_tooltip, format_compact_count, render_category_icon, render_round_avatar,
+};
 use crate::{
     theme::{ClaudePalette, resolve_category_color},
     workspace::{
@@ -110,23 +112,37 @@ impl WorkspaceView {
         }
 
         if is_topic_tab
-            && max_offset_y > 1.0
-            && (max_offset_y - scrolled_y) <= 560.0
-            && remaining_count > 0
             && !self.detail_loading
             && !self.loading_more_posts
-            && !self.posts_load_more_failed
             && !self.posts_auto_load_queued
             && !self.timeline_scrub_drag
         {
-            self.posts_auto_load_queued = true;
-            let weak = cx.weak_entity();
-            cx.defer(move |cx| {
-                let _ = weak.update(cx, |view, cx| {
-                    view.posts_auto_load_queued = false;
-                    view.load_more_posts(cx);
+            if max_offset_y > 1.0
+                && (max_offset_y - scrolled_y) <= 560.0
+                && remaining_count > 0
+                && !self.posts_load_more_failed
+            {
+                self.posts_auto_load_queued = true;
+                let weak = cx.weak_entity();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.posts_auto_load_queued = false;
+                        view.load_more_posts(cx);
+                    });
                 });
-            });
+            } else if remaining_count == 0
+                && (max_offset_y <= 1.0 || (max_offset_y - scrolled_y) <= 220.0)
+                && self.has_unsynced_loaded_read_progress()
+            {
+                self.posts_auto_load_queued = true;
+                let weak = cx.weak_entity();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.posts_auto_load_queued = false;
+                        view.sync_loaded_bottom_read_progress(cx);
+                    });
+                });
+            }
         }
 
         v_flex()
@@ -326,7 +342,7 @@ impl WorkspaceView {
                                                                             })
                                                                             .collect();
                                                                         let target_divider_no =
-                                                                            self.highlighted_post_number.filter(|&n| n > 1);
+                                                                            active.last_read_divider_post.filter(|&n| n > 1);
                                                                         let mut divider_inserted = false;
                                                                         let pangu_on = self.app_settings.display_pangu_spacing;
                                                                         let current_uname = self.current_user.as_ref().map(|u| u.username.as_str());
@@ -549,6 +565,7 @@ impl WorkspaceView {
                                     .flex_shrink_0()
                                     .p(px(2.))
                                     .rounded(px(4.))
+                                    .tooltip(build_text_tooltip("关闭标签页"))
                                     .text_color(palette.text_muted)
                                     .hover(|s| s.bg(palette.surface3).text_color(palette.text_primary))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -923,6 +940,9 @@ impl WorkspaceView {
                                     .py(px(3.))
                                     .rounded(px(8.))
                                     .cursor_pointer()
+                                    .tooltip(build_text_tooltip(
+                                        "点击切换话题通知级别（免打扰/常规/追踪/特别关注）",
+                                    ))
                                     .flex()
                                     .items_center()
                                     .gap_1()
@@ -960,6 +980,7 @@ impl WorkspaceView {
                                     .py(px(3.))
                                     .rounded(px(8.))
                                     .cursor_pointer()
+                                    .tooltip(build_text_tooltip("查看或生成本帖 AI 摘要"))
                                     .items_center()
                                     .gap_1()
                                     .bg(if active_ai {
@@ -1002,6 +1023,11 @@ impl WorkspaceView {
                                             |ic| ic.text_color(palette.accent),
                                         ),
                                     )
+                                    .tooltip(if self.local_state.has_read_later(detail.id) {
+                                        "移出稍后阅读"
+                                    } else {
+                                        "加入稍后阅读"
+                                    })
                                     .on_click({
                                         let tid = detail.id;
                                         let ttitle = detail.title.clone();
@@ -1022,6 +1048,11 @@ impl WorkspaceView {
                                             ic.text_color(palette.accent)
                                         }),
                                     )
+                                    .tooltip(if detail.bookmarked {
+                                        "取消话题书签"
+                                    } else {
+                                        "收藏该话题"
+                                    })
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         view.toggle_topic_bookmark(cx);
                                     })),
@@ -1033,6 +1064,7 @@ impl WorkspaceView {
                                         .small()
                                         .disabled(self.detail_loading)
                                         .icon(IconName::RefreshCw)
+                                        .tooltip("刷新当前话题内容")
                                         .on_click(cx.listener(|view, _, _, cx| {
                                             view.refresh_current_topic(cx);
                                         })),
@@ -1042,6 +1074,7 @@ impl WorkspaceView {
                                         .ghost()
                                         .small()
                                         .icon(IconName::ExternalLink)
+                                        .tooltip("在浏览器中打开话题原文")
                                         .on_click(cx.listener(move |view, _, _, cx| {
                                             view.open_external_link(
                                                 &topic_web_url,
@@ -1059,6 +1092,11 @@ impl WorkspaceView {
                                         IconName::PanelRightClose
                                     } else {
                                         IconName::PanelRightOpen
+                                    })
+                                    .tooltip(if self.reading_rail_visible {
+                                        "收起右侧阅读时间轴"
+                                    } else {
+                                        "展开右侧阅读时间轴"
                                     })
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         view.toggle_reading_rail(cx);
@@ -1277,12 +1315,15 @@ impl WorkspaceView {
         let weak_bm = weak_view.clone();
         let weak_reply = weak_view.clone();
         let weak_edit = weak_view.clone();
+        let weak_boost = weak_view.clone();
+        let weak_boost_del = weak_view.clone();
         let weak_more = weak_view.clone();
         let weak_replies = weak_view.clone();
         let post_id = post.id;
         let post_id_usize = post.id as usize;
         let post_no = post.post_number;
         let reply_author_name = author_display_name.to_string();
+        let boost_author_name = reply_author_name.clone();
         let bounds_for_paint = reaction_btn_bounds.clone();
         let bounds_for_hover = reaction_btn_bounds;
 
@@ -1818,6 +1859,9 @@ impl WorkspaceView {
                                                     .py_1()
                                                     .rounded(px(8.))
                                                     .cursor_pointer()
+                                                    .tooltip(build_text_tooltip(
+                                                        "点赞/喜欢（悬停选择更多表情）",
+                                                    ))
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
@@ -1881,6 +1925,11 @@ impl WorkspaceView {
                                         ("post-bookmark-btn", post_id_usize),
                                         Icon::new(LucideIcon::Bookmark).size(px(15.)),
                                         post.bookmarked,
+                                        if post.bookmarked {
+                                            "取消收藏该楼层"
+                                        } else {
+                                            "收藏该楼层"
+                                        },
                                         palette,
                                         move |_, _, cx| {
                                             let _ = weak_bm.update(cx, |view, cx| {
@@ -1892,6 +1941,7 @@ impl WorkspaceView {
                                         ("post-reply-btn", post_id_usize),
                                         Icon::new(LucideIcon::Reply).size(px(15.)),
                                         false,
+                                        "回复该楼层",
                                         palette,
                                         move |_, window, cx| {
                                             let uname = reply_author_name.clone();
@@ -1910,11 +1960,31 @@ impl WorkspaceView {
                                             ("post-edit-btn", post_id_usize),
                                             Icon::new(LucideIcon::Pencil).size(px(14.5)),
                                             false,
+                                            "编辑该楼层",
                                             palette,
                                             move |_, window, cx| {
                                                 let _ = weak_edit.update(cx, |view, cx| {
                                                     view.open_edit_post_composer(
                                                         post_id, post_no, window, cx,
+                                                    );
+                                                });
+                                            },
+                                        ))
+                                    })
+                                    .when(post.can_boost, |row| {
+                                        let b_author = boost_author_name.clone();
+                                        let wb = weak_boost.clone();
+                                        row.child(Self::render_post_icon_action(
+                                            ("post-boost-btn", post_id_usize),
+                                            Icon::new(LucideIcon::Sparkles).size(px(14.5)),
+                                            false,
+                                            "发送 Boost 评价气泡",
+                                            palette,
+                                            move |_, window, cx| {
+                                                let author = b_author.clone();
+                                                let _ = wb.update(cx, |view, cx| {
+                                                    view.open_boost_dialog(
+                                                        post_id, post_no, author, window, cx,
                                                     );
                                                 });
                                             },
@@ -1927,6 +1997,9 @@ impl WorkspaceView {
                                             .py_1()
                                             .rounded(px(8.))
                                             .cursor_pointer()
+                                            .tooltip(build_text_tooltip(
+                                                "更多操作（复制链接/附图/引用/举报）",
+                                            ))
                                             .flex()
                                             .items_center()
                                             .justify_center()
@@ -1950,6 +2023,89 @@ impl WorkspaceView {
                                             .child(Icon::new(IconName::Ellipsis).size(px(15.))),
                                     ),
                             )
+                    })
+                    // 3.5 Boost 微反应气泡列表
+                    .when(!post.boosts.is_empty(), |post_col| {
+                        let weak_del_base = weak_boost_del.clone();
+                        post_col.child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap_1p5()
+                                .pt_0p5()
+                                .children(post.boosts.iter().enumerate().map(|(b_idx, boost)| {
+                                    let boost_id = boost.id;
+                                    let boost_name = boost
+                                        .name
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or(&boost.username);
+                                    let text = {
+                                        let plain = strip_html_plain_text(&boost.cooked);
+                                        if plain.trim().is_empty() {
+                                            boost.raw.trim().to_string()
+                                        } else {
+                                            plain.trim().to_string()
+                                        }
+                                    };
+                                    let weak_del = weak_del_base.clone();
+                                    h_flex()
+                                        .id(("post-boost-chip", post_id_usize * 100 + b_idx))
+                                        .items_center()
+                                        .gap_1p5()
+                                        .px_2p5()
+                                        .py(px(3.))
+                                        .rounded_full()
+                                        .bg(palette.surface1)
+                                        .border_1()
+                                        .border_color(palette.border.opacity(0.85))
+                                        .child(render_round_avatar(
+                                            boost.avatar_url.as_deref(),
+                                            boost_name,
+                                            px(16.),
+                                            palette,
+                                            None,
+                                            false,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .font_semibold()
+                                                .text_color(palette.text_secondary)
+                                                .child(boost_name.to_string()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .text_color(palette.text_primary)
+                                                .child(text),
+                                        )
+                                        .when(boost.can_delete, |chip| {
+                                            chip.child(
+                                                div()
+                                                    .id((
+                                                        "post-boost-del",
+                                                        post_id_usize * 100 + b_idx,
+                                                    ))
+                                                    .pl_1()
+                                                    .cursor_pointer()
+                                                    .tooltip(build_text_tooltip("删除此 Boost"))
+                                                    .text_color(palette.text_muted)
+                                                    .hover(|s| s.text_color(palette.error))
+                                                    .on_click(move |_, _, cx| {
+                                                        let _ = weak_del.update(cx, |view, cx| {
+                                                            view.delete_post_boost(
+                                                                post_id, boost_id, cx,
+                                                            );
+                                                        });
+                                                    })
+                                                    .child(
+                                                        Icon::new(LucideIcon::Trash).size(px(12.)),
+                                                    ),
+                                            )
+                                        })
+                                })),
+                        )
                     })
                     // 4. 展开的回复本楼子回复摘要列表
                     .when_some(expanded_replies, |post_col, replies| {
@@ -2056,6 +2212,7 @@ impl WorkspaceView {
         id: (&'static str, usize),
         icon: Icon,
         active: bool,
+        tooltip: &'static str,
         palette: &ClaudePalette,
         on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut App) + 'static,
     ) -> impl IntoElement {
@@ -2065,6 +2222,7 @@ impl WorkspaceView {
             .py_1()
             .rounded(px(8.))
             .cursor_pointer()
+            .tooltip(build_text_tooltip(tooltip))
             .flex()
             .items_center()
             .justify_center()
@@ -2590,6 +2748,11 @@ impl WorkspaceView {
                         Icon::new(LucideIcon::Bookmark)
                             .size(px(15.))
                             .when(active.data.bookmarked, |ic| ic.text_color(palette.accent)),
+                        if active.data.bookmarked {
+                            "取消话题书签"
+                        } else {
+                            "收藏该话题"
+                        },
                         palette,
                         cx.listener(|view, _, _, cx| {
                             view.toggle_topic_bookmark(cx);
@@ -2598,6 +2761,7 @@ impl WorkspaceView {
                     .child(Self::render_rail_bottom_icon(
                         "rail-copy-btn",
                         Icon::new(LucideIcon::Link2).size(px(15.)),
+                        "复制话题链接",
                         palette,
                         cx.listener(|view, _, _, cx| {
                             view.copy_current_topic_url(cx);
@@ -2606,6 +2770,7 @@ impl WorkspaceView {
                     .child(Self::render_rail_bottom_icon(
                         "rail-browser-btn",
                         Icon::new(IconName::ExternalLink).size(px(15.)),
+                        "在浏览器中打开话题原文",
                         palette,
                         cx.listener(move |view, _, _, cx| {
                             view.open_external_link(&topic_web_url, "话题原文 - Linux.do", cx);
@@ -2614,6 +2779,7 @@ impl WorkspaceView {
                     .child(Self::render_rail_bottom_icon(
                         "rail-collapse-btn",
                         Icon::new(IconName::PanelRightClose).size(px(15.)),
+                        "收起右侧阅读时间轴",
                         palette,
                         cx.listener(|view, _, _, cx| {
                             view.toggle_reading_rail(cx);
@@ -2671,6 +2837,7 @@ impl WorkspaceView {
     fn render_rail_bottom_icon(
         id: &'static str,
         icon: Icon,
+        tooltip: &'static str,
         palette: &ClaudePalette,
         on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut App) + 'static,
     ) -> impl IntoElement {
@@ -2679,6 +2846,7 @@ impl WorkspaceView {
             .p_1p5()
             .rounded(px(8.))
             .cursor_pointer()
+            .tooltip(build_text_tooltip(tooltip))
             .flex()
             .items_center()
             .justify_center()

@@ -8,7 +8,7 @@ use gpui_kit::{
     div, prelude::FluentBuilder as _, px, rgba,
 };
 
-use super::components::{render_category_icon, render_round_avatar};
+use super::components::{build_text_tooltip, render_category_icon, render_round_avatar};
 use crate::{
     theme::{ClaudePalette, resolve_category_color},
     workspace::{CfVerifyPhase, SITE_ORIGIN, WorkspaceTabKind, WorkspaceView},
@@ -276,6 +276,7 @@ impl WorkspaceView {
                     .flex()
                     .items_center()
                     .when(!expanded, |btn| btn.justify_center())
+                    .tooltip(build_text_tooltip(label))
                     .bg(if active {
                         palette.surface2
                     } else {
@@ -410,6 +411,7 @@ impl WorkspaceView {
                     .flex()
                     .items_center()
                     .when(!expanded, |btn| btn.justify_center())
+                    .tooltip(build_text_tooltip(label))
                     .bg(if is_auto_verifying {
                         palette.accent.opacity(ring_alpha)
                     } else if has_cf_alert {

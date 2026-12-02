@@ -109,6 +109,7 @@ impl WorkspaceView {
                                         .small()
                                         .disabled(zoom <= 50)
                                         .icon(LucideIcon::ZoomOut)
+                                        .tooltip("缩小图片")
                                         .on_click(cx.listener(|view, _, _, cx| {
                                             view.lightbox_zoom(-25, false, cx);
                                         })),
@@ -134,6 +135,7 @@ impl WorkspaceView {
                                         .small()
                                         .disabled(zoom >= 300)
                                         .icon(LucideIcon::ZoomIn)
+                                        .tooltip("放大图片")
                                         .on_click(cx.listener(|view, _, _, cx| {
                                             view.lightbox_zoom(25, false, cx);
                                         })),
@@ -143,6 +145,7 @@ impl WorkspaceView {
                                         .ghost()
                                         .small()
                                         .icon(LucideIcon::RotateCcw)
+                                        .tooltip("重置缩放为 100%")
                                         .on_click(cx.listener(|view, _, _, cx| {
                                             view.lightbox_zoom(0, true, cx);
                                         })),
@@ -152,6 +155,7 @@ impl WorkspaceView {
                                         .ghost()
                                         .small()
                                         .icon(LucideIcon::Copy)
+                                        .tooltip("复制图片链接")
                                         .on_click(cx.listener(|view, _, _, cx| {
                                             view.copy_lightbox_url(cx);
                                         })),
@@ -161,6 +165,7 @@ impl WorkspaceView {
                                         .ghost()
                                         .small()
                                         .icon(IconName::ExternalLink)
+                                        .tooltip("在浏览器中打开原图")
                                         .on_click(cx.listener(move |view, _, _, cx| {
                                             view.open_external_link(
                                                 &open_url,
@@ -174,6 +179,7 @@ impl WorkspaceView {
                                         .ghost()
                                         .small()
                                         .icon(IconName::Close)
+                                        .tooltip("关闭大图预览 (Esc)")
                                         .on_click(cx.listener(|view, _, _, cx| {
                                             view.close_lightbox(cx);
                                         })),
@@ -403,6 +409,7 @@ impl WorkspaceView {
                                         .ghost()
                                         .small()
                                         .icon(IconName::Close)
+                                        .tooltip("关闭引用楼层预览")
                                         .on_click(cx.listener(|view, _, _, cx| {
                                             view.close_quoted_post_preview(cx);
                                         })),

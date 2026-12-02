@@ -8,7 +8,7 @@ use gpui_kit::{
         Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
         button::{Button, ButtonVariants as _},
         h_flex,
-        input::Input,
+        input::{Input, Textarea},
         scroll::ScrollableElement as _,
         v_flex,
     },
@@ -17,10 +17,11 @@ use gpui_kit::{
 use linuxdo_discourse::{DEFAULT_FLAG_REASONS, TopicFeedFilter};
 
 use super::{
-    components::render_category_mark_or_square,
+    components::{build_text_tooltip, render_category_mark_or_square},
     detail::{QUICK_REACTIONS, render_reaction_glyph},
 };
 use crate::{
+    crypto_toolbox::CryptoAlgorithmKind,
     theme::{ClaudePalette, resolve_category_color},
     workspace::{OrderedCategory, ToastLevel, WorkspaceTabKind, WorkspaceView},
 };
@@ -96,6 +97,18 @@ impl WorkspaceView {
 
         if let Some(flag_dialog) = self.render_flag_post_dialog_overlay(&palette, cx) {
             layers.push(flag_dialog);
+        }
+
+        if let Some(boost_dialog) = self.render_boost_dialog_overlay(&palette, cx) {
+            layers.push(boost_dialog);
+        }
+
+        if let Some(poll_dialog) = self.render_poll_builder_overlay(&palette, cx) {
+            layers.push(poll_dialog);
+        }
+
+        if let Some(crypto_dialog) = self.render_crypto_dialog_overlay(&palette, cx) {
+            layers.push(crypto_dialog);
         }
 
         if let Some(toast) = self.render_floating_toast(&palette, cx) {
@@ -243,6 +256,7 @@ impl WorkspaceView {
                                     .ghost()
                                     .small()
                                     .icon(IconName::Close)
+                                    .tooltip("关闭分类与标签抽屉 (Esc)")
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         view.drawer_open = false;
                                         cx.notify();
@@ -506,6 +520,11 @@ impl WorkspaceView {
                         .p(px(4.))
                         .rounded(px(6.))
                         .cursor_pointer()
+                        .tooltip(build_text_tooltip(if pinned {
+                            "取消固定常用分类"
+                        } else {
+                            "固定到侧边快捷分类"
+                        }))
                         .bg(if pinned {
                             palette.accent_soft
                         } else {
@@ -1091,6 +1110,7 @@ impl WorkspaceView {
                                         .ghost()
                                         .small()
                                         .icon(IconName::Close)
+                                        .tooltip("关闭举报窗口")
                                         .on_click(cx.listener(|view, _, _, cx| {
                                             view.close_flag_post_dialog(cx);
                                         })),
@@ -1208,6 +1228,495 @@ impl WorkspaceView {
         )
     }
 
+    fn render_boost_dialog_overlay(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let dialog = self.boost_dialog.as_ref()?;
+        let submitting = dialog.submitting;
+        let current_len = self.boost_input.read(cx).value().trim().chars().count();
+        let over_limit = current_len > 16;
+
+        Some(
+            div()
+                .id("boost-post-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x00000072))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_6()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|view, _, _, cx| {
+                        view.close_boost_dialog(cx);
+                    }),
+                )
+                .child(
+                    v_flex()
+                        .id("boost-dialog-card")
+                        .w(px(420.))
+                        .max_w_full()
+                        .p_5()
+                        .gap_3()
+                        .rounded(px(14.))
+                        .bg(palette.surface1)
+                        .border_1()
+                        .border_color(palette.border_strong)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            Icon::new(LucideIcon::Sparkles)
+                                                .size(px(16.))
+                                                .text_color(palette.accent),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(15.5))
+                                                .font_bold()
+                                                .text_color(palette.text_primary)
+                                                .child(format!(
+                                                    "发送 Boost 给 #{} 楼 (@{})",
+                                                    dialog.post_number, dialog.username
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("boost-close-btn")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Close)
+                                        .tooltip("关闭 Boost 窗口")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.close_boost_dialog(cx);
+                                        })),
+                                ),
+                        )
+                        .child(Input::new(&self.boost_input))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(if over_limit {
+                                            palette.error
+                                        } else {
+                                            palette.text_muted
+                                        })
+                                        .child(format!("字符数：{current_len} / 16（限短评气泡）")),
+                                )
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            Button::new("boost-cancel-btn")
+                                                .ghost()
+                                                .small()
+                                                .disabled(submitting)
+                                                .label("取消")
+                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                    view.close_boost_dialog(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("boost-submit-btn")
+                                                .primary()
+                                                .small()
+                                                .disabled(submitting || current_len == 0 || over_limit)
+                                                .icon(if submitting {
+                                                    Icon::new(IconName::LoaderCircle)
+                                                } else {
+                                                    Icon::new(LucideIcon::Sparkles)
+                                                })
+                                                .label(if submitting {
+                                                    "正在发送..."
+                                                } else {
+                                                    "发送 Boost"
+                                                })
+                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                    view.submit_post_boost(cx);
+                                                })),
+                                        ),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_poll_builder_overlay(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let dialog = self.poll_dialog.as_ref()?;
+        let poll_type_label = match dialog.poll_type {
+            "multiple" => "多选投票 (multiple)",
+            "number" => "数字评分 1~10 (number)",
+            _ => "单选投票 (regular)",
+        };
+        let results_label = match dialog.results_mode {
+            "on_vote" => "结果可见：投票后可见",
+            "on_close" => "结果可见：结束后公开",
+            _ => "结果可见：始终公开",
+        };
+        let is_number = dialog.poll_type == "number";
+
+        Some(
+            div()
+                .id("poll-builder-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x00000072))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_6()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|view, _, _, cx| {
+                        view.close_poll_dialog(cx);
+                    }),
+                )
+                .child(
+                    v_flex()
+                        .id("poll-builder-card")
+                        .w(px(500.))
+                        .max_w_full()
+                        .p_5()
+                        .gap_3p5()
+                        .rounded(px(14.))
+                        .bg(palette.surface1)
+                        .border_1()
+                        .border_color(palette.border_strong)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            Icon::new(LucideIcon::Vote)
+                                                .size(px(16.))
+                                                .text_color(palette.accent),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(15.5))
+                                                .font_bold()
+                                                .text_color(palette.text_primary)
+                                                .child("构建 Discourse 投票 [poll]"),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("poll-close-btn")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Close)
+                                        .tooltip("关闭投票构建器")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.close_poll_dialog(cx);
+                                        })),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    Button::new("poll-type-btn")
+                                        .outline()
+                                        .small()
+                                        .label(poll_type_label)
+                                        .tooltip("点击切换单选 / 多选 / 数字评分模式")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.cycle_poll_type(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("poll-results-btn")
+                                        .outline()
+                                        .small()
+                                        .label(results_label)
+                                        .tooltip("点击切换投票结果公开策略")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.cycle_poll_results_mode(cx);
+                                        })),
+                                ),
+                        )
+                        .child(Input::new(&self.poll_title_input))
+                        .when(!is_number, |col| {
+                            col.child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(palette.text_muted)
+                                            .child("投票选项（每行一个，至少 2 个）："),
+                                    )
+                                    .child(Textarea::new(&self.poll_options_input).h(px(130.))),
+                            )
+                        })
+                        .when(is_number, |col| {
+                            col.child(
+                                div()
+                                    .p_2p5()
+                                    .rounded(px(8.))
+                                    .bg(palette.background)
+                                    .text_size(px(12.5))
+                                    .text_color(palette.text_secondary)
+                                    .child("数字评分模式将自动生成 1 ~ 10 分（步长 1）评分表，无需填写选项。"),
+                            )
+                        })
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    Button::new("poll-cancel-btn")
+                                        .ghost()
+                                        .small()
+                                        .label("取消")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.close_poll_dialog(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("poll-insert-btn")
+                                        .primary()
+                                        .small()
+                                        .icon(IconName::Check)
+                                        .label("插入投票语法")
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.submit_poll_dialog(window, cx);
+                                        })),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_crypto_dialog_overlay(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let dialog = self.crypto_dialog.as_ref()?;
+        let needs_pw = dialog.algorithm.requires_password();
+        let preview = &dialog.output_preview;
+
+        Some(
+            div()
+                .id("crypto-toolbox-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x00000072))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_6()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|view, _, _, cx| {
+                        view.close_crypto_dialog(cx);
+                    }),
+                )
+                .child(
+                    v_flex()
+                        .id("crypto-toolbox-card")
+                        .w(px(580.))
+                        .max_w_full()
+                        .p_5()
+                        .gap_3()
+                        .rounded(px(14.))
+                        .bg(palette.surface1)
+                        .border_1()
+                        .border_color(palette.border_strong)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            Icon::new(LucideIcon::Lock)
+                                                .size(px(16.))
+                                                .text_color(palette.accent),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(15.5))
+                                                .font_bold()
+                                                .text_color(palette.text_primary)
+                                                .child("加解密与编码工具箱"),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("crypto-close-btn")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Close)
+                                        .tooltip("关闭加解密工具箱")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.close_crypto_dialog(cx);
+                                        })),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .children(CryptoAlgorithmKind::ALL.into_iter().enumerate().map(
+                                    |(idx, algo)| {
+                                        let active = dialog.algorithm == algo;
+                                        Button::new(("crypto-algo-chip", idx))
+                                            .small()
+                                            .when(active, |b| b.primary())
+                                            .when(!active, |b| b.ghost())
+                                            .label(algo.label())
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                view.select_crypto_algorithm(algo, cx);
+                                            }))
+                                    },
+                                )),
+                        )
+                        .when(needs_pw, |col| {
+                            col.child(Input::new(&self.crypto_password_input))
+                        })
+                        .child(Textarea::new(&self.crypto_text_input).h(px(110.)))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            Button::new("crypto-run-enc-btn")
+                                                .outline()
+                                                .small()
+                                                .label("加密 / 编码")
+                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                    view.preview_crypto_encrypt(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("crypto-run-dec-btn")
+                                                .outline()
+                                                .small()
+                                                .label("解密 / 解码")
+                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                    view.preview_crypto_decrypt(cx);
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("crypto-hint-toggle")
+                                        .ghost()
+                                        .small()
+                                        .label(if dialog.include_hint {
+                                            "附带算法说明：开"
+                                        } else {
+                                            "附带算法说明：关"
+                                        })
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.toggle_crypto_include_hint(cx);
+                                        })),
+                                ),
+                        )
+                        .when_some(dialog.error_msg.as_ref(), |col, msg| {
+                            col.child(
+                                div()
+                                    .p_2()
+                                    .rounded(px(8.))
+                                    .bg(palette.error.opacity(0.1))
+                                    .text_size(px(12.))
+                                    .text_color(palette.error)
+                                    .child(msg.clone()),
+                            )
+                        })
+                        .when(!preview.is_empty(), |col| {
+                            col.child(
+                                v_flex()
+                                    .p_2p5()
+                                    .gap_1()
+                                    .rounded(px(8.))
+                                    .bg(palette.background)
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(palette.text_muted)
+                                            .child("输出结果预览："),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("crypto-preview-scroll")
+                                            .max_h(px(100.))
+                                            .overflow_y_scroll()
+                                            .text_size(px(12.5))
+                                            .text_color(palette.text_primary)
+                                            .child(preview.clone()),
+                                    ),
+                            )
+                        })
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    Button::new("crypto-cancel-btn")
+                                        .ghost()
+                                        .small()
+                                        .label("关闭")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.close_crypto_dialog(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("crypto-insert-btn")
+                                        .primary()
+                                        .small()
+                                        .icon(IconName::Check)
+                                        .label("加密并插入正文")
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.insert_crypto_into_composer(window, cx);
+                                        })),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// 窗口顶部居中 CFluxDo 语义胶囊提示：四态徽章、可选过盾直达、不阻断下方正文滚动与输入。
     fn render_floating_toast(
         &self,
@@ -1298,6 +1807,7 @@ impl WorkspaceView {
                                 .ghost()
                                 .small()
                                 .icon(IconName::Close)
+                                .tooltip("关闭提示")
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     view.clear_toast(cx);
                                 })),

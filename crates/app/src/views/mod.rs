@@ -123,10 +123,11 @@ impl WorkspaceView {
                             Button::new("titlebar-refresh-btn")
                                 .ghost()
                                 .small()
-                                .disabled(self.topics_loading)
+                                .disabled(self.is_active_tab_loading())
                                 .icon(IconName::RefreshCw)
+                                .tooltip("刷新当前激活标签页")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.refresh_all(cx);
+                                    this.refresh_active_tab(cx);
                                 })),
                         ),
                 ),
