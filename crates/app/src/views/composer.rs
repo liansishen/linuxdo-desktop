@@ -250,6 +250,7 @@ impl WorkspaceView {
         Some(
             div()
                 .id("composer-backdrop")
+                .occlude()
                 .absolute()
                 .inset_0()
                 .bg(rgba(0x00000072))
@@ -805,6 +806,7 @@ impl WorkspaceView {
                                 box_el.child(
                                     v_flex()
                                         .id("composer-autocomplete-popup")
+                                        .occlude()
                                         .absolute()
                                         .left(px(8.))
                                         .bottom(px(8.))

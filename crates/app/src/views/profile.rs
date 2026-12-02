@@ -1,8 +1,8 @@
-//! 统一个人中心与账号工作台标签页：合并账号登录、多账号快切、资料看板、7 个内容页签与私信。
+//! 统一个人中心与账号工作台标签页：双层结构（顶部个人信息 + LD 生态横幅，下部左侧分组导航 + 右侧主内容区）。
 
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    StatefulInteractiveElement as _, Styled,
+    AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ObjectFit,
+    ParentElement as _, StatefulInteractiveElement as _, Styled, StyledImage as _,
     assets::IconName as LucideIcon,
     component::{
         Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
@@ -11,15 +11,16 @@ use gpui_kit::{
         input::{Input, Textarea},
         v_flex,
     },
-    div, prelude::FluentBuilder as _, px,
+    div, img, prelude::FluentBuilder as _, px,
 };
 use linuxdo_auth_webview::AuthMode;
 use linuxdo_core::time::format_relative_cn;
 use linuxdo_discourse::{
-    GroupItem, TopicListItem, TrustLevelProgress, UserActionItem, UserBadgeItem, resolve_avatar_url,
+    EcoServiceKind, GroupItem, TopicListItem, TrustLevelProgress, UserActionItem, UserBadgeItem,
+    resolve_avatar_url,
 };
 
-use super::components::{format_compact_count, render_round_avatar};
+use super::components::{format_compact_count, render_round_avatar, resolve_fa_icon};
 use crate::{
     theme::{ClaudePalette, resolve_category_color},
     workspace::{ProfileTab, SITE_ORIGIN, WorkspaceView},
@@ -95,58 +96,190 @@ impl WorkspaceView {
                 }
             });
 
-        let tabs: Vec<(ProfileTab, &'static str)> = if is_self {
+        let gamification_score = st
+            .profile
+            .as_ref()
+            .and_then(|p| p.gamification_score)
+            .or_else(|| {
+                if is_self {
+                    self.current_user
+                        .as_ref()
+                        .and_then(|u| u.gamification_score)
+                } else {
+                    None
+                }
+            });
+        let user_title = st
+            .profile
+            .as_ref()
+            .and_then(|p| p.title.as_deref())
+            .filter(|t| !t.trim().is_empty())
+            .map(str::to_string);
+
+        let nav_groups: Vec<(&'static str, Vec<(ProfileTab, &'static str)>)> = if is_self {
             vec![
-                (ProfileTab::CreatedTopics, "发帖记录"),
-                (ProfileTab::Replies, "我的回复"),
-                (ProfileTab::Likes, "我的点赞"),
-                (ProfileTab::Bookmarks, "我的书签"),
-                (ProfileTab::Badges, "我的徽章"),
-                (ProfileTab::Groups, "群组目录"),
-                (ProfileTab::TrustLevel, "升级进度"),
-                (ProfileTab::PmInbox, "私信收件箱"),
-                (ProfileTab::PmSent, "已发私信"),
-                (ProfileTab::CloudHistory, "云端已读"),
-                (ProfileTab::ReadLater, "稍后阅读"),
-                (ProfileTab::LocalHistory, "本地历史"),
+                (
+                    "内容与互动",
+                    vec![
+                        (ProfileTab::CreatedTopics, "发帖记录"),
+                        (ProfileTab::Replies, "我的回复"),
+                        (ProfileTab::Likes, "我的点赞"),
+                        (ProfileTab::Bookmarks, "我的书签"),
+                        (ProfileTab::PrivateMessages, "站内私信"),
+                    ],
+                ),
+                (
+                    "成就与社区",
+                    vec![
+                        (ProfileTab::Badges, "我的徽章"),
+                        (ProfileTab::TrustLevel, "升级进度"),
+                        (ProfileTab::Groups, "群组目录"),
+                    ],
+                ),
+                (
+                    "阅读与记录",
+                    vec![
+                        (ProfileTab::CloudHistory, "云端已读"),
+                        (ProfileTab::ReadLater, "稍后阅读"),
+                        (ProfileTab::LocalHistory, "本地历史"),
+                    ],
+                ),
+                ("个人设定", vec![(ProfileTab::AccountSecurity, "账号与安全")]),
             ]
         } else {
             vec![
-                (ProfileTab::CreatedTopics, "TA 的发布"),
-                (ProfileTab::Replies, "TA 的回复"),
-                (ProfileTab::Likes, "TA 的点赞"),
-                (ProfileTab::Badges, "TA 的徽章"),
-                (ProfileTab::Bookmarks, "TA 的公开书签"),
-                (ProfileTab::TrustLevel, "等级估算"),
+                (
+                    "TA 的动态",
+                    vec![
+                        (ProfileTab::CreatedTopics, "TA 的发布"),
+                        (ProfileTab::Replies, "TA 的回复"),
+                        (ProfileTab::Likes, "TA 的点赞"),
+                        (ProfileTab::Bookmarks, "公开书签"),
+                    ],
+                ),
+                (
+                    "成就与等级",
+                    vec![
+                        (ProfileTab::Badges, "TA 的徽章"),
+                        (ProfileTab::TrustLevel, "等级估算"),
+                    ],
+                ),
             ]
         };
 
-        div()
+        let active_section_title = match st.active_tab {
+            ProfileTab::CreatedTopics => {
+                if is_self {
+                    "发帖记录"
+                } else {
+                    "TA 的发布"
+                }
+            }
+            ProfileTab::Replies => {
+                if is_self {
+                    "我的回复"
+                } else {
+                    "TA 的回复"
+                }
+            }
+            ProfileTab::Likes => {
+                if is_self {
+                    "我的点赞"
+                } else {
+                    "TA 的点赞"
+                }
+            }
+            ProfileTab::Bookmarks => {
+                if is_self {
+                    "我的书签"
+                } else {
+                    "公开书签"
+                }
+            }
+            ProfileTab::PrivateMessages => "站内私信",
+            ProfileTab::Badges => {
+                if is_self {
+                    "我的徽章"
+                } else {
+                    "TA 的徽章"
+                }
+            }
+            ProfileTab::TrustLevel => {
+                if is_self {
+                    "信任等级与升级进度"
+                } else {
+                    "信任等级估算"
+                }
+            }
+            ProfileTab::Groups => "群组目录",
+            ProfileTab::CloudHistory => "云端已读记录",
+            ProfileTab::ReadLater => "稍后阅读队列",
+            ProfileTab::LocalHistory => "本地浏览历史",
+            ProfileTab::AccountSecurity => "账号与安全",
+            ProfileTab::EcoLdc => "LDC 信用账户明细",
+            ProfileTab::EcoCdk => "CDK 分发站详情",
+        };
+
+        let gamification_score_text = gamification_score
+            .map(|v| format_compact_count(u32::try_from(v.max(0)).unwrap_or(u32::MAX)))
+            .unwrap_or_else(|| "—".to_string());
+
+        let stat_items: [(&'static str, String); 5] = match st.summary.as_ref() {
+            Some(sum) => [
+                ("社区积分", gamification_score_text),
+                ("活跃天数", format!("{} 天", sum.days_visited)),
+                ("已读帖子", format_compact_count(sum.posts_read_count)),
+                (
+                    "获赞 / 发帖",
+                    format!(
+                        "{} / {}",
+                        format_compact_count(sum.likes_received),
+                        sum.topic_count + sum.post_count
+                    ),
+                ),
+                ("阅读时长", format!("{} 小时", sum.time_read_secs / 3600)),
+            ],
+            None => [
+                ("社区积分", gamification_score_text),
+                ("活跃天数", "—".to_string()),
+                ("已读帖子", "—".to_string()),
+                ("获赞 / 发帖", "—".to_string()),
+                ("阅读时长", "—".to_string()),
+            ],
+        };
+
+        v_flex()
             .id("profile-tab-root")
             .flex_1()
             .size_full()
             .min_h_0()
             .bg(palette.background)
-            .overflow_y_scroll()
             .child(
                 v_flex()
                     .w_full()
-                    .max_w(px(900.))
+                    .max_w(px(1100.))
                     .mx_auto()
-                    .p_6()
+                    .flex_1()
+                    .min_h_0()
+                    .px_6()
+                    .pt_5()
+                    .pb_5()
                     .gap_4()
-                    // 1. 资料头卡与快捷账户管理
+                    // 1. 顶部个人信息与生态总览横幅
                     .child(
                         v_flex()
-                            .p_5()
-                            .gap_4()
+                            .flex_shrink_0()
+                            .p_4()
+                            .gap_3p5()
                             .rounded(px(14.))
                             .bg(palette.surface1)
                             .border_1()
                             .border_color(palette.border.opacity(0.8))
+                            // Row 1: 左个人信息 + 右5项统计（他人主页附加“联系 TA”按钮）
                             .child(
                                 h_flex()
-                                    .items_start()
+                                    .w_full()
+                                    .items_center()
                                     .justify_between()
                                     .gap_4()
                                     .flex_wrap()
@@ -154,12 +287,12 @@ impl WorkspaceView {
                                         h_flex()
                                             .items_center()
                                             .gap_3p5()
-                                            .min_w_0()
+                                            .min_w(px(240.))
                                             .flex_1()
                                             .child(render_round_avatar(
                                                 avatar_url.as_deref(),
                                                 &display_name,
-                                                px(62.),
+                                                px(64.),
                                                 palette,
                                                 Some(palette.accent.opacity(0.65)),
                                                 false,
@@ -176,42 +309,83 @@ impl WorkspaceView {
                                                             .flex_wrap()
                                                             .child(
                                                                 div()
-                                                                    .text_size(px(19.))
+                                                                    .text_size(px(18.))
                                                                     .font_bold()
                                                                     .text_color(palette.text_primary)
-                                                                    .child(display_name),
+                                                                    .child(display_name.clone()),
                                                             )
                                                             .when_some(trust_level, |row, tl| {
                                                                 row.child(
                                                                     div()
                                                                         .px_2()
-                                                                        .py(px(2.))
+                                                                        .py(px(1.5))
                                                                         .rounded_full()
                                                                         .bg(palette.accent_soft)
-                                                                        .text_size(px(12.))
+                                                                        .text_size(px(11.5))
                                                                         .font_semibold()
                                                                         .text_color(palette.accent)
                                                                         .child(format!("TL{tl}")),
                                                                 )
+                                                            })
+                                                            .when_some(user_title, |row, title| {
+                                                                row.child(
+                                                                    div()
+                                                                        .px_2()
+                                                                        .py(px(1.5))
+                                                                        .rounded_full()
+                                                                        .bg(palette.surface2)
+                                                                        .text_size(px(11.5))
+                                                                        .text_color(
+                                                                            palette.text_secondary,
+                                                                        )
+                                                                        .child(title),
+                                                                )
                                                             }),
                                                     )
                                                     .child(
-                                                        div()
-                                                            .text_size(px(13.))
-                                                            .text_color(palette.text_muted)
-                                                            .child(format!("@{active_uname}")),
+                                                        h_flex()
+                                                            .items_center()
+                                                            .gap_2p5()
+                                                            .flex_wrap()
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(12.5))
+                                                                    .text_color(palette.text_muted)
+                                                                    .child(format!(
+                                                                        "@{active_uname}"
+                                                                    )),
+                                                            )
+                                                            .when(!is_self, |row| {
+                                                                row.child(
+                                                                    Button::new("profile-contact-ta-btn")
+                                                                        .primary()
+                                                                        .small()
+                                                                        .icon(LucideIcon::MessageSquare)
+                                                                        .label("联系 TA")
+                                                                        .on_click(cx.listener(
+                                                                            |view, _, window, cx| {
+                                                                                view.toggle_pm_composer(
+                                                                                    window,
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        )),
+                                                                )
+                                                            }),
                                                     )
                                                     .when_some(
                                                         st.profile
                                                             .as_ref()
-                                                            .and_then(|p| p.bio_excerpt.as_ref()),
+                                                            .and_then(|p| p.bio_excerpt.as_ref())
+                                                            .filter(|b| !b.trim().is_empty()),
                                                         |col, bio| {
                                                             col.child(
                                                                 div()
-                                                                    .text_size(px(13.5))
+                                                                    .text_size(px(12.5))
                                                                     .text_color(
                                                                         palette.text_secondary,
                                                                     )
+                                                                    .truncate()
                                                                     .child(bio.clone()),
                                                             )
                                                         },
@@ -221,233 +395,829 @@ impl WorkspaceView {
                                     .child(
                                         h_flex()
                                             .items_center()
-                                            .gap_1p5()
+                                            .gap_2()
                                             .flex_wrap()
-                                            .flex_shrink_0()
-                                            .child(
-                                                Button::new("profile-new-pm-btn")
-                                                    .primary()
-                                                    .small()
-                                                    .icon(LucideIcon::MessageSquare)
-                                                    .label(if is_self { "发私信" } else { "联系 TA" })
-                                                    .on_click(cx.listener(|view, _, window, cx| {
-                                                        view.toggle_pm_composer(window, cx);
-                                                    })),
-                                            )
-                                            .when(is_self, |row| {
-                                                row.child(
-                                                    Button::new("profile-oauth-reauth-btn")
-                                                        .ghost()
-                                                        .small()
-                                                        .disabled(
-                                                            self.oauth_waiting
-                                                                || self.auth_in_flight,
-                                                        )
-                                                        .icon(IconName::ExternalLink)
-                                                        .label("OAuth 续授")
-                                                        .on_click(cx.listener(|view, _, _, cx| {
-                                                            view.start_browser_oauth(cx);
-                                                        })),
-                                                )
-                                                .child(
-                                                    Button::new("profile-webview-switch-btn")
-                                                        .ghost()
-                                                        .small()
-                                                        .disabled(self.auth_in_flight)
-                                                        .icon(IconName::CircleUser)
-                                                        .label("WebView2 切号")
-                                                        .on_click(cx.listener(|view, _, _, cx| {
-                                                            view.start_webview_auth(
-                                                                AuthMode::Login,
-                                                                cx,
-                                                            );
-                                                        })),
-                                                )
-                                                .child(
-                                                    Button::new("profile-cf-shield-btn")
-                                                        .ghost()
-                                                        .small()
-                                                        .disabled(self.auth_in_flight)
-                                                        .icon(LucideIcon::Shield)
-                                                        .label("过 CF 盾")
-                                                        .on_click(cx.listener(|view, _, _, cx| {
-                                                            view.trigger_cf_shield_click(cx);
-                                                        })),
-                                                )
-                                                .child(
-                                                    Button::new("profile-logout-btn")
-                                                        .ghost()
-                                                        .small()
-                                                        .icon(IconName::Delete)
-                                                        .label("退出登录")
-                                                        .on_click(cx.listener(|view, _, _, cx| {
-                                                            view.logout(cx);
-                                                        })),
-                                                )
-                                            }),
+                                            .children(stat_items.into_iter().map(|(label, val)| {
+                                                v_flex()
+                                                    .min_w(px(90.))
+                                                    .px_2p5()
+                                                    .py_1p5()
+                                                    .rounded(px(9.))
+                                                    .bg(palette.background)
+                                                    .border_1()
+                                                    .border_color(palette.border.opacity(0.65))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.))
+                                                            .text_color(palette.text_muted)
+                                                            .child(label),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(14.))
+                                                            .font_semibold()
+                                                            .text_color(palette.text_primary)
+                                                            .child(val),
+                                                    )
+                                            })),
                                     ),
                             )
-                            // 多账号一键快速切换条（仅查看自己且存在归档账号时出现）
-                            .when(is_self && !self.local_state.accounts.is_empty(), |col| {
-                                col.child(
-                                    v_flex()
-                                        .pt_3()
-                                        .gap_2()
-                                        .border_t_1()
-                                        .border_color(palette.border.opacity(0.65))
-                                        .child(
-                                            div()
-                                                .text_size(px(12.5))
-                                                .font_semibold()
-                                                .text_color(palette.text_secondary)
-                                                .child("已保存多账号快捷切换"),
-                                        )
-                                        .child(self.render_saved_accounts_row(palette, cx)),
-                                )
-                            })
-                            .when_some(st.summary.as_ref(), |col, sum| {
-                                let read_hours = sum.time_read_secs / 3600;
-                                let tl_str = trust_level
-                                    .map(|tl| format!("TL{tl}"))
-                                    .unwrap_or_else(|| "—".to_string());
-                                let stats = [
-                                    ("主题 / 回帖", format!("{} / {}", sum.topic_count, sum.post_count)),
-                                    ("已读帖子", format_compact_count(sum.posts_read_count)),
-                                    ("累计获赞", format_compact_count(sum.likes_received)),
-                                    ("活跃天数", format!("{} 天", sum.days_visited)),
-                                    ("阅读时长", format!("{read_hours} 小时")),
-                                    ("信任等级", tl_str),
-                                ];
-                                col.child(
-                                    h_flex()
-                                        .gap_2()
-                                        .flex_wrap()
-                                        .children(stats.into_iter().map(|(label, val)| {
-                                            v_flex()
-                                                .flex_1()
-                                                .min_w(px(120.))
-                                                .px_3()
-                                                .py_2()
-                                                .rounded(px(9.))
-                                                .bg(palette.background)
-                                                .border_1()
-                                                .border_color(palette.border.opacity(0.65))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(11.5))
-                                                        .text_color(palette.text_muted)
-                                                        .child(label),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(15.))
-                                                        .font_semibold()
-                                                        .text_color(palette.text_primary)
-                                                        .child(val),
-                                                )
-                                        })),
-                                )
+                            // Row 2: 个人视角下的 LD 生态快捷卡栏（LDC / CDK / LD 士多）
+                            .when(is_self, |col| {
+                                col.child(self.render_profile_eco_banner(palette, cx))
                             }),
                     )
-                    // 2. 内嵌发私信表单（点击发私信/联系TA后展开）
-                    .when(st.pm_composer_open, |col| {
-                        col.child(
-                            v_flex()
-                                .p_4()
-                                .gap_2p5()
-                                .rounded(px(12.))
-                                .bg(palette.surface1)
-                                .border_1()
-                                .border_color(palette.border)
-                                .child(
-                                    div()
-                                        .text_size(px(13.5))
-                                        .font_semibold()
-                                        .text_color(palette.text_primary)
-                                        .child("新建站内私信（Direct / Private Message）"),
-                                )
-                                .child(Input::new(&self.pm_recipients_input).small())
-                                .child(Input::new(&self.pm_title_input).small())
-                                .child(Textarea::new(&self.pm_body_input))
-                                .child(
-                                    h_flex()
-                                        .justify_end()
-                                        .gap_2()
-                                        .child(
-                                            Button::new("pm-cancel-btn")
-                                                .ghost()
-                                                .small()
-                                                .label("收起")
-                                                .on_click(cx.listener(|view, _, _, cx| {
-                                                    view.profile_panel.pm_composer_open = false;
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("pm-send-btn")
-                                                .primary()
-                                                .small()
-                                                .disabled(st.pm_submitting)
-                                                .icon(IconName::Check)
-                                                .label(if st.pm_submitting {
-                                                    "发送中..."
-                                                } else {
-                                                    "发送私信"
-                                                })
-                                                .on_click(cx.listener(|view, _, window, cx| {
-                                                    view.submit_private_message(window, cx);
-                                                })),
-                                        ),
-                                ),
-                        )
-                    })
-                    // 3. 页签条 + 内容区卡片
+                    // 他人主页或非私信页签触发写私信时展开表单
+                    .when(
+                        st.pm_composer_open
+                            && (!is_self || st.active_tab != ProfileTab::PrivateMessages),
+                        |col| col.child(self.render_profile_pm_composer_card(palette, cx)),
+                    )
+                    // 2. 下部双栏结构：左侧分组栏 + 右侧主内容区
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .gap_4()
+                            .items_stretch()
+                            .child(
+                                div()
+                                    .id("profile-left-nav-scroll")
+                                    .w(px(216.))
+                                    .flex_shrink_0()
+                                    .h_full()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .rounded(px(14.))
+                                    .bg(palette.surface1)
+                                    .border_1()
+                                    .border_color(palette.border.opacity(0.8))
+                                    .p_2p5()
+                                    .child(
+                                        v_flex()
+                                            .w_full()
+                                            .gap_3()
+                                            .children(nav_groups.into_iter().enumerate().map(
+                                                |(g_idx, (group_title, items))| {
+                                                    v_flex()
+                                                        .w_full()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .px_2p5()
+                                                                .py_1()
+                                                                .text_size(px(11.5))
+                                                                .font_semibold()
+                                                                .text_color(palette.text_muted)
+                                                                .child(group_title),
+                                                        )
+                                                        .children(items.into_iter().enumerate().map(
+                                                            |(i_idx, (tab, label))| {
+                                                                let active = st.active_tab == tab;
+                                                                h_flex()
+                                                                    .id((
+                                                                        "profile-nav-item",
+                                                                        g_idx * 32 + i_idx,
+                                                                    ))
+                                                                    .w_full()
+                                                                    .px_2p5()
+                                                                    .py_1p5()
+                                                                    .rounded(px(8.))
+                                                                    .cursor_pointer()
+                                                                    .items_center()
+                                                                    .justify_between()
+                                                                    .bg(if active {
+                                                                        palette.accent_soft
+                                                                    } else {
+                                                                        palette.surface1
+                                                                    })
+                                                                    .hover(|s| {
+                                                                        s.bg(if active {
+                                                                            palette.accent_soft
+                                                                        } else {
+                                                                            palette.surface2
+                                                                        })
+                                                                    })
+                                                                    .text_size(px(13.))
+                                                                    .text_color(if active {
+                                                                        palette.accent
+                                                                    } else {
+                                                                        palette.text_secondary
+                                                                    })
+                                                                    .when(active, |el| {
+                                                                        el.font_semibold()
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        move |view, _, _, cx| {
+                                                                            view.switch_profile_tab(
+                                                                                tab, cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                                    .child(label)
+                                                            },
+                                                        ))
+                                                },
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .min_h_0()
+                                    .rounded(px(14.))
+                                    .bg(palette.surface1)
+                                    .border_1()
+                                    .border_color(palette.border.opacity(0.8))
+                                    .overflow_hidden()
+                                    .child(
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .px_4()
+                                            .py_2p5()
+                                            .items_center()
+                                            .justify_between()
+                                            .bg(palette.background)
+                                            .border_b_1()
+                                            .border_color(palette.border.opacity(0.65))
+                                            .child(
+                                                div()
+                                                    .text_size(px(14.))
+                                                    .font_semibold()
+                                                    .text_color(palette.text_primary)
+                                                    .child(active_section_title),
+                                            )
+                                            .when(
+                                                matches!(
+                                                    st.active_tab,
+                                                    ProfileTab::EcoLdc | ProfileTab::EcoCdk
+                                                ),
+                                                |row| {
+                                                    row.child(
+                                                        Button::new("profile-eco-back-btn")
+                                                            .ghost()
+                                                            .small()
+                                                            .icon(IconName::ChevronLeft)
+                                                            .label("返回发帖记录")
+                                                            .on_click(cx.listener(
+                                                                |view, _, _, cx| {
+                                                                    view.switch_profile_tab(
+                                                                        ProfileTab::CreatedTopics,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                },
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("profile-main-body-scroll")
+                                            .flex_1()
+                                            .min_h_0()
+                                            .p_4()
+                                            .overflow_y_scroll()
+                                            .child(self.render_profile_tab_body(palette, cx)),
+                                    ),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// 顶部横幅 Row 2：LD 生态三连卡片（LDC 积分 / CDK 社区 / LD 士多新标签入口）。
+    fn render_profile_eco_banner(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let eco = &self.ecosystem_overlay;
+
+        let ldc_card = v_flex()
+            .flex_1()
+            .min_w(px(210.))
+            .p_3()
+            .gap_1p5()
+            .rounded(px(10.))
+            .bg(palette.background)
+            .border_1()
+            .border_color(if self.profile_panel.active_tab == ProfileTab::EcoLdc {
+                palette.accent.opacity(0.65)
+            } else {
+                palette.border.opacity(0.75)
+            })
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_semibold()
+                            .text_color(palette.text_primary)
+                            .child("Linux.do Credit (LDC)"),
+                    )
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py(px(1.))
+                            .rounded_full()
+                            .bg(if eco.ldc_info.is_some() {
+                                palette.success.opacity(0.15)
+                            } else {
+                                palette.surface2
+                            })
+                            .text_size(px(11.))
+                            .text_color(if eco.ldc_info.is_some() {
+                                palette.success
+                            } else {
+                                palette.text_muted
+                            })
+                            .child(if eco.ldc_loading {
+                                "读取中"
+                            } else if eco.ldc_info.is_some() {
+                                "已连接"
+                            } else {
+                                "未连接"
+                            }),
+                    ),
+            )
+            .child(if let Some(info) = eco.ldc_info.as_ref() {
+                h_flex()
+                    .items_end()
+                    .justify_between()
+                    .gap_2()
                     .child(
                         v_flex()
-                            .rounded(px(14.))
-                            .bg(palette.surface1)
-                            .border_1()
-                            .border_color(palette.border.opacity(0.8))
-                            .overflow_hidden()
+                            .min_w_0()
+                            .flex_1()
+                            .gap_0p5()
                             .child(
-                                h_flex()
-                                    .px_4()
-                                    .py_2p5()
-                                    .gap_1p5()
-                                    .flex_wrap()
-                                    .bg(palette.background)
-                                    .border_b_1()
-                                    .border_color(palette.border.opacity(0.65))
-                                    .children(tabs.into_iter().enumerate().map(
-                                        |(idx, (tab, label))| {
-                                            let active = st.active_tab == tab;
-                                            div()
-                                                .id(("profile-tab-btn", idx))
-                                                .px_3()
-                                                .py(px(5.))
-                                                .rounded(px(7.))
-                                                .cursor_pointer()
-                                                .text_size(px(13.))
-                                                .bg(if active {
-                                                    palette.accent_soft
-                                                } else {
-                                                    palette.surface2
-                                                })
-                                                .text_color(if active {
-                                                    palette.accent
-                                                } else {
-                                                    palette.text_secondary
-                                                })
-                                                .when(active, |el| el.font_semibold())
-                                                .on_click(cx.listener(move |view, _, _, cx| {
-                                                    view.switch_profile_tab(tab, cx);
-                                                }))
-                                                .child(label)
-                                        },
-                                    )),
+                                div()
+                                    .text_size(px(16.))
+                                    .font_bold()
+                                    .text_color(palette.accent)
+                                    .child(format!("{} LDC", info.available_balance)),
                             )
-                            .child(div().p_4().child(self.render_profile_tab_body(palette, cx))),
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .text_color(palette.text_muted)
+                                    .child(format!(
+                                        "信用分 {} · 收 {} / 支 {}",
+                                        info.pay_score, info.total_receive, info.total_payment
+                                    )),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("profile-eco-ldc-refresh-btn")
+                                    .ghost()
+                                    .small()
+                                    .disabled(eco.ldc_loading)
+                                    .icon(IconName::RefreshCw)
+                                    .tooltip("刷新 LDC 余额")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.refresh_ldc_account(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("profile-eco-ldc-detail-btn")
+                                    .ghost()
+                                    .small()
+                                    .label("详情")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.switch_profile_tab(ProfileTab::EcoLdc, cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            } else {
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.5))
+                            .text_color(if eco.ldc_error.is_some() {
+                                palette.warning
+                            } else {
+                                palette.text_muted
+                            })
+                            .truncate()
+                            .child(
+                                eco.ldc_error
+                                    .clone()
+                                    .unwrap_or_else(|| "授权后显示余额与账单详情".to_string()),
+                            ),
+                    )
+                    .child(
+                        Button::new("profile-eco-ldc-connect-btn")
+                            .primary()
+                            .small()
+                            .icon(LucideIcon::Link2)
+                            .label("连接 LDC")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.start_eco_oauth_connect(EcoServiceKind::Ldc, cx);
+                            })),
+                    )
+                    .into_any_element()
+            });
+
+        let cdk_card = v_flex()
+            .flex_1()
+            .min_w(px(210.))
+            .p_3()
+            .gap_1p5()
+            .rounded(px(10.))
+            .bg(palette.background)
+            .border_1()
+            .border_color(if self.profile_panel.active_tab == ProfileTab::EcoCdk {
+                palette.accent.opacity(0.65)
+            } else {
+                palette.border.opacity(0.75)
+            })
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_semibold()
+                            .text_color(palette.text_primary)
+                            .child("CDK 分发站"),
+                    )
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py(px(1.))
+                            .rounded_full()
+                            .bg(if eco.cdk_info.is_some() {
+                                palette.success.opacity(0.15)
+                            } else {
+                                palette.surface2
+                            })
+                            .text_size(px(11.))
+                            .text_color(if eco.cdk_info.is_some() {
+                                palette.success
+                            } else {
+                                palette.text_muted
+                            })
+                            .child(if eco.cdk_loading {
+                                "读取中"
+                            } else if eco.cdk_info.is_some() {
+                                "已连接"
+                            } else {
+                                "未连接"
+                            }),
                     ),
+            )
+            .child(if let Some(info) = eco.cdk_info.as_ref() {
+                h_flex()
+                    .items_end()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .flex_1()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_size(px(16.))
+                                    .font_bold()
+                                    .text_color(palette.accent)
+                                    .child(format!("{} 分", info.score)),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .text_color(palette.text_muted)
+                                    .child(format!(
+                                        "TL{} · 已领取 {} 条",
+                                        info.trust_level,
+                                        eco.cdk_received.len()
+                                    )),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("profile-eco-cdk-refresh-btn")
+                                    .ghost()
+                                    .small()
+                                    .disabled(eco.cdk_loading)
+                                    .icon(IconName::RefreshCw)
+                                    .tooltip("刷新 CDK 分数与领取记录")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.refresh_cdk_data(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("profile-eco-cdk-detail-btn")
+                                    .ghost()
+                                    .small()
+                                    .label("详情")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.switch_profile_tab(ProfileTab::EcoCdk, cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            } else {
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.5))
+                            .text_color(if eco.cdk_error.is_some() {
+                                palette.warning
+                            } else {
+                                palette.text_muted
+                            })
+                            .truncate()
+                            .child(
+                                eco.cdk_error
+                                    .clone()
+                                    .unwrap_or_else(|| "授权后显示社区分与项目领取".to_string()),
+                            ),
+                    )
+                    .child(
+                        Button::new("profile-eco-cdk-connect-btn")
+                            .primary()
+                            .small()
+                            .icon(LucideIcon::Link2)
+                            .label("连接 CDK")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.start_eco_oauth_connect(EcoServiceKind::Cdk, cx);
+                            })),
+                    )
+                    .into_any_element()
+            });
+
+        let store_card = v_flex()
+            .flex_1()
+            .min_w(px(210.))
+            .p_3()
+            .gap_1p5()
+            .rounded(px(10.))
+            .bg(palette.background)
+            .border_1()
+            .border_color(palette.border.opacity(0.75))
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_semibold()
+                            .text_color(palette.text_primary)
+                            .child("LD 士多 (Store)"),
+                    )
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py(px(1.))
+                            .rounded_full()
+                            .bg(palette.accent_soft)
+                            .text_size(px(11.))
+                            .text_color(palette.accent)
+                            .child("独立标签页"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .items_end()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .flex_1()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_bold()
+                                    .text_color(palette.text_primary)
+                                    .child(if eco.store_total > 0 {
+                                        format!("{} 件商品", eco.store_total)
+                                    } else {
+                                        "积分兑换商城".to_string()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .text_color(palette.text_muted)
+                                    .child("浏览全部服务与虚拟商品目录"),
+                            ),
+                    )
+                    .child(
+                        Button::new("profile-open-ld-store-btn")
+                            .primary()
+                            .small()
+                            .icon(LucideIcon::ShoppingBag)
+                            .label("打开 LD 士多")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.open_ld_store_tab(cx);
+                            })),
+                    ),
+            );
+
+        h_flex()
+            .w_full()
+            .pt_3()
+            .border_t_1()
+            .border_color(palette.border.opacity(0.6))
+            .gap_3()
+            .flex_wrap()
+            .child(ldc_card)
+            .child(cdk_card)
+            .child(store_card)
+            .into_any_element()
+    }
+
+    /// 内嵌发私信表单卡。
+    fn render_profile_pm_composer_card(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        v_flex()
+            .p_4()
+            .gap_2p5()
+            .rounded(px(12.))
+            .bg(palette.background)
+            .border_1()
+            .border_color(palette.border)
+            .child(
+                div()
+                    .text_size(px(13.5))
+                    .font_semibold()
+                    .text_color(palette.text_primary)
+                    .child("新建站内私信（Direct / Private Message）"),
+            )
+            .child(Input::new(&self.pm_recipients_input).small())
+            .child(Input::new(&self.pm_title_input).small())
+            .child(Textarea::new(&self.pm_body_input))
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("pm-cancel-btn")
+                            .ghost()
+                            .small()
+                            .label("收起")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.profile_panel.pm_composer_open = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("pm-send-btn")
+                            .primary()
+                            .small()
+                            .disabled(self.profile_panel.pm_submitting)
+                            .icon(IconName::Check)
+                            .label(if self.profile_panel.pm_submitting {
+                                "发送中..."
+                            } else {
+                                "发送私信"
+                            })
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.submit_private_message(window, cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// 合并后的站内私信面板：支持收件箱 / 已发送切换与内嵌撰写。
+    fn render_profile_private_messages_tab(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let st = &self.profile_panel;
+        let sent_mode = st.pm_sent_mode;
+        v_flex()
+            .w_full()
+            .gap_3()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Button::new("profile-pm-inbox-btn")
+                                    .small()
+                                    .when(!sent_mode, |b| b.primary())
+                                    .when(sent_mode, |b| b.ghost())
+                                    .label("收件箱")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.toggle_pm_box_mode(false, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("profile-pm-sent-btn")
+                                    .small()
+                                    .when(sent_mode, |b| b.primary())
+                                    .when(!sent_mode, |b| b.ghost())
+                                    .label("已发送")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.toggle_pm_box_mode(true, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        Button::new("profile-pm-compose-btn")
+                            .primary()
+                            .small()
+                            .icon(IconName::Plus)
+                            .label(if st.pm_composer_open {
+                                "收起撰写"
+                            } else {
+                                "写私信"
+                            })
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.toggle_pm_composer(window, cx);
+                            })),
+                    ),
+            )
+            .when(st.pm_composer_open, |col| {
+                col.child(self.render_profile_pm_composer_card(palette, cx))
+            })
+            .child(if st.topics.is_empty() {
+                div()
+                    .py_8()
+                    .text_center()
+                    .text_size(px(13.5))
+                    .text_color(palette.text_muted)
+                    .child(if sent_mode {
+                        "已发送私信为空"
+                    } else {
+                        "收件箱暂无站内私信"
+                    })
+                    .into_any_element()
+            } else {
+                self.render_profile_topic_list(&st.topics, palette, cx)
+            })
+            .into_any_element()
+    }
+
+    /// 个人设定 -> 账号与安全（收纳原顶部的 OAuth/WebView2/CF/多账号快切/退出操作）。
+    fn render_profile_account_security_tab(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let user_summary = self
+            .current_user
+            .as_ref()
+            .map(|u| {
+                let name = u
+                    .name
+                    .as_deref()
+                    .filter(|n| !n.trim().is_empty())
+                    .unwrap_or(&u.username);
+                format!("{name} (@{}) · TL{}", u.username, u.trust_level)
+            })
+            .unwrap_or_else(|| "当前未登录论坛账号".to_string());
+
+        v_flex()
+            .w_full()
+            .gap_4()
+            .child(
+                v_flex()
+                    .p_4()
+                    .gap_3()
+                    .rounded(px(12.))
+                    .bg(palette.background)
+                    .border_1()
+                    .border_color(palette.border.opacity(0.75))
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(14.5))
+                                    .font_semibold()
+                                    .text_color(palette.text_primary)
+                                    .child("当前登录会话与安全工具"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(palette.text_muted)
+                                    .child(user_summary),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                Button::new("profile-oauth-reauth-btn")
+                                    .ghost()
+                                    .small()
+                                    .disabled(self.oauth_waiting || self.auth_in_flight)
+                                    .icon(IconName::ExternalLink)
+                                    .label("OAuth 续授")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.start_browser_oauth(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("profile-webview-switch-btn")
+                                    .ghost()
+                                    .small()
+                                    .disabled(self.auth_in_flight)
+                                    .icon(IconName::CircleUser)
+                                    .label("WebView2 切号")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.start_webview_auth(AuthMode::Login, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("profile-cf-shield-btn")
+                                    .ghost()
+                                    .small()
+                                    .disabled(self.auth_in_flight)
+                                    .icon(LucideIcon::Shield)
+                                    .label("过 CF 盾")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.trigger_cf_shield_click(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("profile-logout-btn")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Delete)
+                                    .label("退出登录")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.logout(cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .p_4()
+                    .gap_3()
+                    .rounded(px(12.))
+                    .bg(palette.background)
+                    .border_1()
+                    .border_color(palette.border.opacity(0.75))
+                    .child(
+                        div()
+                            .text_size(px(14.5))
+                            .font_semibold()
+                            .text_color(palette.text_primary)
+                            .child("已保存多账号快捷切换"),
+                    )
+                    .child(if self.local_state.accounts.is_empty() {
+                        div()
+                            .py_2()
+                            .text_size(px(12.5))
+                            .text_color(palette.text_muted)
+                            .child("暂无其他已归档本地账号，登录后将自动归档以便随时切换")
+                            .into_any_element()
+                    } else {
+                        self.render_saved_accounts_row(palette, cx)
+                    }),
             )
             .into_any_element()
     }
@@ -997,10 +1767,13 @@ impl WorkspaceView {
             }
             ProfileTab::Groups => self.render_profile_groups_tab(palette, cx),
             ProfileTab::TrustLevel => self.render_profile_trust_level_tab(palette, cx),
-            ProfileTab::CreatedTopics
-            | ProfileTab::PmInbox
-            | ProfileTab::PmSent
-            | ProfileTab::CloudHistory => self.render_profile_topic_list(&st.topics, palette, cx),
+            ProfileTab::PrivateMessages => self.render_profile_private_messages_tab(palette, cx),
+            ProfileTab::AccountSecurity => self.render_profile_account_security_tab(palette, cx),
+            ProfileTab::EcoLdc => self.render_profile_eco_ldc_panel(palette, cx),
+            ProfileTab::EcoCdk => self.render_profile_eco_cdk_panel(palette, cx),
+            ProfileTab::CreatedTopics | ProfileTab::CloudHistory => {
+                self.render_profile_topic_list(&st.topics, palette, cx)
+            }
         }
     }
 
@@ -1141,99 +1914,205 @@ impl WorkspaceView {
                 .child("暂无已获社区徽章")
                 .into_any_element();
         }
-        h_flex()
+
+        let normalize_badge_image_url = |raw: &str| -> String {
+            let trimmed = raw.trim();
+            if trimmed.starts_with("//") {
+                format!("https:{trimmed}")
+            } else if trimmed.starts_with('/') {
+                format!("{SITE_ORIGIN}{trimmed}")
+            } else {
+                trimmed.to_string()
+            }
+        };
+
+        let tier_defs = [
+            ("金徽章", 1u32, palette.warning),
+            ("银徽章", 2u32, palette.accent),
+            ("铜徽章", 3u32, palette.success),
+        ];
+
+        v_flex()
             .w_full()
-            .flex_wrap()
-            .gap_2p5()
-            .children(badges.iter().map(|b| {
-                let ub_id = b.user_badge_id;
-                let badge_accent = match b.badge_type_id {
-                    1 => palette.warning,
-                    2 => palette.accent,
-                    _ => palette.success,
-                };
-                v_flex()
-                    .id(("profile-badge-card", ub_id as usize))
-                    .w(px(266.))
-                    .p_3()
-                    .gap_1p5()
-                    .rounded(px(10.))
-                    .bg(palette.background)
-                    .border_1()
-                    .border_color(if b.is_favorite {
-                        palette.accent.opacity(0.6)
-                    } else {
-                        palette.border.opacity(0.7)
+            .gap_4()
+            .children(tier_defs.into_iter().filter_map(|(tier_name, tier_id, tier_accent)| {
+                let tier_badges: Vec<&UserBadgeItem> = badges
+                    .iter()
+                    .filter(|b| match tier_id {
+                        1 => b.badge_type_id == 1,
+                        2 => b.badge_type_id == 2,
+                        _ => b.badge_type_id != 1 && b.badge_type_id != 2,
                     })
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .child(
-                                        Icon::new(LucideIcon::Star)
-                                            .size(px(14.))
-                                            .text_color(badge_accent),
-                                    )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(13.5))
-                                            .font_semibold()
-                                            .text_color(palette.text_primary)
-                                            .child(b.name.clone()),
-                                    )
-                                    .when(b.count > 1, |row| {
-                                        row.child(
-                                            div()
-                                                .px_1p5()
-                                                .py(px(1.))
-                                                .rounded(px(5.))
-                                                .bg(palette.surface2)
-                                                .text_size(px(11.))
-                                                .text_color(palette.text_secondary)
-                                                .child(format!("×{}", b.count)),
-                                        )
-                                    }),
-                            )
-                            .when(is_self && b.can_favorite, |row| {
-                                row.child(
-                                    Button::new(("profile-badge-fav-btn", ub_id as usize))
-                                        .ghost()
-                                        .small()
-                                        .icon(LucideIcon::Star)
-                                        .label(if b.is_favorite { "已展示" } else { "展示" })
-                                        .tooltip("切换是否在资料卡片置顶展示该徽章")
-                                        .on_click(cx.listener(move |view, _, _, cx| {
-                                            view.toggle_badge_favorite(ub_id, cx);
-                                        })),
+                    .collect();
+                if tier_badges.is_empty() {
+                    return None;
+                }
+                Some(
+                    v_flex()
+                        .w_full()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .w(px(8.))
+                                        .h(px(8.))
+                                        .rounded_full()
+                                        .bg(tier_accent),
                                 )
-                            }),
-                    )
-                    .when(!b.description.trim().is_empty(), |col| {
-                        col.child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(palette.text_secondary)
-                                .child(b.description.clone()),
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_semibold()
+                                        .text_color(palette.text_primary)
+                                        .child(tier_name),
+                                )
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.))
+                                        .rounded_full()
+                                        .bg(palette.surface2)
+                                        .text_size(px(11.))
+                                        .text_color(palette.text_muted)
+                                        .child(format!("{} 枚", tier_badges.len())),
+                                ),
                         )
-                    })
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(palette.text_muted)
-                            .child(format!(
-                                "获得于 {} · 全站 {} 人拥有",
-                                format_relative_cn(&b.granted_at),
-                                format_compact_count(b.grant_count)
-                            )),
-                    )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .flex_wrap()
+                                .gap_2p5()
+                                .children(tier_badges.into_iter().map(|b| {
+                                    let ub_id = b.user_badge_id;
+                                    let image_url = b
+                                        .image_url
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(&normalize_badge_image_url);
+                                    let icon_visual = if let Some(url) = image_url {
+                                        img(url)
+                                            .w(px(26.))
+                                            .h(px(26.))
+                                            .object_fit(ObjectFit::Contain)
+                                            .into_any_element()
+                                    } else {
+                                        let lucide = resolve_fa_icon(b.icon.as_deref())
+                                            .unwrap_or(LucideIcon::Star);
+                                        Icon::new(lucide)
+                                            .size(px(17.))
+                                            .text_color(tier_accent)
+                                            .into_any_element()
+                                    };
+
+                                    v_flex()
+                                        .id(("profile-badge-card", ub_id as usize))
+                                        .w(px(272.))
+                                        .p_3()
+                                        .gap_1p5()
+                                        .rounded(px(10.))
+                                        .bg(palette.background)
+                                        .border_1()
+                                        .border_color(if b.is_favorite {
+                                            palette.accent.opacity(0.6)
+                                        } else {
+                                            palette.border.opacity(0.7)
+                                        })
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    h_flex()
+                                                        .items_center()
+                                                        .gap_2p5()
+                                                        .min_w_0()
+                                                        .flex_1()
+                                                        .child(
+                                                            div()
+                                                                .w(px(34.))
+                                                                .h(px(34.))
+                                                                .flex_shrink_0()
+                                                                .rounded(px(8.))
+                                                                .bg(tier_accent.opacity(0.14))
+                                                                .border_1()
+                                                                .border_color(
+                                                                    tier_accent.opacity(0.32),
+                                                                )
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .child(icon_visual),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .truncate()
+                                                                .text_size(px(13.5))
+                                                                .font_semibold()
+                                                                .text_color(palette.text_primary)
+                                                                .child(b.name.clone()),
+                                                        )
+                                                        .when(b.count > 1, |row| {
+                                                            row.child(
+                                                                div()
+                                                                    .px_1p5()
+                                                                    .py(px(1.))
+                                                                    .rounded(px(5.))
+                                                                    .bg(palette.surface2)
+                                                                    .text_size(px(11.))
+                                                                    .text_color(
+                                                                        palette.text_secondary,
+                                                                    )
+                                                                    .child(format!("×{}", b.count)),
+                                                            )
+                                                        }),
+                                                )
+                                                .when(is_self && b.can_favorite, |row| {
+                                                    row.child(
+                                                        Button::new((
+                                                            "profile-badge-fav-btn",
+                                                            ub_id as usize,
+                                                        ))
+                                                        .ghost()
+                                                        .small()
+                                                        .icon(LucideIcon::Star)
+                                                        .label(if b.is_favorite {
+                                                            "已展示"
+                                                        } else {
+                                                            "展示"
+                                                        })
+                                                        .tooltip("切换是否在资料卡片置顶展示该徽章")
+                                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                                            view.toggle_badge_favorite(ub_id, cx);
+                                                        })),
+                                                    )
+                                                }),
+                                        )
+                                        .when(!b.description.trim().is_empty(), |col| {
+                                            col.child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .text_color(palette.text_secondary)
+                                                    .child(b.description.clone()),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(palette.text_muted)
+                                                .child(format!(
+                                                    "获得于 {} · 全站 {} 人拥有",
+                                                    format_relative_cn(&b.granted_at),
+                                                    format_compact_count(b.grant_count)
+                                                )),
+                                        )
+                                })),
+                        ),
+                )
             }))
             .into_any_element()
     }
@@ -1494,10 +2373,17 @@ impl WorkspaceView {
                                             .text_size(px(15.))
                                             .font_bold()
                                             .text_color(palette.text_primary)
-                                            .child(format!(
-                                                "信任等级 TL{} → TL{} 达标进度",
-                                                tp.current_level, tp.target_level
-                                            )),
+                                            .child(if tp.current_level >= 3 {
+                                                format!(
+                                                    "信任等级 TL{} 活跃与保级进度",
+                                                    tp.current_level
+                                                )
+                                            } else {
+                                                format!(
+                                                    "信任等级 TL{} → TL{} 达标进度",
+                                                    tp.current_level, tp.target_level
+                                                )
+                                            }),
                                     )
                                     .child(
                                         div()
@@ -1524,14 +2410,29 @@ impl WorkspaceView {
                             ),
                     )
                     .child(
-                        Button::new("profile-tl-refresh-btn")
-                            .ghost()
-                            .small()
-                            .icon(IconName::RefreshCw)
-                            .label("重新检查")
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.load_profile_tab_data(cx);
-                            })),
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("profile-tl-refresh-btn")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::RefreshCw)
+                                    .label("重新检查")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.load_profile_tab_data(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("profile-tl-connect-webview-btn")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::ExternalLink)
+                                    .label("内置浏览器登录 Connect")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.open_connect_webview_auth(cx);
+                                    })),
+                            ),
                     ),
             )
             .when_some(

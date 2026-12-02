@@ -1,7 +1,6 @@
 //! 桌面主工作区各视图子模块（对齐 CFluxDo 三栏 + ReadingRail + 按需浮层结构）。
 
 pub mod chat;
-pub mod command_palette;
 pub mod components;
 pub mod composer;
 pub mod detail;
@@ -21,6 +20,7 @@ use std::sync::{Arc, OnceLock};
 use gpui_kit::{
     Context, Image, ImageFormat, InteractiveElement as _, IntoElement, MouseButton, ObjectFit,
     ParentElement as _, Styled, StyledImage as _, div, img, prelude::FluentBuilder as _, px,
+    assets::IconName as LucideIcon,
     component::{Disableable as _, IconName, Sizable as _, StyledExt as _, TitleBar, button::{Button, ButtonVariants as _}, h_flex},
 };
 
@@ -121,6 +121,17 @@ impl WorkspaceView {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })
+                        .child(
+                            Button::new("titlebar-ai-drawer-btn")
+                                .small()
+                                .when(self.ai_assistant_overlay.open, |b| b.primary())
+                                .when(!self.ai_assistant_overlay.open, |b| b.ghost())
+                                .icon(LucideIcon::Bot)
+                                .tooltip("AI 助手（右侧抽屉）")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_ai_assistant_drawer(Some(window), cx);
+                                })),
+                        )
                         .child(
                             Button::new("titlebar-nav-back-btn")
                                 .ghost()

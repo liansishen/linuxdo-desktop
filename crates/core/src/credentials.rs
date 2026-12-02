@@ -271,6 +271,51 @@ pub fn delete_named_secret(account: &str) -> Result<()> {
     clear_session_for_key(key)
 }
 
+const ECO_COOKIES_SECRET_KEY: &str = "eco:cookies";
+
+/// 判断域是否属于 Linux.do 生态关联站点（`connect.linux.do` / `credit.linux.do` / `cdk.linux.do`）。
+pub fn is_eco_cookie_domain(domain: &str) -> bool {
+    let clean = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    clean == "connect.linux.do"
+        || clean == "credit.linux.do"
+        || clean == "cdk.linux.do"
+        || clean.ends_with(".connect.linux.do")
+        || clean.ends_with(".credit.linux.do")
+        || clean.ends_with(".cdk.linux.do")
+}
+
+/// 将 Linux.do 生态关联子站 Cookie 独立加密存入 Windows 凭据管理器（不占用主站 2400B 配额）。
+pub fn save_eco_cookies(cookies: &[StoredCookie]) -> Result<()> {
+    let filtered: Vec<StoredCookie> = cookies
+        .iter()
+        .filter(|c| !c.value.trim().is_empty() && is_eco_cookie_domain(&c.domain))
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        return delete_named_secret(ECO_COOKIES_SECRET_KEY);
+    }
+    let json = serde_json::to_string(&filtered).context("序列化生态子站 Cookie 失败")?;
+    save_named_secret(ECO_COOKIES_SECRET_KEY, &json)
+}
+
+/// 从 Windows 凭据管理器读取已保存的生态子站 Cookie。
+pub fn load_eco_cookies() -> Result<Vec<StoredCookie>> {
+    let Some(raw) = load_named_secret(ECO_COOKIES_SECRET_KEY)? else {
+        return Ok(Vec::new());
+    };
+    let parsed: Vec<StoredCookie> =
+        serde_json::from_str(&raw).context("解析本地保存的生态子站 Cookie 失败")?;
+    Ok(parsed
+        .into_iter()
+        .filter(|c| !c.value.trim().is_empty() && is_eco_cookie_domain(&c.domain))
+        .collect())
+}
+
+/// 删除本地保存的生态子站 Cookie。
+pub fn delete_eco_cookies() -> Result<()> {
+    delete_named_secret(ECO_COOKIES_SECRET_KEY)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

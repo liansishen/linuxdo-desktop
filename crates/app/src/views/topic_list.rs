@@ -36,9 +36,12 @@ pub(crate) fn is_topic_fully_read(topic: &TopicListItem) -> bool {
 }
 
 impl WorkspaceView {
-    /// 渲染中栏 Master 话题流面板。
-    pub(crate) fn render_topic_list_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// 渲染中栏 Master 话题流面板（全站搜索激活时切为内嵌全站搜索视图，退出零刷新恢复）。
+    pub(crate) fn render_topic_list_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = *cx.global::<ClaudePalette>();
+        if self.search_overlay.open {
+            return self.render_inline_global_search_panel(&palette, cx);
+        }
         let filtered_len = self.filtered_indices.len();
         let show_search_bar = self.search_expanded || !self.search_query.trim().is_empty();
 
@@ -451,6 +454,7 @@ impl WorkspaceView {
                     )
                 },
             )
+            .into_any_element()
     }
 
     fn render_category_chips_row(

@@ -23,7 +23,9 @@ use serde_json::{Value, json};
 use url::Url;
 use wreq::{
     Method,
-    header::{ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, ORIGIN, REFERER, USER_AGENT},
+    header::{
+        ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, HeaderMap, HeaderValue, ORIGIN, REFERER, USER_AGENT,
+    },
 };
 
 use crate::{
@@ -308,6 +310,133 @@ pub struct LdStoreProductPage {
     pub products: Vec<LdStoreProduct>,
     pub total: u64,
     pub has_more: bool,
+}
+
+/// Linux.do 生态需要 OAuth 授权接入的关联子站点。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EcoServiceKind {
+    Ldc,
+    Cdk,
+}
+
+impl EcoServiceKind {
+    pub fn origin(self) -> &'static str {
+        match self {
+            Self::Ldc => "https://credit.linux.do",
+            Self::Cdk => "https://cdk.linux.do",
+        }
+    }
+
+    pub fn home_url(self) -> &'static str {
+        self.origin()
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Ldc => "LINUX DO Credit (LDC)",
+            Self::Cdk => "LINUX DO CDK",
+        }
+    }
+
+    pub fn short_name(self) -> &'static str {
+        match self {
+            Self::Ldc => "LDC",
+            Self::Cdk => "CDK",
+        }
+    }
+}
+
+/// 生态 OAuth 预准备结果：包含待用户点击确认的授权地址，或免确认直出授权码。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EcoOAuthPrepared {
+    pub service: EcoServiceKind,
+    pub approve_url: Option<String>,
+    pub pre_code: Option<String>,
+    pub pre_state: Option<String>,
+    pub app_name: Option<String>,
+    pub raw_auth_url: Option<String>,
+}
+
+/// 从 `GET /api/v1/oauth/login` JSON 中提取 Connect 授权跳转 URL。
+pub fn parse_eco_oauth_login_url(raw_json: &str) -> Result<String, DiscourseError> {
+    let val: Value =
+        serde_json::from_str(raw_json).map_err(|e| DiscourseError::Parse(e.to_string()))?;
+    let data = unwrap_data_payload(&val)?;
+    let url = data
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| pick_opt_str(data, &["auth_url", "authUrl", "url"]))
+        .or_else(|| pick_opt_str(&val, &["auth_url", "authUrl", "url"]))
+        .ok_or_else(|| DiscourseError::Parse("未能从 OAuth 登录响应中读取 auth_url".to_string()))?;
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(DiscourseError::Parse(format!(
+            "OAuth 授权地址协议异常: {url}"
+        )));
+    }
+    Ok(url)
+}
+
+/// 从 `connect.linux.do` OAuth 授权确认页 HTML 中提取 `/oauth2/approve/...` 链接。
+pub fn parse_connect_oauth_approve_href(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    while let Some(rel_idx) = lower[search_from..].find("/oauth2/approve/") {
+        let marker = search_from + rel_idx;
+        let prefix = &html[..marker];
+        // 向前找到最近的属性起始引号（双引号或单引号）
+        let quote_pos = prefix.rfind(['"', '\'']);
+        let raw_href = if let Some(q_idx) = quote_pos {
+            let quote = html.as_bytes()[q_idx] as char;
+            let val_start = q_idx + 1;
+            if let Some(end_rel) = html[val_start..].find(quote) {
+                &html[val_start..val_start + end_rel]
+            } else {
+                ""
+            }
+        } else {
+            ""
+        };
+
+        let decoded = raw_href
+            .trim()
+            .replace("&amp;", "&")
+            .replace("&#38;", "&")
+            .replace("&#x26;", "&")
+            .replace("&#x2F;", "/");
+        if decoded.contains("/oauth2/approve/") {
+            if decoded.starts_with("http://") || decoded.starts_with("https://") {
+                return Some(decoded);
+            }
+            if let Ok(joined) = Url::parse("https://connect.linux.do").and_then(|b| b.join(&decoded)) {
+                return Some(joined.to_string());
+            }
+        }
+        search_from = marker + "/oauth2/approve/".len();
+    }
+    None
+}
+
+/// 从 OAuth 重定向 `Location` URL 中提取 `(code, state)` 参数对。
+pub fn parse_oauth_callback_params(location: &str) -> Option<(String, String)> {
+    let parsed = Url::parse(location.trim())
+        .or_else(|_| Url::parse("https://connect.linux.do").and_then(|b| b.join(location.trim())))
+        .ok()?;
+    let mut code = None;
+    let mut state = None;
+    for (k, v) in parsed.query_pairs() {
+        let val = v.trim().to_string();
+        if val.is_empty() {
+            continue;
+        }
+        if k == "code" {
+            code = Some(val);
+        } else if k == "state" {
+            state = Some(val);
+        }
+    }
+    Some((code?, state?))
 }
 
 fn unwrap_data_payload(val: &Value) -> Result<&Value, DiscourseError> {
@@ -752,7 +881,7 @@ impl DiscourseClient {
         if status == 401 || status == 403 {
             return Err(http_status_err(
                 status,
-                "子站点尚未完成 OAuth 授权，请点「内置浏览器打开授权」后重试",
+                "子站点尚未完成 OAuth 授权，请在顶部生态卡片点击「连接授权」或使用内置浏览器授权",
             ));
         }
         if !(200..300).contains(&status) {
@@ -762,6 +891,281 @@ impl DiscourseClient {
             ));
         }
         Ok(text)
+    }
+
+    /// 第一步：预准备 LDC / CDK OAuth 授权（拉取授权链接并解析 `connect.linux.do` 授权确认页面）。
+    pub async fn prepare_eco_oauth(
+        &self,
+        kind: EcoServiceKind,
+    ) -> Result<EcoOAuthPrepared, DiscourseError> {
+        let origin = kind.origin();
+        let login_url = format!("{origin}/api/v1/oauth/login");
+
+        let mut login_headers = HeaderMap::new();
+        login_headers.insert(ACCEPT, HeaderValue::from_static("application/json, text/plain, */*"));
+        login_headers.insert("X-Requested-With", HeaderValue::from_static("XMLHttpRequest"));
+        if let Ok(orig) = HeaderValue::from_str(origin) {
+            login_headers.insert(ORIGIN, orig);
+        }
+        if let Ok(refr) = HeaderValue::from_str(&format!("{origin}/")) {
+            login_headers.insert(REFERER, refr);
+        }
+
+        let (login_status, login_loc, login_body) = self
+            .send_no_redirect_for_tier3(Method::GET, &login_url, Some(login_headers), None)
+            .await?;
+
+        let auth_url = if (300..400).contains(&login_status) {
+            let loc = login_loc.ok_or_else(|| {
+                DiscourseError::Parse("OAuth 登录跳转缺少 Location 地址".to_string())
+            })?;
+            if let Some((code, state)) = parse_oauth_callback_params(&loc) {
+                return Ok(EcoOAuthPrepared {
+                    service: kind,
+                    approve_url: None,
+                    pre_code: Some(code),
+                    pre_state: Some(state),
+                    app_name: Some(kind.display_name().to_string()),
+                    raw_auth_url: Some(login_url),
+                });
+            }
+            Url::parse(origin)
+                .map_err(|e| DiscourseError::Parse(e.to_string()))?
+                .join(loc.trim())
+                .map_err(|e| DiscourseError::Parse(format!("解析授权地址失败: {e}")))?
+                .to_string()
+        } else if (200..300).contains(&login_status) {
+            parse_eco_oauth_login_url(&login_body)?
+        } else {
+            return Err(http_status_err(
+                login_status,
+                format!(
+                    "获取 {} 授权链接失败: {}",
+                    kind.short_name(),
+                    login_body.chars().take(160).collect::<String>()
+                ),
+            ));
+        };
+
+        // 人工分步跟踪 connect.linux.do OAuth 页面（含可能的 /session/sso_provider 跳转）
+        let mut curr = auth_url;
+        let mut referer = format!("{origin}/");
+        for _hop in 0..=10 {
+            let mut extra = HeaderMap::new();
+            extra.insert(
+                ACCEPT,
+                HeaderValue::from_static(
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                ),
+            );
+            if let Ok(ref_val) = HeaderValue::from_str(&referer) {
+                extra.insert(REFERER, ref_val);
+            }
+
+            let (status, location, body) = self
+                .send_no_redirect_for_tier3(Method::GET, &curr, Some(extra), None)
+                .await?;
+
+            if (300..400).contains(&status) {
+                let loc = location.ok_or_else(|| {
+                    http_status_err(status, "OAuth 跳转缺少 Location 响应头")
+                })?;
+                if let Some((code, state)) = parse_oauth_callback_params(&loc) {
+                    return Ok(EcoOAuthPrepared {
+                        service: kind,
+                        approve_url: None,
+                        pre_code: Some(code),
+                        pre_state: Some(state),
+                        app_name: Some(kind.display_name().to_string()),
+                        raw_auth_url: Some(curr),
+                    });
+                }
+                let next = Url::parse(&curr)
+                    .map_err(|e| DiscourseError::Parse(e.to_string()))?
+                    .join(loc.trim())
+                    .map_err(|e| DiscourseError::Parse(format!("解析 OAuth 跳转失败: {e}")))?
+                    .to_string();
+                referer = curr;
+                curr = next;
+                continue;
+            }
+
+            if !(200..300).contains(&status) {
+                return Err(http_status_err(
+                    status,
+                    format!(
+                        "打开 Connect 授权页返回 HTTP {status}: {}",
+                        body.chars().take(160).collect::<String>()
+                    ),
+                ));
+            }
+
+            if let Some(approve_url) = parse_connect_oauth_approve_href(&body) {
+                return Ok(EcoOAuthPrepared {
+                    service: kind,
+                    approve_url: Some(approve_url),
+                    pre_code: None,
+                    pre_state: None,
+                    app_name: Some(kind.display_name().to_string()),
+                    raw_auth_url: Some(curr),
+                });
+            }
+
+            if curr.contains("/login") || body.contains("action=\"/session\"") {
+                return Err(http_status_err(
+                    401,
+                    "Connect 会话未登录，请使用「内置浏览器授权」完成授权",
+                ));
+            }
+
+            return Err(DiscourseError::Parse(
+                "未能从授权页提取授权确认按钮，请点击「内置浏览器授权」完成授权".to_string(),
+            ));
+        }
+
+        Err(DiscourseError::Parse(
+            "OAuth 授权页面重定向次数过多".to_string(),
+        ))
+    }
+
+    /// 第二步：用户确认授权后提交 `approve_url` 换取 `(code, state)` 并回传子站点完成建权。
+    pub async fn complete_eco_oauth(&self, prepared: &EcoOAuthPrepared) -> Result<(), DiscourseError> {
+        let origin = prepared.service.origin();
+        let (code, state) = if let (Some(c), Some(s)) = (&prepared.pre_code, &prepared.pre_state) {
+            (c.clone(), s.clone())
+        } else {
+            let mut next_url = prepared.approve_url.clone().ok_or_else(|| {
+                DiscourseError::Parse("缺少 OAuth 授权确认链接，请重新发起连接".to_string())
+            })?;
+            let mut referer = prepared
+                .raw_auth_url
+                .clone()
+                .unwrap_or_else(|| "https://connect.linux.do/".to_string());
+            let mut found: Option<(String, String)> = None;
+
+            for _ in 0..4 {
+                let mut extra = HeaderMap::new();
+                extra.insert(
+                    ACCEPT,
+                    HeaderValue::from_static(
+                        "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    ),
+                );
+                if let Ok(ref_val) = HeaderValue::from_str(&referer) {
+                    extra.insert(REFERER, ref_val);
+                }
+
+                let (status, location, body) = self
+                    .send_no_redirect_for_tier3(Method::GET, &next_url, Some(extra), None)
+                    .await?;
+                if (300..400).contains(&status) {
+                    let loc = location.ok_or_else(|| {
+                        http_status_err(status, "授权确认后服务端未返回跳转 Location")
+                    })?;
+                    if let Some(pair) = parse_oauth_callback_params(&loc) {
+                        found = Some(pair);
+                        break;
+                    }
+                    referer = next_url.clone();
+                    next_url = Url::parse(&next_url)
+                        .map_err(|e| DiscourseError::Parse(e.to_string()))?
+                        .join(loc.trim())
+                        .map_err(|e| DiscourseError::Parse(e.to_string()))?
+                        .to_string();
+                    continue;
+                }
+                return Err(http_status_err(
+                    status,
+                    format!(
+                        "确认授权未返回回调跳转（HTTP {status}）: {}",
+                        body.chars().take(120).collect::<String>()
+                    ),
+                ));
+            }
+
+            found.ok_or_else(|| {
+                DiscourseError::Parse("未能在回调地址中解析 code 与 state 参数".to_string())
+            })?
+        };
+
+        let callback_url = format!("{origin}/api/v1/oauth/callback");
+        let mut cb_headers = HeaderMap::new();
+        cb_headers.insert(ACCEPT, HeaderValue::from_static("application/json, text/plain, */*"));
+        cb_headers.insert("X-Requested-With", HeaderValue::from_static("XMLHttpRequest"));
+        if let Ok(orig) = HeaderValue::from_str(origin) {
+            cb_headers.insert(ORIGIN, orig);
+        }
+        if let Ok(refr) = HeaderValue::from_str(&format!("{origin}/")) {
+            cb_headers.insert(REFERER, refr);
+        }
+        let body_json = json!({ "code": code, "state": state });
+
+        let (mut cb_status, _cb_loc, mut cb_text) = self
+            .send_no_redirect_for_tier3(
+                Method::POST,
+                &callback_url,
+                Some(cb_headers.clone()),
+                Some(&body_json),
+            )
+            .await?;
+
+        if cb_status == 405 {
+            let mut get_cb = Url::parse(&callback_url)
+                .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+            get_cb
+                .query_pairs_mut()
+                .append_pair("code", &code)
+                .append_pair("state", &state);
+            let (gs, _, gt) = self
+                .send_no_redirect_for_tier3(Method::GET, get_cb.as_str(), Some(cb_headers), None)
+                .await?;
+            cb_status = gs;
+            cb_text = gt;
+        }
+
+        if !(200..300).contains(&cb_status) && !(300..400).contains(&cb_status) {
+            return Err(http_status_err(
+                cb_status,
+                format!(
+                    "{} OAuth 回调交换失败（HTTP {cb_status}）: {}",
+                    prepared.service.short_name(),
+                    cb_text.chars().take(160).collect::<String>()
+                ),
+            ));
+        }
+
+        if !cb_text.trim().is_empty()
+            && let Ok(val) = serde_json::from_str::<Value>(&cb_text)
+        {
+            let _ = unwrap_data_payload(&val)?;
+        }
+
+        Ok(())
+    }
+
+    /// 注销指定生态子站点当前业务会话（忽略 401/404，确保前端可干净重置状态）。
+    pub async fn logout_eco_service(&self, kind: EcoServiceKind) -> Result<(), DiscourseError> {
+        let origin = kind.origin();
+        let url = format!("{origin}/api/v1/oauth/logout");
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json, text/plain, */*"));
+        headers.insert("X-Requested-With", HeaderValue::from_static("XMLHttpRequest"));
+        if let Ok(orig) = HeaderValue::from_str(origin) {
+            headers.insert(ORIGIN, orig);
+        }
+        if let Ok(refr) = HeaderValue::from_str(&format!("{origin}/")) {
+            headers.insert(REFERER, refr);
+        }
+        let (status, _, text) = self
+            .send_no_redirect_for_tier3(Method::GET, &url, Some(headers), None)
+            .await?;
+        if (200..400).contains(&status) || status == 401 || status == 404 {
+            return Ok(());
+        }
+        Err(http_status_err(
+            status,
+            text.chars().take(160).collect::<String>(),
+        ))
     }
 
     /// 读取 `credit.linux.do` (LDC) 个人余额与信用信息。
@@ -1077,5 +1481,31 @@ mod tests {
         assert_eq!(page.products[0].price, "12.0");
         assert_eq!(page.products[0].original_price.as_deref(), Some("15.0"));
         assert_eq!(page.products[0].stock, 5);
+    }
+
+    #[test]
+    fn parses_eco_oauth_login_approve_and_callback_params() {
+        let login_str = r#"{"data":"https://connect.linux.do/oauth2/authorize?client_id=abc&state=s1"}"#;
+        assert_eq!(
+            parse_eco_oauth_login_url(login_str).unwrap(),
+            "https://connect.linux.do/oauth2/authorize?client_id=abc&state=s1"
+        );
+
+        let login_obj = r#"{"data":{"auth_url":"https://connect.linux.do/oauth2/authorize?client_id=xyz"}}"#;
+        assert_eq!(
+            parse_eco_oauth_login_url(login_obj).unwrap(),
+            "https://connect.linux.do/oauth2/authorize?client_id=xyz"
+        );
+
+        let html = r#"<div class="actions"><a class="btn" href="/oauth2/approve/9f1c?sig=1&amp;ts=2">允许</a></div>"#;
+        assert_eq!(
+            parse_connect_oauth_approve_href(html).as_deref(),
+            Some("https://connect.linux.do/oauth2/approve/9f1c?sig=1&ts=2")
+        );
+
+        let params = parse_oauth_callback_params(
+            "https://credit.linux.do/oauth/callback?code=c_123&state=st_456",
+        );
+        assert_eq!(params, Some(("c_123".to_string(), "st_456".to_string())));
     }
 }

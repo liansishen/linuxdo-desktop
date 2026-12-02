@@ -164,6 +164,8 @@ pub struct CurrentUser {
     pub unread_notifications: u32,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub unread_high_priority_notifications: u32,
+    #[serde(default)]
+    pub gamification_score: Option<i64>,
 }
 
 /// 站点分类信息（来自 `/site.json`）。
@@ -705,6 +707,8 @@ pub struct UserProfile {
     pub badge_count: u32,
     pub created_at: Option<String>,
     pub last_seen_at: Option<String>,
+    #[serde(default)]
+    pub gamification_score: Option<i64>,
 }
 
 /// 用户统计摘要（来自 `/u/{username}/summary.json`）。
@@ -1958,6 +1962,8 @@ pub fn parse_user_profile_json(
         created_at: Option<String>,
         #[serde(default)]
         last_seen_at: Option<String>,
+        #[serde(default)]
+        gamification_score: Option<i64>,
     }
     #[derive(Debug, Deserialize)]
     struct RawUserEnvelope {
@@ -1979,6 +1985,7 @@ pub fn parse_user_profile_json(
             badge_count: 0,
             created_at: None,
             last_seen_at: None,
+            gamification_score: None,
         })
     } else {
         serde_json::from_value(val)?
@@ -2000,6 +2007,7 @@ pub fn parse_user_profile_json(
         badge_count: raw.badge_count,
         created_at: clean_optional_str(raw.created_at),
         last_seen_at: clean_optional_str(raw.last_seen_at),
+        gamification_score: raw.gamification_score,
     })
 }
 
@@ -2007,23 +2015,23 @@ pub fn parse_user_profile_json(
 pub fn parse_user_summary_json(json: &str) -> Result<UserSummaryStats, serde_json::Error> {
     #[derive(Debug, Default, Deserialize)]
     struct RawSummary {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_null_default")]
         topics_entered: u32,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_null_default")]
         posts_read_count: u32,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_null_default")]
         days_visited: u32,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_null_default")]
         likes_given: u32,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_null_default")]
         likes_received: u32,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_null_default")]
         topic_count: u32,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_null_default")]
         post_count: u32,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_null_default")]
         time_read: u64,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_null_default")]
         bookmark_count: u32,
     }
     #[derive(Debug, Deserialize)]
@@ -5325,5 +5333,20 @@ mod tests {
         assert_eq!(search.messages[0].thread_id, Some(45));
         assert_eq!(search.messages[0].thread_reply_count, 3);
         assert_eq!(search.messages[0].uploads[0].url, "https://linux.do/uploads/pic.png");
+
+        let user_profile = parse_user_profile_json(
+            r#"{"user":{"id":42,"username":"alice","name":"Alice","avatar_template":"/a/{size}.png","trust_level":3,"badge_count":5,"gamification_score":1280}}"#,
+            "https://linux.do",
+        )
+        .unwrap();
+        assert_eq!(user_profile.gamification_score, Some(1280));
+
+        let null_summary = parse_user_summary_json(
+            r#"{"user_summary":{"topics_entered":null,"posts_read_count":15,"days_visited":null,"likes_given":null,"likes_received":7,"topic_count":null,"post_count":null,"time_read":null,"bookmark_count":null}}"#,
+        )
+        .unwrap();
+        assert_eq!(null_summary.topics_entered, 0);
+        assert_eq!(null_summary.posts_read_count, 15);
+        assert_eq!(null_summary.likes_received, 7);
     }
 }

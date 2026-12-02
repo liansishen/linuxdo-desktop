@@ -33,9 +33,9 @@ use linuxdo_auth_webview::{
 };
 use linuxdo_core::{
     credentials::{
-        PersistedSession, StoredCookie, clear_session, delete_account_session,
-        delete_named_secret, load_account_session, load_named_secret, load_session,
-        save_account_session, save_named_secret, save_session,
+        PersistedSession, StoredCookie, clear_session, delete_account_session, delete_eco_cookies,
+        delete_named_secret, load_account_session, load_eco_cookies, load_named_secret,
+        load_session, save_account_session, save_named_secret, save_session,
     },
     deeplink::register_discourse_protocol,
     local_state::{
@@ -56,14 +56,15 @@ use linuxdo_core::{
 };
 use linuxdo_discourse::{
     AiChatMessage, AiCompletionRequest, BookmarkEntry, ChatChannelItem, ChatMessageItem,
-    ComposerLengthKind, CurrentUser, DiscourseClient, DiscourseError, GroupItem,
-    MessageBusEvent, MessageBusHandle, MyChatChannels, NotificationItem, PostBoost, PostPoll,
-    PostReaction, PostRevisionDetail, RateLimitConfig, SearchPostHit, SearchUserHit, SiteCategory,
-    SiteInfo, SitePostLimits, TopPeriod, TopicAiSummary, TopicDetailData, TopicFeedFilter,
-    TopicListItem, TopicListPage, TopicPost, TrustLevelProgress, UserActionItem, UserBadgeItem,
-    UserCardInfo, UserProfile, UserSummaryStats, build_fallback_trust_level_progress,
-    parse_topic_ai_summary_value, resolve_avatar_url, resolve_composer_min_length,
-    resolve_topic_title_limits, spawn_message_bus,
+    ComposerLengthKind, CurrentUser, DiscourseClient, DiscourseError, EcoOAuthPrepared,
+    EcoServiceKind, GroupItem, MessageBusEvent, MessageBusHandle, MyChatChannels,
+    NotificationItem, PostBoost, PostPoll, PostReaction, PostRevisionDetail, RateLimitConfig,
+    SearchPostHit, SearchUserHit, SiteCategory, SiteInfo, SitePostLimits, TopPeriod,
+    TopicAiSummary, TopicDetailData, TopicFeedFilter, TopicListItem, TopicListPage, TopicPost,
+    TrustLevelProgress, UserActionItem, UserBadgeItem, UserCardInfo, UserProfile,
+    UserSummaryStats, build_fallback_trust_level_progress, parse_topic_ai_summary_value,
+    resolve_avatar_url, resolve_composer_min_length, resolve_topic_title_limits,
+    spawn_message_bus,
 };
 use linuxdo_media::{DiskMediaCache, MediaCacheStats};
 use linuxdo_richtext::{
@@ -80,7 +81,6 @@ use crate::{
         byte_offset_to_input_position, detect_autocomplete_trigger, search_builtin_emojis,
     },
     crypto_toolbox::{CryptoAlgorithmKind, decrypt_with_algorithm, encrypt_with_algorithm},
-    smooth_scroll::SmoothScrollDriver,
     theme::{ClaudePalette, apply_appearance_settings, is_window_appearance_dark},
     views::tier3_tools::{
         AiAssistantOverlayState, DownloadsOverlayState, EcosystemOverlayState,
@@ -430,12 +430,13 @@ pub(crate) struct NotificationsPanelState {
     pub total_rows: usize,
 }
 
-/// 多标签页标识：支持话题、个人中心（`None` 表示当前登录/个人页）与设置中心在右侧共享标签栏切换。
+/// 多标签页标识：支持话题、个人中心（`None` 表示当前登录/个人页）、设置中心与 LD 士多在右侧共享标签栏切换。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum WorkspaceTabKind {
     Topic(u64),
     Profile(Option<String>),
     Settings,
+    LdStore,
 }
 
 impl WorkspaceTabKind {
@@ -445,6 +446,7 @@ impl WorkspaceTabKind {
             Self::Profile(None) => "profile-self".to_string(),
             Self::Profile(Some(uname)) => format!("profile-{}", uname.to_lowercase()),
             Self::Settings => "settings".to_string(),
+            Self::LdStore => "ld-store".to_string(),
         }
     }
 }
@@ -507,7 +509,7 @@ pub(crate) enum ShortcutAction {
 impl ShortcutAction {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Search => "打开全局命令面板",
+            Self::Search => "打开全站/列表搜索栏",
             Self::Refresh => "刷新当前列表或帖子",
             Self::NewTopic => "发布新话题",
             Self::Reply => "快捷回复当前话题",
@@ -617,14 +619,26 @@ pub(crate) enum ProfileTab {
     Replies,
     Likes,
     Bookmarks,
+    PrivateMessages,
     Badges,
-    Groups,
     TrustLevel,
-    PmInbox,
-    PmSent,
+    Groups,
     CloudHistory,
     ReadLater,
     LocalHistory,
+    AccountSecurity,
+    EcoLdc,
+    EcoCdk,
+}
+
+/// 生态子站（LDC / CDK）OAuth 授权确认弹窗状态。
+#[derive(Debug, Clone)]
+pub(crate) struct EcoOAuthDialogState {
+    pub service: EcoServiceKind,
+    pub preparing: bool,
+    pub submitting: bool,
+    pub prepared: Option<EcoOAuthPrepared>,
+    pub error: Option<String>,
 }
 
 /// 顶部居中语义提示级别（对齐 CFluxDo Toast）。
@@ -667,6 +681,7 @@ pub(crate) struct ProfilePanelState {
     pub group_action_in_flight: HashSet<u64>,
     pub trust_progress: Option<TrustLevelProgress>,
     pub trust_error: Option<String>,
+    pub pm_sent_mode: bool,
     pub pm_composer_open: bool,
     pub pm_submitting: bool,
     pub req_gen: u64,
@@ -759,16 +774,6 @@ pub(crate) struct PostRevisionDialogState {
     pub detail: Option<PostRevisionDetail>,
     pub side_by_side: bool,
     pub req_gen: u64,
-}
-
-/// 平滑滚动双栏对比实验弹窗状态（左原生 / 右指数阻尼插值）。
-pub(crate) struct SmoothScrollDemoState {
-    pub left_scroll: ScrollHandle,
-    pub right_scroll: ScrollHandle,
-    pub right_driver: SmoothScrollDriver,
-    pub right_running: bool,
-    pub left_burst_frames: u32,
-    pub left_events_count: u64,
 }
 
 /// 已进入渲染态的详情数据（含预清洗楼层与已加载 ID 索引）。
@@ -1652,7 +1657,6 @@ pub struct WorkspaceView {
     pub(crate) composer: Option<ComposerState>,
     pub(crate) search_overlay: SearchOverlayState,
     pub(crate) notifications_panel: NotificationsPanelState,
-    pub(crate) command_palette_open: bool,
     pub(crate) profile_panel: ProfilePanelState,
     pub(crate) chat_overlay: ChatOverlayState,
     pub(crate) focus_reading_mode: bool,
@@ -1740,6 +1744,7 @@ pub struct WorkspaceView {
     topics_req_gen: u64,
     pub(crate) selected_topic_id: Option<u64>,
     pub(crate) topic_list_state: ListState,
+    pub(crate) global_search_scroll_handle: ScrollHandle,
 
     // 右栏详情阅读与计时上报
     pub(crate) detail: Option<ActiveTopicDetail>,
@@ -1751,9 +1756,6 @@ pub struct WorkspaceView {
     detail_req_gen: u64,
     pub(crate) detail_scroll_handle: ScrollHandle,
     pub(crate) last_detail_scroll_y: f32,
-    pub(crate) detail_smooth_driver: SmoothScrollDriver,
-    pub(crate) detail_smooth_running: bool,
-    pub(crate) smooth_scroll_demo: Option<SmoothScrollDemoState>,
     pub(crate) timeline_track_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(crate) timeline_scrub_drag: bool,
     pub(crate) timeline_scrub_ratio: Option<f32>,
@@ -1786,7 +1788,6 @@ pub struct WorkspaceView {
     last_windowed_bounds: Option<Bounds<Pixels>>,
     pub(crate) tab_context_menu: Option<(WorkspaceTabKind, Point<Pixels>)>,
     pub(crate) rail_cat_context_menu: Option<(u32, Point<Pixels>)>,
-    pub(crate) command_palette_input: Entity<InputState>,
     pub(crate) pm_recipients_input: Entity<InputState>,
     pub(crate) pm_title_input: Entity<InputState>,
     pub(crate) pm_body_input: Entity<TextareaState>,
@@ -1854,11 +1855,13 @@ pub struct WorkspaceView {
     pub(crate) update_status_message: Option<String>,
     update_boot_checked: bool,
     pub(crate) nested_view_enabled: bool,
+    pub(crate) collapsed_nested_posts: HashSet<u64>,
     pub(crate) ai_assistant_overlay: AiAssistantOverlayState,
     pub(crate) ai_assistant_prompt_input: Entity<TextareaState>,
     pub(crate) ai_assistant_scroll_handle: ScrollHandle,
     pub(crate) composer_ai_loading: bool,
     pub(crate) ecosystem_overlay: EcosystemOverlayState,
+    pub(crate) eco_oauth_dialog: Option<EcoOAuthDialogState>,
     pub(crate) eco_cdk_project_input: Entity<InputState>,
     pub(crate) eco_store_search_input: Entity<InputState>,
     pub(crate) downloads_overlay: DownloadsOverlayState,
@@ -1906,9 +1909,6 @@ impl WorkspaceView {
         let composer_body_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("请输入 Markdown 正文（支持代码块、<details> 折叠、[spoiler] 剧透）...")
-        });
-        let command_palette_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("输入指令或板块名称（如：新帖、设置、搜索、主题）...")
         });
         let pm_recipients_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("收件人用户名（多个请用逗号分隔，如: neo, alice）")
@@ -2081,11 +2081,6 @@ impl WorkspaceView {
                 Self::on_composer_body_input_event,
             ),
             cx.subscribe_in(
-                &command_palette_input,
-                window,
-                Self::on_cmd_palette_input_event,
-            ),
-            cx.subscribe_in(
                 &settings_search_input,
                 window,
                 Self::on_settings_search_input_event,
@@ -2190,7 +2185,6 @@ impl WorkspaceView {
             composer: None,
             search_overlay: SearchOverlayState::default(),
             notifications_panel: NotificationsPanelState::default(),
-            command_palette_open: false,
             profile_panel: ProfilePanelState::default(),
             chat_overlay: ChatOverlayState::default(),
             focus_reading_mode: false,
@@ -2281,6 +2275,7 @@ impl WorkspaceView {
             topics_req_gen: 1,
             selected_topic_id: None,
             topic_list_state: ListState::new(0, ListAlignment::Top, px(400.)),
+            global_search_scroll_handle: ScrollHandle::new(),
 
             detail: None,
             detail_loading: false,
@@ -2291,9 +2286,6 @@ impl WorkspaceView {
             detail_req_gen: 0,
             detail_scroll_handle: ScrollHandle::new(),
             last_detail_scroll_y: 0.0,
-            detail_smooth_driver: SmoothScrollDriver::new(),
-            detail_smooth_running: false,
-            smooth_scroll_demo: None,
             timeline_track_bounds: Rc::new(Cell::new(None)),
             timeline_scrub_drag: false,
             timeline_scrub_ratio: None,
@@ -2326,7 +2318,6 @@ impl WorkspaceView {
             last_windowed_bounds: None,
             tab_context_menu: None,
             rail_cat_context_menu: None,
-            command_palette_input,
             pm_recipients_input,
             pm_title_input,
             pm_body_input,
@@ -2392,11 +2383,13 @@ impl WorkspaceView {
             update_status_message: None,
             update_boot_checked: false,
             nested_view_enabled: false,
+            collapsed_nested_posts: HashSet::new(),
             ai_assistant_overlay: AiAssistantOverlayState::default(),
             ai_assistant_prompt_input,
             ai_assistant_scroll_handle: ScrollHandle::new(),
             composer_ai_loading: false,
             ecosystem_overlay: EcosystemOverlayState::default(),
+            eco_oauth_dialog: None,
             eco_cdk_project_input,
             eco_store_search_input,
             downloads_overlay: DownloadsOverlayState::default(),
@@ -2574,9 +2567,7 @@ impl WorkspaceView {
         self.feed_menu_open = false;
         self.lightbox = None;
         self.quoted_post_preview = None;
-        self.search_overlay.open = false;
         self.notifications_panel.open = false;
-        self.command_palette_open = false;
         if self.chat_overlay.open {
             self.chat_overlay.open = false;
             self.message_bus.set_chat_channel(None);
@@ -2594,9 +2585,7 @@ impl WorkspaceView {
         self.user_card_overlay = None;
         self.bookmark_dialog = None;
         self.post_revision_dialog = None;
-        self.smooth_scroll_demo = None;
-        self.ai_assistant_overlay.open = false;
-        self.ecosystem_overlay.open = false;
+        self.eco_oauth_dialog = None;
         self.downloads_overlay.open = false;
         self.tab_context_menu = None;
         self.rail_cat_context_menu = None;
@@ -2618,10 +2607,39 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    pub(crate) fn open_or_focus_inline_global_search(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.search_overlay.open {
+            let q = self.search_query.clone();
+            self.open_global_search_with_query(q, window, cx);
+        } else {
+            let handle = self.global_search_input.read(cx).focus_handle(cx);
+            handle.focus(window, cx);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn toggle_reading_rail(&mut self, cx: &mut Context<Self>) {
         self.reading_rail_visible = !self.reading_rail_visible;
         self.app_settings.show_reading_rail = self.reading_rail_visible;
         self.persist_settings_async();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_ai_drawer_auto_hide_reading_rail(&mut self, cx: &mut Context<Self>) {
+        self.app_settings.ai_drawer_auto_hide_reading_rail =
+            !self.app_settings.ai_drawer_auto_hide_reading_rail;
+        self.persist_settings_async();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_nested_branch_collapse(&mut self, post_id: u64, cx: &mut Context<Self>) {
+        if !self.collapsed_nested_posts.remove(&post_id) {
+            self.collapsed_nested_posts.insert(post_id);
+        }
         cx.notify();
     }
 
@@ -3501,7 +3519,7 @@ impl WorkspaceView {
         }
 
         if matches_shortcut_spec(&self.app_settings.shortcut_search, &event.keystroke) {
-            self.toggle_command_palette(window, cx);
+            self.open_or_focus_inline_global_search(window, cx);
             return true;
         }
         if matches_shortcut_spec(&self.app_settings.shortcut_open_settings, &event.keystroke) {
@@ -3615,17 +3633,14 @@ impl WorkspaceView {
             cx.notify();
             return true;
         }
-        if self.ecosystem_overlay.open {
-            self.ecosystem_overlay.open = false;
+        if self.eco_oauth_dialog.take().is_some() {
             cx.notify();
             return true;
         }
-        if self.ai_assistant_overlay.open {
+        if self.ai_assistant_overlay.resize_drag.take().is_some()
+            || self.ai_assistant_overlay.open
+        {
             self.ai_assistant_overlay.open = false;
-            cx.notify();
-            return true;
-        }
-        if self.smooth_scroll_demo.take().is_some() {
             cx.notify();
             return true;
         }
@@ -3679,16 +3694,6 @@ impl WorkspaceView {
                 return true;
             }
         }
-        if self.command_palette_open {
-            self.command_palette_open = false;
-            cx.notify();
-            return true;
-        }
-        if self.search_overlay.open {
-            self.search_overlay.open = false;
-            cx.notify();
-            return true;
-        }
         if self.notifications_panel.open {
             self.notifications_panel.open = false;
             cx.notify();
@@ -3706,48 +3711,16 @@ impl WorkspaceView {
             cx.notify();
             return true;
         }
+        if self.search_overlay.open {
+            self.close_search_overlay(cx);
+            return true;
+        }
         if self.focus_reading_mode {
             self.focus_reading_mode = false;
             cx.notify();
             return true;
         }
         false
-    }
-
-    pub(crate) fn toggle_command_palette(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let was_open = self.command_palette_open;
-        self.close_all_overlays(cx);
-        self.command_palette_open = !was_open;
-        if self.command_palette_open {
-            self.command_palette_input
-                .update(cx, |s, cx| s.set_value("", window, cx));
-            let handle = self.command_palette_input.read(cx).focus_handle(cx);
-            handle.focus(window, cx);
-        }
-        cx.notify();
-    }
-
-    fn on_cmd_palette_input_event(
-        &mut self,
-        _state: &Entity<InputState>,
-        event: &InputEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if matches!(event, InputEvent::Change) {
-            cx.notify();
-            return;
-        }
-        if matches!(event, InputEvent::PressEnter { .. })
-            && self.command_palette_open
-            && let Some(first) = self.filtered_palette_items(cx).into_iter().next()
-        {
-            self.run_palette_action(first.action, window, cx);
-        }
     }
 
     // --- 个人中心、他人主页与私信 ---
@@ -3865,10 +3838,44 @@ impl WorkspaceView {
         self.load_profile_tab_data(cx);
     }
 
+    pub(crate) fn toggle_pm_box_mode(&mut self, sent_mode: bool, cx: &mut Context<Self>) {
+        if self.profile_panel.pm_sent_mode == sent_mode
+            && self.profile_panel.active_tab == ProfileTab::PrivateMessages
+        {
+            return;
+        }
+        self.profile_panel.pm_sent_mode = sent_mode;
+        self.profile_panel.active_tab = ProfileTab::PrivateMessages;
+        self.load_profile_tab_data(cx);
+    }
+
     pub(crate) fn load_profile_tab_data(&mut self, cx: &mut Context<Self>) {
         let tab = self.profile_panel.active_tab;
-        if matches!(tab, ProfileTab::ReadLater | ProfileTab::LocalHistory) {
+        if matches!(
+            tab,
+            ProfileTab::ReadLater
+                | ProfileTab::LocalHistory
+                | ProfileTab::AccountSecurity
+                | ProfileTab::EcoLdc
+                | ProfileTab::EcoCdk
+        ) {
             self.profile_panel.loading_list = false;
+            if tab == ProfileTab::EcoLdc
+                && self.ecosystem_overlay.ldc_info.is_none()
+                && !self.ecosystem_overlay.ldc_loading
+                && self.ecosystem_overlay.ldc_error.is_none()
+            {
+                self.refresh_ldc_account(cx);
+                return;
+            }
+            if tab == ProfileTab::EcoCdk
+                && self.ecosystem_overlay.cdk_info.is_none()
+                && !self.ecosystem_overlay.cdk_loading
+                && self.ecosystem_overlay.cdk_error.is_none()
+            {
+                self.refresh_cdk_data(cx);
+                return;
+            }
             cx.notify();
             return;
         }
@@ -3890,6 +3897,7 @@ impl WorkspaceView {
 
         let group_filter_mine = self.profile_panel.group_filter_mine;
         let group_query = self.profile_panel.group_search_query.trim().to_string();
+        let pm_sent_mode = self.profile_panel.pm_sent_mode;
         let is_self_user = self
             .current_user
             .as_ref()
@@ -3924,6 +3932,7 @@ impl WorkspaceView {
                 TrustLevel {
                     progress: TrustLevelProgress,
                     err_note: Option<String>,
+                    fetched_summary: Option<UserSummaryStats>,
                 },
             }
 
@@ -3959,51 +3968,66 @@ impl WorkspaceView {
                         })
                     }
                     ProfileTab::TrustLevel => {
+                        let mut fetched_summary = None;
+                        let effective_summary = if let Some(s) = summary_snapshot.clone() {
+                            Some(s)
+                        } else if !target.is_empty() {
+                            if let Ok(sum) = client.fetch_user_summary(&target).await {
+                                fetched_summary = Some(sum.clone());
+                                Some(sum)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+
                         if !is_self_user {
                             let progress = build_fallback_trust_level_progress(
                                 known_tl,
-                                summary_snapshot.as_ref(),
+                                effective_summary.as_ref(),
                                 Some("connect.linux.do 仅展示当前登录账号的精确升级明细，以下为公开统计估算"),
                             );
                             return Ok(TabRes::TrustLevel {
                                 progress,
                                 err_note: None,
+                                fetched_summary,
                             });
                         }
                         match client.fetch_connect_trust_level(known_tl).await {
                             Ok(progress) => Ok(TabRes::TrustLevel {
                                 progress,
                                 err_note: None,
+                                fetched_summary,
                             }),
                             Err(err) => {
                                 let msg = err.to_string();
                                 let progress = build_fallback_trust_level_progress(
                                     known_tl,
-                                    summary_snapshot.as_ref(),
+                                    effective_summary.as_ref(),
                                     Some(&format!("连接站拉取受限（{msg}），已自动回退到论坛公开统计估算")),
                                 );
                                 Ok(TabRes::TrustLevel {
                                     progress,
                                     err_note: Some(msg),
+                                    fetched_summary,
                                 })
                             }
                         }
                     }
-                    ProfileTab::PmInbox => {
-                        let page = client.fetch_private_messages(&target, false, 0).await?;
-                        Ok(TabRes::Topics(page.topics))
-                    }
-                    ProfileTab::PmSent => {
-                        let page = client.fetch_private_messages(&target, true, 0).await?;
+                    ProfileTab::PrivateMessages => {
+                        let page = client.fetch_private_messages(&target, pm_sent_mode, 0).await?;
                         Ok(TabRes::Topics(page.topics))
                     }
                     ProfileTab::CloudHistory => {
                         let page = client.fetch_browsing_history(0).await?;
                         Ok(TabRes::Topics(page.topics))
                     }
-                    ProfileTab::ReadLater | ProfileTab::LocalHistory => {
-                        Ok(TabRes::Topics(Vec::new()))
-                    }
+                    ProfileTab::ReadLater
+                    | ProfileTab::LocalHistory
+                    | ProfileTab::AccountSecurity
+                    | ProfileTab::EcoLdc
+                    | ProfileTab::EcoCdk => Ok(TabRes::Topics(Vec::new())),
                 }
             })
             .await
@@ -4031,7 +4055,14 @@ impl WorkspaceView {
                         view.profile_panel.groups = groups;
                         view.profile_panel.group_has_more = has_more;
                     }
-                    Ok(TabRes::TrustLevel { progress, err_note }) => {
+                    Ok(TabRes::TrustLevel {
+                        progress,
+                        err_note,
+                        fetched_summary,
+                    }) => {
+                        if let Some(sum) = fetched_summary {
+                            view.profile_panel.summary = Some(sum);
+                        }
                         view.profile_panel.trust_progress = Some(progress);
                         view.profile_panel.trust_error = err_note;
                     }
@@ -4122,7 +4153,9 @@ impl WorkspaceView {
                             view.show_notice("站内私信已发送成功", cx);
                             if let Some(tid) = out.topic_id {
                                 view.select_topic(tid, Some(1), cx);
-                            } else if view.profile_panel.active_tab == ProfileTab::PmSent {
+                            } else if view.profile_panel.active_tab == ProfileTab::PrivateMessages
+                                && view.profile_panel.pm_sent_mode
+                            {
                                 view.load_profile_tab_data(cx);
                             }
                         }
@@ -5294,7 +5327,11 @@ impl WorkspaceView {
 
             client.apply_session(&session);
             let session_for_main = session.clone();
-            let _ = spawn_blocking_io(&tokio_rt, move || save_session(&session_for_main)).await;
+            let _ = spawn_blocking_io(&tokio_rt, move || {
+                let _ = delete_eco_cookies();
+                save_session(&session_for_main)
+            })
+            .await;
 
             let user_res = spawn_tokio(&tokio_rt, async move {
                 let _ = client.refresh_csrf_token().await;
@@ -5306,6 +5343,7 @@ impl WorkspaceView {
             let _ = this.update(cx, |view, cx| match user_res {
                 Ok(Some(user)) => {
                     view.set_current_user(Some(user.clone()));
+                    view.clear_ecosystem_session_state();
                     view.sync_self_profile_tab_after_auth(cx);
                     view.local_state.active_account = Some(user.username.clone());
                     view.persist_current_account_slot();
@@ -5411,7 +5449,9 @@ impl WorkspaceView {
                 WorkspaceTabKind::Topic(_) => {
                     prev_tab.scroll_y = f32::from(self.detail_scroll_handle.offset().y);
                 }
-                WorkspaceTabKind::Profile(_) | WorkspaceTabKind::Settings => {}
+                WorkspaceTabKind::Profile(_)
+                | WorkspaceTabKind::Settings
+                | WorkspaceTabKind::LdStore => {}
             }
         }
         if let WorkspaceTabKind::Topic(prev_tid) = prev_kind
@@ -5510,6 +5550,8 @@ impl WorkspaceView {
         if self.active_tab.as_ref() == Some(&kind) {
             return;
         }
+        self.ai_assistant_overlay.open = false;
+        self.ai_assistant_overlay.resize_drag = None;
         if !self.nav_restoring {
             self.record_nav_snapshot();
         }
@@ -5610,7 +5652,35 @@ impl WorkspaceView {
                 self.refresh_media_cache_stats(cx);
                 cx.notify();
             }
+            WorkspaceTabKind::LdStore => {
+                self.flush_reading_timings();
+                self.upsert_open_tab(WorkspaceTabKind::LdStore, "LD 士多", "ld-store");
+                self.active_tab = Some(WorkspaceTabKind::LdStore);
+                if self.ecosystem_overlay.store_products.is_empty()
+                    && !self.ecosystem_overlay.store_loading
+                {
+                    self.refresh_ld_store(true, cx);
+                }
+                cx.notify();
+            }
         }
+    }
+
+    pub(crate) fn clear_ecosystem_session_state(&mut self) {
+        self.ecosystem_overlay.ldc_info = None;
+        self.ecosystem_overlay.ldc_error = None;
+        self.ecosystem_overlay.cdk_info = None;
+        self.ecosystem_overlay.cdk_received.clear();
+        self.ecosystem_overlay.cdk_project = None;
+        self.ecosystem_overlay.cdk_error = None;
+        self.eco_oauth_dialog = None;
+    }
+
+    pub(crate) fn open_ld_store_tab(&mut self, cx: &mut Context<Self>) {
+        if !self.nav_restoring && self.active_tab.as_ref() != Some(&WorkspaceTabKind::LdStore) {
+            self.record_nav_snapshot();
+        }
+        self.switch_workspace_tab(WorkspaceTabKind::LdStore, cx);
     }
 
     pub(crate) fn close_workspace_tab(
@@ -5708,6 +5778,8 @@ impl WorkspaceView {
 
     fn apply_nav_snapshot(&mut self, snap: NavSnapshot, cx: &mut Context<Self>) {
         self.nav_restoring = true;
+        self.ai_assistant_overlay.open = false;
+        self.ai_assistant_overlay.resize_drag = None;
         match snap.tab {
             WorkspaceTabKind::Topic(tid) => {
                 let cached_or_open = self.topic_detail_cache.contains_key(&tid)
@@ -5749,6 +5821,9 @@ impl WorkspaceView {
                 } else {
                     self.open_settings_panel(cx);
                 }
+            }
+            WorkspaceTabKind::LdStore => {
+                self.open_ld_store_tab(cx);
             }
         }
         self.nav_restoring = false;
@@ -6180,6 +6255,30 @@ impl WorkspaceView {
         let handle = self.composer_body_input.read(cx).focus_handle(cx);
         handle.focus(window, cx);
         cx.notify();
+    }
+
+    pub(crate) fn ensure_topic_reply_composer_open(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(active) = &self.detail else {
+            return false;
+        };
+        let topic_id = active.data.id;
+        let already_replying_topic = matches!(
+            &self.composer,
+            Some(c) if matches!(c.mode, ComposerMode::Reply { topic_id: cid, .. } if cid == topic_id)
+        );
+        if already_replying_topic {
+            self.composer_minimized = false;
+            return true;
+        }
+        self.open_reply_composer(None, None, window, cx);
+        matches!(
+            &self.composer,
+            Some(c) if matches!(c.mode, ComposerMode::Reply { topic_id: cid, .. } if cid == topic_id)
+        )
     }
 
     pub(crate) fn open_edit_post_composer(
@@ -6633,7 +6732,7 @@ impl WorkspaceView {
         .detach();
     }
 
-    fn upload_composer_bytes_with_placeholder(
+    pub(crate) fn upload_composer_bytes_with_placeholder(
         &mut self,
         filename: String,
         explicit_mime: Option<String>,
@@ -8932,24 +9031,13 @@ impl WorkspaceView {
         }
     }
 
-    pub(crate) fn open_global_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let was_open = self.search_overlay.open;
-        self.close_all_overlays(cx);
-        self.search_overlay.open = !was_open;
-        if self.search_overlay.open {
-            let handle = self.global_search_input.read(cx).focus_handle(cx);
-            handle.focus(window, cx);
-        }
-        cx.notify();
-    }
-
     pub(crate) fn open_global_search_with_query(
         &mut self,
         initial_query: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_all_overlays(cx);
+        self.close_floating_overlays_only();
         self.search_overlay.open = true;
         let trimmed = initial_query.trim().to_string();
         if !trimmed.is_empty() {
@@ -9576,6 +9664,11 @@ impl WorkspaceView {
                 Ok(Ok(Some(session))) => {
                     had_saved_auth = session.cookies.iter().any(|c| c.name == "_t");
                     client.apply_session(&session);
+                    if let Ok(Ok(eco_cookies)) = spawn_blocking_io(&tokio_rt, load_eco_cookies).await
+                        && !eco_cookies.is_empty()
+                    {
+                        client.merge_cookies(&eco_cookies);
+                    }
                     if let Some(name) = session.username.as_deref() {
                         restored_notice = Some(format!("已恢复本地会话 @{name}，正在同步数据..."));
                     }
@@ -9984,7 +10077,11 @@ impl WorkspaceView {
         if filter == TopicFeedFilter::Following && !self.require_login("查看关注动态", cx) {
             return;
         }
+        if self.search_overlay.open {
+            self.search_overlay.open = false;
+        }
         if self.feed_filter == filter && !self.topics.is_empty() && self.cf_challenge_url.is_none() {
+            cx.notify();
             return;
         }
         self.feed_filter = filter;
@@ -10008,10 +10105,14 @@ impl WorkspaceView {
     }
 
     pub(crate) fn select_category(&mut self, category_id: Option<u32>, cx: &mut Context<Self>) {
+        if self.search_overlay.open {
+            self.search_overlay.open = false;
+        }
         if self.selected_category_id == category_id
             && !self.topics.is_empty()
             && self.cf_challenge_url.is_none()
         {
+            cx.notify();
             return;
         }
         self.selected_category_id = category_id;
@@ -10022,6 +10123,9 @@ impl WorkspaceView {
     }
 
     pub(crate) fn toggle_tag(&mut self, tag: String, cx: &mut Context<Self>) {
+        if self.search_overlay.open {
+            self.search_overlay.open = false;
+        }
         if self.selected_tag.as_deref() == Some(tag.as_str()) {
             self.selected_tag = None;
         } else {
@@ -10065,6 +10169,7 @@ impl WorkspaceView {
             Some(WorkspaceTabKind::Profile(_)) => {
                 self.profile_panel.loading_header || self.profile_panel.loading_list
             }
+            Some(WorkspaceTabKind::LdStore) => self.ecosystem_overlay.store_loading,
             Some(WorkspaceTabKind::Settings) | None => self.topics_loading,
         }
     }
@@ -10089,6 +10194,9 @@ impl WorkspaceView {
                 self.refresh_media_cache_stats(cx);
                 self.show_notice("设置与本地缓存统计已刷新", cx);
                 cx.notify();
+            }
+            Some(WorkspaceTabKind::LdStore) => {
+                self.refresh_ld_store(true, cx);
             }
             None => self.refresh_all(cx),
         }
@@ -10550,6 +10658,10 @@ impl WorkspaceView {
             self.record_nav_snapshot();
         }
 
+        if self.selected_topic_id != Some(topic_id) {
+            self.ai_assistant_overlay.open = false;
+            self.ai_assistant_overlay.resize_drag = None;
+        }
         self.active_tab = Some(WorkspaceTabKind::Topic(topic_id));
         self.selected_topic_id = Some(topic_id);
         self.message_bus.set_topic(Some(topic_id));
@@ -10571,6 +10683,7 @@ impl WorkspaceView {
         self.expanded_post_images.clear();
         self.expanded_post_replies.clear();
         self.loading_post_replies.clear();
+        self.collapsed_nested_posts.clear();
         self.toggled_details_blocks.clear();
         self.revealed_spoiler_blocks.clear();
         self.poll_pending_selections.clear();
@@ -10580,8 +10693,6 @@ impl WorkspaceView {
         self.jump_req_gen = self.jump_req_gen.wrapping_add(1);
         self.last_detail_scroll_y = 0.0;
         self.pending_scroll_y = None;
-        self.detail_smooth_driver.reset();
-        self.detail_smooth_running = false;
         if let Some(topic) = self.topics.iter_mut().find(|t| t.id == topic_id) {
             topic.unseen = false;
             topic.new_posts = 0;
@@ -11799,6 +11910,7 @@ impl WorkspaceView {
     pub(crate) fn logout(&mut self, cx: &mut Context<Self>) {
         self.flush_reading_timings();
         self.client.clear_session();
+        self.clear_ecosystem_session_state();
         self.set_current_user(None);
         self.sync_self_profile_tab_after_auth(cx);
         self.composer = None;
@@ -11827,6 +11939,7 @@ impl WorkspaceView {
         cx.spawn(async move |_, _| {
             let res = spawn_blocking_io(&tokio_rt, || {
                 let cred_res = clear_session();
+                let _ = delete_eco_cookies();
                 let _ = std::fs::remove_dir_all(webview2_user_data_dir());
                 cred_res
             })
@@ -11984,6 +12097,7 @@ impl Render for WorkspaceView {
         let topic_width = px(self.topic_list_width);
         let is_dragging_composer = self.composer_resize_drag.is_some();
         let is_scrubbing_timeline = self.timeline_scrub_drag;
+        let is_dragging_ai_drawer = self.ai_assistant_overlay.resize_drag.is_some();
 
         v_flex()
             .id("workspace-root")
@@ -12004,28 +12118,36 @@ impl Render for WorkspaceView {
                     view.navigate_forward(cx);
                 }),
             )
-            .when(is_dragging_composer || is_scrubbing_timeline, |el| {
-                el.on_mouse_move(cx.listener(|view, ev: &MouseMoveEvent, _, cx| {
-                    if ev.pressed_button != Some(MouseButton::Left) {
-                        view.end_composer_resize_drag(cx);
-                        view.end_timeline_scrub(cx);
-                        return;
-                    }
-                    if view.composer_resize_drag.is_some() {
-                        view.update_composer_resize_drag(f32::from(ev.position.y), cx);
-                    }
-                    if view.timeline_scrub_drag {
-                        view.update_timeline_scrub(f32::from(ev.position.y), cx);
-                    }
-                }))
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(|view, _, _, cx| {
-                        view.end_composer_resize_drag(cx);
-                        view.end_timeline_scrub(cx);
-                    }),
-                )
-            })
+            .when(
+                is_dragging_composer || is_scrubbing_timeline || is_dragging_ai_drawer,
+                |el| {
+                    el.on_mouse_move(cx.listener(|view, ev: &MouseMoveEvent, _, cx| {
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            view.end_composer_resize_drag(cx);
+                            view.end_timeline_scrub(cx);
+                            view.end_ai_drawer_resize_drag(cx);
+                            return;
+                        }
+                        if view.composer_resize_drag.is_some() {
+                            view.update_composer_resize_drag(f32::from(ev.position.y), cx);
+                        }
+                        if view.timeline_scrub_drag {
+                            view.update_timeline_scrub(f32::from(ev.position.y), cx);
+                        }
+                        if view.ai_assistant_overlay.resize_drag.is_some() {
+                            view.update_ai_drawer_resize_drag(f32::from(ev.position.x), cx);
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|view, _, _, cx| {
+                            view.end_composer_resize_drag(cx);
+                            view.end_timeline_scrub(cx);
+                            view.end_ai_drawer_resize_drag(cx);
+                        }),
+                    )
+                },
+            )
             .child(self.render_title_bar(cx))
             .child(
                 div()
@@ -12034,48 +12156,57 @@ impl Render for WorkspaceView {
                     .min_h_0()
                     .w_full()
                     .overflow_hidden()
-                    .child(if focus_only {
-                        div()
-                            .size_full()
-                            .min_w_0()
-                            .child(self.render_detail_panel(cx))
-                            .into_any_element()
-                    } else {
+                    .child(
                         h_flex()
                             .size_full()
-                            .child(self.render_navigation_rail(cx))
-                            .child(
-                                div().flex_1().min_w_0().h_full().child(
-                                    h_resizable("cfluxdo-master-detail-split")
-                                        .with_state(&self.master_detail_split)
-                                        .on_resize({
-                                            let weak = cx.weak_entity();
-                                            move |state, _, cx| {
-                                                if let Some(first) = state.read(cx).sizes().first() {
-                                                    let w = f32::from(*first);
-                                                    let _ = weak.update(cx, |view, _| {
-                                                        view.save_topic_list_width(w);
-                                                    });
-                                                }
-                                            }
-                                        })
-                                        .child(
-                                            resizable_panel()
-                                                .size(topic_width)
-                                                .size_range(px(330.)..px(600.))
-                                                .fixed()
-                                                .child(self.render_topic_list_panel(cx)),
-                                        )
-                                        .child(
-                                            resizable_panel()
-                                                .size_range(px(420.)..Pixels::MAX)
-                                                .child(self.render_detail_panel(cx)),
+                            .child(div().flex_1().min_w_0().h_full().child(if focus_only {
+                                div()
+                                    .size_full()
+                                    .min_w_0()
+                                    .child(self.render_detail_panel(cx))
+                                    .into_any_element()
+                            } else {
+                                h_flex()
+                                    .size_full()
+                                    .child(self.render_navigation_rail(cx))
+                                    .child(
+                                        div().flex_1().min_w_0().h_full().child(
+                                            h_resizable("cfluxdo-master-detail-split")
+                                                .with_state(&self.master_detail_split)
+                                                .on_resize({
+                                                    let weak = cx.weak_entity();
+                                                    move |state, _, cx| {
+                                                        if let Some(first) =
+                                                            state.read(cx).sizes().first()
+                                                        {
+                                                            let w = f32::from(*first);
+                                                            let _ = weak.update(cx, |view, _| {
+                                                                view.save_topic_list_width(w);
+                                                            });
+                                                        }
+                                                    }
+                                                })
+                                                .child(
+                                                    resizable_panel()
+                                                        .size(topic_width)
+                                                        .size_range(px(330.)..px(600.))
+                                                        .fixed()
+                                                        .child(self.render_topic_list_panel(cx)),
+                                                )
+                                                .child(
+                                                    resizable_panel()
+                                                        .size_range(px(420.)..Pixels::MAX)
+                                                        .child(self.render_detail_panel(cx)),
+                                                ),
                                         ),
-                                ),
-                            )
-                            .into_any_element()
-                    })
-                    .children(self.render_overlays(cx)),
+                                    )
+                                    .into_any_element()
+                            }))
+                            .when(self.ai_assistant_overlay.open, |row| {
+                                row.child(self.render_ai_assistant_drawer(&palette, cx))
+                            }),
+                    )
+                    .children(self.render_overlays(window, cx)),
             )
     }
 }

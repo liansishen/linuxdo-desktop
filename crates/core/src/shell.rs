@@ -220,6 +220,468 @@ fn open_with_shell_execute(target: &str, err_prefix: &str) -> Result<()> {
     Ok(())
 }
 
+/// 规整 AI 截图文本排版，清理多余空行并将无序列表前缀美化为圆点。
+fn normalize_ai_card_text(raw: &str, max_chars: usize) -> String {
+    let mut lines = Vec::new();
+    let mut prev_blank = false;
+    for raw_line in raw.replace("\r\n", "\n").lines() {
+        let trimmed_end = raw_line.trim_end();
+        let trimmed = trimmed_end.trim();
+        if trimmed.is_empty() {
+            if !prev_blank && !lines.is_empty() {
+                lines.push(String::new());
+            }
+            prev_blank = true;
+            continue;
+        }
+        prev_blank = false;
+        if let Some(rest) = trimmed_end.strip_prefix("- ") {
+            lines.push(format!("• {rest}"));
+        } else if let Some(rest) = trimmed_end.strip_prefix("* ") {
+            lines.push(format!("• {rest}"));
+        } else {
+            lines.push(trimmed_end.to_string());
+        }
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    let joined = lines.join("\r\n");
+    let count = joined.chars().count();
+    if count <= max_chars {
+        joined
+    } else {
+        let mut clipped: String = joined.chars().take(max_chars).collect();
+        clipped.push_str("\r\n…（内容较长，完整内容可在 AI 助手面板查看）");
+        clipped
+    }
+}
+
+/// 将 AI 回复卡片渲染为 RGBA8888 像素缓冲区 `(width, height, rgba_bytes)`。
+/// 仅供上层编码为 PNG 并作为图片上传到回复框（禁止将 AI 文本直接插入编辑器）。
+pub fn render_ai_reply_card_rgba(
+    title: &str,
+    question: Option<&str>,
+    reply_markdown: &str,
+    dark_mode: bool,
+) -> Result<(u32, u32, Vec<u8>)> {
+    #[cfg(windows)]
+    {
+        render_ai_reply_card_rgba_win32(title, question, reply_markdown, dark_mode)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (title, question, reply_markdown);
+        let (w, h) = (760u32, 240u32);
+        let fill: [u8; 4] = if dark_mode {
+            [24, 32, 48, 255]
+        } else {
+            [255, 255, 255, 255]
+        };
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..(w * h) {
+            rgba.extend_from_slice(&fill);
+        }
+        Ok((w, h, rgba))
+    }
+}
+
+#[cfg(windows)]
+fn render_ai_reply_card_rgba_win32(
+    title: &str,
+    question: Option<&str>,
+    reply_markdown: &str,
+    dark_mode: bool,
+) -> Result<(u32, u32, Vec<u8>)> {
+    use std::ffi::c_void;
+    use windows::Win32::{
+        Foundation::{COLORREF, RECT},
+        Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+            CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET,
+            DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_EDITCONTROL, DT_NOPREFIX,
+            DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, FillRect, GdiFlush, HBITMAP,
+            HBRUSH, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, SelectObject, SetBkMode,
+            SetTextColor, TRANSPARENT,
+        },
+    };
+
+    const fn rgb_ref(r: u8, g: u8, b: u8) -> COLORREF {
+        COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
+    }
+
+    struct DcGuard(HDC);
+    impl Drop for DcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = DeleteDC(self.0);
+                }
+            }
+        }
+    }
+
+    struct FontGuard(HFONT);
+    impl Drop for FontGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = DeleteObject(self.0.into());
+                }
+            }
+        }
+    }
+
+    struct BitmapGuard(HBITMAP);
+    impl Drop for BitmapGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = DeleteObject(self.0.into());
+                }
+            }
+        }
+    }
+
+    fn create_font(px: i32, weight: i32) -> HFONT {
+        unsafe {
+            CreateFontW(
+                -px,
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                DEFAULT_PITCH.0 as u32,
+                windows_core::w!("Microsoft YaHei UI"),
+            )
+        }
+    }
+
+    fn measure_text(hdc: HDC, font: HFONT, text: &str, max_width: i32) -> i32 {
+        if text.trim().is_empty() {
+            return 0;
+        }
+        let mut units: Vec<u16> = text.encode_utf16().collect();
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: max_width.max(120),
+            bottom: 0,
+        };
+        unsafe {
+            let prev = SelectObject(hdc, font.into());
+            DrawTextW(
+                hdc,
+                &mut units,
+                &mut rc,
+                DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL,
+            );
+            let _ = SelectObject(hdc, prev);
+        }
+        (rc.bottom - rc.top).max(20)
+    }
+
+    fn draw_text(hdc: HDC, font: HFONT, text: &str, mut rc: RECT, color: COLORREF) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let mut units: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let prev = SelectObject(hdc, font.into());
+            let _ = SetTextColor(hdc, color);
+            DrawTextW(
+                hdc,
+                &mut units,
+                &mut rc,
+                DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL,
+            );
+            let _ = SelectObject(hdc, prev);
+        }
+    }
+
+    fn fill_rect(hdc: HDC, rc: RECT, color: COLORREF) {
+        unsafe {
+            let brush: HBRUSH = CreateSolidBrush(color);
+            if !brush.is_invalid() {
+                let _ = FillRect(hdc, &rc, brush);
+                let _ = DeleteObject(brush.into());
+            }
+        }
+    }
+
+    let card_width = 760i32;
+    let outer_pad = 16i32;
+    let inner_pad = 24i32;
+    let content_width = card_width - outer_pad * 2 - inner_pad * 2;
+
+    let clean_title = if title.trim().is_empty() {
+        "AI 助手回复".to_string()
+    } else {
+        normalize_ai_card_text(title, 120)
+    };
+    let clean_question = question
+        .map(|q| normalize_ai_card_text(q, 320))
+        .filter(|q| !q.is_empty());
+    let clean_body = {
+        let s = normalize_ai_card_text(reply_markdown, 6000);
+        if s.is_empty() {
+            "（无内容）".to_string()
+        } else {
+            s
+        }
+    };
+
+    let dc = DcGuard(unsafe { CreateCompatibleDC(None) });
+    if dc.0.is_invalid() {
+        bail!("创建 GDI 兼容设备上下文失败");
+    }
+
+    let title_font = FontGuard(create_font(18, 700));
+    let question_font = FontGuard(create_font(14, 400));
+    let body_font = FontGuard(create_font(15, 400));
+    let meta_font = FontGuard(create_font(12, 400));
+
+    let title_h = measure_text(dc.0, title_font.0, &clean_title, content_width).max(26);
+    let q_h = clean_question
+        .as_deref()
+        .map(|q| measure_text(dc.0, question_font.0, q, content_width - 20))
+        .unwrap_or(0);
+    let body_h = measure_text(dc.0, body_font.0, &clean_body, content_width).max(32);
+
+    let q_block_h = if q_h > 0 { q_h + 20 + 12 } else { 0 };
+    let total_inner_h =
+        inner_pad + title_h + 12 + 1 + 14 + q_block_h + body_h + 18 + 20 + inner_pad;
+    let total_height = (outer_pad * 2 + total_inner_h).clamp(180, 2600);
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: card_width,
+            biHeight: -total_height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+    let dib = BitmapGuard(unsafe {
+        CreateDIBSection(
+            Some(dc.0),
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits_ptr,
+            None,
+            0,
+        )
+        .map_err(|e| anyhow::anyhow!("创建 AI 回复截图位图失败: {e}"))?
+    });
+    if bits_ptr.is_null() {
+        bail!("创建 AI 回复截图位图缓冲区为空");
+    }
+
+    let prev_bmp: HGDIOBJ = unsafe { SelectObject(dc.0, dib.0.into()) };
+    unsafe {
+        let _ = SetBkMode(dc.0, TRANSPARENT);
+    }
+
+    let (outer_bg, border_bg, card_bg, accent, q_bg, q_fg, title_fg, body_fg, meta_fg) =
+        if dark_mode {
+            (
+                rgb_ref(15, 23, 42),
+                rgb_ref(51, 65, 85),
+                rgb_ref(24, 32, 48),
+                rgb_ref(56, 189, 248),
+                rgb_ref(30, 41, 59),
+                rgb_ref(147, 197, 253),
+                rgb_ref(241, 245, 249),
+                rgb_ref(226, 232, 240),
+                rgb_ref(148, 163, 184),
+            )
+        } else {
+            (
+                rgb_ref(241, 245, 249),
+                rgb_ref(203, 213, 225),
+                rgb_ref(255, 255, 255),
+                rgb_ref(37, 99, 235),
+                rgb_ref(239, 246, 255),
+                rgb_ref(30, 64, 175),
+                rgb_ref(15, 23, 42),
+                rgb_ref(30, 41, 59),
+                rgb_ref(100, 116, 139),
+            )
+        };
+
+    // 1. 外层画布底色、1px 卡片边框、内部卡片底色与顶部强调条
+    fill_rect(
+        dc.0,
+        RECT {
+            left: 0,
+            top: 0,
+            right: card_width,
+            bottom: total_height,
+        },
+        outer_bg,
+    );
+    fill_rect(
+        dc.0,
+        RECT {
+            left: outer_pad - 1,
+            top: outer_pad - 1,
+            right: card_width - outer_pad + 1,
+            bottom: total_height - outer_pad + 1,
+        },
+        border_bg,
+    );
+    fill_rect(
+        dc.0,
+        RECT {
+            left: outer_pad,
+            top: outer_pad,
+            right: card_width - outer_pad,
+            bottom: total_height - outer_pad,
+        },
+        card_bg,
+    );
+    fill_rect(
+        dc.0,
+        RECT {
+            left: outer_pad,
+            top: outer_pad,
+            right: card_width - outer_pad,
+            bottom: outer_pad + 4,
+        },
+        accent,
+    );
+
+    let x0 = outer_pad + inner_pad;
+    let x1 = card_width - outer_pad - inner_pad;
+    let mut y = outer_pad + inner_pad;
+
+    draw_text(
+        dc.0,
+        title_font.0,
+        &clean_title,
+        RECT {
+            left: x0,
+            top: y,
+            right: x1,
+            bottom: y + title_h + 4,
+        },
+        title_fg,
+    );
+    y += title_h + 12;
+
+    fill_rect(
+        dc.0,
+        RECT {
+            left: x0,
+            top: y,
+            right: x1,
+            bottom: y + 1,
+        },
+        border_bg,
+    );
+    y += 15;
+
+    if let Some(q_text) = clean_question.as_deref() {
+        let q_box_bottom = y + q_h + 20;
+        fill_rect(
+            dc.0,
+            RECT {
+                left: x0,
+                top: y,
+                right: x1,
+                bottom: q_box_bottom,
+            },
+            q_bg,
+        );
+        fill_rect(
+            dc.0,
+            RECT {
+                left: x0,
+                top: y,
+                right: x0 + 3,
+                bottom: q_box_bottom,
+            },
+            accent,
+        );
+        draw_text(
+            dc.0,
+            question_font.0,
+            q_text,
+            RECT {
+                left: x0 + 12,
+                top: y + 10,
+                right: x1 - 8,
+                bottom: q_box_bottom - 8,
+            },
+            q_fg,
+        );
+        y = q_box_bottom + 12;
+    }
+
+    let footer_top = total_height - outer_pad - inner_pad - 20;
+    let body_bottom = (footer_top - 10).max(y + 32);
+    draw_text(
+        dc.0,
+        body_font.0,
+        &clean_body,
+        RECT {
+            left: x0,
+            top: y,
+            right: x1,
+            bottom: body_bottom,
+        },
+        body_fg,
+    );
+
+    draw_text(
+        dc.0,
+        meta_font.0,
+        "LINUX DO · AI 助手生成截图",
+        RECT {
+            left: x0,
+            top: footer_top,
+            right: x1,
+            bottom: footer_top + 20,
+        },
+        meta_fg,
+    );
+
+    unsafe {
+        let _ = GdiFlush();
+        let _ = SelectObject(dc.0, prev_bmp);
+    }
+
+    let pixel_count = (card_width as usize) * (total_height as usize);
+    let bgra = unsafe { std::slice::from_raw_parts(bits_ptr as *const u8, pixel_count * 4) };
+    let mut rgba = vec![0u8; pixel_count * 4];
+    // Win32 DrawTextW 会在 32 位 DIB 的 alpha 字节写入 0，必须强制归 255 确保 PNG 完全不透明。
+    for (src, dst) in bgra
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgba.as_chunks_mut::<4>().0.iter_mut())
+    {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+        dst[3] = 255;
+    }
+
+    Ok((card_width as u32, total_height as u32, rgba))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,5 +727,31 @@ mod tests {
         assert_eq!(&dib[48..56], &[0, 0, 255, 255, 0, 255, 0, 128]);
         assert!(build_dib_bytes(0, 2, &rgba).is_err());
         assert!(build_dib_bytes(2, 2, &[0u8; 4]).is_err());
+    }
+
+    #[test]
+    fn renders_ai_reply_card_with_opaque_rgba_pixels() {
+        let (w, h, rgba) = render_ai_reply_card_rgba(
+            "AI 总结与解答",
+            Some("如何排查 302 重定向？"),
+            "1. 检查默认 Redirect 策略\n- 使用控制跳转跟踪 Location\n- 保存各域 Cookie",
+            false,
+        )
+        .expect("应成功渲染 AI 回复卡片");
+        assert!(w >= 700 && h >= 180);
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        assert!(rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+
+        let (dw, dh, dark_rgba) = render_ai_reply_card_rgba(
+            "AI 翻译",
+            None,
+            "Hello world",
+            true,
+        )
+        .expect("暗色主题卡片应正常渲染");
+        assert_eq!(dw, w);
+        assert!(dh >= 180);
+        assert!(dark_rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+        assert_ne!(&rgba[0..16], &dark_rgba[0..16]);
     }
 }

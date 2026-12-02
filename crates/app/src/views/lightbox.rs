@@ -54,6 +54,7 @@ impl WorkspaceView {
         Some(
             div()
                 .id("lightbox-backdrop")
+                .occlude()
                 .absolute()
                 .inset_0()
                 .bg(rgba(0x0B0B0CE8))
@@ -441,6 +442,7 @@ impl WorkspaceView {
         Some(
             div()
                 .id("quoted-preview-backdrop")
+                .occlude()
                 .absolute()
                 .inset_0()
                 .bg(rgba(0x00000072))

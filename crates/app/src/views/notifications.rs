@@ -51,6 +51,7 @@ impl WorkspaceView {
         Some(
             div()
                 .id("notifications-backdrop")
+                .occlude()
                 .absolute()
                 .inset_0()
                 .bg(rgba(0x00000038))

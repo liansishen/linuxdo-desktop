@@ -8,7 +8,7 @@ use std::{
 
 use gpui_kit::{
     AnyElement, App, Bounds, ClickEvent, Context, InteractiveElement as _, IntoElement, MouseButton,
-    MouseDownEvent, ObjectFit, ParentElement as _, Pixels, Refineable as _, ScrollEvent,
+    MouseDownEvent, ObjectFit, ParentElement as _, Pixels, Refineable as _,
     SharedString, StatefulInteractiveElement as _, Styled, StyledImage as _, WeakEntity,
     assets::IconName as LucideIcon,
     component::{
@@ -47,6 +47,15 @@ use crate::{
         strip_html_plain_text,
     },
 };
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct NestedDisplayMeta {
+    pub active: bool,
+    pub depth: usize,
+    pub direct_children: usize,
+    pub is_collapsed: bool,
+    pub hidden_descendants: usize,
+}
 
 /// 2×5 悬浮表情面板常用表情列表（id, 中文说明）。
 pub(crate) const QUICK_REACTIONS: [(&str, &str); 10] = [
@@ -173,6 +182,9 @@ impl WorkspaceView {
                 Some(WorkspaceTabKind::Settings) => {
                     self.render_settings_tab_view(&palette, cx)
                 }
+                Some(WorkspaceTabKind::LdStore) => {
+                    self.render_ld_store_tab_view(&palette, cx)
+                }
                 None | Some(WorkspaceTabKind::Topic(_)) => h_flex()
                     .flex_1()
                     .w_full()
@@ -273,20 +285,14 @@ impl WorkspaceView {
                                                             .justify_center()
                                                             .px_6()
                                                             .py_5()
-                                                            .when(self.app_settings.smooth_scroll_enabled, |el| {
-                                                                el.on_scroll(cx.listener(
-                                                                    |view, ev: &ScrollEvent, window, cx| {
-                                                                        view.handle_detail_smooth_scroll(
-                                                                            ev, window, cx,
-                                                                        );
-                                                                        cx.stop_propagation();
-                                                                    },
-                                                                ))
-                                                            })
                                                             .child(
                                                                 v_flex()
                                                                     .w_full()
-                                                                    .max_w(px(800.))
+                                                                    .max_w(px(if self.nested_view_enabled {
+                                                                        920.
+                                                                    } else {
+                                                                        800.
+                                                                    }))
                                                                     .min_w_0()
                                                                     .child(self.render_topic_header(
                                                                         detail,
@@ -366,18 +372,36 @@ impl WorkspaceView {
                                                                         let mut divider_inserted = false;
                                                                         let pangu_on = self.app_settings.display_pangu_spacing;
                                                                         let current_uname = self.current_user.as_ref().map(|u| u.username.as_str());
-                                                                        let display_rows: Vec<(usize, &RenderedPost)> =
+                                                                        let display_rows: Vec<(NestedDisplayMeta, &RenderedPost)> =
                                                                             if self.nested_view_enabled {
-                                                                                build_nested_rendered_rows(&visible_posts, 4)
-                                                                                    .into_iter()
-                                                                                    .map(|r| (r.depth, r.rendered))
-                                                                                    .collect()
+                                                                                build_nested_rendered_rows(
+                                                                                    &visible_posts,
+                                                                                    4,
+                                                                                    &self.collapsed_nested_posts,
+                                                                                )
+                                                                                .into_iter()
+                                                                                .map(|r| {
+                                                                                    (
+                                                                                        NestedDisplayMeta {
+                                                                                            active: true,
+                                                                                            depth: r.depth,
+                                                                                            direct_children: r.direct_children,
+                                                                                            is_collapsed: r.is_collapsed,
+                                                                                            hidden_descendants: r.hidden_descendants,
+                                                                                        },
+                                                                                        r.rendered,
+                                                                                    )
+                                                                                })
+                                                                                .collect()
                                                                             } else {
-                                                                                visible_posts.into_iter().map(|rp| (0, rp)).collect()
+                                                                                visible_posts
+                                                                                    .into_iter()
+                                                                                    .map(|rp| (NestedDisplayMeta::default(), rp))
+                                                                                    .collect()
                                                                             };
                                                                         let mut rendered_items: Vec<AnyElement> =
                                                                             Vec::with_capacity(display_rows.len());
-                                                                        for (nested_depth, rp) in display_rows {
+                                                                        for (nested_meta, rp) in display_rows {
                                                                             let can_edit_post = rp.post.can_edit
                                                                                 || current_uname.is_some_and(|u| u == rp.post.username);
                                                                             let show_divider = !self.nested_view_enabled
@@ -400,7 +424,7 @@ impl WorkspaceView {
                                                                                 self.render_post_item(
                                                                                     detail.id,
                                                                                     rp,
-                                                                                    nested_depth,
+                                                                                    nested_meta,
                                                                                     can_edit_post,
                                                                                     show_divider,
                                                                                     images_expanded,
@@ -451,9 +475,13 @@ impl WorkspaceView {
                                 }
                             }),
                     )
-                    // 右侧透明悬浮阅读时间轴（独立于左侧正文及底部停靠回复框）
+                    // 右侧透明悬浮阅读时间轴（受 AI 抽屉自动隐藏开关控制）
                     .when(
-                        self.reading_rail_visible && self.detail.is_some() && !self.detail_loading,
+                        self.reading_rail_visible
+                            && !(self.ai_assistant_overlay.open
+                                && self.app_settings.ai_drawer_auto_hide_reading_rail)
+                            && self.detail.is_some()
+                            && !self.detail_loading,
                         |flex| {
                             if let Some(active) = &self.detail {
                                 flex.child(self.render_reading_rail(
@@ -515,6 +543,9 @@ impl WorkspaceView {
                             }
                             WorkspaceTabKind::Settings => {
                                 Icon::new(IconName::Settings).size(px(12.5))
+                            }
+                            WorkspaceTabKind::LdStore => {
+                                Icon::new(LucideIcon::ShoppingBag).size(px(12.5))
                             }
                         };
                         h_flex()
@@ -1350,7 +1381,7 @@ impl WorkspaceView {
         &self,
         topic_id: u64,
         rendered: &RenderedPost,
-        nested_depth: usize,
+        nested: NestedDisplayMeta,
         can_edit_post: bool,
         show_last_read_divider: bool,
         images_expanded: bool,
@@ -1364,6 +1395,20 @@ impl WorkspaceView {
         weak_view: WeakEntity<Self>,
     ) -> impl IntoElement {
         let post = &rendered.post;
+        let is_op = post.post_number == 1;
+        let is_nested_child = nested.active && nested.depth > 0 && !is_op;
+        let effective_depth = if is_nested_child {
+            nested.depth.min(4)
+        } else {
+            0
+        };
+        let avatar_px = if !nested.active || is_op {
+            38.0
+        } else if effective_depth == 0 {
+            34.0
+        } else {
+            26.0
+        };
         let time_label = format_relative_cn(&post.created_at);
         let author_display_name = post
             .name
@@ -1383,6 +1428,8 @@ impl WorkspaceView {
         let weak_boost_del = weak_view.clone();
         let weak_more = weak_view.clone();
         let weak_replies = weak_view.clone();
+        let weak_collapse_top = weak_view.clone();
+        let weak_collapse_pill = weak_view.clone();
         let post_id = post.id;
         let post_id_usize = post.id as usize;
         let post_no = post.post_number;
@@ -1418,23 +1465,42 @@ impl WorkspaceView {
                 )
             })
             .child(
-                div()
+                h_flex()
                     .w_full()
                     .min_w_0()
-                    .when(nested_depth > 0, |wrap| {
-                        wrap.pl(px((nested_depth.min(4) as f32) * 20.0))
+                    .items_stretch()
+                    .when(effective_depth > 0, |row| {
+                        row.children((0..effective_depth).map(|lvl| {
+                            let is_innermost = lvl + 1 == effective_depth;
+                            div()
+                                .w(px(18.))
+                                .flex_shrink_0()
+                                .flex()
+                                .justify_center()
+                                .child(div().w(px(1.5)).h_full().bg(if is_innermost {
+                                    palette.accent.opacity(0.35)
+                                } else {
+                                    palette.border.opacity(0.65)
+                                }))
+                        }))
                     })
                     .child(
                         v_flex()
-                            .w_full()
+                            .flex_1()
                             .min_w_0()
-                            .when(nested_depth > 0, |c| {
-                                c.pl_3().border_l_2().border_color(palette.accent.opacity(0.38))
+                            .when(effective_depth == 0, |c| {
+                                c.py_5()
+                                    .gap_3()
+                                    .border_b_1()
+                                    .border_color(palette.border.opacity(0.65))
                             })
-                            .py_5()
-                            .gap_3()
-                            .border_b_1()
-                            .border_color(palette.border.opacity(0.65))
+                            .when(effective_depth > 0, |c| {
+                                c.pl_2()
+                                    .py_3()
+                                    .gap_2()
+                                    .border_t_1()
+                                    .border_color(palette.border.opacity(0.35))
+                            })
                     // 1. 头部：左（紧包裹的圆形头像 + 昵称/@username + 身份/方案/设备徽章），右（CFluxDo 风格被回复指示胶囊 + 时间 + #楼号）
                     .child(
                         h_flex()
@@ -1468,7 +1534,7 @@ impl WorkspaceView {
                                             .child(render_round_avatar(
                                                 post.avatar_url.as_deref(),
                                                 author_display_name,
-                                                px(38.),
+                                                px(avatar_px),
                                                 palette,
                                                 None,
                                                 false,
@@ -1478,7 +1544,11 @@ impl WorkspaceView {
                                                     .gap(px(2.))
                                                     .child(
                                                         div()
-                                                            .text_size(px(15.))
+                                                            .text_size(px(if is_nested_child {
+                                                                13.5
+                                                            } else {
+                                                                15.
+                                                            }))
                                                             .font_semibold()
                                                             .text_color(palette.text_primary)
                                                             .child(author_display_name.to_string()),
@@ -1630,6 +1700,38 @@ impl WorkspaceView {
                                                 h_flex()
                                                     .items_center()
                                                     .gap_1p5()
+                                                    .when(nested.active && nested.direct_children > 0, |row| {
+                                                        row.child(
+                                                            div()
+                                                                .id(("post-nested-toggle", post_id_usize))
+                                                                .px_1p5()
+                                                                .py(px(1.))
+                                                                .rounded(px(5.))
+                                                                .cursor_pointer()
+                                                                .bg(palette.surface2.opacity(0.75))
+                                                                .text_size(px(11.))
+                                                                .text_color(palette.text_secondary)
+                                                                .hover(|s| {
+                                                                    s.bg(palette.accent_soft)
+                                                                        .text_color(palette.accent)
+                                                                })
+                                                                .on_click(move |_, _, cx| {
+                                                                    let _ = weak_collapse_top.update(
+                                                                        cx,
+                                                                        |view, cx| {
+                                                                            view.toggle_nested_branch_collapse(
+                                                                                post_id, cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                })
+                                                                .child(if nested.is_collapsed {
+                                                                    "展开回复"
+                                                                } else {
+                                                                    "收起回复"
+                                                                }),
+                                                        )
+                                                    })
                                                     .when(post_ver > 1, |row| {
                                                         row.child(
                                                             div()
@@ -2330,7 +2432,39 @@ impl WorkspaceView {
                                         )
                                 })),
                         )
-                    }),
+                    })
+                    .when(
+                        nested.active && nested.is_collapsed && nested.hidden_descendants > 0,
+                        |post_col| {
+                            let hidden = nested.hidden_descendants;
+                            post_col.child(
+                                h_flex().mt_1().child(
+                                    h_flex()
+                                        .id(("post-nested-collapsed-pill", post_id_usize))
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .bg(palette.accent_soft)
+                                        .border_1()
+                                        .border_color(palette.accent.opacity(0.28))
+                                        .text_size(px(11.5))
+                                        .font_medium()
+                                        .text_color(palette.accent)
+                                        .hover(|s| s.bg(palette.accent.opacity(0.18)))
+                                        .on_click(move |_, _, cx| {
+                                            let _ = weak_collapse_pill.update(cx, |view, cx| {
+                                                view.toggle_nested_branch_collapse(post_id, cx);
+                                            });
+                                        })
+                                        .child(Icon::new(IconName::ChevronDown).size(px(12.)))
+                                        .child(format!("已折叠 {hidden} 条子回复 · 点击展开")),
+                                ),
+                            )
+                        },
+                    ),
                 ),
             )
     }

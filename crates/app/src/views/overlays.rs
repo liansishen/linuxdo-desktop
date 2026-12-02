@@ -2,7 +2,7 @@
 
 use gpui_kit::{
     AnyElement, Bounds, ClipboardItem, Context, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Pixels, Point, StatefulInteractiveElement as _, Styled,
+    ParentElement as _, Pixels, Point, StatefulInteractiveElement as _, Styled, Window,
     assets::IconName as LucideIcon,
     component::{
         Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
@@ -28,10 +28,43 @@ use crate::{
     },
 };
 
+/// 基于当前视口宽高动态计算右键菜单/浮层的位置：
+/// 默认锚定鼠标右下侧，仅当右侧或底侧超出可视边缘时才向左侧或上方翻转。
+pub(crate) fn compute_popup_position(
+    anchor_x: f32,
+    anchor_y: f32,
+    menu_w: f32,
+    menu_h: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+    margin: f32,
+) -> (f32, f32) {
+    const CURSOR_OFFSET: f32 = 4.0;
+    let safe_w = viewport_w.max(menu_w + margin * 2.0);
+    let safe_h = viewport_h.max(menu_h + margin * 2.0);
+
+    let mut x = anchor_x + CURSOR_OFFSET;
+    if x + menu_w > safe_w - margin {
+        x = anchor_x - menu_w - CURSOR_OFFSET;
+    }
+
+    let mut y = anchor_y + CURSOR_OFFSET;
+    if y + menu_h > safe_h - margin {
+        y = anchor_y - menu_h - CURSOR_OFFSET;
+    }
+
+    let max_x = (safe_w - menu_w - margin).max(margin);
+    let max_y = (safe_h - menu_h - margin).max(margin);
+    (x.clamp(margin, max_x), y.clamp(margin, max_y))
+}
+
 impl WorkspaceView {
     /// 按需叠加在主工作区容器内的所有浮层。
-    pub(crate) fn render_overlays(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(crate) fn render_overlays(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let palette = *cx.global::<ClaudePalette>();
+        let viewport = window.viewport_size();
+        let overlay_w = f32::from(viewport.width).max(320.0);
+        let overlay_h = (f32::from(viewport.height) - 34.0).max(240.0);
         let mut layers: Vec<AnyElement> = Vec::new();
 
         if self.feed_menu_open {
@@ -50,16 +83,8 @@ impl WorkspaceView {
             layers.push(chat);
         }
 
-        if let Some(search) = self.render_search_overlay(&palette, cx) {
-            layers.push(search);
-        }
-
         if let Some(composer) = self.render_composer_overlay(&palette, cx) {
             layers.push(composer);
-        }
-
-        if let Some(cmd) = self.render_command_palette_overlay(&palette, cx) {
-            layers.push(cmd);
         }
 
         if let Some(quoted) = self.render_quoted_post_preview_overlay(&palette, cx) {
@@ -71,17 +96,33 @@ impl WorkspaceView {
         }
 
         if let Some((tab_kind, pos)) = &self.tab_context_menu {
-            layers.push(self.render_tab_context_menu_overlay(tab_kind, *pos, &palette, cx));
+            layers.push(self.render_tab_context_menu_overlay(
+                tab_kind,
+                *pos,
+                overlay_w,
+                overlay_h,
+                &palette,
+                cx,
+            ));
         }
 
         if let Some((cat_id, pos)) = self.rail_cat_context_menu {
-            layers.push(self.render_rail_cat_context_menu_overlay(cat_id, pos, &palette, cx));
+            layers.push(self.render_rail_cat_context_menu_overlay(
+                cat_id,
+                pos,
+                overlay_w,
+                overlay_h,
+                &palette,
+                cx,
+            ));
         }
 
         if let Some((post_id, btn_bounds)) = self.hover_reaction_picker {
             layers.push(self.render_hover_reaction_picker_overlay(
                 post_id,
                 btn_bounds,
+                overlay_w,
+                overlay_h,
                 &palette,
                 cx,
             ));
@@ -92,13 +133,21 @@ impl WorkspaceView {
                 post_id,
                 post_no,
                 pos,
+                overlay_w,
+                overlay_h,
                 &palette,
                 cx,
             ));
         }
 
         if let Some(ctx_menu) = self.post_context_menu.clone() {
-            layers.push(self.render_post_context_menu_overlay(ctx_menu, &palette, cx));
+            layers.push(self.render_post_context_menu_overlay(
+                ctx_menu,
+                overlay_w,
+                overlay_h,
+                &palette,
+                cx,
+            ));
         }
 
         if let Some(flag_dialog) = self.render_flag_post_dialog_overlay(&palette, cx) {
@@ -129,16 +178,8 @@ impl WorkspaceView {
             layers.push(rev_dialog);
         }
 
-        if let Some(scroll_demo) = self.render_smooth_scroll_demo_overlay(&palette, cx) {
-            layers.push(scroll_demo);
-        }
-
-        if let Some(ai_overlay) = self.render_ai_assistant_overlay(&palette, cx) {
-            layers.push(ai_overlay);
-        }
-
-        if let Some(eco_overlay) = self.render_ecosystem_overlay(&palette, cx) {
-            layers.push(eco_overlay);
+        if let Some(eco_oauth) = self.render_eco_oauth_dialog_overlay(&palette, cx) {
+            layers.push(eco_oauth);
         }
 
         if let Some(dl_overlay) = self.render_downloads_overlay(&palette, cx) {
@@ -168,6 +209,7 @@ impl WorkspaceView {
 
         div()
             .id("feed-menu-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .on_scroll(|_, _, cx| cx.stop_propagation())
@@ -181,6 +223,7 @@ impl WorkspaceView {
             .child(
                 v_flex()
                     .id("feed-menu-popover")
+                    .occlude()
                     .absolute()
                     .left(left_offset)
                     .top(px(44.))
@@ -246,6 +289,7 @@ impl WorkspaceView {
 
         div()
             .id("drawer-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .left(rail_w)
@@ -261,6 +305,7 @@ impl WorkspaceView {
             .child(
                 v_flex()
                     .id("category-drawer-sheet")
+                    .occlude()
                     .absolute()
                     .left(px(0.))
                     .top(px(0.))
@@ -630,6 +675,8 @@ impl WorkspaceView {
         &self,
         kind: &WorkspaceTabKind,
         pos: Point<Pixels>,
+        overlay_w: f32,
+        overlay_h: f32,
         palette: &ClaudePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -639,14 +686,25 @@ impl WorkspaceView {
             .iter()
             .find(|t| &t.kind == kind)
             .is_some_and(|t| t.pinned);
-        let left = px(f32::from(pos.x).max(8.0));
-        let top = px((f32::from(pos.y) - 34.0).max(6.0));
+        let est_h = if is_topic { 126.0 } else { 88.0 };
+        let (x, y) = compute_popup_position(
+            f32::from(pos.x),
+            f32::from(pos.y) - 34.0,
+            188.0,
+            est_h,
+            overlay_w,
+            overlay_h,
+            8.0,
+        );
+        let left = px(x);
+        let top = px(y);
         let kind_pin = kind.clone();
         let kind_close = kind.clone();
         let kind_others = kind.clone();
 
         div()
             .id("tab-ctx-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .on_scroll(|_, _, cx| cx.stop_propagation())
@@ -665,6 +723,7 @@ impl WorkspaceView {
             .child(
                 v_flex()
                     .id("tab-ctx-popover")
+                    .occlude()
                     .absolute()
                     .left(left)
                     .top(top)
@@ -739,11 +798,11 @@ impl WorkspaceView {
         &self,
         cat_id: u32,
         pos: Point<Pixels>,
+        overlay_w: f32,
+        overlay_h: f32,
         palette: &ClaudePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let left = px(f32::from(pos.x).max(8.0));
-        let top = px((f32::from(pos.y) - 34.0).max(6.0));
         let cat_pos = self
             .top_level_quick_categories
             .iter()
@@ -751,9 +810,23 @@ impl WorkspaceView {
         let can_up = cat_pos.is_some_and(|i| i > 0);
         let can_down = cat_pos
             .is_some_and(|i| i + 1 < self.top_level_quick_categories.len());
+        let item_count = 1 + usize::from(can_up) + usize::from(can_down);
+        let est_h = (item_count as f32) * 32.0 + 18.0;
+        let (x, y) = compute_popup_position(
+            f32::from(pos.x),
+            f32::from(pos.y) - 34.0,
+            176.0,
+            est_h,
+            overlay_w,
+            overlay_h,
+            8.0,
+        );
+        let left = px(x);
+        let top = px(y);
 
         div()
             .id("rail-cat-ctx-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .on_scroll(|_, _, cx| cx.stop_propagation())
@@ -772,6 +845,7 @@ impl WorkspaceView {
             .child(
                 v_flex()
                     .id("rail-cat-ctx-popover")
+                    .occlude()
                     .absolute()
                     .left(left)
                     .top(top)
@@ -840,6 +914,8 @@ impl WorkspaceView {
         &self,
         post_id: u64,
         btn_bounds: Bounds<Pixels>,
+        overlay_w: f32,
+        overlay_h: f32,
         palette: &ClaudePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -858,11 +934,13 @@ impl WorkspaceView {
         let btn_bottom = f32::from(btn_bounds.bottom()) - TITLE_BAR_OFFSET;
         let btn_right = f32::from(btn_bounds.right());
         let place_above = btn_top >= (PANEL_H + 14.0);
-        let left = px((btn_right - PANEL_W).max(16.0));
+        let max_left = (overlay_w - PANEL_W - 12.0).max(12.0);
+        let max_top = (overlay_h - PANEL_H - BRIDGE_H - 8.0).max(6.0);
+        let left = px((btn_right - PANEL_W).clamp(12.0, max_left));
         let top = if place_above {
-            px((btn_top - PANEL_H - BRIDGE_H + 2.0).max(6.0))
+            px((btn_top - PANEL_H - BRIDGE_H + 2.0).clamp(6.0, max_top))
         } else {
-            px((btn_bottom - 2.0).max(6.0))
+            px((btn_bottom - 2.0).clamp(6.0, max_top))
         };
 
         let render_row = |items: &[(&'static str, &'static str)], row_offset: usize| {
@@ -915,6 +993,7 @@ impl WorkspaceView {
 
         let base_wrap = div()
             .id("hover-reaction-picker-host")
+            .occlude()
             .absolute()
             .left(left)
             .top(top)
@@ -929,11 +1008,14 @@ impl WorkspaceView {
     }
 
     /// 楼层右下角三个点（⋯）弹出的更多操作菜单（引用、复制、附图开关、外链与举报）。
+    #[allow(clippy::too_many_arguments)]
     fn render_post_more_menu_overlay(
         &self,
         post_id: u64,
         post_no: u32,
         pos: Point<Pixels>,
+        overlay_w: f32,
+        overlay_h: f32,
         palette: &ClaudePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -971,14 +1053,25 @@ impl WorkspaceView {
             format!("{topic_title} (#{post_no} 楼)")
         };
 
-        let left = px((f32::from(pos.x) - 188.0).max(16.0));
-        let top = px((f32::from(pos.y) - 34.0 - 16.0).max(8.0));
+        let est_h = if img_count > 0 { 256.0 } else { 222.0 };
+        let (x, y) = compute_popup_position(
+            f32::from(pos.x),
+            f32::from(pos.y) - 34.0,
+            204.0,
+            est_h,
+            overlay_w,
+            overlay_h,
+            8.0,
+        );
+        let left = px(x);
+        let top = px(y);
 
         let uname_for_quote = post_username.clone();
         let uname_for_flag = post_username;
 
         div()
             .id("post-more-ctx-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .on_scroll(|_, _, cx| cx.stop_propagation())
@@ -997,6 +1090,7 @@ impl WorkspaceView {
             .child(
                 v_flex()
                     .id("post-more-ctx-popover")
+                    .occlude()
                     .absolute()
                     .left(left)
                     .top(top)
@@ -1144,6 +1238,8 @@ impl WorkspaceView {
     fn render_post_context_menu_overlay(
         &self,
         menu: PostContextMenuState,
+        overlay_w: f32,
+        overlay_h: f32,
         palette: &ClaudePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1153,8 +1249,18 @@ impl WorkspaceView {
         let username = menu.username;
         let selected_opt = menu.selected_text;
 
-        let left = px(f32::from(menu.position.x).clamp(12.0, 1020.0));
-        let top = px((f32::from(menu.position.y) - 34.0).clamp(8.0, 560.0));
+        let est_h = if selected_opt.is_some() { 268.0 } else { 152.0 };
+        let (x, y) = compute_popup_position(
+            f32::from(menu.position.x),
+            f32::from(menu.position.y) - 34.0,
+            222.0,
+            est_h,
+            overlay_w,
+            overlay_h,
+            8.0,
+        );
+        let left = px(x);
+        let top = px(y);
 
         let uname_full = username.clone();
         let selected_for_quote = selected_opt.clone();
@@ -1162,6 +1268,7 @@ impl WorkspaceView {
 
         div()
             .id("post-body-ctx-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .on_scroll(|_, _, cx| cx.stop_propagation())
@@ -1180,6 +1287,7 @@ impl WorkspaceView {
             .child(
                 v_flex()
                     .id("post-body-ctx-popover")
+                    .occlude()
                     .absolute()
                     .left(left)
                     .top(top)
@@ -1230,6 +1338,54 @@ impl WorkspaceView {
                                 view.show_notice("已复制选中文本到剪贴板", cx);
                             }),
                         ))
+                        .child({
+                            let sel_explain = selected_for_copy.clone().unwrap_or_default();
+                            Self::render_context_menu_item(
+                                "post-ctx-ai-explain",
+                                Icon::new(LucideIcon::Sparkles),
+                                "发给 AI 解释",
+                                false,
+                                palette,
+                                cx.listener(move |view, _, window, cx| {
+                                    let prompt = format!(
+                                        "请结合当前帖子上下文，用通俗易懂的语言解释以下选中内容：\n\n> {}",
+                                        sel_explain.trim()
+                                    );
+                                    view.close_post_context_menu(cx);
+                                    view.open_ai_assistant_overlay(true, Some(window), cx);
+                                    view.send_ai_assistant_prompt(
+                                        Some(prompt),
+                                        true,
+                                        Some(window),
+                                        cx,
+                                    );
+                                }),
+                            )
+                        })
+                        .child({
+                            let sel_translate = selected_for_copy.clone().unwrap_or_default();
+                            Self::render_context_menu_item(
+                                "post-ctx-ai-translate",
+                                Icon::new(LucideIcon::Globe),
+                                "发给 AI 翻译",
+                                false,
+                                palette,
+                                cx.listener(move |view, _, window, cx| {
+                                    let prompt = format!(
+                                        "请将以下内容翻译为准确、自然的简体中文（若原文已是中文则翻译为地道英文）：\n\n{}",
+                                        sel_translate.trim()
+                                    );
+                                    view.close_post_context_menu(cx);
+                                    view.open_ai_assistant_overlay(true, Some(window), cx);
+                                    view.send_ai_assistant_prompt(
+                                        Some(prompt),
+                                        false,
+                                        Some(window),
+                                        cx,
+                                    );
+                                }),
+                            )
+                        })
                         .child(
                             div()
                                 .w_full()
@@ -1301,6 +1457,7 @@ impl WorkspaceView {
         Some(
             div()
                 .id("flag-post-backdrop")
+                .occlude()
                 .absolute()
                 .inset_0()
                 .bg(rgba(0x00000072))
@@ -1485,6 +1642,7 @@ impl WorkspaceView {
         Some(
             div()
                 .id("boost-post-backdrop")
+                .occlude()
                 .absolute()
                 .inset_0()
                 .bg(rgba(0x00000072))
@@ -1622,6 +1780,7 @@ impl WorkspaceView {
         Some(
             div()
                 .id("poll-builder-backdrop")
+                .occlude()
                 .absolute()
                 .inset_0()
                 .bg(rgba(0x00000072))
@@ -1772,6 +1931,7 @@ impl WorkspaceView {
         Some(
             div()
                 .id("crypto-toolbox-backdrop")
+                .occlude()
                 .absolute()
                 .inset_0()
                 .bg(rgba(0x00000072))
@@ -1991,6 +2151,7 @@ impl WorkspaceView {
                 .child(
                     h_flex()
                         .id("top-toast-capsule")
+                        .occlude()
                         .max_w(px(560.))
                         .px_3p5()
                         .py_2()
@@ -2059,5 +2220,34 @@ impl WorkspaceView {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_popup_position;
+
+    #[test]
+    fn computes_dynamic_popup_position_with_edge_flip_and_clamp() {
+        // 中央区域：默认向右下方偏移 (+4, +4)
+        assert_eq!(
+            compute_popup_position(400.0, 300.0, 222.0, 180.0, 1280.0, 800.0, 8.0),
+            (404.0, 304.0)
+        );
+        // 靠右边：右侧空间不足时向左翻转，依然贴近鼠标
+        assert_eq!(
+            compute_popup_position(1200.0, 300.0, 222.0, 180.0, 1280.0, 800.0, 8.0),
+            (974.0, 304.0)
+        );
+        // 中下位置：下方不足时向上翻转，右侧保留在鼠标右方（不发生固定左侧或卡 560px）
+        assert_eq!(
+            compute_popup_position(500.0, 680.0, 222.0, 220.0, 1280.0, 800.0, 8.0),
+            (504.0, 456.0)
+        );
+        // 超出极小视口：自动钳位到安全可视区域内
+        assert_eq!(
+            compute_popup_position(20.0, 10.0, 222.0, 180.0, 200.0, 160.0, 8.0),
+            (8.0, 8.0)
+        );
     }
 }

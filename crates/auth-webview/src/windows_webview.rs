@@ -140,13 +140,13 @@ impl PopupState {
         if Self::maybe_abort_silent(state_rc) {
             return;
         }
-        let (webview, site_origin) = {
+        let (webview, site_origin, is_web_browser) = {
             let mut s = state_rc.borrow_mut();
+            let is_web_browser = matches!(s.mode, AuthMode::WebBrowser { .. });
+            let is_html_viewer = matches!(s.mode, AuthMode::HtmlViewer { .. });
             if s.finished.is_some()
-                || matches!(
-                    s.mode,
-                    AuthMode::WebBrowser { .. } | AuthMode::HtmlViewer { .. }
-                )
+                || is_html_viewer
+                || (is_web_browser && !manual_close)
             {
                 return;
             }
@@ -154,14 +154,25 @@ impl PopupState {
                 return;
             }
             s.sampling_in_flight = true;
-            (s.webview.clone(), s.site_origin.clone())
+            (s.webview.clone(), s.site_origin.clone(), is_web_browser)
         };
 
         let Ok(webview2) = webview.cast::<ICoreWebView2_2>() else {
             let mut s = state_rc.borrow_mut();
             s.sampling_in_flight = false;
             if manual_close {
-                s.finished = Some(Err(anyhow::anyhow!("获取 WebView2 CookieManager 接口失败")));
+                s.finished = if is_web_browser {
+                    Some(Ok(AuthResult {
+                        site_origin: s.site_origin.clone(),
+                        user_agent: s.user_agent.clone(),
+                        cookies: Vec::new(),
+                        completed_automatically: false,
+                        cf_clearance_refreshed: false,
+                        accept_language: Some(s.accept_language.clone()),
+                    }))
+                } else {
+                    Some(Err(anyhow::anyhow!("获取 WebView2 CookieManager 接口失败")))
+                };
                 let hwnd = s.hwnd;
                 drop(s);
                 unsafe {
@@ -175,7 +186,18 @@ impl PopupState {
             let mut s = state_rc.borrow_mut();
             s.sampling_in_flight = false;
             if manual_close {
-                s.finished = Some(Err(anyhow::anyhow!("获取 WebView2 CookieManager 失败")));
+                s.finished = if is_web_browser {
+                    Some(Ok(AuthResult {
+                        site_origin: s.site_origin.clone(),
+                        user_agent: s.user_agent.clone(),
+                        cookies: Vec::new(),
+                        completed_automatically: false,
+                        cf_clearance_refreshed: false,
+                        accept_language: Some(s.accept_language.clone()),
+                    }))
+                } else {
+                    Some(Err(anyhow::anyhow!("获取 WebView2 CookieManager 失败")))
+                };
                 let hwnd = s.hwnd;
                 drop(s);
                 unsafe {
@@ -186,7 +208,12 @@ impl PopupState {
         };
 
         let state_weak = Rc::downgrade(state_rc);
-        let origin_wide = to_wide_null(&site_origin);
+        let origin_wide = if is_web_browser {
+            // 空 URI 表示导出当前 WebView2 Profile 下的全部站点 Cookie（含 Connect 与子站 OAuth Cookie）
+            Vec::from([0u16])
+        } else {
+            to_wide_null(&site_origin)
+        };
         let handler = GetCookiesCompletedHandler::create(Box::new(move |error_code, list| {
             let Some(state_rc) = state_weak.upgrade() else {
                 return Ok(());
@@ -261,7 +288,9 @@ impl PopupState {
             }
 
             if manual_close || s.closing {
-                let result = if has_usable_manual_cookies(&cookies) {
+                let result = if matches!(s.mode, AuthMode::WebBrowser { .. })
+                    || has_usable_manual_cookies(&cookies)
+                {
                     Ok(AuthResult {
                         site_origin: s.site_origin.clone(),
                         user_agent: s.user_agent.clone(),
@@ -290,7 +319,18 @@ impl PopupState {
             let mut s = state_rc.borrow_mut();
             s.sampling_in_flight = false;
             if manual_close {
-                s.finished = Some(Err(anyhow::anyhow!("读取 WebView2 Cookie 失败: {err}")));
+                s.finished = if is_web_browser {
+                    Some(Ok(AuthResult {
+                        site_origin: s.site_origin.clone(),
+                        user_agent: s.user_agent.clone(),
+                        cookies: Vec::new(),
+                        completed_automatically: false,
+                        cf_clearance_refreshed: false,
+                        accept_language: Some(s.accept_language.clone()),
+                    }))
+                } else {
+                    Some(Err(anyhow::anyhow!("读取 WebView2 Cookie 失败: {err}")))
+                };
                 let hwnd = s.hwnd;
                 drop(s);
                 unsafe {
@@ -955,11 +995,14 @@ extern "system" fn auth_window_proc(
         }
         WM_CLOSE => {
             if let Some(state_rc) = borrow_window_state(hwnd) {
-                let is_browser = matches!(
-                    state_rc.borrow().mode,
-                    AuthMode::WebBrowser { .. } | AuthMode::HtmlViewer { .. }
-                );
-                if is_browser {
+                let (is_html_viewer, is_web_browser) = {
+                    let s = state_rc.borrow();
+                    (
+                        matches!(s.mode, AuthMode::HtmlViewer { .. }),
+                        matches!(s.mode, AuthMode::WebBrowser { .. }),
+                    )
+                };
+                if is_html_viewer {
                     {
                         let mut s = state_rc.borrow_mut();
                         if s.finished.is_none() {
@@ -984,8 +1027,19 @@ extern "system" fn auth_window_proc(
                     if s.finished.is_some() {
                         false
                     } else if s.closing {
-                        // 第二次点关闭时强制销毁窗口，避免卡死
-                        s.finished = Some(Err(anyhow::anyhow!("用户关闭了 WebView2 窗口")));
+                        // 第二次点关闭时强制销毁窗口，避免卡死；WebBrowser 仍正常结束浏览
+                        s.finished = if is_web_browser {
+                            Some(Ok(AuthResult {
+                                site_origin: s.site_origin.clone(),
+                                user_agent: s.user_agent.clone(),
+                                cookies: Vec::new(),
+                                completed_automatically: false,
+                                cf_clearance_refreshed: false,
+                                accept_language: Some(s.accept_language.clone()),
+                            }))
+                        } else {
+                            Some(Err(anyhow::anyhow!("用户关闭了 WebView2 窗口")))
+                        };
                         false
                     } else {
                         s.closing = true;

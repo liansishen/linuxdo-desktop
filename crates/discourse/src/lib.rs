@@ -41,8 +41,9 @@ pub use models::{CategoryDef, PostReply, TopicSummary};
 pub use scheduler::{RateLimitConfig, RequestPriority, RequestScheduler};
 pub use tier3_services::{
     AiChatMessage, AiCompletionRequest, CdkAccountInfo, CdkProjectDetail, CdkReceivedItem,
-    LdStoreCategory, LdStoreProduct, LdStoreProductPage, LdcAccountInfo,
-    parse_ai_completion_response, parse_cdk_account_json, parse_cdk_project_json,
-    parse_cdk_received_json, parse_ld_store_categories_json, parse_ld_store_products_json,
-    parse_ldc_account_json,
+    EcoOAuthPrepared, EcoServiceKind, LdStoreCategory, LdStoreProduct, LdStoreProductPage,
+    LdcAccountInfo, parse_ai_completion_response, parse_cdk_account_json, parse_cdk_project_json,
+    parse_cdk_received_json, parse_connect_oauth_approve_href, parse_eco_oauth_login_url,
+    parse_ld_store_categories_json, parse_ld_store_products_json, parse_ldc_account_json,
+    parse_oauth_callback_params,
 };

@@ -5,14 +5,14 @@ use std::{
     time::Duration,
 };
 
-use linuxdo_core::credentials::PersistedSession;
+use linuxdo_core::credentials::{PersistedSession, StoredCookie, is_eco_cookie_domain};
 use serde::Deserialize;
 use tracing::{debug, error, info, warn};
 use url::Url;
 use wreq::{
     Client, Method,
     header::{
-        ACCEPT, ACCEPT_LANGUAGE, HeaderMap, HeaderValue, ORIGIN, REFERER, USER_AGENT,
+        ACCEPT, ACCEPT_LANGUAGE, HeaderMap, HeaderValue, LOCATION, ORIGIN, REFERER, USER_AGENT,
     },
 };
 use wreq_util::{Emulation, Platform, Profile};
@@ -185,6 +185,9 @@ fn build_single_client(
         .connect_timeout(Duration::from_secs(10));
     if disable_redirect {
         builder = builder.redirect(wreq::redirect::Policy::none());
+    } else {
+        // wreq 6 默认不跟踪重定向；显式开启有限跳数以确保常规跳转与认证链路正常完成。
+        builder = builder.redirect(wreq::redirect::Policy::limited(10));
     }
     if let Some(raw) = proxy_url {
         let trimmed = raw.trim();
@@ -1502,32 +1505,11 @@ impl DiscourseClient {
         &self,
         current_level: u8,
     ) -> Result<TrustLevelProgress, DiscourseError> {
-        let mut extra = HeaderMap::new();
-        extra.insert(
-            ACCEPT,
-            HeaderValue::from_static(
-                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            ),
-        );
-        extra.insert("Sec-Fetch-Site", HeaderValue::from_static("cross-site"));
-        extra.insert(REFERER, HeaderValue::from_static("https://connect.linux.do/"));
-        let http = self.http();
-        let (status, html) = self
-            .send_request_with_client(
-                &http,
-                Method::GET,
-                "https://connect.linux.do/",
-                Some(extra),
-                None,
-                &[],
-                Some(RequestPriority::Normal),
-            )
+        let (final_url, html) = self
+            .get_html_with_sso_redirects("https://connect.linux.do/")
             .await?;
-        if !(200..300).contains(&status) {
-            return Err(DiscourseError::HttpStatus {
-                status,
-                body_preview: format!("请求 connect.linux.do 返回 HTTP {status}"),
-            });
+        if final_url.trim_end_matches('/').ends_with("/login") {
+            return Err(DiscourseError::Unauthorized);
         }
         parse_connect_trust_level_html(&html, current_level).map_err(DiscourseError::Parse)
     }
@@ -2781,6 +2763,23 @@ impl DiscourseClient {
         })
     }
 
+    /// 导出当前 CookieStore 中属于 Linux.do 生态关联子站及 Connect 的 Cookie。
+    pub fn export_eco_cookies(&self) -> Vec<StoredCookie> {
+        self.inner
+            .cookie_store
+            .export_all()
+            .into_iter()
+            .filter(|c| is_eco_cookie_domain(&c.domain))
+            .collect()
+    }
+
+    /// 增量合并一组 Cookie（如内置浏览器或生态 OAuth 授权产生的子站会话）而不重置主站 Cookie。
+    pub fn merge_cookies(&self, cookies: &[StoredCookie]) {
+        if !cookies.is_empty() {
+            self.inner.cookie_store.upsert_many(cookies);
+        }
+    }
+
     pub(crate) fn clone_main_http_for_tier3(&self) -> Client {
         self.http()
     }
@@ -2808,6 +2807,7 @@ impl DiscourseClient {
             .unwrap_or(Profile::Edge148);
         let mut builder = Client::builder()
             .emulation(build_emulation_for_profile(profile))
+            .redirect(wreq::redirect::Policy::limited(10))
             .timeout(Duration::from_secs(timeout_secs))
             .connect_timeout(Duration::from_secs(15));
         if with_cookies {
@@ -2826,6 +2826,135 @@ impl DiscourseClient {
         builder
             .build()
             .map_err(|e| DiscourseError::Network(format!("构建扩展 HTTP 客户端失败: {e}")))
+    }
+
+    /// 以不自动重定向客户端发送请求，用于精确追踪 SSO/OAuth 跳转与提取 `Location`。
+    pub(crate) async fn send_no_redirect_for_tier3(
+        &self,
+        method: Method,
+        raw_url: &str,
+        extra_headers: Option<HeaderMap>,
+        json_body: Option<&serde_json::Value>,
+    ) -> Result<(u16, Option<String>, String), DiscourseError> {
+        let client = self.http_no_redirect();
+        let (ua, lang) = self.current_ua_and_lang_for_tier3();
+        let mut builder = client
+            .request(method.clone(), raw_url)
+            .header(USER_AGENT, ua)
+            .header(ACCEPT_LANGUAGE, lang);
+        if let Some(headers) = extra_headers {
+            builder = builder.headers(headers);
+        }
+        if let Some(body) = json_body {
+            builder = builder.json(body);
+        }
+        let resp = builder
+            .send()
+            .await
+            .map_err(|e| DiscourseError::Network(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let location = resp
+            .headers()
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let (cf_mitigated, content_type, retry_after) = extract_response_meta(&resp);
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| DiscourseError::Network(e.to_string()))?;
+
+        if !(300..400).contains(&status)
+            && let Some(err) = self.check_tier3_cf_challenge(
+                &method,
+                raw_url,
+                status,
+                cf_mitigated.as_deref(),
+                content_type.as_deref(),
+                retry_after,
+                &text,
+            )
+        {
+            return Err(err);
+        }
+        if status == 401 {
+            return Err(DiscourseError::Unauthorized);
+        }
+        if status == 429 {
+            self.inner.scheduler.report_rate_limited(retry_after);
+            return Err(DiscourseError::RateLimited {
+                retry_after_secs: retry_after,
+            });
+        }
+        Ok((status, location, text))
+    }
+
+    /// 按可控最大跳数手动跟踪 SSO 跨站 302 重定向链并确保全路径写入/携带共享 Cookie。
+    pub(crate) async fn get_html_with_sso_redirects(
+        &self,
+        start_url: &str,
+    ) -> Result<(String, String), DiscourseError> {
+        let mut curr = start_url.trim().to_string();
+        let mut referer = curr.clone();
+        for _hop in 0..=10 {
+            let curr_host = Url::parse(&curr)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+            let ref_host = Url::parse(&referer)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+            let sec_fetch_site = if curr_host.is_some() && curr_host == ref_host {
+                "same-origin"
+            } else {
+                "cross-site"
+            };
+
+            let mut extra = HeaderMap::new();
+            extra.insert(
+                ACCEPT,
+                HeaderValue::from_static(
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                ),
+            );
+            extra.insert("Sec-Fetch-Site", HeaderValue::from_static(sec_fetch_site));
+            if let Ok(ref_val) = HeaderValue::from_str(&referer) {
+                extra.insert(REFERER, ref_val);
+            }
+
+            let (status, location, text) = self
+                .send_no_redirect_for_tier3(Method::GET, &curr, Some(extra), None)
+                .await?;
+            if (300..400).contains(&status) {
+                let loc = location.ok_or_else(|| {
+                    DiscourseError::HttpStatus {
+                        status,
+                        body_preview: format!("请求 {curr} 返回 HTTP {status} 但缺少 Location 头"),
+                    }
+                })?;
+                let next_url = Url::parse(&curr)
+                    .map_err(|e| DiscourseError::Parse(e.to_string()))?
+                    .join(loc.trim())
+                    .map_err(|e| DiscourseError::Parse(format!("解析重定向地址失败: {e}")))?
+                    .to_string();
+                referer = curr;
+                curr = next_url;
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                return Err(DiscourseError::HttpStatus {
+                    status,
+                    body_preview: format!(
+                        "请求 {} 返回 HTTP {status}",
+                        sanitize_url_for_log(&curr)
+                    ),
+                });
+            }
+            return Ok((curr, text));
+        }
+        Err(DiscourseError::Parse(format!(
+            "SSO 重定向超过最大跳数: {}",
+            sanitize_url_for_log(&curr)
+        )))
     }
 
     #[allow(clippy::too_many_arguments)]

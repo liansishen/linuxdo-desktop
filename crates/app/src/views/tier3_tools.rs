@@ -7,8 +7,9 @@
 //! - GitHub Releases 自动更新控制
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
+    io::Cursor,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -20,7 +21,8 @@ use std::{
 use futures::{StreamExt as _, channel::mpsc};
 use gpui_kit::{
     AnyElement, AppContext as _, ClipboardItem, Context, Focusable as _, InteractiveElement as _,
-    IntoElement, MouseButton, ParentElement as _, StatefulInteractiveElement as _, Styled, Window,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement as _, StatefulInteractiveElement as _,
+    Styled, Window,
     assets::IconName as LucideIcon,
     component::{
         Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
@@ -34,43 +36,25 @@ use gpui_kit::{
 };
 use linuxdo_auth_webview::{AuthMode, run_webview_auth_cancellable_with_proxy};
 use linuxdo_core::{
+    credentials::save_eco_cookies,
     local_state::{DownloadRecord, DownloadStatus, now_epoch_secs},
     paths::{app_data_dir, webview2_user_data_dir},
-    shell::open_local_directory,
+    shell::{open_local_directory, render_ai_reply_card_rgba},
     updater::{apply_github_mirror, is_newer_version},
 };
 use linuxdo_discourse::{
     AiChatMessage, AiCompletionRequest, CdkAccountInfo, CdkProjectDetail, CdkReceivedItem,
-    DiscourseError, LdStoreCategory, LdStoreProduct, LdcAccountInfo, TopicPost,
+    DiscourseError, EcoServiceKind, LdStoreCategory, LdStoreProduct, LdcAccountInfo, TopicPost,
 };
 
 use super::components::style_rich_text_view;
 use crate::{
     theme::ClaudePalette,
     workspace::{
-        ActiveTopicDetail, RenderedPost, SITE_ORIGIN, SettingsCategory, WorkspaceView,
-        spawn_blocking_io, spawn_tokio, strip_html_plain_text,
+        ActiveTopicDetail, EcoOAuthDialogState, RenderedPost, SITE_ORIGIN, SettingsCategory,
+        WorkspaceTabKind, WorkspaceView, spawn_blocking_io, spawn_tokio, strip_html_plain_text,
     },
 };
-
-/// 生态中心子页签。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum EcosystemTab {
-    #[default]
-    Ldc,
-    Cdk,
-    LdStore,
-}
-
-impl EcosystemTab {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Ldc => "LDC 积分",
-            Self::Cdk => "CDK 分发",
-            Self::LdStore => "LD 士多",
-        }
-    }
-}
 
 /// AI 对话历史单轮记录。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,21 +63,39 @@ pub(crate) struct AiConversationTurn {
     pub content: String,
 }
 
-/// AI 助手悬浮窗口状态。
-#[derive(Debug, Default)]
-pub(crate) struct AiAssistantOverlayState {
-    pub open: bool,
-    pub loading: bool,
-    pub bound_topic_id: Option<u64>,
-    pub error: Option<String>,
+/// 单个帖子作用域内的 AI 对话状态。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AiTopicSession {
     pub messages: Vec<AiConversationTurn>,
+    pub loading: bool,
+    pub error: Option<String>,
 }
 
-/// 生态中心浮层状态（仅覆盖 LDC / CDK / LD 士多）。
+/// AI 助手右侧停靠抽屉状态（按 `topic_id` 隔离会话，`0` 为自由对话模式）。
+#[derive(Debug)]
+pub(crate) struct AiAssistantOverlayState {
+    pub open: bool,
+    pub width: f32,
+    pub resize_drag: Option<(f32, f32)>,
+    pub screenshot_in_flight: bool,
+    pub sessions: HashMap<u64, AiTopicSession>,
+}
+
+impl Default for AiAssistantOverlayState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            width: 380.0,
+            resize_drag: None,
+            screenshot_in_flight: false,
+            sessions: HashMap::new(),
+        }
+    }
+}
+
+/// 生态服务运行时缓存状态（支撑个人中心顶部卡片、详情页与 LD 士多独立标签页）。
 #[derive(Debug, Default)]
 pub(crate) struct EcosystemOverlayState {
-    pub open: bool,
-    pub tab: EcosystemTab,
     pub ldc_loading: bool,
     pub ldc_info: Option<LdcAccountInfo>,
     pub ldc_error: Option<String>,
@@ -371,6 +373,9 @@ pub(crate) struct NestedPostRow<'a> {
     pub post: &'a TopicPost,
     pub depth: usize,
     pub parent_author: Option<String>,
+    pub direct_children: usize,
+    pub is_collapsed: bool,
+    pub hidden_descendants: usize,
 }
 
 /// 树形嵌套视图与 `RenderedPost` 对齐的零克隆行模型。
@@ -378,6 +383,18 @@ pub(crate) struct NestedPostRow<'a> {
 pub(crate) struct NestedRenderedRow<'a> {
     pub rendered: &'a RenderedPost,
     pub depth: usize,
+    pub direct_children: usize,
+    pub is_collapsed: bool,
+    pub hidden_descendants: usize,
+}
+
+struct ComputedNestedNode {
+    idx: usize,
+    depth: usize,
+    parent_author: Option<String>,
+    direct_children: usize,
+    is_collapsed: bool,
+    hidden_descendants: usize,
 }
 
 fn post_author_display(post: &TopicPost) -> String {
@@ -389,12 +406,37 @@ fn post_author_display(post: &TopicPost) -> String {
         .to_string()
 }
 
+fn calc_subtree_size(idx: usize, children: &[Vec<usize>], memo: &mut [Option<usize>]) -> usize {
+    if let Some(cached) = memo[idx] {
+        return cached;
+    }
+    memo[idx] = Some(0);
+    let mut total = 0usize;
+    for &child in &children[idx] {
+        total += 1 + calc_subtree_size(child, children, memo);
+    }
+    memo[idx] = Some(total);
+    total
+}
+
+fn mark_subtree_visited(idx: usize, children: &[Vec<usize>], visited: &mut [bool]) {
+    if visited[idx] {
+        return;
+    }
+    visited[idx] = true;
+    for &child in &children[idx] {
+        mark_subtree_visited(child, children, visited);
+    }
+}
+
 struct NestedDfsCtx<'a> {
     max_depth: usize,
     posts: &'a [&'a TopicPost],
     children: &'a [Vec<usize>],
+    collapsed_ids: &'a HashSet<u64>,
+    subtree_sizes: &'a [usize],
     visited: Vec<bool>,
-    out: Vec<(usize, usize, Option<String>)>,
+    out: Vec<ComputedNestedNode>,
 }
 
 impl NestedDfsCtx<'_> {
@@ -403,11 +445,32 @@ impl NestedDfsCtx<'_> {
             return;
         }
         self.visited[idx] = true;
-        self.out
-            .push((idx, depth.min(self.max_depth), parent_author));
-        let self_author = Some(post_author_display(self.posts[idx]));
-        for &child in &self.children[idx] {
-            self.visit(child, depth + 1, self_author.clone());
+        let direct_children = self.children[idx].len();
+        let is_collapsed =
+            direct_children > 0 && self.collapsed_ids.contains(&self.posts[idx].id);
+        let hidden_descendants = if is_collapsed {
+            self.subtree_sizes[idx]
+        } else {
+            0
+        };
+        self.out.push(ComputedNestedNode {
+            idx,
+            depth: depth.min(self.max_depth),
+            parent_author,
+            direct_children,
+            is_collapsed,
+            hidden_descendants,
+        });
+        if is_collapsed {
+            // 折叠分支的子孙节点标记为已访问且不加入输出，防止末尾兜底遍历把它们提升到顶层
+            for &child in &self.children[idx] {
+                mark_subtree_visited(child, self.children, &mut self.visited);
+            }
+        } else {
+            let self_author = Some(post_author_display(self.posts[idx]));
+            for &child in &self.children[idx] {
+                self.visit(child, depth + 1, self_author.clone());
+            }
         }
     }
 }
@@ -415,7 +478,8 @@ impl NestedDfsCtx<'_> {
 fn compute_nested_post_order(
     posts: &[&TopicPost],
     max_depth: usize,
-) -> Vec<(usize, usize, Option<String>)> {
+    collapsed_ids: &HashSet<u64>,
+) -> Vec<ComputedNestedNode> {
     let mut index_by_no: HashMap<u32, usize> = HashMap::with_capacity(posts.len());
     for (idx, post) in posts.iter().enumerate() {
         index_by_no.insert(post.post_number, idx);
@@ -452,10 +516,17 @@ fn compute_nested_post_order(
         }
     }
 
+    let mut memo = vec![None; posts.len()];
+    let subtree_sizes: Vec<usize> = (0..posts.len())
+        .map(|i| calc_subtree_size(i, &children, &mut memo))
+        .collect();
+
     let mut ctx = NestedDfsCtx {
         max_depth,
         posts,
         children: &children,
+        collapsed_ids,
+        subtree_sizes: &subtree_sizes,
         visited: vec![false; posts.len()],
         out: Vec::with_capacity(posts.len()),
     };
@@ -465,7 +536,7 @@ fn compute_nested_post_order(
             ctx.visit(idx, 0, None);
         }
     }
-    // 兜底保障任何极端情况下所有节点均输出
+    // 兜底保障任何极端情况下未被折叠的节点均输出
     for idx in 0..posts.len() {
         if !ctx.visited[idx] {
             ctx.visit(idx, 0, None);
@@ -474,34 +545,52 @@ fn compute_nested_post_order(
     ctx.out
 }
 
-/// 根据 `reply_to_post_number` 构建树形嵌套楼层展示序列（缺失父节点自动提升至顶层，最大缩进受限于 `max_depth`）。
+/// 根据 `reply_to_post_number` 构建树形嵌套楼层展示序列（支持折叠指定分支，缺失父节点自动提升至顶层）。
+#[allow(dead_code)]
+pub(crate) fn build_nested_post_rows_with_collapsed<'a>(
+    posts: &'a [TopicPost],
+    max_depth: usize,
+    collapsed_ids: &HashSet<u64>,
+) -> Vec<NestedPostRow<'a>> {
+    let refs: Vec<&TopicPost> = posts.iter().collect();
+    compute_nested_post_order(&refs, max_depth, collapsed_ids)
+        .into_iter()
+        .map(|node| NestedPostRow {
+            post: &posts[node.idx],
+            depth: node.depth,
+            parent_author: node.parent_author,
+            direct_children: node.direct_children,
+            is_collapsed: node.is_collapsed,
+            hidden_descendants: node.hidden_descendants,
+        })
+        .collect()
+}
+
+/// 根据 `reply_to_post_number` 构建树形嵌套楼层展示序列（默认全展开）。
 #[allow(dead_code)]
 pub(crate) fn build_nested_post_rows(
     posts: &[TopicPost],
     max_depth: usize,
 ) -> Vec<NestedPostRow<'_>> {
-    let refs: Vec<&TopicPost> = posts.iter().collect();
-    compute_nested_post_order(&refs, max_depth)
-        .into_iter()
-        .map(|(idx, depth, parent_author)| NestedPostRow {
-            post: &posts[idx],
-            depth,
-            parent_author,
-        })
-        .collect()
+    let empty = HashSet::new();
+    build_nested_post_rows_with_collapsed(posts, max_depth, &empty)
 }
 
-/// 对已渲染的 `RenderedPost` 列表执行零克隆树形重排。
+/// 对已渲染的 `RenderedPost` 列表执行零克隆树形重排与分支折叠计算。
 pub(crate) fn build_nested_rendered_rows<'a>(
     posts: &[&'a RenderedPost],
     max_depth: usize,
+    collapsed_ids: &HashSet<u64>,
 ) -> Vec<NestedRenderedRow<'a>> {
     let refs: Vec<&TopicPost> = posts.iter().map(|rp| &rp.post).collect();
-    compute_nested_post_order(&refs, max_depth)
+    compute_nested_post_order(&refs, max_depth, collapsed_ids)
         .into_iter()
-        .map(|(idx, depth, _)| NestedRenderedRow {
-            rendered: posts[idx],
-            depth,
+        .map(|node| NestedRenderedRow {
+            rendered: posts[node.idx],
+            depth: node.depth,
+            direct_children: node.direct_children,
+            is_collapsed: node.is_collapsed,
+            hidden_descendants: node.hidden_descendants,
         })
         .collect()
 }
@@ -858,20 +947,70 @@ impl WorkspaceView {
             .count() as u32
     }
 
-    // --- AI 助手与编辑器辅助 ---
+    // --- AI 助手右侧抽屉与编辑器辅助 ---
 
-    pub(crate) fn open_ai_assistant_overlay(
+    pub(crate) fn current_ai_session_key(&self) -> u64 {
+        if let Some(WorkspaceTabKind::Topic(tid)) = &self.active_tab
+            && self.detail.as_ref().is_some_and(|d| d.data.id == *tid)
+        {
+            return *tid;
+        }
+        0
+    }
+
+    pub(crate) fn toggle_ai_assistant_drawer(
         &mut self,
-        bind_current_topic: bool,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        self.close_floating_overlays_only();
-        self.ai_assistant_overlay.open = true;
-        if bind_current_topic {
-            self.ai_assistant_overlay.bound_topic_id =
-                self.detail.as_ref().map(|d| d.data.id);
+        if self.ai_assistant_overlay.open {
+            self.ai_assistant_overlay.open = false;
+            self.ai_assistant_overlay.resize_drag = None;
+            cx.notify();
+        } else {
+            self.open_ai_assistant_overlay(true, window, cx);
         }
+    }
+
+    pub(crate) fn close_ai_assistant_drawer(&mut self, cx: &mut Context<Self>) {
+        if self.ai_assistant_overlay.open || self.ai_assistant_overlay.resize_drag.is_some() {
+            self.ai_assistant_overlay.open = false;
+            self.ai_assistant_overlay.resize_drag = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn begin_ai_drawer_resize_drag(&mut self, mouse_x: f32, cx: &mut Context<Self>) {
+        self.ai_assistant_overlay.resize_drag =
+            Some((mouse_x, self.ai_assistant_overlay.width));
+        cx.notify();
+    }
+
+    pub(crate) fn update_ai_drawer_resize_drag(&mut self, curr_x: f32, cx: &mut Context<Self>) {
+        let Some((start_x, start_width)) = self.ai_assistant_overlay.resize_drag else {
+            return;
+        };
+        let next = (start_width + (start_x - curr_x)).clamp(300.0, 600.0);
+        if (next - self.ai_assistant_overlay.width).abs() >= 0.5 {
+            self.ai_assistant_overlay.width = next;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn end_ai_drawer_resize_drag(&mut self, cx: &mut Context<Self>) {
+        if self.ai_assistant_overlay.resize_drag.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_ai_assistant_overlay(
+        &mut self,
+        _bind_current_topic: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        // 抽屉停靠在右侧，允许同时操作并复制帖子内容，不再调用 close_floating_overlays_only
+        self.ai_assistant_overlay.open = true;
         if let Some(win) = window {
             let fh = self.ai_assistant_prompt_input.read(cx).focus_handle(cx);
             fh.focus(win, cx);
@@ -907,7 +1046,13 @@ impl WorkspaceView {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if self.ai_assistant_overlay.loading {
+        let session_key = self.current_ai_session_key();
+        if self
+            .ai_assistant_overlay
+            .sessions
+            .get(&session_key)
+            .is_some_and(|s| s.loading)
+        {
             return;
         }
         let prompt = match preset_prompt {
@@ -933,24 +1078,34 @@ impl WorkspaceView {
         let mut req = match self.check_ai_ready() {
             Ok(r) => r,
             Err(msg) => {
-                self.ai_assistant_overlay.error = Some(msg);
+                let sess = self
+                    .ai_assistant_overlay
+                    .sessions
+                    .entry(session_key)
+                    .or_default();
+                sess.error = Some(msg);
                 cx.notify();
                 return;
             }
         };
 
-        self.ai_assistant_overlay.error = None;
-        self.ai_assistant_overlay.messages.push(AiConversationTurn {
+        let sess = self
+            .ai_assistant_overlay
+            .sessions
+            .entry(session_key)
+            .or_default();
+        sess.error = None;
+        sess.messages.push(AiConversationTurn {
             role: "user".to_string(),
             content: prompt.clone(),
         });
-        self.ai_assistant_overlay.loading = true;
+        sess.loading = true;
 
         let mut messages: Vec<AiChatMessage> = Vec::new();
         if include_topic_context
-            && self.ai_assistant_overlay.bound_topic_id.is_some()
+            && session_key > 0
             && let Some(detail) = &self.detail
-            && Some(detail.data.id) == self.ai_assistant_overlay.bound_topic_id
+            && detail.data.id == session_key
         {
             let ctx_md = build_topic_context_markdown(detail);
             messages.push(AiChatMessage {
@@ -958,7 +1113,7 @@ impl WorkspaceView {
                 content: format!("以下是当前阅读帖子内容上下文：\n\n{ctx_md}"),
             });
         }
-        for turn in &self.ai_assistant_overlay.messages {
+        for turn in &sess.messages {
             messages.push(AiChatMessage {
                 role: turn.role.clone(),
                 content: turn.content.clone(),
@@ -975,19 +1130,120 @@ impl WorkspaceView {
                 .await
                 .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
             let _ = this.update(cx, |view, cx| {
-                view.ai_assistant_overlay.loading = false;
+                let sess = view
+                    .ai_assistant_overlay
+                    .sessions
+                    .entry(session_key)
+                    .or_default();
+                sess.loading = false;
                 match res {
                     Ok(answer) => {
-                        view.ai_assistant_overlay.messages.push(AiConversationTurn {
+                        sess.messages.push(AiConversationTurn {
                             role: "assistant".to_string(),
                             content: answer,
                         });
                     }
                     Err(err) => {
-                        view.ai_assistant_overlay.error = Some(err.to_string());
+                        sess.error = Some(err.to_string());
                     }
                 }
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn insert_ai_reply_as_screenshot(
+        &mut self,
+        msg_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ai_assistant_overlay.screenshot_in_flight {
+            return;
+        }
+        if !self.require_login("生成 AI 回复截图并插入回复框", cx) {
+            return;
+        }
+        let Some(active) = &self.detail else {
+            self.show_notice("请先打开一个帖子后再截图回复", cx);
+            return;
+        };
+        let topic_title = active.data.title.clone();
+        let session_key = self.current_ai_session_key();
+        let (reply_md, question) = {
+            let Some(sess) = self.ai_assistant_overlay.sessions.get(&session_key) else {
+                return;
+            };
+            let Some(turn) = sess.messages.get(msg_index) else {
+                return;
+            };
+            if turn.role != "assistant" {
+                return;
+            }
+            let prev_user = sess.messages[..msg_index]
+                .iter()
+                .rev()
+                .find(|t| t.role == "user")
+                .map(|t| t.content.clone());
+            (turn.content.clone(), prev_user)
+        };
+
+        if !self.ensure_topic_reply_composer_open(window, cx) {
+            return;
+        }
+
+        let dark_mode = cx.global::<ClaudePalette>().dark;
+        self.ai_assistant_overlay.screenshot_in_flight = true;
+        self.show_persistent_notice("正在将 AI 回复渲染为 PNG 截图...", cx);
+        cx.notify();
+
+        let tokio_rt = self.tokio_rt.clone();
+        let win_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let encoded = spawn_tokio(&tokio_rt, async move {
+                tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+                    let (w, h, rgba) = render_ai_reply_card_rgba(
+                        &topic_title,
+                        question.as_deref(),
+                        &reply_md,
+                        dark_mode,
+                    )?;
+                    let img = image::RgbaImage::from_raw(w, h, rgba)
+                        .ok_or_else(|| anyhow::anyhow!("生成的 AI 回复卡片图像缓冲尺寸异常"))?;
+                    let mut png_bytes = Vec::new();
+                    image::DynamicImage::ImageRgba8(img)
+                        .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)?;
+                    Ok(png_bytes)
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("后台截图任务异常中断: {e}"))?
+            })
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
+
+            let _ = cx.update_window(win_handle, |_, window, cx| {
+                let _ = this.update(cx, |view, cx| {
+                    view.ai_assistant_overlay.screenshot_in_flight = false;
+                    view.clear_loading_toast();
+                    match encoded {
+                        Ok(png_bytes) => {
+                            let filename = format!("ai-reply-{}.png", now_epoch_secs());
+                            view.upload_composer_bytes_with_placeholder(
+                                filename,
+                                Some("image/png".to_string()),
+                                png_bytes,
+                                window,
+                                cx,
+                            );
+                            view.show_notice("已生成 AI 回复截图并上传插入回复框", cx);
+                        }
+                        Err(err) => {
+                            view.show_error(format!("生成 AI 回复截图失败: {err}"), false, cx);
+                        }
+                    }
+                    cx.notify();
+                });
             });
         })
         .detach();
@@ -1070,37 +1326,244 @@ impl WorkspaceView {
         .detach();
     }
 
-    // --- 生态中心（LDC / CDK / LD 士多） ---
+    // --- 生态服务（LDC / CDK OAuth 授权 + 个人中心卡片 + LD 士多标签页） ---
 
-    pub(crate) fn open_ecosystem_overlay(&mut self, tab: EcosystemTab, cx: &mut Context<Self>) {
-        self.close_floating_overlays_only();
-        self.ecosystem_overlay.open = true;
-        self.switch_ecosystem_tab(tab, cx);
+    pub(crate) fn start_eco_oauth_connect(
+        &mut self,
+        kind: EcoServiceKind,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.require_login("连接 Linux.do 生态子站", cx) {
+            return;
+        }
+        self.eco_oauth_dialog = Some(EcoOAuthDialogState {
+            service: kind,
+            preparing: true,
+            submitting: false,
+            prepared: None,
+            error: None,
+        });
+        cx.notify();
+
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move { client.prepare_eco_oauth(kind).await })
+                .await
+                .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| {
+                let Some(dlg) = view.eco_oauth_dialog.as_mut() else {
+                    return;
+                };
+                if dlg.service != kind {
+                    return;
+                }
+                dlg.preparing = false;
+                match res {
+                    Ok(prep) => {
+                        dlg.prepared = Some(prep);
+                        dlg.error = None;
+                    }
+                    Err(err) => {
+                        dlg.error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
-    pub(crate) fn switch_ecosystem_tab(&mut self, tab: EcosystemTab, cx: &mut Context<Self>) {
-        self.ecosystem_overlay.tab = tab;
-        match tab {
-            EcosystemTab::Ldc
-                if self.ecosystem_overlay.ldc_info.is_none()
-                    && !self.ecosystem_overlay.ldc_loading =>
-            {
-                self.refresh_ldc_account(cx);
-            }
-            EcosystemTab::Cdk
-                if self.ecosystem_overlay.cdk_info.is_none()
-                    && !self.ecosystem_overlay.cdk_loading =>
-            {
-                self.refresh_cdk_data(cx);
-            }
-            EcosystemTab::LdStore
-                if self.ecosystem_overlay.store_products.is_empty()
-                    && !self.ecosystem_overlay.store_loading =>
-            {
-                self.refresh_ld_store(true, cx);
-            }
-            _ => cx.notify(),
+    pub(crate) fn confirm_eco_oauth_dialog(&mut self, cx: &mut Context<Self>) {
+        let Some(dlg) = self.eco_oauth_dialog.as_mut() else {
+            return;
+        };
+        if dlg.preparing || dlg.submitting {
+            return;
         }
+        let Some(prepared) = dlg.prepared.clone() else {
+            return;
+        };
+        let kind = dlg.service;
+        dlg.submitting = true;
+        dlg.error = None;
+        cx.notify();
+
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let oauth_res = spawn_tokio(&tokio_rt, {
+                let c = client.clone();
+                let prep = prepared.clone();
+                async move { c.complete_eco_oauth(&prep).await }
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            if oauth_res.is_ok() {
+                let eco_cookies = client.export_eco_cookies();
+                let _ = spawn_blocking_io(&tokio_rt, move || save_eco_cookies(&eco_cookies)).await;
+            }
+
+            let _ = this.update(cx, |view, cx| {
+                match oauth_res {
+                    Ok(()) => {
+                        view.eco_oauth_dialog = None;
+                        view.show_notice(
+                            format!("已完成 {} OAuth 授权连接", kind.display_name()),
+                            cx,
+                        );
+                        match kind {
+                            EcoServiceKind::Ldc => view.refresh_ldc_account(cx),
+                            EcoServiceKind::Cdk => view.refresh_cdk_data(cx),
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(d) = view.eco_oauth_dialog.as_mut()
+                            && d.service == kind
+                        {
+                            d.submitting = false;
+                            d.error = Some(err.to_string());
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_eco_webview_auth(
+        &mut self,
+        kind: EcoServiceKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.eco_oauth_dialog = None;
+        let url = kind.home_url().to_string();
+        let title = format!("{} 登录与授权（完成后关闭窗口即可）", kind.display_name());
+        self.launch_webview_eco_capture(url, title, Some(kind), cx);
+    }
+
+    pub(crate) fn open_connect_webview_auth(&mut self, cx: &mut Context<Self>) {
+        self.launch_webview_eco_capture(
+            "https://connect.linux.do/".to_string(),
+            "connect.linux.do 验证与登录（完成后关闭窗口即可）".to_string(),
+            None,
+            cx,
+        );
+    }
+
+    fn launch_webview_eco_capture(
+        &mut self,
+        target_url: String,
+        title: String,
+        eco_kind: Option<EcoServiceKind>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.auth_in_flight {
+            self.show_notice("已有 WebView2 窗口正在运行，请先关闭后再试", cx);
+            return;
+        }
+        self.auth_in_flight = true;
+        self.show_persistent_notice("已打开内置浏览器，请在页面完成登录后关闭窗口以同步授权", cx);
+        let proxy_url = self.app_settings.active_proxy_url().map(str::to_string);
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+
+        cx.spawn(async move |this, cx| {
+            let mode = AuthMode::WebBrowser {
+                url: target_url,
+                title,
+            };
+            let auth_res = spawn_blocking_io(&tokio_rt, move || {
+                let dir = webview2_user_data_dir();
+                let cancel = Arc::new(AtomicBool::new(false));
+                run_webview_auth_cancellable_with_proxy(
+                    SITE_ORIGIN,
+                    mode,
+                    &dir,
+                    proxy_url.as_deref(),
+                    cancel,
+                )
+            })
+            .await;
+
+            let cookies_synced = if let Ok(Ok(res)) = &auth_res {
+                if !res.cookies.is_empty() {
+                    client.merge_cookies(&res.cookies);
+                    let eco_cookies = client.export_eco_cookies();
+                    let _ =
+                        spawn_blocking_io(&tokio_rt, move || save_eco_cookies(&eco_cookies)).await;
+                }
+                true
+            } else {
+                false
+            };
+
+            let _ = this.update(cx, |view, cx| {
+                view.auth_in_flight = false;
+                view.clear_loading_toast();
+                if cookies_synced {
+                    match eco_kind {
+                        Some(EcoServiceKind::Ldc) => {
+                            view.ecosystem_overlay.ldc_error = None;
+                            view.refresh_ldc_account(cx);
+                        }
+                        Some(EcoServiceKind::Cdk) => {
+                            view.ecosystem_overlay.cdk_error = None;
+                            view.refresh_cdk_data(cx);
+                        }
+                        None => {
+                            if view.profile_panel.active_tab
+                                == crate::workspace::ProfileTab::TrustLevel
+                            {
+                                view.load_profile_tab_data(cx);
+                            } else {
+                                cx.notify();
+                            }
+                        }
+                    }
+                    view.show_notice("已从内置浏览器同步站点授权 Cookie", cx);
+                } else {
+                    view.show_error("打开内置浏览器窗口失败，请检查代理或 WebView2 环境", false, cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn logout_eco_service(&mut self, kind: EcoServiceKind, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let _ = spawn_tokio(&tokio_rt, {
+                let c = client.clone();
+                async move { c.logout_eco_service(kind).await }
+            })
+            .await;
+            let eco_cookies = client.export_eco_cookies();
+            let _ = spawn_blocking_io(&tokio_rt, move || save_eco_cookies(&eco_cookies)).await;
+
+            let _ = this.update(cx, |view, cx| {
+                match kind {
+                    EcoServiceKind::Ldc => {
+                        view.ecosystem_overlay.ldc_info = None;
+                        view.ecosystem_overlay.ldc_error = None;
+                    }
+                    EcoServiceKind::Cdk => {
+                        view.ecosystem_overlay.cdk_info = None;
+                        view.ecosystem_overlay.cdk_received.clear();
+                        view.ecosystem_overlay.cdk_project = None;
+                        view.ecosystem_overlay.cdk_error = None;
+                    }
+                }
+                view.show_notice(format!("已断开 {} 会话", kind.short_name()), cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn refresh_ldc_account(&mut self, cx: &mut Context<Self>) {
@@ -1364,6 +1827,7 @@ impl WorkspaceView {
     ) -> AnyElement {
         div()
             .id(id)
+            .occlude()
             .absolute()
             .inset_0()
             .bg(rgba(0x0000006E))
@@ -1678,115 +2142,185 @@ impl WorkspaceView {
         ))
     }
 
-    pub(crate) fn render_ai_assistant_overlay(
+    pub(crate) fn render_ai_assistant_drawer(
         &self,
         palette: &ClaudePalette,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if !self.ai_assistant_overlay.open {
-            return None;
-        }
+    ) -> AnyElement {
         let cfg = &self.app_settings.ai_assistant;
-        let bound_topic_title = self
-            .ai_assistant_overlay
-            .bound_topic_id
-            .and_then(|tid| self.detail.as_ref().filter(|d| d.data.id == tid))
-            .map(|d| d.data.title.clone());
+        let session_key = self.current_ai_session_key();
+        let sess = self.ai_assistant_overlay.sessions.get(&session_key);
+        let sess_loading = sess.is_some_and(|s| s.loading);
+        let sess_error = sess.and_then(|s| s.error.clone());
+        let screenshot_busy = self.ai_assistant_overlay.screenshot_in_flight;
 
-        let header_actions = h_flex()
-            .gap_1p5()
-            .child(
-                div()
-                    .px_2()
-                    .py(px(3.))
-                    .rounded(px(6.))
-                    .bg(palette.surface2)
-                    .text_size(px(11.5))
-                    .text_color(palette.text_secondary)
-                    .child(format!("{} · {}", cfg.provider.display_name(), cfg.model)),
-            )
-            .child(
-                Button::new("ai-open-settings-btn")
-                    .ghost()
-                    .small()
-                    .icon(IconName::Settings)
-                    .tooltip("打开 AI 模型与密钥设置")
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.ai_assistant_overlay.open = false;
-                        view.settings_category = SettingsCategory::AiTools;
-                        view.open_settings_panel(cx);
-                    })),
-            )
-            .child(
-                Button::new("ai-clear-chat-btn")
-                    .ghost()
-                    .small()
-                    .icon(LucideIcon::Trash)
-                    .label("清空")
-                    .tooltip("清空当前对话记录")
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.ai_assistant_overlay.messages.clear();
-                        view.ai_assistant_overlay.error = None;
-                        cx.notify();
-                    })),
-            )
-            .into_any_element();
+        let bound_topic_title = if session_key > 0 {
+            self.detail
+                .as_ref()
+                .filter(|d| d.data.id == session_key)
+                .map(|d| d.data.title.clone())
+        } else {
+            None
+        };
 
-        let body = v_flex()
+        let drawer_content = v_flex()
             .flex_1()
+            .min_w_0()
+            .h_full()
             .min_h_0()
-            .when_some(bound_topic_title, |col, title| {
-                col.child(
-                    h_flex()
-                        .px_4()
-                        .py_2()
-                        .gap_2()
-                        .flex_wrap()
-                        .items_center()
-                        .border_b_1()
-                        .border_color(palette.border.opacity(0.6))
-                        .bg(palette.background.opacity(0.7))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(12.))
-                                .text_color(palette.text_secondary)
-                                .child(format!("已绑定帖子上下文：{title}")),
-                        )
-                        .child(
-                            Button::new("ai-preset-sum-btn")
-                                .ghost()
-                                .small()
-                                .icon(LucideIcon::Sparkles)
-                                .label("总结核心")
-                                .tooltip("请 AI 总结该帖主要内容与讨论脉络")
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.send_ai_assistant_prompt(
-                                        Some("请用清晰条目总结这篇帖子的核心问题、各方观点和已有结论。".to_string()),
-                                        true,
-                                        None,
-                                        cx,
-                                    );
-                                })),
-                        )
-                        .child(
-                            Button::new("ai-preset-deep-btn")
-                                .ghost()
-                                .small()
-                                .label("深度解读")
-                                .tooltip("请 AI 分析技术方案细节与潜在注意点")
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.send_ai_assistant_prompt(
-                                        Some("请深度分析帖子中涉及的技术细节、优缺点以及需要注意的坑。".to_string()),
-                                        true,
-                                        None,
-                                        cx,
-                                    );
-                                })),
-                        ),
-                )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .h(px(46.))
+                    .px_3()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .bg(palette.background)
+                    .border_b_1()
+                    .border_color(palette.border)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                Icon::new(LucideIcon::Bot)
+                                    .size(px(16.))
+                                    .text_color(palette.accent),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_semibold()
+                                    .text_color(palette.text_primary)
+                                    .child("AI 助手"),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .px_1p5()
+                                    .py(px(1.5))
+                                    .rounded(px(5.))
+                                    .bg(palette.surface2)
+                                    .text_size(px(11.))
+                                    .text_color(palette.text_secondary)
+                                    .child(cfg.model.clone()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .child(
+                                Button::new("ai-open-settings-btn")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Settings)
+                                    .tooltip("打开 AI 模型与抽屉设置")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.settings_category = SettingsCategory::AiTools;
+                                        view.open_settings_panel(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("ai-clear-chat-btn")
+                                    .ghost()
+                                    .small()
+                                    .icon(LucideIcon::Trash)
+                                    .tooltip("清空当前对话记录")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        let key = view.current_ai_session_key();
+                                        if let Some(s) =
+                                            view.ai_assistant_overlay.sessions.get_mut(&key)
+                                        {
+                                            s.messages.clear();
+                                            s.error = None;
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("ai-close-drawer-btn")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Close)
+                                    .tooltip("关闭 AI 抽屉")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.close_ai_assistant_drawer(cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(if let Some(title) = bound_topic_title {
+                v_flex()
+                    .flex_shrink_0()
+                    .px_3()
+                    .py_2()
+                    .gap_1p5()
+                    .border_b_1()
+                    .border_color(palette.border.opacity(0.6))
+                    .bg(palette.background.opacity(0.75))
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(palette.text_secondary)
+                            .child(format!("绑定帖子：{title}")),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .flex_wrap()
+                            .child(
+                                Button::new("ai-preset-sum-btn")
+                                    .ghost()
+                                    .small()
+                                    .icon(LucideIcon::Sparkles)
+                                    .label("总结核心")
+                                    .tooltip("请 AI 总结该帖主要内容与讨论脉络")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.send_ai_assistant_prompt(
+                                            Some("请用清晰条目总结这篇帖子的核心问题、各方观点和已有结论。".to_string()),
+                                            true,
+                                            None,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("ai-preset-deep-btn")
+                                    .ghost()
+                                    .small()
+                                    .label("深度解读")
+                                    .tooltip("请 AI 分析技术方案细节与潜在注意点")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.send_ai_assistant_prompt(
+                                            Some("请深度分析帖子中涉及的技术细节、优缺点以及需要注意的坑。".to_string()),
+                                            true,
+                                            None,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_shrink_0()
+                    .px_3()
+                    .py_1p5()
+                    .border_b_1()
+                    .border_color(palette.border.opacity(0.6))
+                    .bg(palette.background.opacity(0.75))
+                    .text_size(px(11.5))
+                    .text_color(palette.text_muted)
+                    .child("全局自由对话模式（未绑定具体帖子）")
+                    .into_any_element()
             })
             .child(
                 div()
@@ -1795,681 +2329,1078 @@ impl WorkspaceView {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.ai_assistant_scroll_handle)
-                    .p_4()
-                    .child(if self.ai_assistant_overlay.messages.is_empty() {
-                        v_flex()
-                            .py_12()
-                            .items_center()
-                            .gap_2()
-                            .text_size(px(13.5))
-                            .text_color(palette.text_muted)
-                            .child(Icon::new(LucideIcon::Bot).size(px(30.)).text_color(palette.accent))
-                            .child("欢迎使用多模型 AI 助手，支持直接问答与帖子上下文深度分析")
-                            .into_any_element()
-                    } else {
-                        v_flex()
-                            .gap_3()
-                            .children(self.ai_assistant_overlay.messages.iter().enumerate().map(|(idx, turn)| {
-                                let is_user = turn.role == "user";
-                                let copy_txt = turn.content.clone();
-                                v_flex()
-                                    .w_full()
-                                    .p_3()
-                                    .gap_1p5()
-                                    .rounded(px(10.))
-                                    .bg(if is_user {
-                                        palette.accent_soft
-                                    } else {
-                                        palette.background
-                                    })
-                                    .border_1()
-                                    .border_color(if is_user {
-                                        palette.accent.opacity(0.35)
-                                    } else {
-                                        palette.border
-                                    })
-                                    .child(
-                                        h_flex()
-                                            .justify_between()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.))
-                                                    .font_semibold()
-                                                    .text_color(if is_user {
-                                                        palette.accent
-                                                    } else {
-                                                        palette.text_secondary
-                                                    })
-                                                    .child(if is_user { "你" } else { "AI 助手" }),
-                                            )
-                                            .child(
-                                                Button::new(("ai-copy-turn", idx))
-                                                    .ghost()
-                                                    .small()
-                                                    .icon(LucideIcon::Copy)
-                                                    .tooltip("复制该条消息")
-                                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                                        cx.write_to_clipboard(ClipboardItem::new_string(copy_txt.clone()));
-                                                        view.show_notice("已复制 AI 消息内容", cx);
-                                                    })),
-                                            ),
-                                    )
-                                    .child(
-                                        style_rich_text_view(
-                                            TextView::markdown(("ai-turn-md", idx), turn.content.clone()),
-                                            palette,
-                                            true,
-                                        )
-                                        .w_full()
-                                        .text_size(px(13.5))
-                                        .selectable(true),
-                                    )
-                            }))
-                            .when(self.ai_assistant_overlay.loading, |col| {
-                                col.child(
-                                    h_flex()
-                                        .p_2p5()
-                                        .gap_2()
-                                        .items_center()
-                                        .text_size(px(13.))
-                                        .text_color(palette.text_muted)
-                                        .child(Icon::new(IconName::LoaderCircle).size(px(15.)))
-                                        .child("AI 正在思考并生成回复..."),
+                    .p_3()
+                    .child(
+                        if sess.is_none_or(|s| s.messages.is_empty()) && !sess_loading {
+                            v_flex()
+                                .py_10()
+                                .px_2()
+                                .items_center()
+                                .gap_2()
+                                .text_center()
+                                .text_size(px(13.))
+                                .text_color(palette.text_muted)
+                                .child(
+                                    Icon::new(LucideIcon::Bot)
+                                        .size(px(28.))
+                                        .text_color(palette.accent),
                                 )
-                            })
-                            .into_any_element()
-                    }),
+                                .child("支持自由对话、按帖隔离会话，以及将 AI 回复转为截图写入回复框")
+                                .into_any_element()
+                        } else {
+                            let turns = sess.map(|s| s.messages.as_slice()).unwrap_or(&[]);
+                            v_flex()
+                                .gap_3()
+                                .children(turns.iter().enumerate().map(|(idx, turn)| {
+                                    let is_user = turn.role == "user";
+                                    let copy_txt = turn.content.clone();
+                                    let md_id = session_key
+                                        .saturating_mul(10_000)
+                                        .saturating_add(idx as u64)
+                                        as usize;
+                                    v_flex()
+                                        .w_full()
+                                        .p_3()
+                                        .gap_1p5()
+                                        .rounded(px(10.))
+                                        .bg(if is_user {
+                                            palette.accent_soft
+                                        } else {
+                                            palette.background
+                                        })
+                                        .border_1()
+                                        .border_color(if is_user {
+                                            palette.accent.opacity(0.35)
+                                        } else {
+                                            palette.border
+                                        })
+                                        .child(
+                                            h_flex()
+                                                .justify_between()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.))
+                                                        .font_semibold()
+                                                        .text_color(if is_user {
+                                                            palette.accent
+                                                        } else {
+                                                            palette.text_secondary
+                                                        })
+                                                        .child(if is_user {
+                                                            "你"
+                                                        } else {
+                                                            "AI 助手"
+                                                        }),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .when(!is_user, |row| {
+                                                            row.child(
+                                                                Button::new((
+                                                                    "ai-screenshot-reply",
+                                                                    idx,
+                                                                ))
+                                                                .ghost()
+                                                                .small()
+                                                                .disabled(screenshot_busy)
+                                                                .icon(LucideIcon::Image)
+                                                                .label(if screenshot_busy {
+                                                                    "生成中"
+                                                                } else {
+                                                                    "截图回复"
+                                                                })
+                                                                .tooltip("将 AI 回复渲染为 PNG 截图并上传插入回复框")
+                                                                .on_click(cx.listener(
+                                                                    move |view, _, window, cx| {
+                                                                        view.insert_ai_reply_as_screenshot(
+                                                                            idx, window, cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                            )
+                                                        })
+                                                        .child(
+                                                            Button::new(("ai-copy-turn", idx))
+                                                                .ghost()
+                                                                .small()
+                                                                .icon(LucideIcon::Copy)
+                                                                .tooltip("复制该条消息")
+                                                                .on_click(cx.listener(
+                                                                    move |view, _, _, cx| {
+                                                                        cx.write_to_clipboard(
+                                                                            ClipboardItem::new_string(
+                                                                                copy_txt.clone(),
+                                                                            ),
+                                                                        );
+                                                                        view.show_notice(
+                                                                            "已复制 AI 消息内容",
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            style_rich_text_view(
+                                                TextView::markdown(
+                                                    ("ai-turn-md", md_id),
+                                                    turn.content.clone(),
+                                                ),
+                                                palette,
+                                                true,
+                                            )
+                                            .w_full()
+                                            .text_size(px(13.))
+                                            .selectable(true),
+                                        )
+                                }))
+                                .when(sess_loading, |col| {
+                                    col.child(
+                                        h_flex()
+                                            .p_2p5()
+                                            .gap_2()
+                                            .items_center()
+                                            .text_size(px(12.5))
+                                            .text_color(palette.text_muted)
+                                            .child(Icon::new(IconName::LoaderCircle).size(px(14.)))
+                                            .child("AI 正在思考并生成回复..."),
+                                    )
+                                })
+                                .into_any_element()
+                        },
+                    ),
             )
-            .when_some(self.ai_assistant_overlay.error.clone(), |col, err| {
+            .when_some(sess_error, |col, err| {
                 col.child(
                     div()
-                        .mx_4()
+                        .mx_3()
                         .mb_2()
-                        .px_3()
+                        .px_2p5()
                         .py_2()
                         .rounded(px(8.))
                         .bg(palette.error.opacity(0.12))
+                        .text_size(px(12.))
+                        .text_color(palette.error)
+                        .child(err),
+                )
+            })
+            .child(
+                v_flex()
+                    .flex_shrink_0()
+                    .p_3()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(palette.border)
+                    .child(Textarea::new(&self.ai_assistant_prompt_input))
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .child(
+                                Button::new("ai-send-prompt-btn")
+                                    .primary()
+                                    .small()
+                                    .disabled(sess_loading)
+                                    .icon(IconName::Check)
+                                    .label("发送")
+                                    .tooltip("发送问题至 AI 模型")
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.send_ai_assistant_prompt(
+                                            None,
+                                            true,
+                                            Some(window),
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    ),
+            );
+
+        h_flex()
+            .id("ai-assistant-drawer")
+            .w(px(self.ai_assistant_overlay.width))
+            .flex_shrink_0()
+            .h_full()
+            .min_h_0()
+            .bg(palette.surface1)
+            .border_l_1()
+            .border_color(palette.border)
+            .occlude()
+            .child(
+                div()
+                    .id("ai-drawer-resize-handle")
+                    .w(px(6.))
+                    .h_full()
+                    .flex_shrink_0()
+                    .cursor_col_resize()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(palette.accent.opacity(0.16)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|view, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            view.begin_ai_drawer_resize_drag(f32::from(ev.position.x), cx);
+                        }),
+                    )
+                    .child(div().w(px(1.)).h(px(32.)).bg(palette.border)),
+            )
+            .child(drawer_content)
+            .into_any_element()
+    }
+
+    pub(crate) fn render_profile_eco_ldc_panel(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let eco = &self.ecosystem_overlay;
+        v_flex()
+            .w_full()
+            .gap_3()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(14.5))
+                            .font_semibold()
+                            .text_color(palette.text_primary)
+                            .child("credit.linux.do (LDC) 积分账户"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .flex_wrap()
+                            .child(
+                                Button::new("eco-ldc-oauth-btn")
+                                    .primary()
+                                    .small()
+                                    .icon(LucideIcon::Link2)
+                                    .label(if eco.ldc_info.is_some() {
+                                        "重新授权"
+                                    } else {
+                                        "连接授权"
+                                    })
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.start_eco_oauth_connect(EcoServiceKind::Ldc, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("eco-ldc-webview-btn")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::ExternalLink)
+                                    .label("内置浏览器授权")
+                                    .tooltip("打开 WebView2 登录 credit.linux.do，关窗后自动同步 Cookie")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.open_eco_webview_auth(EcoServiceKind::Ldc, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("eco-ldc-refresh-btn")
+                                    .ghost()
+                                    .small()
+                                    .disabled(eco.ldc_loading)
+                                    .icon(IconName::RefreshCw)
+                                    .label("刷新")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.refresh_ldc_account(cx);
+                                    })),
+                            )
+                            .when(eco.ldc_info.is_some(), |row| {
+                                row.child(
+                                    Button::new("eco-ldc-logout-btn")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Delete)
+                                        .label("断开")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.logout_eco_service(EcoServiceKind::Ldc, cx);
+                                        })),
+                                )
+                            }),
+                    ),
+            )
+            .when_some(eco.ldc_error.clone(), |col, err| {
+                col.child(
+                    div()
+                        .p_3()
+                        .rounded(px(8.))
+                        .bg(palette.error.opacity(0.12))
+                        .border_1()
+                        .border_color(palette.error.opacity(0.35))
                         .text_size(px(12.5))
+                        .text_color(palette.error)
+                        .child(err),
+                )
+            })
+            .child(if let Some(info) = &eco.ldc_info {
+                v_flex()
+                    .p_4()
+                    .gap_2p5()
+                    .rounded(px(10.))
+                    .bg(palette.background)
+                    .border_1()
+                    .border_color(palette.border)
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_bold()
+                            .text_color(palette.text_primary)
+                            .child(format!(
+                                "{} (@{}) · TL{}",
+                                info.nickname, info.username, info.trust_level
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .flex_wrap()
+                            .child(Self::render_eco_stat(
+                                "可用余额",
+                                &info.available_balance,
+                                palette.accent,
+                                palette,
+                            ))
+                            .child(Self::render_eco_stat(
+                                "累计收入",
+                                &info.total_receive,
+                                palette.success,
+                                palette,
+                            ))
+                            .child(Self::render_eco_stat(
+                                "累计支出",
+                                &info.total_payment,
+                                palette.text_primary,
+                                palette,
+                            ))
+                            .child(Self::render_eco_stat(
+                                "支付评分",
+                                &info.pay_score.to_string(),
+                                palette.text_secondary,
+                                palette,
+                            )),
+                    )
+                    .into_any_element()
+            } else {
+                v_flex()
+                    .py_8()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(13.))
+                    .text_color(palette.text_muted)
+                    .child(if eco.ldc_loading {
+                        "正在拉取 LDC 账户数据..."
+                    } else {
+                        "尚未连接 LDC 账户，点击上方「连接授权」或「内置浏览器授权」完成授权"
+                    })
+                    .into_any_element()
+            })
+            .into_any_element()
+    }
+
+    pub(crate) fn render_profile_eco_cdk_panel(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let eco = &self.ecosystem_overlay;
+        v_flex()
+            .w_full()
+            .gap_3()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(14.5))
+                            .font_semibold()
+                            .text_color(palette.text_primary)
+                            .child("cdk.linux.do 分发项目与领取记录"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .flex_wrap()
+                            .child(
+                                Button::new("eco-cdk-oauth-btn")
+                                    .primary()
+                                    .small()
+                                    .icon(LucideIcon::Link2)
+                                    .label(if eco.cdk_info.is_some() {
+                                        "重新授权"
+                                    } else {
+                                        "连接授权"
+                                    })
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.start_eco_oauth_connect(EcoServiceKind::Cdk, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("eco-cdk-webview-btn")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::ExternalLink)
+                                    .label("内置浏览器授权")
+                                    .tooltip("打开 WebView2 登录 cdk.linux.do，关窗后自动同步 Cookie")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.open_eco_webview_auth(EcoServiceKind::Cdk, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("eco-cdk-refresh-btn")
+                                    .ghost()
+                                    .small()
+                                    .disabled(eco.cdk_loading)
+                                    .icon(IconName::RefreshCw)
+                                    .label("刷新")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.refresh_cdk_data(cx);
+                                    })),
+                            )
+                            .when(eco.cdk_info.is_some(), |row| {
+                                row.child(
+                                    Button::new("eco-cdk-logout-btn")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Delete)
+                                        .label("断开")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.logout_eco_service(EcoServiceKind::Cdk, cx);
+                                        })),
+                                )
+                            }),
+                    ),
+            )
+            .when_some(eco.cdk_info.as_ref(), |col, info| {
+                col.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.))
+                        .bg(palette.background)
+                        .border_1()
+                        .border_color(palette.border)
+                        .text_size(px(12.5))
+                        .text_color(palette.text_secondary)
+                        .child(format!(
+                            "当前账号：{} (@{}) · 社区积分 {} · 信任等级 TL{}",
+                            info.nickname, info.username, info.score, info.trust_level
+                        )),
+                )
+            })
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.eco_cdk_project_input).small()),
+                    )
+                    .child(
+                        Button::new("eco-cdk-lookup-btn")
+                            .primary()
+                            .small()
+                            .disabled(eco.cdk_loading)
+                            .label("查询项目")
+                            .tooltip("按项目 ID 查询分发库存与详情")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.lookup_cdk_project(cx);
+                            })),
+                    ),
+            )
+            .when_some(eco.cdk_error.clone(), |col, err| {
+                col.child(
+                    div()
+                        .p_2p5()
+                        .rounded(px(8.))
+                        .bg(palette.error.opacity(0.12))
+                        .border_1()
+                        .border_color(palette.error.opacity(0.35))
+                        .text_size(px(12.))
+                        .text_color(palette.error)
+                        .child(err),
+                )
+            })
+            .when_some(eco.cdk_project.as_ref(), |col, proj| {
+                col.child(
+                    v_flex()
+                        .p_3()
+                        .gap_1()
+                        .rounded(px(10.))
+                        .bg(palette.background)
+                        .border_1()
+                        .border_color(palette.accent.opacity(0.45))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_bold()
+                                .text_color(palette.text_primary)
+                                .child(format!("项目 #{} · {}", proj.id, proj.name)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(palette.text_secondary)
+                                .child(format!(
+                                    "发起人：{} · 剩余 {}/{} · 最低 TL{} · {}",
+                                    proj.creator_username,
+                                    proj.available_items,
+                                    proj.total_items,
+                                    proj.minimum_trust_level,
+                                    if proj.is_received { "已领取" } else { "未领取" }
+                                )),
+                        )
+                        .when_some(proj.received_content.clone(), |c, val| {
+                            let copy_v = val.clone();
+                            c.child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(palette.accent)
+                                            .child(format!("兑换内容：{val}")),
+                                    )
+                                    .child(
+                                        Button::new("eco-cdk-proj-copy")
+                                            .ghost()
+                                            .small()
+                                            .icon(LucideIcon::Copy)
+                                            .tooltip("复制已领取的兑换码")
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    copy_v.clone(),
+                                                ));
+                                                view.show_notice("已复制 CDK 内容", cx);
+                                            })),
+                                    ),
+                            )
+                        }),
+                )
+            })
+            .child(if eco.cdk_received.is_empty() && eco.cdk_info.is_none() && !eco.cdk_loading {
+                div()
+                    .py_6()
+                    .text_center()
+                    .text_size(px(12.5))
+                    .text_color(palette.text_muted)
+                    .child("尚未连接 CDK 账户，点击上方「连接授权」即可查看领取历史")
+                    .into_any_element()
+            } else {
+                v_flex()
+                    .gap_2()
+                    .children(eco.cdk_received.iter().enumerate().map(|(idx, item)| {
+                        let content_copy = item.content.clone();
+                        h_flex()
+                            .p_2p5()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .rounded(px(8.))
+                            .bg(palette.background)
+                            .border_1()
+                            .border_color(palette.border)
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(13.))
+                                            .font_medium()
+                                            .text_color(palette.text_primary)
+                                            .child(item.project_name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .text_color(palette.text_muted)
+                                            .child(format!("{} · {}", item.content, item.received_at)),
+                                    ),
+                            )
+                            .child(
+                                Button::new(("eco-cdk-copy", idx))
+                                    .ghost()
+                                    .small()
+                                    .icon(LucideIcon::Copy)
+                                    .tooltip("复制该条 CDK 兑换内容")
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            content_copy.clone(),
+                                        ));
+                                        view.show_notice("已复制 CDK 内容", cx);
+                                    })),
+                            )
+                    }))
+                    .into_any_element()
+            })
+            .into_any_element()
+    }
+
+    /// 将 LD 士多渲染为右侧工作区独立标签页视图（不再弹窗阻塞主界面）。
+    pub(crate) fn render_ld_store_tab_view(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let eco = &self.ecosystem_overlay;
+        v_flex()
+            .id("ld-store-tab-root")
+            .flex_1()
+            .size_full()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(palette.background)
+            .child(
+                h_flex()
+                    .px_6()
+                    .py_4()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .bg(palette.surface1)
+                    .border_b_1()
+                    .border_color(palette.border)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .w(px(36.))
+                                    .h(px(36.))
+                                    .rounded(px(9.))
+                                    .bg(palette.accent_soft)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        Icon::new(LucideIcon::ShoppingBag)
+                                            .size(px(18.))
+                                            .text_color(palette.accent),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(16.))
+                                            .font_bold()
+                                            .text_color(palette.text_primary)
+                                            .child("LD 士多社区好物集市"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(palette.text_muted)
+                                            .child("独立标签页浏览全站公开兑换商品目录与实时库存"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        Button::new("ld-store-refresh-btn")
+                            .ghost()
+                            .small()
+                            .disabled(eco.store_loading)
+                            .icon(IconName::RefreshCw)
+                            .label("刷新目录")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.refresh_ld_store(false, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("ld-store-tab-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_6()
+                    .py_5()
+                    .child(
+                        v_flex()
+                            .max_w(px(960.))
+                            .mx_auto()
+                            .w_full()
+                            .gap_3p5()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(Input::new(&self.eco_store_search_input).small()),
+                                    )
+                                    .child(
+                                        Button::new("eco-store-search-btn")
+                                            .primary()
+                                            .small()
+                                            .disabled(eco.store_loading)
+                                            .icon(IconName::Search)
+                                            .label("检索")
+                                            .tooltip("按关键词搜索 LD 士多商品")
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.refresh_ld_store(true, cx);
+                                            })),
+                                    ),
+                            )
+                            .when(!eco.store_categories.is_empty(), |col| {
+                                col.child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .flex_wrap()
+                                        .child(
+                                            Button::new("eco-store-cat-all")
+                                                .ghost()
+                                                .small()
+                                                .label("全部分类")
+                                                .when(eco.store_selected_category.is_none(), |b| {
+                                                    b.primary()
+                                                })
+                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                    view.ecosystem_overlay.store_selected_category =
+                                                        None;
+                                                    view.refresh_ld_store(true, cx);
+                                                })),
+                                        )
+                                        .children(eco.store_categories.iter().enumerate().map(
+                                            |(idx, cat)| {
+                                                let cid = cat.id.clone();
+                                                let active =
+                                                    eco.store_selected_category.as_deref()
+                                                        == Some(cid.as_str());
+                                                Button::new(("eco-store-cat", idx))
+                                                    .ghost()
+                                                    .small()
+                                                    .label(format!(
+                                                        "{} ({})",
+                                                        cat.name, cat.product_count
+                                                    ))
+                                                    .when(active, |b| b.primary())
+                                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                                        view.ecosystem_overlay
+                                                            .store_selected_category =
+                                                            Some(cid.clone());
+                                                        view.refresh_ld_store(true, cx);
+                                                    }))
+                                            },
+                                        )),
+                                )
+                            })
+                            .when_some(eco.store_error.clone(), |col, err| {
+                                col.child(
+                                    div()
+                                        .p_2p5()
+                                        .rounded(px(8.))
+                                        .bg(palette.error.opacity(0.12))
+                                        .text_size(px(12.))
+                                        .text_color(palette.error)
+                                        .child(err),
+                                )
+                            })
+                            .child(if eco.store_loading && eco.store_products.is_empty() {
+                                v_flex()
+                                    .py_12()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_size(px(13.5))
+                                    .text_color(palette.text_muted)
+                                    .child(Icon::new(IconName::LoaderCircle))
+                                    .child("正在加载 LD 士多商品...")
+                                    .into_any_element()
+                            } else {
+                                v_flex()
+                                    .gap_2()
+                                    .children(eco.store_products.iter().enumerate().map(
+                                        |(idx, item)| {
+                                            let url = item.product_url.clone();
+                                            let title = item.name.clone();
+                                            h_flex()
+                                                .p_3p5()
+                                                .justify_between()
+                                                .items_center()
+                                                .gap_3()
+                                                .rounded(px(10.))
+                                                .bg(palette.surface1)
+                                                .border_1()
+                                                .border_color(palette.border)
+                                                .hover(|s| s.border_color(palette.accent))
+                                                .child(
+                                                    v_flex()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .truncate()
+                                                                .text_size(px(14.))
+                                                                .font_semibold()
+                                                                .text_color(palette.text_primary)
+                                                                .child(item.name.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .truncate()
+                                                                .text_size(px(12.5))
+                                                                .text_color(palette.text_muted)
+                                                                .child(item.description.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(12.))
+                                                                .text_color(palette.accent)
+                                                                .child(format!(
+                                                                    "价格 {} · 库存 {} · 已售 {}{}",
+                                                                    item.price,
+                                                                    item.stock,
+                                                                    item.sold_count,
+                                                                    item.seller_name
+                                                                        .as_deref()
+                                                                        .map(|s| format!(
+                                                                            " · 卖家 {s}"
+                                                                        ))
+                                                                        .unwrap_or_default()
+                                                                )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    Button::new(("eco-store-open", idx))
+                                                        .ghost()
+                                                        .small()
+                                                        .icon(LucideIcon::Link2)
+                                                        .label("查看")
+                                                        .tooltip("打开商品详情页面")
+                                                        .on_click(cx.listener(
+                                                            move |view, _, _, cx| {
+                                                                view.open_external_link(
+                                                                    &url,
+                                                                    title.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                        },
+                                    ))
+                                    .into_any_element()
+                            })
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .pt_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(palette.text_muted)
+                                            .child(format!(
+                                                "第 {} 页 · 共 {} 件商品",
+                                                eco.store_page.max(1),
+                                                eco.store_total
+                                            )),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .child(
+                                                Button::new("eco-store-prev-btn")
+                                                    .ghost()
+                                                    .small()
+                                                    .disabled(
+                                                        eco.store_page <= 1 || eco.store_loading,
+                                                    )
+                                                    .icon(IconName::ChevronLeft)
+                                                    .label("上一页")
+                                                    .on_click(cx.listener(|view, _, _, cx| {
+                                                        if view.ecosystem_overlay.store_page > 1 {
+                                                            view.ecosystem_overlay.store_page -= 1;
+                                                            view.refresh_ld_store(false, cx);
+                                                        }
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("eco-store-next-btn")
+                                                    .ghost()
+                                                    .small()
+                                                    .disabled(
+                                                        !eco.store_has_more || eco.store_loading,
+                                                    )
+                                                    .icon(IconName::ChevronRight)
+                                                    .label("下一页")
+                                                    .on_click(cx.listener(|view, _, _, cx| {
+                                                        if view.ecosystem_overlay.store_has_more {
+                                                            view.ecosystem_overlay.store_page += 1;
+                                                            view.refresh_ld_store(false, cx);
+                                                        }
+                                                    })),
+                                            ),
+                                    ),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    pub(crate) fn render_eco_oauth_dialog_overlay(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let dlg = self.eco_oauth_dialog.as_ref()?;
+        let service = dlg.service;
+        let can_confirm = !dlg.preparing && !dlg.submitting && dlg.prepared.is_some();
+
+        let body = v_flex()
+            .p_5()
+            .gap_3p5()
+            .child(if dlg.preparing {
+                h_flex()
+                    .py_4()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(13.))
+                    .text_color(palette.text_secondary)
+                    .child(Icon::new(IconName::LoaderCircle))
+                    .child(format!(
+                        "正在从 {} 获取 Connect OAuth 授权页面...",
+                        service.display_name()
+                    ))
+                    .into_any_element()
+            } else if let Some(prep) = &dlg.prepared {
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .p_3()
+                            .rounded(px(9.))
+                            .bg(palette.background)
+                            .border_1()
+                            .border_color(palette.border)
+                            .text_size(px(13.))
+                            .line_height(px(20.))
+                            .text_color(palette.text_primary)
+                            .child(if prep.pre_code.is_some() {
+                                format!(
+                                    "检测到 Connect 已预先授权给「{}」，点击下方「同意授权」即可完成连接并同步会话。",
+                                    prep.app_name.as_deref().unwrap_or(service.display_name())
+                                )
+                            } else {
+                                format!(
+                                    "是否同意授权登录「{}」？授权完成后将自动同步会话 Cookie 至本地凭据库。",
+                                    prep.app_name.as_deref().unwrap_or(service.display_name())
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .text_size(px(13.))
+                    .text_color(palette.text_secondary)
+                    .child("授权页未就绪，您可重试或直接使用内置浏览器完成登录。")
+                    .into_any_element()
+            })
+            .when_some(dlg.error.clone(), |col, err| {
+                col.child(
+                    div()
+                        .p_3()
+                        .rounded(px(8.))
+                        .bg(palette.error.opacity(0.12))
+                        .border_1()
+                        .border_color(palette.error.opacity(0.35))
+                        .text_size(px(12.))
                         .text_color(palette.error)
                         .child(err),
                 )
             })
             .child(
                 h_flex()
-                    .flex_shrink_0()
-                    .p_3()
+                    .pt_1()
+                    .justify_between()
+                    .items_center()
+                    .flex_wrap()
                     .gap_2()
-                    .items_end()
-                    .border_t_1()
-                    .border_color(palette.border)
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Textarea::new(&self.ai_assistant_prompt_input)),
+                        Button::new("eco-oauth-webview-fallback")
+                            .ghost()
+                            .small()
+                            .icon(IconName::ExternalLink)
+                            .label("内置浏览器授权")
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.open_eco_webview_auth(service, cx);
+                            })),
                     )
                     .child(
-                        Button::new("ai-send-prompt-btn")
-                            .primary()
-                            .small()
-                            .disabled(self.ai_assistant_overlay.loading)
-                            .icon(IconName::Check)
-                            .label("发送")
-                            .tooltip("发送问题至 AI 模型")
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.send_ai_assistant_prompt(None, true, Some(window), cx);
-                            })),
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("eco-oauth-cancel-btn")
+                                    .ghost()
+                                    .small()
+                                    .label("取消")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.eco_oauth_dialog = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("eco-oauth-approve-btn")
+                                    .primary()
+                                    .small()
+                                    .disabled(!can_confirm)
+                                    .icon(IconName::Check)
+                                    .label(if dlg.submitting {
+                                        "授权交换中..."
+                                    } else {
+                                        "同意授权"
+                                    })
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.confirm_eco_oauth_dialog(cx);
+                                    })),
+                            ),
                     ),
             )
             .into_any_element();
 
+        let dialog_title = match service {
+            EcoServiceKind::Ldc => "连接 Linux.do Credit (LDC)",
+            EcoServiceKind::Cdk => "连接 CDK 分发站",
+        };
         Some(Self::render_overlay_frame(
-            "ai-assistant-backdrop",
-            "多模型 AI 助手",
-            LucideIcon::Bot,
-            760.0,
+            "eco-oauth-dialog-backdrop",
+            dialog_title,
+            LucideIcon::ShieldCheck,
+            480.0,
             palette,
             cx.listener(|view, _, _, cx| {
-                view.ai_assistant_overlay.open = false;
+                view.eco_oauth_dialog = None;
                 cx.notify();
             }),
-            Some(header_actions),
+            None,
             body,
             cx,
             |view, _| {
-                view.ai_assistant_overlay.open = false;
-            },
-        ))
-    }
-
-    pub(crate) fn render_ecosystem_overlay(
-        &self,
-        palette: &ClaudePalette,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if !self.ecosystem_overlay.open {
-            return None;
-        }
-        let eco = &self.ecosystem_overlay;
-        let tabs = [EcosystemTab::Ldc, EcosystemTab::Cdk, EcosystemTab::LdStore];
-
-        let tab_bar = h_flex()
-            .gap_1()
-            .children(tabs.into_iter().enumerate().map(|(idx, tab)| {
-                let active = eco.tab == tab;
-                Button::new(("eco-tab", idx))
-                    .ghost()
-                    .small()
-                    .label(tab.label())
-                    .tooltip(format!("切换至 {}", tab.label()))
-                    .when(active, |b| b.primary())
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.switch_ecosystem_tab(tab, cx);
-                    }))
-            }))
-            .into_any_element();
-
-        let content: AnyElement = match eco.tab {
-            EcosystemTab::Ldc => v_flex()
-                .p_5()
-                .gap_3()
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .child(
-                            div()
-                                .text_size(px(14.))
-                                .font_semibold()
-                                .text_color(palette.text_primary)
-                                .child("credit.linux.do (LDC) 积分账户"),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .child(
-                                    Button::new("eco-ldc-web-btn")
-                                        .ghost()
-                                        .small()
-                                        .icon(LucideIcon::Globe)
-                                        .label("打开官网")
-                                        .tooltip("前往 credit.linux.do")
-                                        .on_click(cx.listener(|view, _, _, cx| {
-                                            view.open_external_link(
-                                                "https://credit.linux.do",
-                                                "Linux.do Credit",
-                                                cx,
-                                            );
-                                        })),
-                                )
-                                .child(
-                                    Button::new("eco-ldc-refresh-btn")
-                                        .primary()
-                                        .small()
-                                        .disabled(eco.ldc_loading)
-                                        .icon(IconName::RefreshCw)
-                                        .label("刷新积分")
-                                        .tooltip("重新获取 LDC 账户余额")
-                                        .on_click(cx.listener(|view, _, _, cx| {
-                                            view.refresh_ldc_account(cx);
-                                        })),
-                                ),
-                        ),
-                )
-                .when_some(eco.ldc_error.clone(), |col, err| {
-                    col.child(
-                        div()
-                            .p_3()
-                            .rounded(px(8.))
-                            .bg(palette.error.opacity(0.12))
-                            .text_size(px(12.5))
-                            .text_color(palette.error)
-                            .child(err),
-                    )
-                })
-                .child(if let Some(info) = &eco.ldc_info {
-                    v_flex()
-                        .p_4()
-                        .gap_2p5()
-                        .rounded(px(10.))
-                        .bg(palette.background)
-                        .border_1()
-                        .border_color(palette.border)
-                        .child(
-                            div()
-                                .text_size(px(15.))
-                                .font_bold()
-                                .text_color(palette.text_primary)
-                                .child(format!("{} (@{}) · TL{}", info.nickname, info.username, info.trust_level)),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_4()
-                                .flex_wrap()
-                                .child(Self::render_eco_stat("可用余额", &info.available_balance, palette.accent, palette))
-                                .child(Self::render_eco_stat("累计收入", &info.total_receive, palette.success, palette))
-                                .child(Self::render_eco_stat("累计支出", &info.total_payment, palette.text_primary, palette))
-                                .child(Self::render_eco_stat("支付评分", &info.pay_score.to_string(), palette.text_secondary, palette)),
-                        )
-                        .into_any_element()
-                } else {
-                    div()
-                        .py_10()
-                        .text_size(px(13.))
-                        .text_color(palette.text_muted)
-                        .child(if eco.ldc_loading {
-                            "正在拉取 LDC 账户数据..."
-                        } else {
-                            "暂无数据，请点击右上角「刷新积分」（未授权时可先点「打开官网」登录）"
-                        })
-                        .into_any_element()
-                })
-                .into_any_element(),
-
-            EcosystemTab::Cdk => v_flex()
-                .p_5()
-                .gap_3()
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .child(
-                            div()
-                                .text_size(px(14.))
-                                .font_semibold()
-                                .text_color(palette.text_primary)
-                                .child("cdk.linux.do 分发项目与领取记录"),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .child(
-                                    Button::new("eco-cdk-web-btn")
-                                        .ghost()
-                                        .small()
-                                        .icon(LucideIcon::Globe)
-                                        .label("打开 CDK")
-                                        .tooltip("访问 cdk.linux.do")
-                                        .on_click(cx.listener(|view, _, _, cx| {
-                                            view.open_external_link(
-                                                "https://cdk.linux.do",
-                                                "Linux.do CDK",
-                                                cx,
-                                            );
-                                        })),
-                                )
-                                .child(
-                                    Button::new("eco-cdk-refresh-btn")
-                                        .primary()
-                                        .small()
-                                        .disabled(eco.cdk_loading)
-                                        .icon(IconName::RefreshCw)
-                                        .label("刷新")
-                                        .tooltip("刷新 CDK 用户信息与已领取历史")
-                                        .on_click(cx.listener(|view, _, _, cx| {
-                                            view.refresh_cdk_data(cx);
-                                        })),
-                                ),
-                        ),
-                )
-                .when_some(eco.cdk_info.as_ref(), |col, info| {
-                    col.child(
-                        div()
-                            .px_3()
-                            .py_2()
-                            .rounded(px(8.))
-                            .bg(palette.background)
-                            .border_1()
-                            .border_color(palette.border)
-                            .text_size(px(12.5))
-                            .text_color(palette.text_secondary)
-                            .child(format!(
-                                "当前账号：{} (@{}) · 社区积分 {} · 信任等级 TL{}",
-                                info.nickname, info.username, info.score, info.trust_level
-                            )),
-                    )
-                })
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(&self.eco_cdk_project_input).small()),
-                        )
-                        .child(
-                            Button::new("eco-cdk-lookup-btn")
-                                .primary()
-                                .small()
-                                .disabled(eco.cdk_loading)
-                                .label("查询项目")
-                                .tooltip("按项目 ID 查询分发库存与详情")
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.lookup_cdk_project(cx);
-                                })),
-                        ),
-                )
-                .when_some(eco.cdk_error.clone(), |col, err| {
-                    col.child(
-                        div()
-                            .p_2p5()
-                            .rounded(px(8.))
-                            .bg(palette.error.opacity(0.12))
-                            .text_size(px(12.))
-                            .text_color(palette.error)
-                            .child(err),
-                    )
-                })
-                .when_some(eco.cdk_project.as_ref(), |col, proj| {
-                    col.child(
-                        v_flex()
-                            .p_3()
-                            .gap_1()
-                            .rounded(px(10.))
-                            .bg(palette.background)
-                            .border_1()
-                            .border_color(palette.accent.opacity(0.45))
-                            .child(
-                                div()
-                                    .text_size(px(13.5))
-                                    .font_bold()
-                                    .text_color(palette.text_primary)
-                                    .child(format!("项目 #{} · {}", proj.id, proj.name)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(palette.text_secondary)
-                                    .child(format!(
-                                        "发起人：{} · 剩余 {}/{} · 最低 TL{} · {}",
-                                        proj.creator_username,
-                                        proj.available_items,
-                                        proj.total_items,
-                                        proj.minimum_trust_level,
-                                        if proj.is_received { "已领取" } else { "未领取" }
-                                    )),
-                            )
-                            .when_some(proj.received_content.clone(), |c, val| {
-                                let copy_v = val.clone();
-                                c.child(
-                                    h_flex()
-                                        .justify_between()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .text_size(px(12.))
-                                                .text_color(palette.accent)
-                                                .child(format!("兑换内容：{val}")),
-                                        )
-                                        .child(
-                                            Button::new("eco-cdk-proj-copy")
-                                                .ghost()
-                                                .small()
-                                                .icon(LucideIcon::Copy)
-                                                .tooltip("复制已领取的兑换码")
-                                                .on_click(cx.listener(move |view, _, _, cx| {
-                                                    cx.write_to_clipboard(ClipboardItem::new_string(copy_v.clone()));
-                                                    view.show_notice("已复制 CDK 内容", cx);
-                                                })),
-                                        ),
-                                )
-                            }),
-                    )
-                })
-                .child(
-                    v_flex()
-                        .gap_2()
-                        .children(eco.cdk_received.iter().enumerate().map(|(idx, item)| {
-                            let content_copy = item.content.clone();
-                            h_flex()
-                                .p_2p5()
-                                .justify_between()
-                                .items_center()
-                                .gap_2()
-                                .rounded(px(8.))
-                                .bg(palette.background)
-                                .border_1()
-                                .border_color(palette.border)
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(13.))
-                                                .font_medium()
-                                                .text_color(palette.text_primary)
-                                                .child(item.project_name.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(12.))
-                                                .text_color(palette.text_muted)
-                                                .child(format!("{} · {}", item.content, item.received_at)),
-                                        ),
-                                )
-                                .child(
-                                    Button::new(("eco-cdk-copy", idx))
-                                        .ghost()
-                                        .small()
-                                        .icon(LucideIcon::Copy)
-                                        .tooltip("复制该条 CDK 兑换内容")
-                                        .on_click(cx.listener(move |view, _, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(content_copy.clone()));
-                                            view.show_notice("已复制 CDK 内容", cx);
-                                        })),
-                                )
-                        })),
-                )
-                .into_any_element(),
-
-            EcosystemTab::LdStore => v_flex()
-                .p_5()
-                .gap_3()
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(&self.eco_store_search_input).small()),
-                        )
-                        .child(
-                            Button::new("eco-store-search-btn")
-                                .primary()
-                                .small()
-                                .disabled(eco.store_loading)
-                                .icon(IconName::Search)
-                                .label("检索")
-                                .tooltip("按关键词搜索 LD 士多商品")
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.refresh_ld_store(true, cx);
-                                })),
-                        ),
-                )
-                .when(!eco.store_categories.is_empty(), |col| {
-                    col.child(
-                        h_flex()
-                            .gap_1p5()
-                            .flex_wrap()
-                            .child(
-                                Button::new("eco-store-cat-all")
-                                    .ghost()
-                                    .small()
-                                    .label("全部分类")
-                                    .when(eco.store_selected_category.is_none(), |b| b.primary())
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.ecosystem_overlay.store_selected_category = None;
-                                        view.refresh_ld_store(true, cx);
-                                    })),
-                            )
-                            .children(eco.store_categories.iter().enumerate().map(|(idx, cat)| {
-                                let cid = cat.id.clone();
-                                let active = eco.store_selected_category.as_deref() == Some(cid.as_str());
-                                Button::new(("eco-store-cat", idx))
-                                    .ghost()
-                                    .small()
-                                    .label(format!("{} ({})", cat.name, cat.product_count))
-                                    .when(active, |b| b.primary())
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        view.ecosystem_overlay.store_selected_category = Some(cid.clone());
-                                        view.refresh_ld_store(true, cx);
-                                    }))
-                            })),
-                    )
-                })
-                .when_some(eco.store_error.clone(), |col, err| {
-                    col.child(
-                        div()
-                            .p_2p5()
-                            .rounded(px(8.))
-                            .bg(palette.error.opacity(0.12))
-                            .text_size(px(12.))
-                            .text_color(palette.error)
-                            .child(err),
-                    )
-                })
-                .child(
-                    v_flex()
-                        .gap_2()
-                        .children(eco.store_products.iter().enumerate().map(|(idx, item)| {
-                            let url = item.product_url.clone();
-                            let title = item.name.clone();
-                            h_flex()
-                                .p_3()
-                                .justify_between()
-                                .items_center()
-                                .gap_3()
-                                .rounded(px(10.))
-                                .bg(palette.background)
-                                .border_1()
-                                .border_color(palette.border)
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap_0p5()
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(13.5))
-                                                .font_semibold()
-                                                .text_color(palette.text_primary)
-                                                .child(item.name.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(12.))
-                                                .text_color(palette.text_muted)
-                                                .child(item.description.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(12.))
-                                                .text_color(palette.accent)
-                                                .child(format!(
-                                                    "价格 {} · 库存 {} · 已售 {}{}",
-                                                    item.price,
-                                                    item.stock,
-                                                    item.sold_count,
-                                                    item.seller_name
-                                                        .as_deref()
-                                                        .map(|s| format!(" · 卖家 {s}"))
-                                                        .unwrap_or_default()
-                                                )),
-                                        ),
-                                )
-                                .child(
-                                    Button::new(("eco-store-open", idx))
-                                        .ghost()
-                                        .small()
-                                        .icon(LucideIcon::Link2)
-                                        .label("查看")
-                                        .tooltip("打开商品详情页面")
-                                        .on_click(cx.listener(move |view, _, _, cx| {
-                                            view.open_external_link(&url, title.clone(), cx);
-                                        })),
-                                )
-                        })),
-                )
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .pt_1()
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(palette.text_muted)
-                                .child(format!("第 {} 页 · 共 {} 件商品", eco.store_page.max(1), eco.store_total)),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .child(
-                                    Button::new("eco-store-prev-btn")
-                                        .ghost()
-                                        .small()
-                                        .disabled(eco.store_page <= 1 || eco.store_loading)
-                                        .icon(IconName::ChevronLeft)
-                                        .label("上一页")
-                                        .on_click(cx.listener(|view, _, _, cx| {
-                                            if view.ecosystem_overlay.store_page > 1 {
-                                                view.ecosystem_overlay.store_page -= 1;
-                                                view.refresh_ld_store(false, cx);
-                                            }
-                                        })),
-                                )
-                                .child(
-                                    Button::new("eco-store-next-btn")
-                                        .ghost()
-                                        .small()
-                                        .disabled(!eco.store_has_more || eco.store_loading)
-                                        .icon(IconName::ChevronRight)
-                                        .label("下一页")
-                                        .on_click(cx.listener(|view, _, _, cx| {
-                                            if view.ecosystem_overlay.store_has_more {
-                                                view.ecosystem_overlay.store_page += 1;
-                                                view.refresh_ld_store(false, cx);
-                                            }
-                                        })),
-                                ),
-                        ),
-                )
-                .into_any_element(),
-        };
-
-        let scroll_body = div()
-            .id("ecosystem-body-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .child(content)
-            .into_any_element();
-
-        Some(Self::render_overlay_frame(
-            "ecosystem-overlay-backdrop",
-            "Linux.do 生态中心",
-            LucideIcon::Compass,
-            780.0,
-            palette,
-            cx.listener(|view, _, _, cx| {
-                view.ecosystem_overlay.open = false;
-                cx.notify();
-            }),
-            Some(tab_bar),
-            scroll_body,
-            cx,
-            |view, _| {
-                view.ecosystem_overlay.open = false;
+                view.eco_oauth_dialog = None;
             },
         ))
     }
@@ -2565,6 +3496,31 @@ mod tests {
         );
         assert_eq!(rows[1].parent_author.as_deref(), Some("op"));
         assert_eq!(rows[6].parent_author, None);
+    }
+
+    #[test]
+    fn nested_rows_collapse_branch_hides_descendants_without_orphan_promotion() {
+        let posts = vec![
+            mock_post(10, 1, "op", None),
+            mock_post(20, 2, "alice", Some(1)),
+            mock_post(30, 3, "bob", Some(2)),
+            mock_post(40, 4, "carol", Some(3)),
+            mock_post(50, 5, "top2", None),
+        ];
+        let expanded = build_nested_post_rows_with_collapsed(&posts, 4, &HashSet::new());
+        let expanded_nos: Vec<u32> = expanded.iter().map(|r| r.post.post_number).collect();
+        assert_eq!(expanded_nos, vec![1, 2, 3, 4, 5]);
+
+        let mut collapsed = HashSet::new();
+        collapsed.insert(20);
+        let rows = build_nested_post_rows_with_collapsed(&posts, 4, &collapsed);
+        let nos: Vec<u32> = rows.iter().map(|r| r.post.post_number).collect();
+        assert_eq!(nos, vec![1, 2, 5]);
+        assert_eq!(rows[1].direct_children, 1);
+        assert!(rows[1].is_collapsed);
+        assert_eq!(rows[1].hidden_descendants, 2);
+        assert!(!rows[0].is_collapsed);
+        assert_eq!(rows[0].hidden_descendants, 0);
     }
 
     #[test]

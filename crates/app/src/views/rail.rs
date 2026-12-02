@@ -171,22 +171,11 @@ impl WorkspaceView {
                     .h(px(1.))
                     .bg(palette.border),
             )
-            // 底部固定操作区：命令面板 / 设置 / 过 CF 盾 / 亮暗主题 / 个人与登录入口
+            // 底部固定操作区：设置 / 下载管理 / 过 CF 盾 / 亮暗主题 / 个人与登录入口
             .child(
                 v_flex()
                     .px_2()
                     .gap_1()
-                    .child(self.render_rail_action_button(
-                        "rail-cmd-palette-btn",
-                        LucideIcon::Command,
-                        "命令面板",
-                        self.command_palette_open,
-                        RailBadge::None,
-                        palette,
-                        cx.listener(|view, _, window, cx| {
-                            view.toggle_command_palette(window, cx);
-                        }),
-                    ))
                     .child(self.render_rail_action_button(
                         "rail-settings-btn",
                         IconName::Settings,
@@ -196,31 +185,6 @@ impl WorkspaceView {
                         palette,
                         cx.listener(|view, _, _, cx| {
                             view.open_settings_panel(cx);
-                        }),
-                    ))
-                    .child(self.render_rail_action_button(
-                        "rail-ai-assistant-btn",
-                        LucideIcon::Bot,
-                        "AI 助手",
-                        self.ai_assistant_overlay.open,
-                        RailBadge::None,
-                        palette,
-                        cx.listener(|view, _, window, cx| {
-                            view.open_ai_assistant_overlay(true, Some(window), cx);
-                        }),
-                    ))
-                    .child(self.render_rail_action_button(
-                        "rail-ecosystem-btn",
-                        LucideIcon::Compass,
-                        "生态中心",
-                        self.ecosystem_overlay.open,
-                        RailBadge::None,
-                        palette,
-                        cx.listener(|view, _, _, cx| {
-                            view.open_ecosystem_overlay(
-                                crate::views::tier3_tools::EcosystemTab::Ldc,
-                                cx,
-                            );
                         }),
                     ))
                     .child(self.render_rail_action_button(

@@ -202,8 +202,7 @@ pub struct AppSettings {
     pub proxy_url: String,
     pub auto_cf_verify: bool,
     pub auto_load_on_startup: bool,
-    pub smooth_scroll_enabled: bool,
-    pub smooth_scroll_damping_percent: u8,
+    pub ai_drawer_auto_hide_reading_rail: bool,
     pub ai_assistant: AiAssistantSettings,
     pub update_check_on_startup: bool,
     pub update_repo: String,
@@ -275,8 +274,7 @@ impl Default for AppSettings {
             proxy_url: String::new(),
             auto_cf_verify: true,
             auto_load_on_startup: false,
-            smooth_scroll_enabled: false,
-            smooth_scroll_damping_percent: 22,
+            ai_drawer_auto_hide_reading_rail: false,
             ai_assistant: AiAssistantSettings::default(),
             update_check_on_startup: true,
             update_repo: "liansishen/linuxdo-desktop".to_string(),
@@ -285,7 +283,7 @@ impl Default for AppSettings {
             network_max_per_window: 6,
             network_window_seconds: 3,
             pinned_quick_category_ids: None,
-            shortcut_search: "Ctrl+K".to_string(),
+            shortcut_search: "Ctrl+F".to_string(),
             shortcut_refresh: "Ctrl+R".to_string(),
             shortcut_new_topic: "Ctrl+N".to_string(),
             shortcut_reply: "R".to_string(),
@@ -331,7 +329,6 @@ impl AppSettings {
         out.font_scale_percent = out.font_scale_percent.clamp(80, 150);
         out.body_font_scale_percent = out.body_font_scale_percent.clamp(80, 150);
         out.card_title_font_size = out.card_title_font_size.clamp(13, 18);
-        out.smooth_scroll_damping_percent = out.smooth_scroll_damping_percent.clamp(10, 45);
         out.ai_assistant.temperature_x100 = out.ai_assistant.temperature_x100.clamp(0, 200);
         out.ai_assistant.max_tokens = out.ai_assistant.max_tokens.clamp(256, 16384);
         out.ai_assistant.base_url = out.ai_assistant.base_url.trim().trim_end_matches('/').to_string();
@@ -401,6 +398,10 @@ impl AppSettings {
                 *target = fallback;
             }
         }
+        // 历史版本默认使用 Ctrl+K 打开命令面板；命令面板移除后自动迁移为 Ctrl+F。
+        if out.shortcut_search.trim().eq_ignore_ascii_case("Ctrl+K") {
+            out.shortcut_search = "Ctrl+F".to_string();
+        }
         out
     }
 
@@ -458,12 +459,11 @@ mod extended_settings_tests {
         assert_eq!(norm.network_window_seconds, 3);
         assert!(norm.windows_toast_enabled);
         assert!(!norm.auto_load_on_startup);
-        assert!(!norm.smooth_scroll_enabled);
-        assert_eq!(norm.smooth_scroll_damping_percent, 22);
+        assert!(!norm.ai_drawer_auto_hide_reading_rail);
         assert!(norm.auto_fetch_topic_updates);
         assert!(norm.clipboard_link_detection);
         assert!(!norm.display_pangu_spacing);
-        assert_eq!(norm.shortcut_search, "Ctrl+K");
+        assert_eq!(norm.shortcut_search, "Ctrl+F");
         assert_eq!(norm.shortcut_toggle_rail, "Ctrl+B");
         assert_eq!(norm.shortcut_scroll_bottom, "Shift+G");
     }
@@ -492,20 +492,14 @@ mod extended_settings_tests {
         assert_eq!(imported.body_font_scale_percent, 80);
         assert_eq!(imported.blocked_keywords, vec!["广告"]);
 
-        let clamped = serde_json::from_str::<AppSettings>(
-            r#"{"smooth_scroll_enabled":true,"smooth_scroll_damping_percent":99}"#,
+        let legacy_migrated = serde_json::from_str::<AppSettings>(
+            r#"{"smooth_scroll_enabled":true,"smooth_scroll_damping_percent":99,"shortcut_search":"Ctrl+K"}"#,
         )
-        .expect("解析阻尼超限 JSON")
+        .expect("兼容旧版平滑滚动与 Ctrl+K 配置 JSON")
         .normalized();
-        assert!(clamped.smooth_scroll_enabled);
-        assert_eq!(clamped.smooth_scroll_damping_percent, 45);
+        assert_eq!(legacy_migrated.shortcut_search, "Ctrl+F");
+        assert!(!legacy_migrated.ai_drawer_auto_hide_reading_rail);
 
-        let low_clamped = serde_json::from_str::<AppSettings>(
-            r#"{"smooth_scroll_damping_percent":2}"#,
-        )
-        .expect("解析阻尼过小 JSON")
-        .normalized();
-        assert_eq!(low_clamped.smooth_scroll_damping_percent, 10);
         assert_eq!(imported.blocked_usernames, vec!["spammer"]);
         assert_eq!(imported.active_proxy_url(), Some("socks5://127.0.0.1:1080"));
     }
