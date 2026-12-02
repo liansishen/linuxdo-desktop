@@ -18,6 +18,7 @@ const CHANNEL_CHANGE_DEBOUNCE: Duration = Duration::from_millis(600);
 const RESUME_AFTER_CF_DELAY: Duration = Duration::from_secs(4);
 const MIN_RATE_LIMIT_DELAY: Duration = Duration::from_secs(15);
 const MAX_BACKOFF_DELAY: Duration = Duration::from_secs(180);
+const NOT_FOUND_DISABLE_COOLDOWN: Duration = Duration::from_secs(1800);
 
 /// 控制后台 MessageBus 订阅集合的指令。
 #[derive(Debug, Clone)]
@@ -96,12 +97,7 @@ pub fn spawn_message_bus(
 }
 
 fn generate_client_id() -> String {
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("linuxdo{pid:04x}{nanos:016x}")
+    uuid::Uuid::new_v4().simple().to_string()
 }
 
 /// 根据上一轮轮询状态计算下次请求间隔。
@@ -126,44 +122,64 @@ pub fn compute_poll_delay(
     }
 }
 
+fn replace_prefixed_channel(
+    channels: &mut HashMap<String, i64>,
+    prefix: &str,
+    next: Option<String>,
+) -> bool {
+    let already_matches = match &next {
+        Some(target) => {
+            channels.contains_key(target)
+                && channels.keys().filter(|k| k.starts_with(prefix)).count() == 1
+        }
+        None => !channels.keys().any(|k| k.starts_with(prefix)),
+    };
+    if already_matches {
+        return false;
+    }
+    channels.retain(|ch, _| !ch.starts_with(prefix));
+    if let Some(target) = next {
+        channels.insert(target, -1);
+    }
+    true
+}
+
 fn apply_command(
     cmd: MessageBusCommand,
     channels: &mut HashMap<String, i64>,
     paused_by_cf: &mut bool,
     stopped: &mut bool,
-) {
+) -> bool {
     match cmd {
         MessageBusCommand::SetUser(user_id) => {
-            channels.retain(|ch, _| !ch.starts_with("/notification/"));
-            if let Some(uid) = user_id {
-                channels.entry(format!("/notification/{uid}")).or_insert(-1);
-            }
+            replace_prefixed_channel(channels, "/notification/", user_id.map(|uid| format!("/notification/{uid}")))
         }
         MessageBusCommand::SetTopic(topic_id) => {
-            channels.retain(|ch, _| !ch.starts_with("/topic/"));
-            if let Some(tid) = topic_id {
-                channels.entry(format!("/topic/{tid}")).or_insert(-1);
-            }
+            replace_prefixed_channel(channels, "/topic/", topic_id.map(|tid| format!("/topic/{tid}")))
         }
         MessageBusCommand::SetChatChannel(channel_id) => {
-            channels.retain(|ch, _| !ch.starts_with("/chat/"));
-            if let Some(cid) = channel_id {
-                channels.entry(format!("/chat/{cid}")).or_insert(-1);
-            }
+            replace_prefixed_channel(channels, "/chat/", channel_id.map(|cid| format!("/chat/{cid}")))
         }
-        MessageBusCommand::SetAiSummaryTopic(topic_id) => {
-            channels.retain(|ch, _| !ch.starts_with("/discourse-ai/summaries/topic/"));
-            if let Some(tid) = topic_id {
-                channels
-                    .entry(format!("/discourse-ai/summaries/topic/{tid}"))
-                    .or_insert(-1);
-            }
-        }
+        MessageBusCommand::SetAiSummaryTopic(topic_id) => replace_prefixed_channel(
+            channels,
+            "/discourse-ai/summaries/topic/",
+            topic_id.map(|tid| format!("/discourse-ai/summaries/topic/{tid}")),
+        ),
         MessageBusCommand::ResumeAfterCf => {
-            *paused_by_cf = false;
+            if *paused_by_cf {
+                *paused_by_cf = false;
+                true
+            } else {
+                false
+            }
         }
         MessageBusCommand::Stop => {
-            *stopped = true;
+            if !*stopped {
+                *stopped = true;
+                true
+            } else {
+                false
+            }
         }
     }
 }
@@ -183,7 +199,10 @@ fn apply_command_with_delay(
         | MessageBusCommand::SetAiSummaryTopic(_) => Some(CHANNEL_CHANGE_DEBOUNCE),
         MessageBusCommand::Stop => None,
     };
-    apply_command(cmd, channels, paused_by_cf, stopped);
+    let changed = apply_command(cmd, channels, paused_by_cf, stopped);
+    if !changed {
+        return;
+    }
     if !*stopped
         && !*paused_by_cf
         && let Some(d) = extra_delay
@@ -205,6 +224,7 @@ async fn run_loop(
     let mut channels: HashMap<String, i64> = HashMap::new();
     let mut seq = 0u64;
     let mut fail_count = 0u32;
+    let mut consecutive_404 = 0u32;
     let mut paused_by_cf = false;
     let mut stopped = false;
     let mut wait_until: Option<tokio::time::Instant> = None;
@@ -292,6 +312,7 @@ async fn run_loop(
         let delay = match outcome {
             Ok(events) => {
                 fail_count = 0;
+                consecutive_404 = 0;
                 let mut got_data = false;
                 for ev in events {
                     if let Some(cursor) = channels.get_mut(&ev.channel)
@@ -315,33 +336,48 @@ async fn run_loop(
                 debug!("MessageBus 收到 401，已移除通知频道订阅");
                 channels.retain(|ch, _| !ch.starts_with("/notification/"));
                 fail_count = 0;
+                consecutive_404 = 0;
                 DEFAULT_POLL_INTERVAL
             }
             Err(DiscourseError::RateLimited { retry_after_secs }) => {
+                consecutive_404 = 0;
                 fail_count = fail_count.saturating_add(1);
                 compute_poll_delay(false, fail_count, retry_after_secs)
             }
+            Err(DiscourseError::HttpStatus { status: 404, .. }) => {
+                on_not_found_delay(&mut fail_count, &mut consecutive_404, &client_id)
+            }
             Err(err) => {
                 debug!("MessageBus 轮询暂时失败: {err}");
+                consecutive_404 = 0;
                 fail_count = fail_count.saturating_add(1);
                 compute_poll_delay(false, fail_count, None)
             }
         };
 
-        let cmd_fut = pin!(cmd_rx.recv());
-        let sleep_fut = pin!(tokio::time::sleep(delay));
-        if let Either::Left((cmd, _)) = select(cmd_fut, sleep_fut).await {
-            match cmd {
-                Some(c) => apply_command_with_delay(
-                    c,
-                    &mut channels,
-                    &mut paused_by_cf,
-                    &mut stopped,
-                    &mut wait_until,
-                ),
-                None => stopped = true,
-            }
-        }
+        let next_at = tokio::time::Instant::now() + delay;
+        wait_until = Some(match wait_until {
+            Some(prev) if prev > next_at => prev,
+            _ => next_at,
+        });
+    }
+}
+
+fn on_not_found_delay(
+    fail_count: &mut u32,
+    consecutive_404: &mut u32,
+    client_id: &str,
+) -> Duration {
+    *consecutive_404 = consecutive_404.saturating_add(1);
+    *fail_count = fail_count.saturating_add(1);
+    if *consecutive_404 >= 2 {
+        warn!(
+            client_id = %client_id,
+            "MessageBus 连续返回 404，暂停轮询 30 分钟以避免无效请求触发风控"
+        );
+        NOT_FOUND_DISABLE_COOLDOWN
+    } else {
+        compute_poll_delay(false, *fail_count, None)
     }
 }
 
@@ -357,6 +393,17 @@ mod tests {
         assert_eq!(compute_poll_delay(false, 100, None), Duration::from_secs(180));
         assert_eq!(compute_poll_delay(false, 1, Some(5)), Duration::from_secs(15));
         assert_eq!(compute_poll_delay(false, 1, Some(45)), Duration::from_secs(45));
+
+        let mut fail_count = 0;
+        let mut c404 = 0;
+        assert_eq!(
+            on_not_found_delay(&mut fail_count, &mut c404, "0123456789abcdef0123456789abcdef"),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            on_not_found_delay(&mut fail_count, &mut c404, "0123456789abcdef0123456789abcdef"),
+            Duration::from_secs(1800)
+        );
     }
 
     #[test]
@@ -435,5 +482,49 @@ mod tests {
             &mut stopped,
         );
         assert!(!paused);
+    }
+
+    #[test]
+    fn generates_32_hex_client_id_and_preserves_backoff_on_noop_commands() {
+        let cid = generate_client_id();
+        assert_eq!(cid.len(), 32);
+        assert!(cid.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let mut channels = HashMap::from([("/notification/42".to_string(), -1_i64)]);
+            let mut paused = false;
+            let mut stopped = false;
+            let long_backoff = tokio::time::Instant::now() + Duration::from_secs(600);
+            let mut wait_until = Some(long_backoff);
+
+            // 重复 SetUser(42) 与未处于 CF 暂停态时的 ResumeAfterCf 不得改变状态，也不得缩短退避截止时刻
+            apply_command_with_delay(
+                MessageBusCommand::SetUser(Some(42)),
+                &mut channels,
+                &mut paused,
+                &mut stopped,
+                &mut wait_until,
+            );
+            apply_command_with_delay(
+                MessageBusCommand::ResumeAfterCf,
+                &mut channels,
+                &mut paused,
+                &mut stopped,
+                &mut wait_until,
+            );
+            assert_eq!(wait_until, Some(long_backoff));
+
+            // 即使发生实际频道变更，也不得把既有的 600s 长冷却缩短为 600ms
+            apply_command_with_delay(
+                MessageBusCommand::SetTopic(Some(999)),
+                &mut channels,
+                &mut paused,
+                &mut stopped,
+                &mut wait_until,
+            );
+            assert_eq!(channels.get("/topic/999"), Some(&-1));
+            assert_eq!(wait_until, Some(long_backoff));
+        });
     }
 }

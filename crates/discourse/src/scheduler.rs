@@ -22,6 +22,10 @@ pub const DEFAULT_MAX_PER_WINDOW: u32 = 6;
 pub const DEFAULT_WINDOW_SECONDS: u32 = 3;
 /// 命中 429 真限流且无 Retry-After 时后台请求的默认退避时长（秒）。
 const DEFAULT_RATE_LIMIT_BACKOFF_SECS: u64 = 15;
+/// Cloudflare 挑战型 429（速率限制规则质询）分级冷却档位（秒）。
+const CF_RATE_CHALLENGE_STEPS_SECS: [u64; 4] = [60, 90, 180, 300];
+/// 挑战型 429 连续无撞击后重置阶梯档位的时间窗（秒）。
+const CF_RATE_STREAK_RESET_SECS: u64 = 600;
 
 /// 请求调度参数配置（支持用户热更新）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +104,9 @@ struct SchedulerInner {
     timestamps: VecDeque<Instant>,
     waiters: BinaryHeap<Waiter>,
     bg_backoff_until: Option<Instant>,
+    cf_rate_streak: u32,
+    cf_rate_last_at: Option<Instant>,
+    cf_rate_until: Option<Instant>,
     next_wake_gen: u64,
     next_wake_at: Option<Instant>,
 }
@@ -135,6 +142,9 @@ impl RequestScheduler {
                 timestamps: VecDeque::with_capacity(32),
                 waiters: BinaryHeap::new(),
                 bg_backoff_until: None,
+                cf_rate_streak: 0,
+                cf_rate_last_at: None,
+                cf_rate_until: None,
                 next_wake_gen: 0,
                 next_wake_at: None,
             }),
@@ -173,9 +183,16 @@ impl RequestScheduler {
         if self.cf_verifying.load(AtomicOrdering::Acquire) {
             return true;
         }
+        let now = Instant::now();
         let mut guard = self.inner.lock().expect("调度器锁被污染");
+        if let Some(until) = guard.cf_rate_until {
+            if now < until {
+                return true;
+            }
+            guard.cf_rate_until = None;
+        }
         if let Some(until) = guard.bg_backoff_until {
-            if Instant::now() < until {
+            if now < until {
                 return true;
             }
             guard.bg_backoff_until = None;
@@ -193,6 +210,54 @@ impl RequestScheduler {
         if guard.bg_backoff_until.is_none_or(|prev| until > prev) {
             guard.bg_backoff_until = Some(until);
         }
+    }
+
+    /// 记录一次 Cloudflare 挑战型 429（速率质询）：进入分级冷却并同步暂停后台请求。
+    ///
+    /// 若当前已在冷却窗口内，直接返回剩余冷却时间（不升档、不延长时间）。
+    pub fn report_cf_rate_challenge(&self, retry_after_secs: Option<u64>) -> Duration {
+        let now = Instant::now();
+        let mut guard = self.inner.lock().expect("调度器锁被污染");
+        if let Some(until) = guard.cf_rate_until {
+            if now < until {
+                return until.saturating_duration_since(now);
+            }
+            guard.cf_rate_until = None;
+        }
+
+        if guard
+            .cf_rate_last_at
+            .is_some_and(|last| now.saturating_duration_since(last).as_secs() >= CF_RATE_STREAK_RESET_SECS)
+        {
+            guard.cf_rate_streak = 0;
+        }
+
+        let idx = (guard.cf_rate_streak as usize).min(CF_RATE_CHALLENGE_STEPS_SECS.len() - 1);
+        let base = CF_RATE_CHALLENGE_STEPS_SECS[idx];
+        let secs = retry_after_secs.unwrap_or(base).max(base).min(300);
+        let wait = Duration::from_secs(secs);
+        let until = now + wait;
+
+        guard.cf_rate_streak = guard.cf_rate_streak.saturating_add(1);
+        guard.cf_rate_last_at = Some(now);
+        guard.cf_rate_until = Some(until);
+        if guard.bg_backoff_until.is_none_or(|prev| until > prev) {
+            guard.bg_backoff_until = Some(until);
+        }
+        wait
+    }
+
+    /// 返回当前挑战型 429 剩余冷却时长；无冷却或已过期则归零并返回 `Duration::ZERO`。
+    pub fn cf_rate_challenge_remaining(&self) -> Duration {
+        let now = Instant::now();
+        let mut guard = self.inner.lock().expect("调度器锁被污染");
+        if let Some(until) = guard.cf_rate_until {
+            if now < until {
+                return until.saturating_duration_since(now);
+            }
+            guard.cf_rate_until = None;
+        }
+        Duration::ZERO
     }
 
     /// 请求并等待发放调度许可；`Low` 优先级在过盾期或 429 退避期内将直接跳过并返回限流错误。
@@ -499,6 +564,41 @@ mod tests {
                 sched.acquire(RequestPriority::Low).await,
                 Err(DiscourseError::RateLimited { .. })
             ));
+        });
+    }
+
+    #[test]
+    fn cf_rate_challenge_escalates_steps_without_double_counting_active_window() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let sched = RequestScheduler::new(RateLimitConfig::default());
+
+            // 首次命中挑战型 429 -> 60s 冷却并冻结 Low 优先级后台流量
+            let w1 = sched.report_cf_rate_challenge(None);
+            assert_eq!(w1, Duration::from_secs(60));
+            assert!(sched.cf_rate_challenge_remaining() > Duration::ZERO);
+            assert!(sched.is_cf_or_rate_limited());
+            assert!(matches!(
+                sched.acquire(RequestPriority::Low).await,
+                Err(DiscourseError::RateLimited { .. })
+            ));
+
+            // 仍在同一冷却窗口内再次触发 -> 不升档、不延长
+            let w_dup = sched.report_cf_rate_challenge(Some(120));
+            assert!(w_dup <= Duration::from_secs(60));
+            assert_eq!(sched.inner.lock().unwrap().cf_rate_streak, 1);
+
+            // 模拟首轮冷却过期后再次触发 -> 升级到 90s
+            {
+                let mut guard = sched.inner.lock().unwrap();
+                let expired = Instant::now() - Duration::from_secs(1);
+                guard.cf_rate_until = Some(expired);
+                guard.bg_backoff_until = Some(expired);
+            }
+            assert_eq!(sched.cf_rate_challenge_remaining(), Duration::ZERO);
+            let w2 = sched.report_cf_rate_challenge(None);
+            assert_eq!(w2, Duration::from_secs(90));
+            assert_eq!(sched.inner.lock().unwrap().cf_rate_streak, 2);
         });
     }
 }

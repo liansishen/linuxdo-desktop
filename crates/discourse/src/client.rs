@@ -150,6 +150,11 @@ impl DiscourseClient {
         self.inner.scheduler.is_cf_or_rate_limited()
     }
 
+    /// 返回当前 Cloudflare 429 速率质询剩余冷却时长。
+    pub fn cf_rate_challenge_remaining(&self) -> Duration {
+        self.inner.scheduler.cf_rate_challenge_remaining()
+    }
+
     fn http(&self) -> Client {
         self.inner
             .http
@@ -324,14 +329,18 @@ impl DiscourseClient {
             .await
             .map_err(|e| DiscourseError::Network(e.to_string()))?;
 
-        if is_cf_challenge(
+        let safe_url = sanitize_url_for_log(&url);
+        if let Some(err) = self.classify_cf_challenge_error(
+            &Method::POST,
+            &safe_url,
+            &url,
             status,
             cf_mitigated.as_deref(),
             content_type.as_deref(),
+            retry_after,
             &text,
         ) {
-            warn!(url = %url, status, "OTP 兑换会话时触发 Cloudflare 安全挑战");
-            return Err(DiscourseError::CfChallenge { url, status });
+            return Err(err);
         }
 
         if ((200..400).contains(&status)) && self.has_auth_token() {
@@ -340,6 +349,7 @@ impl DiscourseClient {
         }
 
         if status == 429 {
+            self.inner.scheduler.report_rate_limited(retry_after);
             return Err(DiscourseError::RateLimited {
                 retry_after_secs: retry_after,
             });
@@ -1484,17 +1494,17 @@ impl DiscourseClient {
             }
         };
 
-        if is_cf_challenge(
+        if let Some(err) = self.classify_cf_challenge_error(
+            &method,
+            &safe_url,
+            url,
             status,
             cf_mitigated.as_deref(),
             content_type.as_deref(),
+            retry_after,
             &text,
         ) {
-            warn!(method = %method, url = %safe_url, status, "请求命中 Cloudflare 挑战");
-            return Err(DiscourseError::CfChallenge {
-                url: url.to_string(),
-                status,
-            });
+            return Err(err);
         }
 
         if (200..300).contains(&status) || allowed_non_2xx.contains(&status) {
@@ -1519,6 +1529,45 @@ impl DiscourseClient {
         Err(DiscourseError::HttpStatus {
             status,
             body_preview: preview,
+        })
+    }
+
+    /// 区分普通 CF 挑战（403/503/无证 429）与持证挑战型 429，防止 429 惩罚窗内反复过盾。
+    #[allow(clippy::too_many_arguments)]
+    fn classify_cf_challenge_error(
+        &self,
+        method: &Method,
+        safe_url: &str,
+        raw_url: &str,
+        status: u16,
+        cf_mitigated: Option<&str>,
+        content_type: Option<&str>,
+        retry_after: Option<u64>,
+        body: &str,
+    ) -> Option<DiscourseError> {
+        if !is_cf_challenge(status, cf_mitigated, content_type, body) {
+            return None;
+        }
+        if status == 429 && self.has_cf_clearance() {
+            let wait = self.inner.scheduler.report_cf_rate_challenge(retry_after);
+            let wait_secs = wait.as_secs().max(1);
+            warn!(
+                method = %method,
+                url = %safe_url,
+                wait_secs,
+                "请求命中 Cloudflare 429 速率质询（已持 cf_clearance），进入冷却并暂停后台请求"
+            );
+            return Some(DiscourseError::RateLimited {
+                retry_after_secs: Some(wait_secs),
+            });
+        }
+        if status == 429 {
+            self.inner.scheduler.report_rate_limited(retry_after);
+        }
+        warn!(method = %method, url = %safe_url, status, "请求命中 Cloudflare 挑战");
+        Some(DiscourseError::CfChallenge {
+            url: raw_url.to_string(),
+            status,
         })
     }
 }

@@ -221,10 +221,18 @@ impl PopupState {
                 AuthMode::WebBrowser { .. } => false,
             };
 
+            let curr_cf = find_cookie_value(&cookies, "cf_clearance");
+            let cf_clearance_refreshed =
+                curr_cf.is_some() && s.initial_cf.as_deref() != curr_cf;
+
             if auto_done {
                 info!(
                     url = %curr_url,
+                    title = %curr_title,
                     cookie_count = cookies.len(),
+                    has_cf = curr_cf.is_some(),
+                    cf_refreshed = cf_clearance_refreshed,
+                    navigations = s.navigations_completed,
                     "WebView2 认证/过盾已自动完成"
                 );
                 let result = AuthResult {
@@ -232,6 +240,7 @@ impl PopupState {
                     user_agent: s.user_agent.clone(),
                     cookies,
                     completed_automatically: true,
+                    cf_clearance_refreshed,
                 };
                 s.finished = Some(Ok(result));
                 let hwnd = s.hwnd;
@@ -250,6 +259,7 @@ impl PopupState {
                         user_agent: s.user_agent.clone(),
                         cookies,
                         completed_automatically: false,
+                        cf_clearance_refreshed,
                     })
                 } else {
                     Err(anyhow::anyhow!("用户关闭了 WebView2 窗口且未获取到有效 Cookie"))
@@ -309,16 +319,14 @@ pub(crate) fn run_webview_auth_win32(
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0".to_string()
     });
 
-    // 读取初始 Cookie 快照，确保只在登录或过盾取得新凭据/完成导航后自动关闭
-    let (initial_t, initial_cf) = if matches!(mode, AuthMode::WebBrowser { .. }) {
-        (None, None)
+    // 读取初始 Cookie 快照，确保只在登录或过盾取得新凭据后自动关闭
+    let (initial_cookies, initial_t, initial_cf) = if matches!(mode, AuthMode::WebBrowser { .. }) {
+        (Vec::new(), None, None)
     } else {
-        let initial_cookies =
-            read_initial_cookies_blocking(&webview, site_origin).unwrap_or_default();
-        (
-            find_cookie_value(&initial_cookies, "_t").map(str::to_string),
-            find_cookie_value(&initial_cookies, "cf_clearance").map(str::to_string),
-        )
+        let cookies = read_initial_cookies_blocking(&webview, site_origin).unwrap_or_default();
+        let init_t = find_cookie_value(&cookies, "_t").map(str::to_string);
+        let init_cf = find_cookie_value(&cookies, "cf_clearance").map(str::to_string);
+        (cookies, init_t, init_cf)
     };
     let silent_timeout = match &mode {
         AuthMode::CfChallengeSilent { timeout_secs, .. } => {
@@ -405,9 +413,18 @@ pub(crate) fn run_webview_auth_win32(
     state.borrow_mut().new_window_token = new_window_token;
 
     // 过盾模式下仅清除 WebView2 内旧 `cf_clearance`，促使 Cloudflare 触发并签发全新挑战凭据，
-    // 同时完整保留 `_t` 等登录态 Cookie。
+    // 同时完整保留 `_t` 等登录态 Cookie，并在导航前通过 GetCookies 顺序屏障确保删除 IPC 生效。
     if mode.is_cf_challenge() {
-        clear_cf_clearance_cookie(&webview, site_origin);
+        let had_initial_cf = find_cookie_value(&initial_cookies, "cf_clearance").is_some();
+        clear_cf_clearance_cookie(&webview, site_origin, &initial_cookies);
+        let after_clear =
+            read_initial_cookies_blocking(&webview, site_origin).unwrap_or_default();
+        let cleared_cf = find_cookie_value(&after_clear, "cf_clearance").is_none();
+        debug!(
+            had_initial_cf,
+            cleared_cf,
+            "过盾前清理 WebView2 旧 cf_clearance 完成"
+        );
     }
 
     // 启动仅存活于弹窗生命周期的轮询定时器（检测挑战页 JS 自动写 Cookie 与超时/取消控制）
@@ -716,7 +733,11 @@ fn extract_host(origin: &str) -> &str {
 }
 
 /// 仅清除旧 `cf_clearance` Cookie，促使 Cloudflare 稳定发起新挑战而不影响 `_t` 登录态。
-fn clear_cf_clearance_cookie(webview: &ICoreWebView2, site_origin: &str) {
+fn clear_cf_clearance_cookie(
+    webview: &ICoreWebView2,
+    site_origin: &str,
+    existing_cookies: &[StoredCookie],
+) {
     let Ok(webview2) = webview.cast::<ICoreWebView2_2>() else {
         return;
     };
@@ -736,19 +757,42 @@ fn clear_cf_clearance_cookie(webview: &ICoreWebView2, site_origin: &str) {
     }
 
     let host = extract_host(site_origin);
+    let mut targets: Vec<(String, String)> = existing_cookies
+        .iter()
+        .filter(|c| c.name.eq_ignore_ascii_case("cf_clearance"))
+        .map(|c| {
+            let domain = if c.domain.trim().is_empty() {
+                host.to_string()
+            } else {
+                c.domain.trim().to_string()
+            };
+            let path = if c.path.trim().is_empty() {
+                "/".to_string()
+            } else {
+                c.path.trim().to_string()
+            };
+            (domain, path)
+        })
+        .collect();
     if !host.is_empty() {
-        let path_wide = to_wide_null("/");
         for domain in [format!(".{host}"), host.to_string()] {
-            let domain_wide = to_wide_null(&domain);
-            if let Err(err) = unsafe {
-                cookie_mgr.DeleteCookiesWithDomainAndPath(
-                    PCWSTR::from_raw(name_wide.as_ptr()),
-                    PCWSTR::from_raw(domain_wide.as_ptr()),
-                    PCWSTR::from_raw(path_wide.as_ptr()),
-                )
-            } {
-                debug!(domain = %domain, "清理 WebView2 旧 cf_clearance 忽略返回: {err:?}");
+            let pair = (domain, "/".to_string());
+            if !targets.contains(&pair) {
+                targets.push(pair);
             }
+        }
+    }
+    for (domain, path) in targets {
+        let domain_wide = to_wide_null(&domain);
+        let path_wide = to_wide_null(&path);
+        if let Err(err) = unsafe {
+            cookie_mgr.DeleteCookiesWithDomainAndPath(
+                PCWSTR::from_raw(name_wide.as_ptr()),
+                PCWSTR::from_raw(domain_wide.as_ptr()),
+                PCWSTR::from_raw(path_wide.as_ptr()),
+            )
+        } {
+            debug!(domain = %domain, path = %path, "清理 WebView2 旧 cf_clearance 忽略返回: {err:?}");
         }
     }
 }
@@ -860,6 +904,7 @@ extern "system" fn auth_window_proc(
                                 user_agent: s.user_agent.clone(),
                                 cookies: Vec::new(),
                                 completed_automatically: false,
+                                cf_clearance_refreshed: false,
                             }));
                         }
                     }

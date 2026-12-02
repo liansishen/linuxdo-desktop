@@ -2,7 +2,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     future::Future,
     rc::Rc,
     sync::{
@@ -850,6 +850,77 @@ fn upsert_open_tab_in(
 struct SyncedWebviewSession {
     verified_user: Option<CurrentUser>,
     save_err_msg: Option<String>,
+    cf_clearance_refreshed: bool,
+}
+
+const CF_AUTO_FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
+const CF_AUTO_POST_ATTEMPT_COOLDOWN: Duration = Duration::from_secs(25);
+const CF_AUTO_CIRCUIT_WINDOW: Duration = Duration::from_secs(180);
+const CF_AUTO_CIRCUIT_MAX_ATTEMPTS: usize = 2;
+const CF_AUTO_CIRCUIT_DURATION: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AutoCfDenyReason {
+    DisabledBySetting,
+    CircuitOpen { remaining_secs: u64 },
+    CooldownAfterFailure { remaining_secs: u64 },
+    CooldownAfterRecentAttempt { remaining_secs: u64 },
+    TrippedCircuit { duration_secs: u64 },
+}
+
+/// 评估当前是否允许自动拉起隐身 WebView2 过盾，防止撞盾后连环弹盾死循环。
+fn evaluate_auto_cf_eligibility(
+    auto_enabled: bool,
+    now: Instant,
+    last_failed_at: Option<Instant>,
+    last_attempt_at: Option<Instant>,
+    recent_attempts: &mut VecDeque<Instant>,
+    circuit_until: &mut Option<Instant>,
+) -> Result<(), AutoCfDenyReason> {
+    if !auto_enabled {
+        return Err(AutoCfDenyReason::DisabledBySetting);
+    }
+    if let Some(until) = *circuit_until {
+        if now < until {
+            return Err(AutoCfDenyReason::CircuitOpen {
+                remaining_secs: until.saturating_duration_since(now).as_secs().max(1),
+            });
+        }
+        *circuit_until = None;
+    }
+    if let Some(failed_at) = last_failed_at {
+        let elapsed = now.saturating_duration_since(failed_at);
+        if elapsed < CF_AUTO_FAILURE_COOLDOWN {
+            return Err(AutoCfDenyReason::CooldownAfterFailure {
+                remaining_secs: (CF_AUTO_FAILURE_COOLDOWN - elapsed).as_secs().max(1),
+            });
+        }
+    }
+    if let Some(attempt_at) = last_attempt_at {
+        let elapsed = now.saturating_duration_since(attempt_at);
+        if elapsed < CF_AUTO_POST_ATTEMPT_COOLDOWN {
+            return Err(AutoCfDenyReason::CooldownAfterRecentAttempt {
+                remaining_secs: (CF_AUTO_POST_ATTEMPT_COOLDOWN - elapsed)
+                    .as_secs()
+                    .max(1),
+            });
+        }
+    }
+    while let Some(&front) = recent_attempts.front() {
+        if now.saturating_duration_since(front) >= CF_AUTO_CIRCUIT_WINDOW {
+            recent_attempts.pop_front();
+        } else {
+            break;
+        }
+    }
+    if recent_attempts.len() >= CF_AUTO_CIRCUIT_MAX_ATTEMPTS {
+        *circuit_until = Some(now + CF_AUTO_CIRCUIT_DURATION);
+        recent_attempts.clear();
+        return Err(AutoCfDenyReason::TrippedCircuit {
+            duration_secs: CF_AUTO_CIRCUIT_DURATION.as_secs(),
+        });
+    }
+    Ok(())
 }
 
 /// 侧边抽屉整理后的分类项（用于区分一级与二级分类缩进）。
@@ -1144,6 +1215,9 @@ pub struct WorkspaceView {
     pub(crate) cf_verify_phase: CfVerifyPhase,
     cf_cancel_flag: Option<Arc<AtomicBool>>,
     cf_auto_last_failed_at: Option<Instant>,
+    cf_auto_last_attempt_at: Option<Instant>,
+    cf_auto_recent_attempts: VecDeque<Instant>,
+    cf_auto_circuit_until: Option<Instant>,
     webview_last_closed_at: Option<Instant>,
     pub(crate) cf_anim_phase: u8,
     pending_cf_retry_topics: bool,
@@ -1471,6 +1545,9 @@ impl WorkspaceView {
             cf_verify_phase: CfVerifyPhase::Idle,
             cf_cancel_flag: None,
             cf_auto_last_failed_at: None,
+            cf_auto_last_attempt_at: None,
+            cf_auto_recent_attempts: VecDeque::new(),
+            cf_auto_circuit_until: None,
             webview_last_closed_at: None,
             cf_anim_phase: 0,
             pending_cf_retry_topics: false,
@@ -4021,6 +4098,7 @@ impl WorkspaceView {
     }
 
     fn set_current_user(&mut self, user: Option<CurrentUser>) {
+        let prev_uid = self.current_user.as_ref().map(|u| u.id);
         let uid = user.as_ref().map(|u| u.id);
         let unread = user
             .as_ref()
@@ -4031,7 +4109,9 @@ impl WorkspaceView {
             .unwrap_or(0);
         self.unread_notifications_count = unread;
         self.current_user = user;
-        self.message_bus.set_user(uid);
+        if uid != prev_uid {
+            self.message_bus.set_user(uid);
+        }
     }
 
     fn sync_self_profile_tab_after_auth(&mut self, cx: &mut Context<Self>) {
@@ -6362,23 +6442,47 @@ impl WorkspaceView {
         if matches!(self.cf_verify_phase, CfVerifyPhase::AutoVerifying) || self.auth_in_flight {
             return;
         }
-        let cooldown_ready = self
-            .cf_auto_last_failed_at
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
-
-        if self.app_settings.auto_cf_verify && cooldown_ready {
-            self.start_silent_cf_verify(url, cx);
-            return;
+        let now = Instant::now();
+        match evaluate_auto_cf_eligibility(
+            self.app_settings.auto_cf_verify,
+            now,
+            self.cf_auto_last_failed_at,
+            self.cf_auto_last_attempt_at,
+            &mut self.cf_auto_recent_attempts,
+            &mut self.cf_auto_circuit_until,
+        ) {
+            Ok(()) => {
+                self.start_silent_cf_verify(url, cx);
+            }
+            Err(reason) => {
+                self.cf_verify_phase = CfVerifyPhase::ManualRequired;
+                self.cf_challenge_url = Some(url);
+                let hint = match reason {
+                    AutoCfDenyReason::DisabledBySetting => {
+                        format!("触发 Cloudflare 安全验证（HTTP {status}），请点击右侧按钮手动过盾")
+                    }
+                    AutoCfDenyReason::CooldownAfterFailure { remaining_secs } => format!(
+                        "触发 Cloudflare 安全验证（HTTP {status}），自动过盾冷却中（约 {remaining_secs} 秒），请点击手动过盾"
+                    ),
+                    AutoCfDenyReason::CooldownAfterRecentAttempt { remaining_secs } => format!(
+                        "刚完成过盾仍触发风控/限流（HTTP {status}，冷却 {remaining_secs} 秒），请稍候再试或点击右侧按钮手动验证"
+                    ),
+                    AutoCfDenyReason::CircuitOpen { remaining_secs } => format!(
+                        "自动过盾暂停熔断中（剩余约 {remaining_secs} 秒），请稍候再试或点击右侧按钮手动验证（HTTP {status}）"
+                    ),
+                    AutoCfDenyReason::TrippedCircuit { .. } => {
+                        warn!(
+                            status,
+                            "短时间多次自动过盾仍被拦截，触发 5 分钟自动过盾熔断"
+                        );
+                        format!(
+                            "短时间多次自动过盾仍被拦截（HTTP {status}），已暂停自动过盾 5 分钟，请稍后再试或手动验证"
+                        )
+                    }
+                };
+                self.show_error(hint, true, cx);
+            }
         }
-
-        self.cf_verify_phase = CfVerifyPhase::ManualRequired;
-        self.cf_challenge_url = Some(url);
-        let hint = if !self.app_settings.auto_cf_verify {
-            format!("触发 Cloudflare 安全验证（HTTP {status}），请点击右侧按钮手动过盾")
-        } else {
-            format!("触发 Cloudflare 安全验证（HTTP {status}），自动过盾冷却中，请点击手动过盾")
-        };
-        self.show_error(hint, true, cx);
     }
 
     fn on_search_input_event(
@@ -6524,6 +6628,13 @@ impl WorkspaceView {
                         view.cf_challenge_url = None;
                         view.cf_verify_phase = CfVerifyPhase::Idle;
                         view.pending_cf_retry_topics = false;
+                        if view
+                            .cf_auto_last_attempt_at
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+                        {
+                            view.cf_auto_recent_attempts.clear();
+                            view.cf_auto_circuit_until = None;
+                        }
                         view.topics = page.topics;
                         view.has_more_topics = page.has_more;
                         view.next_topics_page = page.next_page;
@@ -7240,6 +7351,9 @@ impl WorkspaceView {
             return;
         }
         self.cf_auto_last_failed_at = None;
+        self.cf_auto_last_attempt_at = None;
+        self.cf_auto_recent_attempts.clear();
+        self.cf_auto_circuit_until = None;
         self.start_webview_auth(AuthMode::CfChallenge { target_url: target }, cx);
     }
 
@@ -7248,6 +7362,16 @@ impl WorkspaceView {
         if self.auth_in_flight || matches!(self.cf_verify_phase, CfVerifyPhase::AutoVerifying) {
             return;
         }
+        let now = Instant::now();
+        while let Some(&front) = self.cf_auto_recent_attempts.front() {
+            if now.saturating_duration_since(front) >= CF_AUTO_CIRCUIT_WINDOW {
+                self.cf_auto_recent_attempts.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.cf_auto_recent_attempts.push_back(now);
+
         let cancel = Arc::new(AtomicBool::new(false));
         let delay = self.webview_cooldown_remaining();
         let mode = AuthMode::CfChallengeSilent {
@@ -7285,13 +7409,32 @@ impl WorkspaceView {
                     )
                     .await;
                     let _ = this.update(cx, |view, cx| {
-                        view.webview_last_closed_at = Some(Instant::now());
+                        let finished_at = Instant::now();
+                        view.webview_last_closed_at = Some(finished_at);
+                        view.cf_auto_last_attempt_at = Some(finished_at);
                         view.cf_cancel_flag = None;
                         view.client.set_cf_verifying(false);
-                        view.cf_verify_phase = CfVerifyPhase::Idle;
-                        view.cf_auto_last_failed_at = None;
-                        view.cf_challenge_url = None;
                         let manual_after = view.pending_manual_cf_after_cancel.take();
+
+                        if !applied.cf_clearance_refreshed {
+                            warn!("后台静默过盾未检测到新的 cf_clearance，降级为手动验证提示");
+                            view.cf_verify_phase = CfVerifyPhase::ManualRequired;
+                            view.cf_auto_last_failed_at = Some(finished_at);
+                            view.cf_challenge_url = Some(target_url);
+                            view.pending_cf_retry_topics = false;
+                            view.pending_cf_retry_topic = None;
+                            view.clear_loading_toast();
+                            view.show_error(
+                                "后台未获取到新的过盾凭据，请稍候或点击盾牌手动验证",
+                                true,
+                                cx,
+                            );
+                            cx.notify();
+                            return;
+                        }
+
+                        view.cf_verify_phase = CfVerifyPhase::Idle;
+                        view.cf_challenge_url = None;
 
                         view.apply_webview_auth_success(
                             &mode,
@@ -7312,11 +7455,17 @@ impl WorkspaceView {
                 Err(err) => {
                     let cancelled = is_cf_silent_cancelled_err(&err);
                     let _ = this.update(cx, |view, cx| {
-                        view.webview_last_closed_at = Some(Instant::now());
+                        let finished_at = Instant::now();
+                        view.webview_last_closed_at = Some(finished_at);
+                        view.cf_auto_last_attempt_at = Some(finished_at);
                         view.cf_cancel_flag = None;
                         view.client.set_cf_verifying(false);
                         let pending_manual = view.pending_manual_cf_after_cancel.take();
                         if cancelled && let Some(url) = pending_manual {
+                            view.cf_auto_last_failed_at = None;
+                            view.cf_auto_last_attempt_at = None;
+                            view.cf_auto_recent_attempts.clear();
+                            view.cf_auto_circuit_until = None;
                             view.cf_verify_phase = CfVerifyPhase::ManualRequired;
                             view.start_webview_auth(
                                 AuthMode::CfChallenge { target_url: url },
@@ -7327,7 +7476,7 @@ impl WorkspaceView {
 
                         warn!(error = %err, "后台静默自动过盾未通过");
                         view.cf_verify_phase = CfVerifyPhase::ManualRequired;
-                        view.cf_auto_last_failed_at = Some(Instant::now());
+                        view.cf_auto_last_failed_at = Some(finished_at);
                         view.cf_challenge_url = Some(target_url);
                         view.pending_cf_retry_topics = false;
                         view.pending_cf_retry_topic = None;
@@ -7352,6 +7501,7 @@ impl WorkspaceView {
         result: AuthResult,
         known_user: Option<CurrentUser>,
     ) -> SyncedWebviewSession {
+        let cf_clearance_refreshed = result.cf_clearance_refreshed;
         let prev_snapshot = client.export_session(&None);
         let final_cookies = match mode {
             AuthMode::Login => result.cookies,
@@ -7426,6 +7576,7 @@ impl WorkspaceView {
         SyncedWebviewSession {
             verified_user,
             save_err_msg,
+            cf_clearance_refreshed,
         }
     }
 
@@ -8346,5 +8497,91 @@ mod tests {
         assert_eq!(f1, f2);
         assert_ne!(f1, f3);
         assert_ne!(f1, f4);
+    }
+
+    #[test]
+    fn evaluate_auto_cf_enforces_cooldowns_and_circuit_breaker() {
+        use std::collections::VecDeque;
+        use std::time::{Duration, Instant};
+
+        let base = Instant::now();
+        let mut recent = VecDeque::new();
+        let mut circuit_until = None;
+
+        // 1. 关闭开关拒绝
+        assert_eq!(
+            super::evaluate_auto_cf_eligibility(false, base, None, None, &mut recent, &mut circuit_until),
+            Err(super::AutoCfDenyReason::DisabledBySetting)
+        );
+
+        // 2. 失败后 30 秒内冷却拒绝
+        assert!(matches!(
+            super::evaluate_auto_cf_eligibility(
+                true,
+                base + Duration::from_secs(10),
+                Some(base),
+                None,
+                &mut recent,
+                &mut circuit_until,
+            ),
+            Err(super::AutoCfDenyReason::CooldownAfterFailure { .. })
+        ));
+
+        // 3. 最近尝试（含成功）后 25 秒内冷却拒绝
+        assert!(matches!(
+            super::evaluate_auto_cf_eligibility(
+                true,
+                base + Duration::from_secs(15),
+                None,
+                Some(base),
+                &mut recent,
+                &mut circuit_until,
+            ),
+            Err(super::AutoCfDenyReason::CooldownAfterRecentAttempt { .. })
+        ));
+
+        // 4. 3 分钟内累计 2 次尝试后再次撞盾 -> 触发 5 分钟熔断
+        recent.push_back(base + Duration::from_secs(10));
+        recent.push_back(base + Duration::from_secs(40));
+        let now_trip = base + Duration::from_secs(75);
+        assert_eq!(
+            super::evaluate_auto_cf_eligibility(
+                true,
+                now_trip,
+                None,
+                Some(base + Duration::from_secs(40)),
+                &mut recent,
+                &mut circuit_until,
+            ),
+            Err(super::AutoCfDenyReason::TrippedCircuit {
+                duration_secs: 300
+            })
+        );
+        assert!(circuit_until.is_some());
+
+        // 5. 熔断窗内持续拒绝，直到 300 秒后恢复
+        assert!(matches!(
+            super::evaluate_auto_cf_eligibility(
+                true,
+                now_trip + Duration::from_secs(120),
+                None,
+                Some(base + Duration::from_secs(40)),
+                &mut recent,
+                &mut circuit_until,
+            ),
+            Err(super::AutoCfDenyReason::CircuitOpen { .. })
+        ));
+        assert_eq!(
+            super::evaluate_auto_cf_eligibility(
+                true,
+                now_trip + Duration::from_secs(301),
+                None,
+                Some(base + Duration::from_secs(40)),
+                &mut recent,
+                &mut circuit_until,
+            ),
+            Ok(())
+        );
+        assert!(circuit_until.is_none());
     }
 }

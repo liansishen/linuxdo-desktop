@@ -75,6 +75,9 @@ pub struct AuthResult {
     pub user_agent: String,
     pub cookies: Vec<StoredCookie>,
     pub completed_automatically: bool,
+    /// 本次过盾是否实际采集到与初始快照不同的全新 `cf_clearance`。
+    #[serde(default)]
+    pub cf_clearance_refreshed: bool,
 }
 
 /// 返回站点默认的 Cloudflare 安全校验网页入口（`/challenge`）。
@@ -145,12 +148,18 @@ pub fn find_cookie_value<'a>(cookies: &'a [StoredCookie], name: &str) -> Option<
         .map(|c| c.value.as_str())
 }
 
-/// 判定是否为 Cloudflare 挑战占位页标题。
+/// 判定是否为 Cloudflare 挑战、人机拦截或 429 限流错误占位页标题。
 pub fn is_challenge_page_title(title: &str) -> bool {
     let lower = title.trim().to_ascii_lowercase();
     lower.contains("just a moment")
         || lower.contains("attention required")
         || lower.contains("checking your browser")
+        || lower.contains("verify you are human")
+        || lower.contains("security check")
+        || lower.contains("access denied")
+        || lower.contains("error 1015")
+        || lower.contains("too many requests")
+        || lower.contains("429")
         || title.contains("请稍候")
 }
 
@@ -201,6 +210,9 @@ pub fn should_finish_login(
 }
 
 /// 判定过盾模式是否已自动完成。
+///
+/// 必须确认为非挑战/非报错页、处于站点同源页面、且采集到了不同于初始值的全新 `cf_clearance`，
+/// 防止未实际签发新通行证时凭借旧 Cookie 或 404/限流页 1 秒误判过盾成功。
 pub fn should_finish_cf_challenge(
     initial_cf: Option<&str>,
     current_cookies: &[StoredCookie],
@@ -215,10 +227,11 @@ pub fn should_finish_cf_challenge(
     let Some(curr_cf) = find_cookie_value(current_cookies, "cf_clearance") else {
         return false;
     };
-    if initial_cf != Some(curr_cf) {
-        return true;
+    let origin = site_origin.trim_end_matches('/');
+    if navigations_completed == 0 && !current_url.starts_with(origin) {
+        return false;
     }
-    navigations_completed > 0 && current_url.starts_with(site_origin.trim_end_matches('/'))
+    initial_cf != Some(curr_cf) && current_url.starts_with(origin)
 }
 
 /// 判定用户手动关闭窗口时抓取到的 Cookie 是否足以构成有效会话。
@@ -410,9 +423,34 @@ mod tests {
             "https://linux.do",
             1,
         ));
-        assert!(should_finish_cf_challenge(
+        assert!(!should_finish_cf_challenge(
             None,
             &with_cf,
+            "https://linux.do/challenge",
+            "Too Many Requests",
+            "https://linux.do",
+            1,
+        ));
+        assert!(!should_finish_cf_challenge(
+            None,
+            &with_cf,
+            "https://linux.do/challenge",
+            "Error 1015 - Rate limited",
+            "https://linux.do",
+            1,
+        ));
+        // 未刷新出新 cf_clearance 时（即便完成导航且不是挑战标题）绝不误判为成功
+        assert!(!should_finish_cf_challenge(
+            Some("old_cf"),
+            &[cookie("cf_clearance", "old_cf")],
+            "https://linux.do/challenge",
+            "Page not found",
+            "https://linux.do",
+            1,
+        ));
+        assert!(should_finish_cf_challenge(
+            Some("old_cf"),
+            &[cookie("cf_clearance", "new_cf")],
             "https://linux.do/",
             "LINUX DO - 新的理想型社区",
             "https://linux.do",
