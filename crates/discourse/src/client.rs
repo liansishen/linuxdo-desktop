@@ -1,8 +1,8 @@
 //! 真实 Discourse REST API HTTP 客户端实现。
 
 use std::{
-    sync::{Arc, RwLock},
-    time::Duration,
+    sync::{Arc, Mutex, RwLock},
+    time::{Duration, Instant},
 };
 
 use linuxdo_core::credentials::{PersistedSession, StoredCookie, is_eco_cookie_domain};
@@ -22,7 +22,8 @@ use crate::{
         BookmarkEntry, ChatChannelItem, ChatMessagesPage, ChatSearchPage, CreatePostOutcome,
         CurrentUser, FollowingFeedPage, GlobalSearchResult, GroupDirectoryPage, HashtagCandidate,
         MentionGroupCandidate, MentionUserCandidate, MessageBusEvent, MyChatChannels,
-        NotificationListData, PostBoost, PostPoll, PostRevisionDetail, PreloadedSiteConfig,
+        NotificationListData, PostBoost, PostPoll, PostRevisionDetail, PreloadedHomeSnapshot,
+        PreloadedSiteConfig,
         ReactionToggleResult, SiteInfo, TopPeriod, TopicAiSummary, TopicDetailData,
         TopicFeedFilter, TopicListPage, TopicPost, TrustLevelProgress, UploadResult,
         UserActionItem, UserBadgeItem, UserCardInfo, UserProfile, UserSummaryStats,
@@ -33,7 +34,8 @@ use crate::{
         parse_message_bus_events, parse_my_chat_channels_json, parse_notifications_json,
         parse_poll_only_response_json, parse_poll_vote_response_json, parse_post_boost_json,
         parse_post_replies_json, parse_post_revision_json, parse_post_stream_json,
-        parse_preloaded_site_config_html, parse_reaction_toggle_json, parse_single_post_json,
+        parse_preloaded_home_html, parse_preloaded_site_config_html, parse_reaction_toggle_json,
+        parse_single_post_json,
         parse_site_info_json, parse_topic_ai_summary_value, parse_topic_detail_json,
         parse_topic_list_json, parse_upload_result_json, parse_user_actions_json,
         parse_user_badges_json, parse_user_bookmarks_json, parse_user_card_json,
@@ -42,23 +44,34 @@ use crate::{
     cf::is_cf_challenge,
     cookie_store::SharedCookieStore,
     error::DiscourseError,
-    scheduler::{RateLimitConfig, RequestPriority, RequestScheduler},
+    scheduler::{RateLimitConfig, RequestPriority, RequestScheduler, SchedulerPermit},
 };
 
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
 const DEFAULT_ACCEPT_LANGUAGE: &str = "zh-CN,zh;q=0.9,en;q=0.8";
+const CSRF_FAILURE_COOLDOWN: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct MediaCdnConfig {
+    cdn_url: Option<String>,
+    s3_cdn_url: Option<String>,
+    s3_base_url: Option<String>,
+}
 
 struct ClientInner {
     base_url: String,
     http: RwLock<Client>,
     http_no_redirect: RwLock<Client>,
     http_long_poll: RwLock<Client>,
+    http_cdn: RwLock<Client>,
     cookie_store: Arc<SharedCookieStore>,
     user_agent: RwLock<String>,
     accept_language: RwLock<String>,
     active_profile: RwLock<Profile>,
     proxy_url: RwLock<Option<String>>,
     csrf_token: RwLock<Option<String>>,
+    csrf_last_failed_at: Mutex<Option<Instant>>,
+    media_cdn: RwLock<MediaCdnConfig>,
     scheduler: Arc<RequestScheduler>,
 }
 
@@ -172,7 +185,7 @@ fn build_emulation_for_profile(profile: Profile) -> Emulation {
 }
 
 fn build_single_client(
-    cookie_store: Arc<SharedCookieStore>,
+    cookie_store: Option<Arc<SharedCookieStore>>,
     timeout_secs: u64,
     disable_redirect: bool,
     proxy_url: Option<&str>,
@@ -180,9 +193,11 @@ fn build_single_client(
 ) -> Result<Client, DiscourseError> {
     let mut builder = Client::builder()
         .emulation(build_emulation_for_profile(profile))
-        .cookie_provider(cookie_store)
         .timeout(Duration::from_secs(timeout_secs))
         .connect_timeout(Duration::from_secs(10));
+    if let Some(store) = cookie_store {
+        builder = builder.cookie_provider(store);
+    }
     if disable_redirect {
         builder = builder.redirect(wreq::redirect::Policy::none());
     } else {
@@ -206,11 +221,14 @@ fn build_http_clients(
     cookie_store: &Arc<SharedCookieStore>,
     proxy_url: Option<&str>,
     profile: Profile,
-) -> Result<(Client, Client, Client), DiscourseError> {
-    let http = build_single_client(cookie_store.clone(), 20, false, proxy_url, profile)?;
-    let http_no_redirect = build_single_client(cookie_store.clone(), 20, true, proxy_url, profile)?;
-    let http_long_poll = build_single_client(cookie_store.clone(), 45, false, proxy_url, profile)?;
-    Ok((http, http_no_redirect, http_long_poll))
+) -> Result<(Client, Client, Client, Client), DiscourseError> {
+    let http = build_single_client(Some(cookie_store.clone()), 20, false, proxy_url, profile)?;
+    let http_no_redirect =
+        build_single_client(Some(cookie_store.clone()), 20, true, proxy_url, profile)?;
+    let http_long_poll =
+        build_single_client(Some(cookie_store.clone()), 45, false, proxy_url, profile)?;
+    let http_cdn = build_single_client(None, 20, false, proxy_url, profile)?;
+    Ok((http, http_no_redirect, http_long_poll, http_cdn))
 }
 
 impl DiscourseClient {
@@ -219,7 +237,7 @@ impl DiscourseClient {
         let base_url = base_url.into().trim_end_matches('/').to_string();
         let cookie_store = Arc::new(SharedCookieStore::new());
         let initial_profile = resolve_browser_emulation(DEFAULT_USER_AGENT);
-        let (http, http_no_redirect, http_long_poll) =
+        let (http, http_no_redirect, http_long_poll, http_cdn) =
             build_http_clients(&cookie_store, None, initial_profile)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
 
@@ -229,12 +247,15 @@ impl DiscourseClient {
                 http: RwLock::new(http),
                 http_no_redirect: RwLock::new(http_no_redirect),
                 http_long_poll: RwLock::new(http_long_poll),
+                http_cdn: RwLock::new(http_cdn),
                 cookie_store,
                 user_agent: RwLock::new(DEFAULT_USER_AGENT.to_string()),
                 accept_language: RwLock::new(DEFAULT_ACCEPT_LANGUAGE.to_string()),
                 active_profile: RwLock::new(initial_profile),
                 proxy_url: RwLock::new(None),
                 csrf_token: RwLock::new(None),
+                csrf_last_failed_at: Mutex::new(None),
+                media_cdn: RwLock::new(MediaCdnConfig::default()),
                 scheduler: RequestScheduler::new(RateLimitConfig::default()),
             }),
         })
@@ -279,6 +300,68 @@ impl DiscourseClient {
         }
     }
 
+    /// 设置主站静态资源与 S3 上传图的 CDN 域名配置。
+    pub fn set_media_cdn(
+        &self,
+        cdn_url: Option<String>,
+        s3_cdn_url: Option<String>,
+        s3_base_url: Option<String>,
+    ) {
+        if let Ok(mut guard) = self.inner.media_cdn.write() {
+            if let Some(cdn) = cdn_url.and_then(|s| normalize_cdn_base(&s)) {
+                guard.cdn_url = Some(cdn);
+            }
+            if let Some(s3_cdn) = s3_cdn_url.and_then(|s| normalize_cdn_base(&s)) {
+                guard.s3_cdn_url = Some(s3_cdn);
+            }
+            if let Some(s3_base) = s3_base_url
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+            {
+                guard.s3_base_url = Some(s3_base);
+            }
+        }
+    }
+
+    /// 将首页预加载提取出的 CDN 与最新 CSRF 配置同步到客户端内部状态。
+    pub fn apply_preloaded_config(&self, cfg: &PreloadedSiteConfig) {
+        self.set_media_cdn(
+            cfg.cdn_url.clone(),
+            cfg.s3_cdn_url.clone(),
+            cfg.s3_base_url.clone(),
+        );
+        if let Some(csrf) = cfg
+            .csrf_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(mut guard) = self.inner.csrf_token.write() {
+                *guard = Some(csrf.to_string());
+            }
+            if let Ok(mut failed) = self.inner.csrf_last_failed_at.lock() {
+                *failed = None;
+            }
+        }
+    }
+
+    /// 判断给定媒体 URL 在当前 CDN 重写规则下是否仍会直连主站（从而需占用主站配额）。
+    pub fn will_media_hit_main_origin(&self, url: &str) -> bool {
+        let cdn_cfg = self
+            .inner
+            .media_cdn
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let (target_url, _) = rewrite_media_url_with_cdn(url, &self.inner.base_url, &cdn_cfg);
+        is_exact_main_host(&target_url, &self.inner.base_url)
+    }
+
+    /// 为必须直连主站的媒体请求申请与主站 API 共享的调度许可。
+    pub async fn acquire_main_media_permit(&self) -> Result<SchedulerPermit, DiscourseError> {
+        self.inner.scheduler.acquire_media_permit().await
+    }
+
     fn http(&self) -> Client {
         self.inner
             .http
@@ -303,6 +386,14 @@ impl DiscourseClient {
             .clone()
     }
 
+    fn http_cdn(&self) -> Client {
+        self.inner
+            .http_cdn
+            .read()
+            .expect("CDN HTTP 客户端锁被污染")
+            .clone()
+    }
+
     /// 运行时热更新网络代理（支持 HTTP/HTTPS/SOCKS5；传 `None` 或空串恢复直连与系统代理）。
     pub fn set_proxy(&self, proxy_url: Option<&str>) -> Result<(), DiscourseError> {
         let normalized = proxy_url.map(str::trim).filter(|s| !s.is_empty());
@@ -312,7 +403,7 @@ impl DiscourseClient {
             .read()
             .map(|p| *p)
             .unwrap_or(Profile::Edge148);
-        let (http, http_no_redirect, http_long_poll) =
+        let (http, http_no_redirect, http_long_poll, http_cdn) =
             build_http_clients(&self.inner.cookie_store, normalized, profile)?;
         *self.inner.http.write().expect("HTTP 客户端写锁被污染") = http;
         *self
@@ -325,6 +416,7 @@ impl DiscourseClient {
             .http_long_poll
             .write()
             .expect("HTTP 长轮询客户端写锁被污染") = http_long_poll;
+        *self.inner.http_cdn.write().expect("CDN HTTP 客户端写锁被污染") = http_cdn;
         *self.inner.proxy_url.write().expect("代理写锁被污染") =
             normalized.map(str::to_string);
         Ok(())
@@ -403,7 +495,7 @@ impl DiscourseClient {
                     proxy_snapshot.as_deref(),
                     target_profile,
                 ) {
-                    Ok((http, http_no_redirect, http_long_poll)) => {
+                    Ok((http, http_no_redirect, http_long_poll, http_cdn)) => {
                         *self.inner.http.write().expect("HTTP 客户端写锁被污染") = http;
                         *self
                             .inner
@@ -415,6 +507,8 @@ impl DiscourseClient {
                             .http_long_poll
                             .write()
                             .expect("HTTP 长轮询客户端写锁被污染") = http_long_poll;
+                        *self.inner.http_cdn.write().expect("CDN HTTP 客户端写锁被污染") =
+                            http_cdn;
                         if let Ok(mut guard) = self.inner.active_profile.write() {
                             *guard = target_profile;
                         }
@@ -471,6 +565,9 @@ impl DiscourseClient {
         if let Ok(mut csrf) = self.inner.csrf_token.write() {
             *csrf = None;
         }
+        if let Ok(mut failed) = self.inner.csrf_last_failed_at.lock() {
+            *failed = None;
+        }
     }
 
     /// 获取当前登录用户（未登录返回 `Ok(None)`）。
@@ -485,12 +582,58 @@ impl DiscourseClient {
         parse_current_session_json(&text).map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
-    /// 刷新并缓存 Discourse CSRF Token（跳过调度队列防止写前死锁）。
+    /// 刷新并缓存 Discourse CSRF Token（带 429 冷却短路与失败冷却，跳过调度队列防止写前死锁）。
     pub async fn refresh_csrf_token(&self) -> Result<String, DiscourseError> {
+        let cf_rem = self.inner.scheduler.cf_rate_challenge_remaining();
+        if !cf_rem.is_zero() {
+            return Err(DiscourseError::RateLimited {
+                retry_after_secs: Some(cf_rem.as_secs().max(1)),
+            });
+        }
+        if self.inner.scheduler.is_cf_verifying() {
+            return Err(DiscourseError::RateLimited {
+                retry_after_secs: Some(5),
+            });
+        }
+        if let Ok(mut guard) = self.inner.csrf_last_failed_at.lock()
+            && let Some(failed_at) = *guard
+        {
+            let elapsed = failed_at.elapsed();
+            if elapsed < CSRF_FAILURE_COOLDOWN {
+                let rem = (CSRF_FAILURE_COOLDOWN - elapsed).as_secs().max(1);
+                return Err(DiscourseError::RateLimited {
+                    retry_after_secs: Some(rem),
+                });
+            }
+            *guard = None;
+        }
+
+        self.inner.scheduler.record_direct_request();
         let url = format!("{}/session/csrf", self.inner.base_url);
-        let (_status, text) = self
-            .send_text_with_priority(Method::GET, &url, None, None, &[], None)
-            .await?;
+        let http = self.http();
+        let res = self
+            .send_request_once_with_client(&http, Method::GET, &url, None, None, &[])
+            .await;
+
+        let (_status, text) = match res {
+            Ok(pair) => pair,
+            Err(err) => {
+                if matches!(
+                    err,
+                    DiscourseError::CfChallenge { .. }
+                        | DiscourseError::RateLimited { .. }
+                        | DiscourseError::HttpStatus {
+                            status: 403 | 429 | 503,
+                            ..
+                        }
+                ) && let Ok(mut guard) = self.inner.csrf_last_failed_at.lock()
+                {
+                    *guard = Some(Instant::now());
+                }
+                return Err(err);
+            }
+        };
+
         let parsed: CsrfResponse =
             serde_json::from_str(&text).map_err(|e| DiscourseError::Parse(e.to_string()))?;
         if parsed.csrf.trim().is_empty() {
@@ -498,6 +641,9 @@ impl DiscourseClient {
         }
         if let Ok(mut guard) = self.inner.csrf_token.write() {
             *guard = Some(parsed.csrf.clone());
+        }
+        if let Ok(mut guard) = self.inner.csrf_last_failed_at.lock() {
+            *guard = None;
         }
         Ok(parsed.csrf)
     }
@@ -519,6 +665,7 @@ impl DiscourseClient {
             .unwrap_or_else(|_| DEFAULT_USER_AGENT.to_string());
 
         let accept_lang = self.accept_language();
+        self.inner.scheduler.record_direct_request();
         let http_no_redirect = self.http_no_redirect();
         let mut builder = http_no_redirect
             .post(&url)
@@ -2026,7 +2173,43 @@ impl DiscourseClient {
                 Some(RequestPriority::Low),
             )
             .await?;
-        parse_preloaded_site_config_html(&html).map_err(DiscourseError::Parse)
+        let cfg = parse_preloaded_site_config_html(&html).map_err(DiscourseError::Parse)?;
+        self.apply_preloaded_config(&cfg);
+        Ok(cfg)
+    }
+
+    /// 一次首页 HTML 请求提取首屏所需的用户、板块、话题与 CDN/CSRF 配置，避免冷启动多路并发。
+    pub async fn fetch_preloaded_home_snapshot(&self) -> Result<PreloadedHomeSnapshot, DiscourseError> {
+        let url = format!("{}/", self.inner.base_url);
+        let mut extra = HeaderMap::new();
+        extra.insert(
+            ACCEPT,
+            HeaderValue::from_static(
+                "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+            ),
+        );
+        extra.insert("Sec-Fetch-Site", HeaderValue::from_static("none"));
+        let (_status, html) = self
+            .send_text_with_priority(
+                Method::GET,
+                &url,
+                Some(extra),
+                None,
+                &[],
+                Some(RequestPriority::Normal),
+            )
+            .await?;
+        let snap =
+            parse_preloaded_home_html(&html, &self.inner.base_url).map_err(DiscourseError::Parse)?;
+        self.apply_preloaded_config(&snap.config);
+        info!(
+            cdn_url = ?snap.config.cdn_url,
+            has_user = snap.current_user.is_some(),
+            has_site = snap.site_info.is_some(),
+            topics_count = snap.topic_list.as_ref().map(|t| t.topics.len()).unwrap_or(0),
+            "首页预加载快照提取完成"
+        );
+        Ok(snap)
     }
 
     /// 给指定楼层发送一条 Boost 微反应气泡（`POST /discourse-boosts/posts/{post_id}/boosts.json`）。
@@ -2458,10 +2641,50 @@ impl DiscourseClient {
         }
     }
 
-    /// 通用二进制资源拉取（供 GPUI 图片代理加载带认证/过盾的站内图与头像）。
+    /// 通用二进制资源拉取（优先透明分流到无 Cookie 的 CDN，失败后在非退避期带调度许可回退原站）。
     pub async fn fetch_raw_resource(
         &self,
         url: &str,
+    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), DiscourseError> {
+        let cdn_cfg = self
+            .inner
+            .media_cdn
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let (target_url, used_cdn) = rewrite_media_url_with_cdn(url, &self.inner.base_url, &cdn_cfg);
+        let use_cookies = is_exact_main_host(&target_url, &self.inner.base_url);
+
+        let first_res = self
+            .fetch_raw_resource_once(&target_url, use_cookies, &cdn_cfg)
+            .await;
+
+        let retry_fallback = match &first_res {
+            Err(_) => used_cdn,
+            Ok((status, _, _)) => used_cdn && matches!(*status, 403 | 404 | 500..=599),
+        };
+        if retry_fallback
+            && !self.is_cf_or_rate_limited()
+            && let Ok(_permit) = self.inner.scheduler.acquire_media_permit().await
+        {
+            debug!(
+                cdn_url = %sanitize_url_for_log(&target_url),
+                origin_url = %sanitize_url_for_log(url),
+                "CDN 媒体拉取未成功，已获调度许可并回退原地址重试一次"
+            );
+            let fallback_cookies = is_exact_main_host(url, &self.inner.base_url);
+            return self
+                .fetch_raw_resource_once(url, fallback_cookies, &cdn_cfg)
+                .await;
+        }
+        first_res
+    }
+
+    async fn fetch_raw_resource_once(
+        &self,
+        target_url: &str,
+        use_cookies: bool,
+        cdn_cfg: &MediaCdnConfig,
     ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), DiscourseError> {
         let ua = self
             .inner
@@ -2471,19 +2694,15 @@ impl DiscourseClient {
             .unwrap_or_else(|_| DEFAULT_USER_AGENT.to_string());
 
         let accept_lang = self.accept_language();
-        let same_origin = Url::parse(url)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
-            .zip(
-                Url::parse(&self.inner.base_url)
-                    .ok()
-                    .and_then(|u| u.host_str().map(str::to_ascii_lowercase)),
-            )
-            .is_some_and(|(a, b)| a == b);
+        let same_origin = is_exact_main_host(target_url, &self.inner.base_url);
 
-        let http = self.http();
+        let http = if use_cookies {
+            self.http()
+        } else {
+            self.http_cdn()
+        };
         let mut req = http
-            .get(url)
+            .get(target_url)
             .header(USER_AGENT, ua)
             .header(ACCEPT_LANGUAGE, accept_lang)
             .header(
@@ -2503,7 +2722,7 @@ impl DiscourseClient {
                 }),
             );
 
-        if url.starts_with(&self.inner.base_url)
+        if is_site_or_configured_cdn(target_url, &self.inner.base_url, cdn_cfg)
             && let Ok(ref_val) = HeaderValue::from_str(&format!("{}/", self.inner.base_url))
         {
             req = req.header(REFERER, ref_val);
@@ -2512,7 +2731,7 @@ impl DiscourseClient {
         let resp = match req.send().await {
             Ok(resp) => resp,
             Err(err) => {
-                warn!(url = %sanitize_url_for_log(url), "二进制资源请求失败: {err}");
+                warn!(url = %sanitize_url_for_log(target_url), "二进制资源请求失败: {err}");
                 return Err(DiscourseError::Network(err.to_string()));
             }
         };
@@ -2529,7 +2748,7 @@ impl DiscourseClient {
         let bytes = match resp.bytes().await {
             Ok(b) => b.to_vec(),
             Err(err) => {
-                warn!(url = %sanitize_url_for_log(url), status, "读取二进制资源失败: {err}");
+                warn!(url = %sanitize_url_for_log(target_url), status, "读取二进制资源失败: {err}");
                 return Err(DiscourseError::Network(err.to_string()));
             }
         };
@@ -2630,6 +2849,87 @@ impl DiscourseClient {
             Some(p) => Some(self.inner.scheduler.acquire(p).await?),
             None => None,
         };
+
+        let mut retry_payload: Option<Option<RequestPayload>> =
+            if method != Method::GET && method != Method::HEAD && !allowed_non_2xx.contains(&403) {
+                match &payload {
+                    None => Some(None),
+                    Some(RequestPayload::Form(f)) => Some(Some(RequestPayload::Form(f.clone()))),
+                    Some(RequestPayload::Json(j)) => Some(Some(RequestPayload::Json(j.clone()))),
+                    Some(RequestPayload::Multipart { .. }) => None,
+                }
+            } else {
+                None
+            };
+
+        let first_res = self
+            .send_request_once_with_client(
+                http_client,
+                method.clone(),
+                url,
+                extra_headers.as_ref(),
+                payload,
+                allowed_non_2xx,
+            )
+            .await;
+
+        if let Err(DiscourseError::HttpStatus {
+            status: 403,
+            ref body_preview,
+        }) = first_res
+            && body_preview.to_ascii_uppercase().contains("BAD CSRF")
+            && self.inner.scheduler.cf_rate_challenge_remaining().is_zero()
+            && !self.inner.scheduler.is_cf_verifying()
+            && let Some(replay_payload) = retry_payload.take()
+        {
+            if let Ok(mut guard) = self.inner.csrf_token.write() {
+                *guard = None;
+            }
+            if let Ok(mut guard) = self.inner.csrf_last_failed_at.lock() {
+                *guard = None;
+            }
+            match self.refresh_csrf_token().await {
+                Ok(_) => {
+                    debug!(
+                        method = %method,
+                        url = %sanitize_url_for_log(url),
+                        "写请求命中 403 BAD CSRF，已刷新 CSRF Token 并自动重放一次"
+                    );
+                    return self
+                        .send_request_once_with_client(
+                            http_client,
+                            method,
+                            url,
+                            extra_headers.as_ref(),
+                            replay_payload,
+                            allowed_non_2xx,
+                        )
+                        .await;
+                }
+                Err(refresh_err) => {
+                    warn!(
+                        method = %method,
+                        url = %sanitize_url_for_log(url),
+                        "写请求命中 403 BAD CSRF 且刷新 CSRF 失败: {refresh_err}"
+                    );
+                    return first_res;
+                }
+            }
+        }
+
+        first_res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_request_once_with_client(
+        &self,
+        http_client: &Client,
+        method: Method,
+        url: &str,
+        extra_headers: Option<&HeaderMap>,
+        payload: Option<RequestPayload>,
+        allowed_non_2xx: &[u16],
+    ) -> Result<(u16, String), DiscourseError> {
         let ua = self
             .inner
             .user_agent
@@ -2639,32 +2939,43 @@ impl DiscourseClient {
         let accept_lang = self.accept_language();
 
         let is_html_doc = extra_headers
-            .as_ref()
             .and_then(|h| h.get(ACCEPT))
             .and_then(|v| v.to_str().ok())
             .is_some_and(|s| s.contains("text/html"));
+        let extra_site = extra_headers
+            .and_then(|h| h.get("sec-fetch-site"))
+            .and_then(|v| v.to_str().ok());
 
         let mut builder = http_client
             .request(method.clone(), url)
             .header(USER_AGENT, ua)
-            .header(ACCEPT, "application/json, text/javascript, */*; q=0.01")
-            .header(ACCEPT_LANGUAGE, accept_lang)
-            .header(
-                "Sec-Fetch-Dest",
-                if is_html_doc { "document" } else { "empty" },
-            )
-            .header(
-                "Sec-Fetch-Mode",
-                if is_html_doc { "navigate" } else { "cors" },
-            )
-            .header("Sec-Fetch-Site", "same-origin")
-            .header("Discourse-Present", "true");
+            .header(ACCEPT_LANGUAGE, accept_lang);
 
-        if !is_html_doc {
-            builder = builder.header("X-Requested-With", "XMLHttpRequest");
+        if !extra_headers.is_some_and(|h| h.contains_key(ACCEPT)) {
+            builder = builder.header(ACCEPT, "application/json, text/javascript, */*; q=0.01");
+        }
+        if extra_site.is_none() {
+            builder = builder.header("Sec-Fetch-Site", "same-origin");
         }
 
-        if let Ok(ref_val) = HeaderValue::from_str(&format!("{}/", self.inner.base_url)) {
+        if is_html_doc {
+            builder = builder
+                .header("Sec-Fetch-Dest", "document")
+                .header("Sec-Fetch-Mode", "navigate")
+                .header("Sec-Fetch-User", "?1")
+                .header("Upgrade-Insecure-Requests", "1");
+        } else {
+            builder = builder
+                .header("Sec-Fetch-Dest", "empty")
+                .header("Sec-Fetch-Mode", "cors")
+                .header("Discourse-Present", "true")
+                .header("X-Requested-With", "XMLHttpRequest");
+        }
+
+        if !extra_headers.is_some_and(|h| h.contains_key(REFERER))
+            && extra_site != Some("none")
+            && let Ok(ref_val) = HeaderValue::from_str(&format!("{}/", self.inner.base_url))
+        {
             builder = builder.header(REFERER, ref_val);
         }
 
@@ -2681,7 +2992,7 @@ impl DiscourseClient {
         }
 
         if let Some(extra) = extra_headers {
-            builder = builder.headers(extra);
+            builder = builder.headers(extra.clone());
         }
         match payload {
             Some(RequestPayload::Form(form_fields)) => {
@@ -3047,6 +3358,134 @@ impl DiscourseClient {
     }
 }
 
+fn normalize_cdn_base(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let with_scheme = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else {
+        format!("https://{trimmed}")
+    };
+    let parsed = Url::parse(&with_scheme).ok()?;
+    let host = parsed.host_str()?.trim();
+    if host.is_empty() {
+        return None;
+    }
+    Some(with_scheme.trim_end_matches('/').to_string())
+}
+
+fn is_exact_main_host(url: &str, base_url: &str) -> bool {
+    Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .zip(
+            Url::parse(base_url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_ascii_lowercase)),
+        )
+        .is_some_and(|(a, b)| a == b)
+}
+
+fn is_site_or_configured_cdn(url: &str, base_url: &str, cdn: &MediaCdnConfig) -> bool {
+    let Some(target_host) = Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+    else {
+        return false;
+    };
+    if let Some(base_host) = Url::parse(base_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        && (target_host == base_host || target_host.ends_with(&format!(".{base_host}")))
+    {
+        return true;
+    }
+    [&cdn.cdn_url, &cdn.s3_cdn_url]
+        .into_iter()
+        .flatten()
+        .filter_map(|base| Url::parse(base).ok())
+        .filter_map(|u| u.host_str().map(str::to_ascii_lowercase))
+        .any(|cdn_host| target_host == cdn_host)
+}
+
+fn starts_with_prefix_boundary(haystack: &str, prefix: &str) -> bool {
+    if !haystack.starts_with(prefix) {
+        return false;
+    }
+    matches!(
+        haystack[prefix.len()..].chars().next(),
+        None | Some('/' | '?' | '#')
+    )
+}
+
+fn rewrite_media_url_with_cdn(
+    raw_url: &str,
+    base_url: &str,
+    cdn: &MediaCdnConfig,
+) -> (String, bool) {
+    let trimmed = raw_url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("/uploads/secure-uploads/")
+        || lower.contains("/secure-media-uploads/")
+        || lower.contains("/secure-uploads/")
+    {
+        return (trimmed.to_string(), false);
+    }
+
+    if let (Some(s3_base_raw), Some(s3_cdn_raw)) =
+        (cdn.s3_base_url.as_deref(), cdn.s3_cdn_url.as_deref())
+        && let Some(s3_cdn) = normalize_cdn_base(s3_cdn_raw)
+    {
+        let clean_base = s3_base_raw.trim().trim_end_matches('/');
+        if !clean_base.is_empty() {
+            let candidates = [
+                clean_base.to_string(),
+                if clean_base.starts_with("//") {
+                    format!("https:{clean_base}")
+                } else {
+                    clean_base.to_string()
+                },
+            ];
+            for prefix in candidates {
+                if starts_with_prefix_boundary(trimmed, &prefix) {
+                    let rest = &trimmed[prefix.len()..];
+                    return (format!("{s3_cdn}{rest}"), true);
+                }
+            }
+        }
+    }
+
+    if is_exact_main_host(trimmed, base_url)
+        && let Some(cdn_base) = cdn.cdn_url.as_deref().and_then(normalize_cdn_base)
+        && let Ok(parsed) = Url::parse(trimmed)
+    {
+        let path_lower = parsed.path().to_ascii_lowercase();
+        let is_static_path = [
+            "/user_avatar/",
+            "/letter_avatar/",
+            "/letter_avatar_proxy/",
+            "/external_avatar/",
+            "/images/",
+            "/uploads/",
+            "/assets/",
+            "/svg-sprite/",
+            "/stylesheets/",
+        ]
+        .iter()
+        .any(|p| path_lower.starts_with(p));
+        if is_static_path && !is_exact_main_host(&cdn_base, base_url) {
+            let query = parsed.query().map(|q| format!("?{q}")).unwrap_or_default();
+            return (format!("{cdn_base}{}{query}", parsed.path()), true);
+        }
+    }
+
+    (trimmed.to_string(), false)
+}
+
 fn sanitize_url_for_log(raw: &str) -> String {
     match Url::parse(raw) {
         Ok(u) => format!("{}://{}{}", u.scheme(), u.host_str().unwrap_or(""), u.path()),
@@ -3098,5 +3537,102 @@ mod tests {
             Profile::Chrome144
         );
         assert_eq!(resolve_browser_emulation(""), Profile::Edge148);
+    }
+
+    #[test]
+    fn rewrites_media_urls_with_cdn_and_skips_secure_uploads() {
+        let cdn = MediaCdnConfig {
+            cdn_url: Some("https://cdn.ldstatic.com".to_string()),
+            s3_cdn_url: Some("https://cdn3.ldstatic.com".to_string()),
+            s3_base_url: Some("//linuxdo-uploads.s3.linux.do".to_string()),
+        };
+
+        assert_eq!(
+            rewrite_media_url_with_cdn(
+                "https://linux.do/user_avatar/linux.do/neo/96/1.png",
+                "https://linux.do",
+                &cdn
+            ),
+            (
+                "https://cdn.ldstatic.com/user_avatar/linux.do/neo/96/1.png".to_string(),
+                true
+            )
+        );
+        assert_eq!(
+            rewrite_media_url_with_cdn(
+                "https://linux.do/letter_avatar/foo/96/abc.png?v=1",
+                "https://linux.do",
+                &cdn
+            ),
+            (
+                "https://cdn.ldstatic.com/letter_avatar/foo/96/abc.png?v=1".to_string(),
+                true
+            )
+        );
+        assert_eq!(
+            rewrite_media_url_with_cdn(
+                "https://linux.do/images/emoji/noto/smile.png?v=16",
+                "https://linux.do",
+                &cdn
+            ),
+            (
+                "https://cdn.ldstatic.com/images/emoji/noto/smile.png?v=16".to_string(),
+                true
+            )
+        );
+        assert_eq!(
+            rewrite_media_url_with_cdn(
+                "https://linuxdo-uploads.s3.linux.do/original/2X/a.png",
+                "https://linux.do",
+                &cdn
+            ),
+            (
+                "https://cdn3.ldstatic.com/original/2X/a.png".to_string(),
+                true
+            )
+        );
+        // 私密上传必须保留在主站携带 Cookie，不能走无 Cookie CDN
+        assert_eq!(
+            rewrite_media_url_with_cdn(
+                "https://linux.do/uploads/secure-uploads/secret.png",
+                "https://linux.do",
+                &cdn
+            ),
+            (
+                "https://linux.do/uploads/secure-uploads/secret.png".to_string(),
+                false
+            )
+        );
+        // 外部图床维持原样
+        assert_eq!(
+            rewrite_media_url_with_cdn(
+                "https://example.com/pic.png",
+                "https://linux.do",
+                &cdn
+            ),
+            ("https://example.com/pic.png".to_string(), false)
+        );
+
+        let client = DiscourseClient::new("https://linux.do").unwrap();
+        assert!(client.will_media_hit_main_origin("https://linux.do/user_avatar/linux.do/neo/96/1.png"));
+        client.set_media_cdn(cdn.cdn_url, cdn.s3_cdn_url, cdn.s3_base_url);
+        assert!(!client.will_media_hit_main_origin("https://linux.do/user_avatar/linux.do/neo/96/1.png"));
+        assert!(client.will_media_hit_main_origin("https://linux.do/uploads/secure-uploads/1.png"));
+    }
+
+    #[test]
+    fn refresh_csrf_short_circuits_during_cf_rate_challenge() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let client = DiscourseClient::new("https://linux.do").unwrap();
+            let _ = client.inner.scheduler.report_cf_rate_challenge(Some(60));
+            let res = client.refresh_csrf_token().await;
+            assert!(matches!(
+                res,
+                Err(DiscourseError::RateLimited {
+                    retry_after_secs: Some(s)
+                }) if s >= 1
+            ));
+        });
     }
 }

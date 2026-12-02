@@ -272,47 +272,228 @@ pub fn delete_named_secret(account: &str) -> Result<()> {
 }
 
 const ECO_COOKIES_SECRET_KEY: &str = "eco:cookies";
+const ECO_CONNECT_SECRET_KEY: &str = "eco:cookies:connect";
+const ECO_CREDIT_SECRET_KEY: &str = "eco:cookies:credit";
+const ECO_CDK_SECRET_KEY: &str = "eco:cookies:cdk";
+const ECO_SLOT_KEYS: [&str; 3] = [
+    ECO_CONNECT_SECRET_KEY,
+    ECO_CREDIT_SECRET_KEY,
+    ECO_CDK_SECRET_KEY,
+];
 
 /// 判断域是否属于 Linux.do 生态关联站点（`connect.linux.do` / `credit.linux.do` / `cdk.linux.do`）。
 pub fn is_eco_cookie_domain(domain: &str) -> bool {
+    eco_slot_key_for_domain(domain).is_some()
+}
+
+fn eco_slot_key_for_domain(domain: &str) -> Option<&'static str> {
     let clean = domain.trim().trim_start_matches('.').to_ascii_lowercase();
-    clean == "connect.linux.do"
-        || clean == "credit.linux.do"
-        || clean == "cdk.linux.do"
-        || clean.ends_with(".connect.linux.do")
-        || clean.ends_with(".credit.linux.do")
-        || clean.ends_with(".cdk.linux.do")
-}
-
-/// 将 Linux.do 生态关联子站 Cookie 独立加密存入 Windows 凭据管理器（不占用主站 2400B 配额）。
-pub fn save_eco_cookies(cookies: &[StoredCookie]) -> Result<()> {
-    let filtered: Vec<StoredCookie> = cookies
-        .iter()
-        .filter(|c| !c.value.trim().is_empty() && is_eco_cookie_domain(&c.domain))
-        .cloned()
-        .collect();
-    if filtered.is_empty() {
-        return delete_named_secret(ECO_COOKIES_SECRET_KEY);
+    if clean == "connect.linux.do" || clean.ends_with(".connect.linux.do") {
+        Some(ECO_CONNECT_SECRET_KEY)
+    } else if clean == "credit.linux.do" || clean.ends_with(".credit.linux.do") {
+        Some(ECO_CREDIT_SECRET_KEY)
+    } else if clean == "cdk.linux.do" || clean.ends_with(".cdk.linux.do") {
+        Some(ECO_CDK_SECRET_KEY)
+    } else {
+        None
     }
-    let json = serde_json::to_string(&filtered).context("序列化生态子站 Cookie 失败")?;
-    save_named_secret(ECO_COOKIES_SECRET_KEY, &json)
 }
 
-/// 从 Windows 凭据管理器读取已保存的生态子站 Cookie。
-pub fn load_eco_cookies() -> Result<Vec<StoredCookie>> {
-    let Some(raw) = load_named_secret(ECO_COOKIES_SECRET_KEY)? else {
+fn is_tracking_cookie_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.starts_with("_ga")
+        || lower.starts_with("_gid")
+        || lower.starts_with("_gat")
+        || lower.starts_with("__utm")
+        || lower.starts_with("_ym_")
+        || lower.starts_with("hm_lvt_")
+        || lower.starts_with("hm_lpvt_")
+}
+
+fn eco_cookie_priority(cookie: &StoredCookie) -> u8 {
+    let lower = cookie.name.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "cf_clearance" | "_t" | "_forum_session") {
+        return 0;
+    }
+    let has_auth_kw = lower.contains("session")
+        || lower.contains("token")
+        || lower.contains("auth")
+        || lower.contains("jwt")
+        || lower.contains("sid")
+        || lower.contains("connect")
+        || lower.contains("ldc")
+        || lower.contains("cdk");
+    if cookie.http_only && has_auth_kw {
+        return 1;
+    }
+    if cookie.http_only {
+        return 2;
+    }
+    if has_auth_kw {
+        return 3;
+    }
+    if matches!(lower.as_str(), "__cf_bm" | "cf_use_ob") {
+        return 5;
+    }
+    4
+}
+
+fn push_dedup_latest_eco_cookie(target: &mut Vec<StoredCookie>, cookie: StoredCookie) {
+    let key_name = cookie.name.trim().to_ascii_lowercase();
+    let key_dom = cookie
+        .domain
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    if let Some(pos) = target.iter().position(|existing| {
+        existing.name.trim().eq_ignore_ascii_case(&key_name)
+            && existing
+                .domain
+                .trim()
+                .trim_start_matches('.')
+                .eq_ignore_ascii_case(&key_dom)
+    }) {
+        target[pos] = cookie;
+    } else {
+        target.push(cookie);
+    }
+}
+
+/// 将单生态子站的 Cookie 集合清洗、去重并裁剪至 Windows 凭据管理器安全上限以内。
+pub fn compact_eco_cookies_for_slot(cookies: &[StoredCookie]) -> Result<Option<String>> {
+    let mut deduped = Vec::new();
+    for c in cookies {
+        if c.value.trim().is_empty() || is_tracking_cookie_name(&c.name) {
+            continue;
+        }
+        push_dedup_latest_eco_cookie(&mut deduped, c.clone());
+    }
+    if deduped.is_empty() {
+        return Ok(None);
+    }
+
+    let full_json = serde_json::to_string(&deduped).context("序列化生态子站 Cookie 失败")?;
+    if full_json.len() <= MAX_CREDENTIAL_JSON_BYTES {
+        return Ok(Some(full_json));
+    }
+
+    let original_len = deduped.len();
+    let mut indexed: Vec<(u8, usize, StoredCookie)> = deduped
+        .into_iter()
+        .enumerate()
+        .map(|(idx, c)| (eco_cookie_priority(&c), idx, c))
+        .collect();
+    indexed.sort_by_key(|(prio, idx, _)| (*prio, *idx));
+
+    let mut selected = Vec::new();
+    for (_, _, cookie) in indexed {
+        let mut candidate = selected.clone();
+        candidate.push(cookie);
+        let serialized =
+            serde_json::to_string(&candidate).context("序列化裁剪后的生态子站 Cookie 失败")?;
+        if serialized.len() <= MAX_CREDENTIAL_JSON_BYTES {
+            selected = candidate;
+        }
+    }
+
+    if selected.is_empty() {
+        warn!(
+            original_size = full_json.len(),
+            limit = MAX_CREDENTIAL_JSON_BYTES,
+            "生态子站单条 Cookie 体积超过凭据上限，已跳过写入"
+        );
+        return Ok(None);
+    }
+
+    warn!(
+        original_count = original_len,
+        kept_count = selected.len(),
+        original_size = full_json.len(),
+        limit = MAX_CREDENTIAL_JSON_BYTES,
+        "生态子站 Cookie 序列化体积超出凭据上限，已按认证优先级裁剪"
+    );
+    let compact_json =
+        serde_json::to_string(&selected).context("序列化最终生态子站 Cookie 失败")?;
+    Ok(Some(compact_json))
+}
+
+/// 将 Linux.do 生态关联子站 Cookie 按子站独立槽位裁剪并存入 Windows 凭据管理器。
+pub fn save_eco_cookies(cookies: &[StoredCookie]) -> Result<()> {
+    let mut connect_cookies = Vec::new();
+    let mut credit_cookies = Vec::new();
+    let mut cdk_cookies = Vec::new();
+
+    for c in cookies {
+        if c.value.trim().is_empty() {
+            continue;
+        }
+        match eco_slot_key_for_domain(&c.domain) {
+            Some(ECO_CONNECT_SECRET_KEY) => connect_cookies.push(c.clone()),
+            Some(ECO_CREDIT_SECRET_KEY) => credit_cookies.push(c.clone()),
+            Some(ECO_CDK_SECRET_KEY) => cdk_cookies.push(c.clone()),
+            _ => {}
+        }
+    }
+
+    for (slot_key, group) in [
+        (ECO_CONNECT_SECRET_KEY, connect_cookies),
+        (ECO_CREDIT_SECRET_KEY, credit_cookies),
+        (ECO_CDK_SECRET_KEY, cdk_cookies),
+    ] {
+        match compact_eco_cookies_for_slot(&group)? {
+            Some(json) => save_named_secret(slot_key, &json)?,
+            None => delete_named_secret(slot_key)?,
+        }
+    }
+
+    // 迁移成功后清理旧版合并单槽，避免遗留过时超长凭据
+    let _ = delete_named_secret(ECO_COOKIES_SECRET_KEY);
+    Ok(())
+}
+
+fn load_eco_slot_raw(slot_key: &str) -> Result<Vec<StoredCookie>> {
+    let Some(raw) = load_named_secret(slot_key)? else {
         return Ok(Vec::new());
     };
-    let parsed: Vec<StoredCookie> =
-        serde_json::from_str(&raw).context("解析本地保存的生态子站 Cookie 失败")?;
+    let parsed: Vec<StoredCookie> = serde_json::from_str(&raw)
+        .with_context(|| format!("解析本地保存的生态子站槽位 {slot_key} Cookie 失败"))?;
     Ok(parsed
         .into_iter()
         .filter(|c| !c.value.trim().is_empty() && is_eco_cookie_domain(&c.domain))
         .collect())
 }
 
-/// 删除本地保存的生态子站 Cookie。
+/// 从 Windows 凭据管理器合并读取生态子站（含旧版兼容槽位）的有效 Cookie。
+pub fn load_eco_cookies() -> Result<Vec<StoredCookie>> {
+    let mut merged = Vec::new();
+    for slot_key in ECO_SLOT_KEYS {
+        for cookie in load_eco_slot_raw(slot_key)? {
+            push_dedup_latest_eco_cookie(&mut merged, cookie);
+        }
+    }
+    if let Ok(legacy) = load_eco_slot_raw(ECO_COOKIES_SECRET_KEY) {
+        for cookie in legacy {
+            let exists = merged.iter().any(|existing| {
+                existing.name.trim().eq_ignore_ascii_case(cookie.name.trim())
+                    && existing
+                        .domain
+                        .trim()
+                        .trim_start_matches('.')
+                        .eq_ignore_ascii_case(cookie.domain.trim().trim_start_matches('.'))
+            });
+            if !exists {
+                merged.push(cookie);
+            }
+        }
+    }
+    Ok(merged)
+}
+
+/// 删除本地保存的所有生态子站 Cookie（含新版分槽与旧版合并槽）。
 pub fn delete_eco_cookies() -> Result<()> {
+    for slot_key in ECO_SLOT_KEYS {
+        delete_named_secret(slot_key)?;
+    }
     delete_named_secret(ECO_COOKIES_SECRET_KEY)
 }
 
@@ -421,5 +602,50 @@ mod tests {
         assert_eq!(decoded_legacy, decoded_utf8);
         assert!(decode_session_bytes(&[]).unwrap().is_none());
         assert!(load_named_secret("").unwrap().is_none());
+    }
+
+    #[test]
+    fn splits_and_compacts_oversized_eco_cookies_within_windows_limit() {
+        let mk_domain_cookie = |domain: &str, name: &str, value: &str, http_only: bool| StoredCookie {
+            name: name.to_string(),
+            value: value.to_string(),
+            domain: domain.to_string(),
+            path: "/".to_string(),
+            secure: true,
+            http_only,
+        };
+
+        assert_eq!(
+            eco_slot_key_for_domain(".connect.linux.do"),
+            Some(ECO_CONNECT_SECRET_KEY)
+        );
+        assert_eq!(
+            eco_slot_key_for_domain("credit.linux.do"),
+            Some(ECO_CREDIT_SECRET_KEY)
+        );
+        assert_eq!(
+            eco_slot_key_for_domain("cdk.linux.do"),
+            Some(ECO_CDK_SECRET_KEY)
+        );
+        assert_eq!(eco_slot_key_for_domain("linux.do"), None);
+
+        // 构造超过 3500 字节的单一生态站 Cookie 集合（含统计追踪、cf_clearance、核心 session、超大非关键字段）
+        let raw = vec![
+            mk_domain_cookie("credit.linux.do", "_ga", &"g".repeat(200), false),
+            mk_domain_cookie("credit.linux.do", "__cf_bm", &"b".repeat(1200), false),
+            mk_domain_cookie("credit.linux.do", "ldc_prefs", &"p".repeat(1200), false),
+            mk_domain_cookie("credit.linux.do", "ldc_session", &"s".repeat(500), true),
+            mk_domain_cookie(".credit.linux.do", "cf_clearance", &"c".repeat(400), true),
+        ];
+
+        let compact_json = compact_eco_cookies_for_slot(&raw)
+            .unwrap()
+            .expect("应当输出裁剪后的 JSON");
+        assert!(compact_json.len() <= MAX_CREDENTIAL_JSON_BYTES);
+
+        let kept: Vec<StoredCookie> = serde_json::from_str(&compact_json).unwrap();
+        assert!(!kept.iter().any(|c| c.name == "_ga"));
+        assert!(kept.iter().any(|c| c.name == "cf_clearance"));
+        assert!(kept.iter().any(|c| c.name == "ldc_session"));
     }
 }

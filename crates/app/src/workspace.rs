@@ -58,8 +58,9 @@ use linuxdo_discourse::{
     AiChatMessage, AiCompletionRequest, BookmarkEntry, ChatChannelItem, ChatMessageItem,
     ComposerLengthKind, CurrentUser, DiscourseClient, DiscourseError, EcoOAuthPrepared,
     EcoServiceKind, GroupItem, MessageBusEvent, MessageBusHandle, MyChatChannels,
-    NotificationItem, PostBoost, PostPoll, PostReaction, PostRevisionDetail, RateLimitConfig,
-    SearchPostHit, SearchUserHit, SiteCategory, SiteInfo, SitePostLimits, TopPeriod,
+    NotificationItem, PostBoost, PostPoll, PostReaction, PostRevisionDetail, PreloadedSiteConfig,
+    RateLimitConfig, SearchPostHit, SearchUserHit, SiteCategory, SiteInfo, SitePostLimits,
+    TopPeriod,
     TopicAiSummary, TopicDetailData, TopicFeedFilter, TopicListItem, TopicListPage, TopicPost,
     TrustLevelProgress, UserActionItem, UserBadgeItem, UserCardInfo, UserProfile,
     UserSummaryStats, build_fallback_trust_level_progress, parse_topic_ai_summary_value,
@@ -1734,6 +1735,8 @@ pub struct WorkspaceView {
     pending_oauth_api_key: Option<String>,
     pub(crate) last_persisted_auth_cookie_ver: u64,
     pub(crate) last_persisted_eco_cookie_ver: u64,
+    pub(crate) last_failed_eco_cookie_ver: u64,
+    last_rate_limit_toast_at: Option<Instant>,
     pub(crate) cf_challenge_url: Option<String>,
     pub(crate) cf_verify_phase: CfVerifyPhase,
     cf_cancel_flag: Option<Arc<AtomicBool>>,
@@ -2286,6 +2289,8 @@ impl WorkspaceView {
             pending_oauth_api_key: None,
             last_persisted_auth_cookie_ver: 0,
             last_persisted_eco_cookie_ver: 0,
+            last_failed_eco_cookie_ver: 0,
+            last_rate_limit_toast_at: None,
             cf_challenge_url: None,
             cf_verify_phase: CfVerifyPhase::Idle,
             cf_cancel_flag: None,
@@ -2504,7 +2509,9 @@ impl WorkspaceView {
             None
         };
 
-        let eco_opt = if eco_ver != self.last_persisted_eco_cookie_ver {
+        let eco_opt = if eco_ver != self.last_persisted_eco_cookie_ver
+            && eco_ver != self.last_failed_eco_cookie_ver
+        {
             Some(self.client.export_eco_cookies())
         } else {
             None
@@ -2539,6 +2546,7 @@ impl WorkspaceView {
                 let eco_ver = snap.eco_ver;
                 let session_opt = snap.session_opt;
                 let eco_opt = snap.eco_opt;
+                let attempted_eco = eco_opt.is_some();
                 let (saved_auth, saved_eco) = spawn_blocking_io(&tokio_rt, move || {
                     let auth_ok = if let Some((sess, slot_uname)) = session_opt {
                         match save_session(&sess) {
@@ -2580,6 +2588,9 @@ impl WorkspaceView {
                     }
                     if saved_eco && eco_ver > view.last_persisted_eco_cookie_ver {
                         view.last_persisted_eco_cookie_ver = eco_ver;
+                        view.last_failed_eco_cookie_ver = 0;
+                    } else if attempted_eco && !saved_eco {
+                        view.last_failed_eco_cookie_ver = eco_ver;
                     }
                 });
             }
@@ -6238,7 +6249,7 @@ impl WorkspaceView {
         if refresh_topic && self.selected_topic_id.is_some() {
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
-                    .timer(Duration::from_millis(600))
+                    .timer(Duration::from_millis(1200))
                     .await;
                 let _ = this.update(cx, |view, cx| {
                     if view.selected_topic_id.is_some() {
@@ -6250,7 +6261,7 @@ impl WorkspaceView {
         }
         if self.current_user.is_some() {
             cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(Duration::from_secs(2)).await;
+                cx.background_executor().timer(Duration::from_secs(3)).await;
                 let _ = this.update(cx, |view, cx| {
                     if view.current_user.is_some() {
                         view.refresh_chat_unread_silent(cx);
@@ -6261,7 +6272,7 @@ impl WorkspaceView {
         }
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(1500))
+                .timer(Duration::from_millis(4500))
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.schedule_preloaded_config_fetch(true, cx);
@@ -10188,27 +10199,152 @@ impl WorkspaceView {
                 });
             }
 
-            let c_user = client.clone();
-            let c_site = client.clone();
-            let c_topics = client.clone();
+            let c_boot = client.clone();
             let boot_auth_ver = client.auth_cookie_version();
             let boot_eco_ver = client.eco_cookie_version();
 
-            let (user_res, site_res, topics_res) = spawn_tokio(&tokio_rt, async move {
-                futures::join!(
-                    c_user.fetch_current_user(),
-                    c_site.fetch_site_info(),
-                    c_topics.fetch_topics(TopicFeedFilter::Latest, None, None, 0),
-                )
-            })
-            .await
-            .unwrap_or_else(|e| {
-                (
-                    Err(DiscourseError::Network(e.to_string())),
-                    Err(DiscourseError::Network(e.to_string())),
-                    Err(DiscourseError::Network(e.to_string())),
-                )
-            });
+            let (user_res, site_res, topics_res, preloaded_cfg) =
+                spawn_tokio(&tokio_rt, async move {
+                    match c_boot.fetch_preloaded_home_snapshot().await {
+                        Ok(snap) => {
+                            let site_res = if let Some(site) = snap.site_info {
+                                Ok(site)
+                            } else if !c_boot.is_cf_or_rate_limited() {
+                                c_boot.fetch_site_info().await
+                            } else {
+                                let rem = c_boot.cf_rate_challenge_remaining().as_secs().max(1);
+                                Err(DiscourseError::RateLimited {
+                                    retry_after_secs: Some(rem),
+                                })
+                            };
+                            let topics_res = if let Some(page) = snap.topic_list {
+                                Ok(page)
+                            } else if !c_boot.is_cf_or_rate_limited() {
+                                c_boot
+                                    .fetch_topics(TopicFeedFilter::Latest, None, None, 0)
+                                    .await
+                            } else {
+                                let rem = c_boot.cf_rate_challenge_remaining().as_secs().max(1);
+                                Err(DiscourseError::RateLimited {
+                                    retry_after_secs: Some(rem),
+                                })
+                            };
+                            (
+                                Ok(snap.current_user),
+                                site_res,
+                                topics_res,
+                                Some(snap.config),
+                            )
+                        }
+                        Err(err)
+                            if matches!(
+                                err,
+                                DiscourseError::CfChallenge { .. }
+                                    | DiscourseError::RateLimited { .. }
+                            ) =>
+                        {
+                            // 首页预载已命中 CF 盾或 429 冷却：立即中止后续探测，由 topics_res 单一处置
+                            (
+                                Ok(None),
+                                Err(DiscourseError::Network(
+                                    "首页预加载被限流或安全校验拦截".to_string(),
+                                )),
+                                Err(err),
+                                None,
+                            )
+                        }
+                        Err(_) => {
+                            // 回退模式按顺序串行拉取，避免冷启动三连并发冲击；遇到 CF/429 立即止损
+                            let user_res = c_boot.fetch_current_user().await;
+                            match user_res {
+                                Err(err)
+                                    if matches!(
+                                        err,
+                                        DiscourseError::CfChallenge { .. }
+                                            | DiscourseError::RateLimited { .. }
+                                    ) =>
+                                {
+                                    (
+                                        Ok(None),
+                                        Err(DiscourseError::Network(
+                                            "启动用户信息校验被拦截".to_string(),
+                                        )),
+                                        Err(err),
+                                        None,
+                                    )
+                                }
+                                other_user => {
+                                    if c_boot.is_cf_or_rate_limited() {
+                                        let rem = c_boot
+                                            .cf_rate_challenge_remaining()
+                                            .as_secs()
+                                            .max(1);
+                                        (
+                                            other_user,
+                                            Err(DiscourseError::Network(
+                                                "跳过后续站点探测".to_string(),
+                                            )),
+                                            Err(DiscourseError::RateLimited {
+                                                retry_after_secs: Some(rem),
+                                            }),
+                                            None,
+                                        )
+                                    } else {
+                                        let site_res = c_boot.fetch_site_info().await;
+                                        match site_res {
+                                            Err(err)
+                                                if matches!(
+                                                    err,
+                                                    DiscourseError::CfChallenge { .. }
+                                                        | DiscourseError::RateLimited { .. }
+                                                ) =>
+                                            {
+                                                (
+                                                    other_user,
+                                                    Err(DiscourseError::Network(
+                                                        "站点元数据被拦截".to_string(),
+                                                    )),
+                                                    Err(err),
+                                                    None,
+                                                )
+                                            }
+                                            other_site => {
+                                                let topics_res = if !c_boot.is_cf_or_rate_limited() {
+                                                    c_boot
+                                                        .fetch_topics(
+                                                            TopicFeedFilter::Latest,
+                                                            None,
+                                                            None,
+                                                            0,
+                                                        )
+                                                        .await
+                                                } else {
+                                                    let rem = c_boot
+                                                        .cf_rate_challenge_remaining()
+                                                        .as_secs()
+                                                        .max(1);
+                                                    Err(DiscourseError::RateLimited {
+                                                        retry_after_secs: Some(rem),
+                                                    })
+                                                };
+                                                (other_user, other_site, topics_res, None)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    (
+                        Err(DiscourseError::Network(e.to_string())),
+                        Err(DiscourseError::Network(e.to_string())),
+                        Err(DiscourseError::Network(e.to_string())),
+                        None,
+                    )
+                });
 
             let _ = this.update(cx, |view, cx| {
                 view.apply_bootstrap_results(
@@ -10219,6 +10355,7 @@ impl WorkspaceView {
                     user_res,
                     site_res,
                     topics_res,
+                    preloaded_cfg,
                     cx,
                 );
             });
@@ -10236,6 +10373,7 @@ impl WorkspaceView {
         user_res: Result<Option<CurrentUser>, DiscourseError>,
         site_res: Result<SiteInfo, DiscourseError>,
         topics_res: Result<TopicListPage, DiscourseError>,
+        preloaded_cfg: Option<PreloadedSiteConfig>,
         cx: &mut Context<Self>,
     ) {
         if self.topics_req_gen != req_gen {
@@ -10244,6 +10382,11 @@ impl WorkspaceView {
         self.topics_loading = false;
         self.last_persisted_auth_cookie_ver = boot_cookie_vers.0;
         self.last_persisted_eco_cookie_ver = boot_cookie_vers.1;
+
+        let topics_blocked = matches!(
+            &topics_res,
+            Err(DiscourseError::CfChallenge { .. } | DiscourseError::RateLimited { .. })
+        );
 
         match user_res {
             Ok(Some(user)) => {
@@ -10260,16 +10403,28 @@ impl WorkspaceView {
                 .detach();
             }
             Ok(None) => {
-                self.set_current_user(None);
-                if had_saved_auth {
-                    self.show_notice("本地保存的登录凭据已失效，请重新登录或通过浏览器授权", cx);
+                if !topics_blocked {
+                    self.set_current_user(None);
+                    if had_saved_auth {
+                        self.show_notice(
+                            "本地保存的登录凭据已失效，请重新登录或通过浏览器授权",
+                            cx,
+                        );
+                    }
                 }
             }
             Err(err) => {
-                self.handle_discourse_error(&err, cx);
+                if !topics_blocked {
+                    self.handle_discourse_error(&err, cx);
+                }
             }
         }
-        self.schedule_preloaded_config_fetch(false, cx);
+
+        if let Some(cfg) = preloaded_cfg {
+            self.apply_preloaded_config_to_workspace(cfg);
+        } else if self.current_user.is_some() && !topics_blocked {
+            self.schedule_preloaded_config_fetch(false, cx);
+        }
 
         if let Ok(site) = site_res {
             self.apply_site_info(site);
@@ -10473,10 +10628,18 @@ impl WorkspaceView {
                 );
             }
             DiscourseError::RateLimited { retry_after_secs } => {
+                if self
+                    .last_rate_limit_toast_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+                {
+                    debug!(?retry_after_secs, "5秒内重复触发 HTTP 429，跳过重复弹窗提示");
+                    return;
+                }
+                self.last_rate_limit_toast_at = Some(Instant::now());
                 let wait = retry_after_secs
                     .map(|s| format!("，建议 {s} 秒后重试"))
                     .unwrap_or_default();
-                self.show_error(format!("请求过于频繁（HTTP 429）{wait}"), false, cx);
+                self.show_error(format!("请求过于频繁（HTTP 429），已自动暂停后台请求{wait}"), false, cx);
             }
             _ => {
                 self.show_error(format!("{err}"), false, cx);
@@ -10706,6 +10869,32 @@ impl WorkspaceView {
         }
     }
 
+    fn apply_preloaded_config_to_workspace(&mut self, cfg: PreloadedSiteConfig) {
+        self.site_post_limits = cfg.limits;
+        self.user_premium_min_post_length = cfg.user_premium_min_post_length;
+        self.preloaded_config_fetched_at = Some(Instant::now());
+        if let Some(score) = cfg.current_user_gamification_score {
+            if let Some(u) = self.current_user.as_mut()
+                && u.gamification_score.is_none()
+            {
+                u.gamification_score = Some(score);
+            }
+            let is_self_prof = self
+                .current_user
+                .as_ref()
+                .zip(self.profile_panel.profile.as_ref())
+                .is_some_and(|(u, p)| u.username.eq_ignore_ascii_case(&p.username));
+            if is_self_prof
+                && let Some(p) = self.profile_panel.profile.as_mut()
+                && p.gamification_score.is_none()
+            {
+                p.gamification_score = Some(score);
+            }
+        }
+        self.message_bus
+            .configure(cfg.long_polling_base_url, cfg.shared_session_key);
+    }
+
     /// 错峰延迟 2.5 秒拉取首页 `data-preloaded` 配置，同步字数限制与 MessageBus 参数。
     fn schedule_preloaded_config_fetch(&mut self, force: bool, cx: &mut Context<Self>) {
         if !force
@@ -10741,29 +10930,7 @@ impl WorkspaceView {
             .await;
             if let Ok(Ok(cfg)) = res {
                 let _ = this.update(cx, |view, cx| {
-                    view.site_post_limits = cfg.limits;
-                    view.user_premium_min_post_length = cfg.user_premium_min_post_length;
-                    view.preloaded_config_fetched_at = Some(Instant::now());
-                    if let Some(score) = cfg.current_user_gamification_score {
-                        if let Some(u) = view.current_user.as_mut()
-                            && u.gamification_score.is_none()
-                        {
-                            u.gamification_score = Some(score);
-                        }
-                        let is_self_prof = view
-                            .current_user
-                            .as_ref()
-                            .zip(view.profile_panel.profile.as_ref())
-                            .is_some_and(|(u, p)| u.username.eq_ignore_ascii_case(&p.username));
-                        if is_self_prof
-                            && let Some(p) = view.profile_panel.profile.as_mut()
-                            && p.gamification_score.is_none()
-                        {
-                            p.gamification_score = Some(score);
-                        }
-                    }
-                    view.message_bus
-                        .configure(cfg.long_polling_base_url, cfg.shared_session_key);
+                    view.apply_preloaded_config_to_workspace(cfg);
                     cx.notify();
                 });
             }
@@ -11772,34 +11939,18 @@ impl WorkspaceView {
                 Ok(()) => {
                     let revoke_client = client.clone();
                     let user_client = client.clone();
-                    let csrf_client = client.clone();
 
-                    let (_, user_res, csrf_res) = spawn_tokio(&tokio_rt, async move {
-                        let revoke = async {
-                            if let Some(key) = api_key_to_revoke
-                                && let Err(err) = revoke_client.revoke_user_api_key(&key).await
-                            {
-                                warn!("用完即焚吊销临时 API Key 失败（忽略）: {err}");
-                            }
-                        };
-                        futures::join!(
-                            revoke,
-                            user_client.fetch_current_user(),
-                            csrf_client.refresh_csrf_token(),
-                        )
+                    let user_res = spawn_tokio(&tokio_rt, async move {
+                        let user_res = user_client.fetch_current_user().await;
+                        if let Some(key) = api_key_to_revoke
+                            && let Err(err) = revoke_client.revoke_user_api_key(&key).await
+                        {
+                            warn!("用完即焚吊销临时 API Key 失败（忽略）: {err}");
+                        }
+                        user_res
                     })
                     .await
-                    .unwrap_or_else(|e| {
-                        (
-                            (),
-                            Err(DiscourseError::Network(e.to_string())),
-                            Err(DiscourseError::Network(e.to_string())),
-                        )
-                    });
-
-                    if let Err(err) = csrf_res {
-                        debug!("浏览器 OAuth 后刷新 CSRF 忽略异常: {err}");
-                    }
+                    .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
                     let verified_user = match user_res {
                         Ok(u) => u,

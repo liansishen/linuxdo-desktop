@@ -376,6 +376,23 @@ pub struct PreloadedSiteConfig {
     pub user_premium_min_post_length: Option<u32>,
     #[serde(default)]
     pub current_user_gamification_score: Option<i64>,
+    #[serde(default)]
+    pub cdn_url: Option<String>,
+    #[serde(default)]
+    pub s3_cdn_url: Option<String>,
+    #[serde(default)]
+    pub s3_base_url: Option<String>,
+    #[serde(default)]
+    pub csrf_token: Option<String>,
+}
+
+/// 首页 HTML `data-preloaded` 解析出的完整首屏快照（配置 + 用户 + 板块 + 首页话题）。
+#[derive(Debug, Clone)]
+pub struct PreloadedHomeSnapshot {
+    pub config: PreloadedSiteConfig,
+    pub current_user: Option<CurrentUser>,
+    pub site_info: Option<SiteInfo>,
+    pub topic_list: Option<TopicListPage>,
 }
 
 /// 编辑器图片与附件上传成功结果（`/uploads.json` 或 S3 直传合并响应）。
@@ -2890,6 +2907,34 @@ fn extract_meta_content(html: &str, meta_name: &str) -> Option<String> {
     None
 }
 
+fn normalize_setup_url_attr(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// 从首页 HTML 的 `data-discourse-setup` 节点提取 `data-cdn`、`data-s3-cdn`、`data-s3-base-url`。
+fn extract_discourse_setup_attrs(html: &str) -> (Option<String>, Option<String>, Option<String>) {
+    let lower = html.to_ascii_lowercase();
+    let needle = "data-discourse-setup";
+    let mut scan = 0usize;
+    while let Some(pos) = lower[scan..].find(needle) {
+        let idx = scan + pos;
+        let tag_start = html[..idx].rfind('<').unwrap_or(idx);
+        let tag_end = html[idx..].find('>').map(|e| idx + e + 1).unwrap_or(html.len());
+        let tag = &html[tag_start..tag_end];
+        if extract_html_attr_ci(tag, "id")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case(needle))
+        {
+            let cdn_url = normalize_setup_url_attr(extract_html_attr_ci(tag, "data-cdn"));
+            let s3_cdn_url = normalize_setup_url_attr(extract_html_attr_ci(tag, "data-s3-cdn"));
+            let s3_base_url = normalize_setup_url_attr(extract_html_attr_ci(tag, "data-s3-base-url"));
+            return (cdn_url, s3_cdn_url, s3_base_url);
+        }
+        scan = idx + needle.len();
+    }
+    (None, None, None)
+}
+
 fn decode_embedded_json_value(val: Option<&serde_json::Value>) -> Option<serde_json::Value> {
     let val = val?;
     match val {
@@ -2906,13 +2951,13 @@ fn decode_embedded_json_value(val: Option<&serde_json::Value>) -> Option<serde_j
     }
 }
 
-/// 从 Discourse 首页 HTML 解析 `data-preloaded` 中的站点限制与 MessageBus 配置。
-pub fn parse_preloaded_site_config_html(html: &str) -> Result<PreloadedSiteConfig, String> {
+fn parse_preloaded_config_from_root(
+    html: &str,
+    root: &serde_json::Value,
+) -> PreloadedSiteConfig {
     let shared_session_key_meta = extract_meta_content(html, "shared_session_key");
-    let raw_preloaded = extract_preloaded_json_str(html)
-        .ok_or_else(|| "首页 HTML 中未找到 data-preloaded 节点".to_string())?;
-    let root: serde_json::Value = serde_json::from_str(&raw_preloaded)
-        .map_err(|e| format!("解析 data-preloaded 顶层 JSON 失败: {e}"))?;
+    let csrf_token = extract_meta_content(html, "csrf-token");
+    let (cdn_url, s3_cdn_url, s3_base_url) = extract_discourse_setup_attrs(html);
 
     let site_settings = decode_embedded_json_value(root.get("siteSettings"));
     let current_user = decode_embedded_json_value(root.get("currentUser"));
@@ -3016,12 +3061,71 @@ pub fn parse_preloaded_site_config_html(html: &str) -> Result<PreloadedSiteConfi
             .filter(|s| !s.is_empty())
     });
 
-    Ok(PreloadedSiteConfig {
+    PreloadedSiteConfig {
         limits,
         long_polling_base_url,
         shared_session_key,
         user_premium_min_post_length,
         current_user_gamification_score,
+        cdn_url,
+        s3_cdn_url,
+        s3_base_url,
+        csrf_token,
+    }
+}
+
+/// 从 Discourse 首页 HTML 解析 `data-preloaded` 中的站点限制与 MessageBus 配置。
+pub fn parse_preloaded_site_config_html(html: &str) -> Result<PreloadedSiteConfig, String> {
+    let raw_preloaded = extract_preloaded_json_str(html)
+        .ok_or_else(|| "首页 HTML 中未找到 data-preloaded 节点".to_string())?;
+    let root: serde_json::Value = serde_json::from_str(&raw_preloaded)
+        .map_err(|e| format!("解析 data-preloaded 顶层 JSON 失败: {e}"))?;
+    Ok(parse_preloaded_config_from_root(html, &root))
+}
+
+/// 从 Discourse 首页 HTML 解析首屏所需的完整预加载快照（配置、当前用户、板块信息与首页话题列表）。
+pub fn parse_preloaded_home_html(html: &str, base_url: &str) -> Result<PreloadedHomeSnapshot, String> {
+    let raw_preloaded = extract_preloaded_json_str(html)
+        .ok_or_else(|| "首页 HTML 中未找到 data-preloaded 节点".to_string())?;
+    let root: serde_json::Value = serde_json::from_str(&raw_preloaded)
+        .map_err(|e| format!("解析 data-preloaded 顶层 JSON 失败: {e}"))?;
+
+    let config = parse_preloaded_config_from_root(html, &root);
+    let current_user = decode_embedded_json_value(root.get("currentUser"))
+        .and_then(|v| serde_json::from_value::<CurrentUser>(v).ok());
+    let site_info = decode_embedded_json_value(root.get("site"))
+        .and_then(|v| serde_json::to_string(&v).ok())
+        .and_then(|s| parse_site_info_json(&s, base_url).ok());
+
+    let top_level_users = decode_embedded_json_value(root.get("users"));
+    let topic_list = ["topic_list", "topicList", "latest"]
+        .into_iter()
+        .find_map(|key| decode_embedded_json_value(root.get(key)))
+        .and_then(|val| {
+            let envelope = if val.get("topic_list").is_some() {
+                val
+            } else if val.get("topics").is_some() {
+                let users = val
+                    .get("users")
+                    .cloned()
+                    .or(top_level_users)
+                    .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+                serde_json::json!({
+                    "topic_list": val,
+                    "users": users,
+                })
+            } else {
+                return None;
+            };
+            let json_str = serde_json::to_string(&envelope).ok()?;
+            parse_topic_list_json(&json_str, base_url, 0).ok()
+        });
+
+    Ok(PreloadedHomeSnapshot {
+        config,
+        current_user,
+        site_info,
+        topic_list,
     })
 }
 
@@ -5396,9 +5500,34 @@ mod tests {
             Some("https://linux.do/u/96.png")
         );
 
-        let preloaded_html = r#"<html><body><script id="data-preloaded" type="application/json">{"siteSettings":"{\"min_post_length\":5}","currentUser":"{\"id\":1,\"username\":\"alice\",\"gamification_score\":987,\"premium_min_post_length\":3}"}</script></body></html>"#;
+        let preloaded_html = r#"<html><head><meta name="csrf-token" content="csrf-abc"><meta name="shared_session_key" content="mb-key"><meta id="data-discourse-setup" data-cdn="https://cdn.ldstatic.com/" data-s3-cdn="https://cdn3.ldstatic.com/" data-s3-base-url="//linuxdo-uploads.s3.linux.do"></head><body><script id="data-preloaded" type="application/json">{"siteSettings":"{\"min_post_length\":5,\"long_polling_base_url\":\"https://ping.ldstatic.com/\"}","currentUser":"{\"id\":1,\"username\":\"alice\",\"avatar_template\":\"/user_avatar/linux.do/alice/{size}/1.png\",\"trust_level\":3,\"gamification_score\":987,\"premium_min_post_length\":3}","site":"{\"categories\":[{\"id\":4,\"name\":\"开发调优\",\"slug\":\"develop\",\"color\":\"0088CC\",\"topic_count\":10,\"position\":1}],\"top_tags\":[\"rust\"],\"can_tag_topics\":true}","topic_list":"{\"topics\":[{\"id\":101,\"title\":\"测试预载话题\",\"slug\":\"test-topic\",\"category_id\":4,\"posts_count\":2,\"posters\":[{\"user_id\":1}]}],\"more_topics_url\":\"/latest?page=1\"}","users":[{"id":1,"username":"alice","name":"Alice","avatar_template":"/user_avatar/linux.do/alice/{size}/1.png"}]}</script></body></html>"#;
         let cfg = parse_preloaded_site_config_html(preloaded_html).unwrap();
         assert_eq!(cfg.current_user_gamification_score, Some(987));
         assert_eq!(cfg.user_premium_min_post_length, Some(3));
+        assert_eq!(cfg.cdn_url.as_deref(), Some("https://cdn.ldstatic.com"));
+        assert_eq!(cfg.s3_cdn_url.as_deref(), Some("https://cdn3.ldstatic.com"));
+        assert_eq!(
+            cfg.s3_base_url.as_deref(),
+            Some("//linuxdo-uploads.s3.linux.do")
+        );
+        assert_eq!(cfg.csrf_token.as_deref(), Some("csrf-abc"));
+
+        let snap = parse_preloaded_home_html(preloaded_html, "https://linux.do").unwrap();
+        assert_eq!(
+            snap.current_user.as_ref().map(|u| u.username.as_str()),
+            Some("alice")
+        );
+        assert_eq!(
+            snap.site_info.as_ref().map(|s| s.categories.len()),
+            Some(1)
+        );
+        let list = snap.topic_list.expect("应解析出首页 topic_list");
+        assert_eq!(list.topics.len(), 1);
+        assert_eq!(list.topics[0].author_username, "alice");
+        assert_eq!(
+            list.topics[0].author_avatar_url.as_deref(),
+            Some("https://linux.do/user_avatar/linux.do/alice/96/1.png")
+        );
+        assert!(list.has_more);
     }
 }
