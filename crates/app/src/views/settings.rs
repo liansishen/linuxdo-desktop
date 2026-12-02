@@ -1686,17 +1686,18 @@ impl WorkspaceView {
         palette: &ClaudePalette,
         rows: Vec<AnyElement>,
     ) -> AnyElement {
+        let total = rows.len();
         v_flex()
             .w_full()
             .p_5()
-            .gap_3p5()
+            .gap_0()
             .rounded(px(12.))
             .bg(palette.surface1)
             .border_1()
             .border_color(palette.border.opacity(0.8))
             .child(
                 v_flex()
-                    .pb_2p5()
+                    .pb_3()
                     .border_b_1()
                     .border_color(palette.border.opacity(0.6))
                     .gap(px(2.))
@@ -1714,7 +1715,16 @@ impl WorkspaceView {
                             .child(subtitle),
                     ),
             )
-            .children(rows)
+            .children(rows.into_iter().enumerate().map(|(idx, row)| {
+                let is_last = idx + 1 == total;
+                div()
+                    .w_full()
+                    .py_2p5()
+                    .when(!is_last, |d| {
+                        d.border_b_1().border_color(palette.border.opacity(0.6))
+                    })
+                    .child(row)
+            }))
             .into_any_element()
     }
 
@@ -1729,6 +1739,10 @@ impl WorkspaceView {
             .items_center()
             .justify_between()
             .gap_3()
+            .px_2()
+            .py_1p5()
+            .rounded(px(8.))
+            .hover(|s| s.bg(palette.surface2.opacity(0.55)))
             .child(
                 v_flex()
                     .flex_1()
@@ -1760,15 +1774,57 @@ impl WorkspaceView {
         palette: &ClaudePalette,
         on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
     ) -> AnyElement {
-        let ctrl = Button::new(id)
-            .ghost()
-            .small()
-            .icon(if checked {
-                IconName::Check
-            } else {
-                IconName::Close
-            })
-            .label(if checked { "已开启" } else { "已关闭" })
+        let track = if checked {
+            div()
+                .w(px(42.))
+                .h(px(24.))
+                .rounded_full()
+                .px(px(3.))
+                .flex()
+                .items_center()
+                .justify_end()
+                .bg(palette.accent)
+                .child(
+                    div()
+                        .w(px(18.))
+                        .h(px(18.))
+                        .rounded_full()
+                        .bg(palette.on_accent),
+                )
+        } else {
+            div()
+                .w(px(42.))
+                .h(px(24.))
+                .rounded_full()
+                .px(px(3.))
+                .flex()
+                .items_center()
+                .justify_start()
+                .bg(palette.surface3)
+                .border_1()
+                .border_color(palette.border_strong)
+                .child(
+                    div()
+                        .w(px(18.))
+                        .h(px(18.))
+                        .rounded_full()
+                        .bg(palette.background),
+                )
+        };
+
+        let ctrl = h_flex()
+            .id(id)
+            .cursor_pointer()
+            .items_center()
+            .gap_2p5()
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .when(checked, |d| d.font_semibold().text_color(palette.accent))
+                    .when(!checked, |d| d.text_color(palette.text_muted))
+                    .child(if checked { "已开启" } else { "已关闭" }),
+            )
+            .child(track)
             .on_click(on_click)
             .into_any_element();
         Self::render_action_row(label, desc, ctrl, palette)

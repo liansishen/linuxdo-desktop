@@ -267,6 +267,35 @@ pub fn parse_manual_cookie_header(raw: &str, domain: &str) -> Vec<StoredCookie> 
     result
 }
 
+/// 将用户配置的代理 URL 规范化为 WebView2/Chromium `--proxy-server` 参数。
+///
+/// Chromium 命令行代理参数识别 `http://`、`https://`、`socks4://`、`socks5://`（将 `socks5h`
+/// 归一为 `socks5`，`socks4a` 归一为 `socks4`；WebView2 对 `socks5://` 默认由代理解析域名）。
+/// 会自动剥离 URL 中的认证信息，避免在进程命令行中明文暴露口令。
+pub fn normalize_webview_proxy_arg(proxy_url: &str) -> Option<String> {
+    let trimmed = proxy_url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c == '"' || c == '\'') {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    let scheme = match parsed.scheme().to_ascii_lowercase().as_str() {
+        "http" => "http",
+        "https" => "https",
+        "socks5" | "socks5h" => "socks5",
+        "socks4" | "socks4a" => "socks4",
+        _ => return None,
+    };
+    let host = parsed.host_str()?.trim();
+    if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c == '"' || c == ';') {
+        return None;
+    }
+    let port = parsed.port_or_known_default().or(match scheme {
+        "socks5" | "socks4" => Some(1080),
+        _ => None,
+    })?;
+    Some(format!("--proxy-server={scheme}://{host}:{port}"))
+}
+
 /// 打开独立原生 WebView2 弹窗完成登录或过盾。
 ///
 /// 本函数会在当前线程运行 Win32 消息循环直到认证成功或用户关闭窗口，
@@ -276,7 +305,13 @@ pub fn run_webview_auth(
     mode: AuthMode,
     user_data_dir: &Path,
 ) -> Result<AuthResult> {
-    run_webview_auth_cancellable(site_origin, mode, user_data_dir, Arc::new(AtomicBool::new(false)))
+    run_webview_auth_cancellable_with_proxy(
+        site_origin,
+        mode,
+        user_data_dir,
+        None,
+        Arc::new(AtomicBool::new(false)),
+    )
 }
 
 /// 支持外部通过原子标志随时取消的 WebView2 会话执行入口（主要用于后台静默过盾）。
@@ -286,14 +321,25 @@ pub fn run_webview_auth_cancellable(
     user_data_dir: &Path,
     cancel: Arc<AtomicBool>,
 ) -> Result<AuthResult> {
+    run_webview_auth_cancellable_with_proxy(site_origin, mode, user_data_dir, None, cancel)
+}
+
+/// 支持透传自定义代理地址与外部取消信号的 WebView2 会话执行入口。
+pub fn run_webview_auth_cancellable_with_proxy(
+    site_origin: &str,
+    mode: AuthMode,
+    user_data_dir: &Path,
+    proxy_url: Option<&str>,
+    cancel: Arc<AtomicBool>,
+) -> Result<AuthResult> {
     #[cfg(target_os = "windows")]
     {
-        windows_webview::run_webview_auth_win32(site_origin, mode, user_data_dir, cancel)
+        windows_webview::run_webview_auth_win32(site_origin, mode, user_data_dir, proxy_url, cancel)
     }
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (site_origin, mode, user_data_dir, cancel);
+        let _ = (site_origin, mode, user_data_dir, proxy_url, cancel);
         anyhow::bail!("WebView2 认证弹窗仅支持 Windows 平台")
     }
 }
@@ -451,5 +497,31 @@ mod tests {
         assert!(is_cf_silent_cancelled_err(&anyhow::anyhow!(
             "{CF_SILENT_CANCELLED_PREFIX} user"
         )));
+    }
+
+    #[test]
+    fn normalizes_proxy_args_for_webview2() {
+        assert_eq!(
+            normalize_webview_proxy_arg("socks5h://127.0.0.1:1080").as_deref(),
+            Some("--proxy-server=socks5://127.0.0.1:1080")
+        );
+        assert_eq!(
+            normalize_webview_proxy_arg("  socks5://127.0.0.1 ").as_deref(),
+            Some("--proxy-server=socks5://127.0.0.1:1080")
+        );
+        assert_eq!(
+            normalize_webview_proxy_arg("http://user:secret@127.0.0.1:7890/").as_deref(),
+            Some("--proxy-server=http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            normalize_webview_proxy_arg("socks5h://[::1]:1080").as_deref(),
+            Some("--proxy-server=socks5://[::1]:1080")
+        );
+        assert_eq!(normalize_webview_proxy_arg(""), None);
+        assert_eq!(normalize_webview_proxy_arg("ftp://127.0.0.1:21"), None);
+        assert_eq!(
+            normalize_webview_proxy_arg("http://127.0.0.1:7890 --bad"),
+            None
+        );
     }
 }

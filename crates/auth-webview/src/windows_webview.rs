@@ -17,8 +17,9 @@ use anyhow::{Context as _, Result};
 use linuxdo_core::credentials::StoredCookie;
 use tracing::{debug, info, warn};
 use webview2_com::{
-    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    GetCookiesCompletedHandler, Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
+    CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, GetCookiesCompletedHandler,
+    Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
     NewWindowRequestedEventHandler, take_pwstr,
 };
 use windows::{
@@ -48,8 +49,8 @@ use windows_core::{Interface as _, PCWSTR, PWSTR, w};
 
 use crate::{
     AuthMode, AuthResult, CF_SILENT_CANCELLED_PREFIX, CF_SILENT_TIMEOUT_PREFIX, find_cookie_value,
-    has_usable_manual_cookies, should_finish_cf_challenge, should_finish_login,
-    target_url_for_mode,
+    has_usable_manual_cookies, normalize_webview_proxy_arg, should_finish_cf_challenge,
+    should_finish_login, target_url_for_mode,
 };
 
 const WINDOW_CLASS_NAME: PCWSTR = w!("LinuxdoWebView2AuthWindow");
@@ -285,6 +286,7 @@ pub(crate) fn run_webview_auth_win32(
     site_origin: &str,
     mode: AuthMode,
     user_data_dir: &Path,
+    proxy_url: Option<&str>,
     cancel: Arc<AtomicBool>,
 ) -> Result<AuthResult> {
     let _com = ComGuard::init_sta()?;
@@ -294,7 +296,7 @@ pub(crate) fn run_webview_auth_win32(
     let hwnd = create_auth_window(&mode)?;
 
     let user_data_str = user_data_dir.to_string_lossy().to_string();
-    let environment = create_environment(&user_data_str)?;
+    let environment = create_environment(&user_data_str, proxy_url)?;
     let controller = create_controller(&environment, hwnd)?;
     let webview = unsafe { controller.CoreWebView2() }.context("获取 CoreWebView2 实例失败")?;
 
@@ -568,16 +570,27 @@ fn create_auth_window(mode: &AuthMode) -> Result<HWND> {
     Ok(hwnd)
 }
 
-fn create_environment(user_data_dir: &str) -> Result<ICoreWebView2Environment> {
+fn create_environment(user_data_dir: &str, proxy_url: Option<&str>) -> Result<ICoreWebView2Environment> {
     let (tx, rx) = mpsc::channel();
     let dir_wide = to_wide_null(user_data_dir);
+    let proxy_arg = proxy_url.and_then(normalize_webview_proxy_arg);
+    if let Some(ref arg) = proxy_arg {
+        info!(proxy_arg = %arg, "WebView2 将应用自定义网络代理");
+    }
+    let env_options: Option<ICoreWebView2EnvironmentOptions> = proxy_arg.map(|arg| {
+        let opts = CoreWebView2EnvironmentOptions::default();
+        unsafe {
+            opts.set_additional_browser_arguments(arg);
+        }
+        opts.into()
+    });
 
     CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
         Box::new(move |handler| unsafe {
             CreateCoreWebView2EnvironmentWithOptions(
                 PCWSTR::null(),
                 PCWSTR::from_raw(dir_wide.as_ptr()),
-                None::<&ICoreWebView2EnvironmentOptions>,
+                env_options.as_ref(),
                 &handler,
             )
             .map_err(webview2_com::Error::WindowsError)

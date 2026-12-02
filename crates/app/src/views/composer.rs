@@ -38,19 +38,21 @@ impl WorkspaceView {
                 div()
                     .id("composer-dock-minimized")
                     .w_full()
-                    .h(px(38.))
                     .flex_shrink_0()
                     .px_6()
+                    .pb_2p5()
                     .flex()
                     .justify_center()
-                    .items_center()
-                    .bg(palette.surface1)
-                    .border_t_2()
-                    .border_color(palette.accent.opacity(0.5))
                     .child(
                         h_flex()
                             .w_full()
                             .max_w(px(800.))
+                            .h(px(38.))
+                            .px_4()
+                            .rounded(px(10.))
+                            .bg(palette.surface1)
+                            .border_1()
+                            .border_color(palette.accent.opacity(0.45))
                             .items_center()
                             .justify_between()
                             .gap_3()
@@ -120,8 +122,14 @@ impl WorkspaceView {
 
         let dock_height = self.active_composer_dock_height();
         let dragging = self.composer_resize_drag.is_some();
+        let body_height_px = if matches!(state.mode, ComposerMode::NewTopic) {
+            (dock_height - 256.0).max(88.0)
+        } else {
+            (dock_height - 148.0).max(96.0)
+        };
         let card = self.render_composer_card(
             true,
+            body_height_px,
             header_title,
             header_sub,
             submit_label,
@@ -129,65 +137,68 @@ impl WorkspaceView {
             cx,
         );
         Some(
-            v_flex()
-                .id("composer-dock-container")
+            div()
+                .id("composer-dock-host")
                 .w_full()
-                .h(px(dock_height))
                 .flex_shrink_0()
-                .bg(palette.surface1)
-                .border_t_1()
-                .border_color(if dragging {
-                    palette.accent
-                } else {
-                    palette.accent.opacity(0.45)
-                })
-                .overflow_hidden()
-                // 顶部手动拖动调整高度把手
+                .px_6()
+                .pb_2p5()
+                .flex()
+                .justify_center()
                 .child(
-                    div()
-                        .id("composer-dock-resize-handle")
+                    v_flex()
+                        .id("composer-dock-container")
                         .w_full()
-                        .h(px(9.))
-                        .flex_shrink_0()
-                        .cursor_ns_resize()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(palette.accent.opacity(0.08)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|view, ev: &MouseDownEvent, _, cx| {
-                                cx.stop_propagation();
-                                view.begin_composer_resize_drag(f32::from(ev.position.y), cx);
-                            }),
+                        .max_w(px(800.))
+                        .h(px(dock_height))
+                        .rounded(px(12.))
+                        .bg(palette.surface1)
+                        .border_1()
+                        .border_color(if dragging {
+                            palette.accent
+                        } else {
+                            palette.accent.opacity(0.45)
+                        })
+                        .overflow_hidden()
+                        // 卡片内部顶部手动拖动调整高度把手
+                        .child(
+                            div()
+                                .id("composer-dock-resize-handle")
+                                .w_full()
+                                .h(px(9.))
+                                .flex_shrink_0()
+                                .cursor_ns_resize()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(palette.accent.opacity(0.08)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|view, ev: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        view.begin_composer_resize_drag(
+                                            f32::from(ev.position.y),
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(46.))
+                                        .h(px(3.))
+                                        .rounded_full()
+                                        .bg(if dragging {
+                                            palette.accent
+                                        } else {
+                                            palette.border_strong
+                                        }),
+                                ),
                         )
                         .child(
                             div()
-                                .w(px(46.))
-                                .h(px(3.))
-                                .rounded_full()
-                                .bg(if dragging {
-                                    palette.accent
-                                } else {
-                                    palette.border_strong
-                                }),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .flex()
-                        .justify_center()
-                        .px_6()
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .w_full()
-                                .max_w(px(800.))
-                                .h_full()
+                                .flex_1()
                                 .min_h_0()
+                                .w_full()
                                 .overflow_hidden()
                                 .child(card),
                         ),
@@ -207,8 +218,14 @@ impl WorkspaceView {
         }
         let state = self.composer.as_ref()?;
         let (header_title, header_sub, submit_label) = Self::composer_labels(&state.mode);
+        let body_height_px = if matches!(state.mode, ComposerMode::NewTopic) {
+            330.0
+        } else {
+            446.0
+        };
         let card = self.render_composer_card(
             false,
+            body_height_px,
             header_title,
             header_sub,
             submit_label,
@@ -282,9 +299,11 @@ impl WorkspaceView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_composer_card(
         &self,
         is_docked: bool,
+        body_height_px: f32,
         header_title: String,
         header_sub: String,
         submit_label: &'static str,
@@ -498,18 +517,20 @@ impl WorkspaceView {
                         )),
                 )
             })
-            // 4. 正文编辑区或实时 Markdown 预览区
+            // 4. 正文编辑区或实时 Markdown 预览区（高度紧跟外层编辑器实时缩放）
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
+                    .w_full()
                     .px_4()
                     .py_2p5()
                     .overflow_hidden()
                     .child(if state.preview_mode {
                         div()
                             .id("composer-preview-scroll")
-                            .size_full()
+                            .w_full()
+                            .h(px(body_height_px))
                             .overflow_y_scroll()
                             .rounded(px(8.))
                             .p_3()
@@ -538,7 +559,10 @@ impl WorkspaceView {
                             })
                             .into_any_element()
                     } else {
-                        Textarea::new(&self.composer_body_input).into_any_element()
+                        Textarea::new(&self.composer_body_input)
+                            .w_full()
+                            .h(px(body_height_px))
+                            .into_any_element()
                     }),
             )
             // 5. 底栏：草稿状态 / 409 冲突确认 + 取消 / 提交按钮

@@ -1,8 +1,10 @@
 //! 对齐 CFluxDo 桌面骨架的 `WorkspaceView`：状态管理、异步业务闭环与三栏/阅读轨装配。
 
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     future::Future,
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -26,7 +28,7 @@ use gpui_kit::{
 };
 use linuxdo_auth_webview::{
     AuthMode, AuthResult, BrowserOAuthSession, CF_SILENT_CANCELLED_PREFIX, is_cf_silent_cancelled_err,
-    run_webview_auth_cancellable,
+    run_webview_auth_cancellable_with_proxy,
 };
 use linuxdo_core::{
     credentials::{
@@ -47,7 +49,7 @@ use linuxdo_core::{
 };
 use linuxdo_discourse::{
     BookmarkEntry, ChatMessageItem, CurrentUser, DiscourseClient, DiscourseError, MessageBusEvent,
-    MessageBusHandle, MyChatChannels, NotificationItem, SearchPostHit, SearchUserHit,
+    MessageBusHandle, MyChatChannels, NotificationItem, PostReaction, SearchPostHit, SearchUserHit,
     SiteCategory, SiteInfo, TopicAiSummary, TopicDetailData, TopicFeedFilter, TopicListItem,
     TopicListPage, TopicPost, UserProfile, UserSummaryStats, parse_topic_ai_summary_value,
     resolve_avatar_url, spawn_message_bus,
@@ -587,6 +589,65 @@ fn estimated_post_scroll_weight(rp: &RenderedPost) -> f32 {
     110.0 + ((text_len / 48.0).max(line_breaks) * 24.0 + img_weight + code_weight).min(1800.0)
 }
 
+/// 乐观计算切换某条回应后的反应集合与当前用户选中状态（对齐 Discourse Reactions）。
+fn apply_optimistic_reaction_toggle(
+    reactions: &[PostReaction],
+    current: Option<&str>,
+    target_id: &str,
+) -> (Vec<PostReaction>, Option<String>) {
+    let mut next: Vec<PostReaction> = reactions.to_vec();
+
+    if let Some(prev_id) = current
+        && let Some(pos) = next.iter().position(|r| r.id == prev_id)
+    {
+        if next[pos].count <= 1 {
+            next.remove(pos);
+        } else {
+            next[pos].count -= 1;
+        }
+    }
+
+    if current == Some(target_id) {
+        return (next, None);
+    }
+
+    if let Some(pos) = next.iter().position(|r| r.id == target_id) {
+        next[pos].count = next[pos].count.saturating_add(1);
+    } else {
+        next.push(PostReaction {
+            id: target_id.to_string(),
+            count: 1,
+        });
+        next.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.id.cmp(&b.id)));
+    }
+
+    (next, Some(target_id.to_string()))
+}
+
+fn should_close_composer_for_tabs(
+    mode: &ComposerMode,
+    open_tabs: &[WorkspaceTab],
+    switching_to_topic: Option<u64>,
+) -> bool {
+    let reply_tid = match mode {
+        ComposerMode::NewTopic => return false,
+        ComposerMode::Reply { topic_id, .. } | ComposerMode::EditPost { topic_id, .. } => {
+            *topic_id
+        }
+    };
+    if let Some(next_tid) = switching_to_topic {
+        if next_tid == reply_tid {
+            return false;
+        }
+        return !open_tabs
+            .iter()
+            .any(|t| t.kind == WorkspaceTabKind::Topic(reply_tid) && t.pinned);
+    }
+    !open_tabs
+        .iter()
+        .any(|t| t.kind == WorkspaceTabKind::Topic(reply_tid))
+}
+
 fn upsert_open_tab_in(
     open_tabs: &mut Vec<WorkspaceTab>,
     detail_cache: &mut HashMap<u64, ActiveTopicDetail>,
@@ -702,9 +763,10 @@ where
     async move { rx.await.map_err(|_| anyhow::anyhow!("后台 IO 任务异常中止")) }
 }
 
-/// 支持取消信号与释放缓冲延时的 WebView2 执行线程包装器。
+/// 支持取消信号与释放缓冲延时的 WebView2 执行线程包装器（可选注入自定义网络代理）。
 fn spawn_webview_thread_cancellable(
     mode: AuthMode,
+    proxy_url: Option<String>,
     cancel: Arc<AtomicBool>,
     cooldown_delay: Duration,
 ) -> impl Future<Output = anyhow::Result<AuthResult>> + 'static {
@@ -725,7 +787,13 @@ fn spawn_webview_thread_cancellable(
             let result = if cancel.load(Ordering::Relaxed) {
                 Err(anyhow::anyhow!("{CF_SILENT_CANCELLED_PREFIX} 已被取消"))
             } else {
-                run_webview_auth_cancellable(SITE_ORIGIN, mode, &dir, cancel)
+                run_webview_auth_cancellable_with_proxy(
+                    SITE_ORIGIN,
+                    mode,
+                    &dir,
+                    proxy_url.as_deref(),
+                    cancel,
+                )
             };
             let _ = tx.send(result);
         });
@@ -981,6 +1049,9 @@ pub struct WorkspaceView {
     pub(crate) posts_auto_load_queued: bool,
     detail_req_gen: u64,
     pub(crate) detail_scroll_handle: ScrollHandle,
+    pub(crate) timeline_track_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(crate) timeline_scrub_drag: bool,
+    pub(crate) timeline_scrub_ratio: Option<f32>,
     pub(crate) only_op_filter: bool,
     pub(crate) rail_toc_tab: bool,
     pub(crate) jump_floor_input: Entity<InputState>,
@@ -1071,7 +1142,6 @@ impl WorkspaceView {
         });
         let composer_body_input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .auto_grow(6, 15)
                 .placeholder("请输入 Markdown 正文（支持代码块、<details> 折叠、[spoiler] 剧透）...")
         });
         let command_palette_input = cx.new(|cx| {
@@ -1281,6 +1351,9 @@ impl WorkspaceView {
             posts_auto_load_queued: false,
             detail_req_gen: 0,
             detail_scroll_handle: ScrollHandle::new(),
+            timeline_track_bounds: Rc::new(Cell::new(None)),
+            timeline_scrub_drag: false,
+            timeline_scrub_ratio: None,
             only_op_filter: false,
             rail_toc_tab: false,
             jump_floor_input,
@@ -1537,6 +1610,97 @@ impl WorkspaceView {
         let max_y = f32::from(self.detail_scroll_handle.max_offset().y).max(0.0);
         self.detail_scroll_handle.set_offset(point(px(0.), px(-max_y)));
         cx.notify();
+    }
+
+    pub(crate) fn compute_timeline_ratio(&self, mouse_y: f32) -> Option<f32> {
+        let bounds = self.timeline_track_bounds.get()?;
+        let top = f32::from(bounds.origin.y);
+        let height = f32::from(bounds.size.height);
+        if height <= 1.0 {
+            return None;
+        }
+        Some(((mouse_y - top) / height).clamp(0.0, 1.0))
+    }
+
+    pub(crate) fn begin_timeline_scrub(&mut self, mouse_y: f32, cx: &mut Context<Self>) {
+        if self.detail.is_none() {
+            return;
+        }
+        self.timeline_scrub_drag = true;
+        self.update_timeline_scrub(mouse_y, cx);
+    }
+
+    pub(crate) fn update_timeline_scrub(&mut self, mouse_y: f32, cx: &mut Context<Self>) {
+        if !self.timeline_scrub_drag {
+            return;
+        }
+        let Some(ratio) = self.compute_timeline_ratio(mouse_y) else {
+            return;
+        };
+        self.timeline_scrub_ratio = Some(ratio);
+
+        if let Some(active) = &self.detail
+            && active.earlier_remaining_count() == 0
+            && active.later_remaining_count() == 0
+        {
+            let max_y = f32::from(self.detail_scroll_handle.max_offset().y).max(0.0);
+            if max_y > 1.0 {
+                self.detail_scroll_handle
+                    .set_offset(point(px(0.), px(-max_y * ratio)));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn end_timeline_scrub(&mut self, cx: &mut Context<Self>) {
+        if !self.timeline_scrub_drag {
+            return;
+        }
+        self.timeline_scrub_drag = false;
+        let Some(ratio) = self.timeline_scrub_ratio.take() else {
+            cx.notify();
+            return;
+        };
+
+        let target_info = self.detail.as_ref().map(|active| {
+            let all_loaded =
+                active.earlier_remaining_count() == 0 && active.later_remaining_count() == 0;
+            let total_stream = active
+                .data
+                .stream_post_ids
+                .len()
+                .max(active.rendered_posts.len())
+                .max(1);
+            let est_idx = ((total_stream.saturating_sub(1) as f32) * ratio).round() as usize;
+            let target_post_no = active
+                .data
+                .stream_post_ids
+                .get(est_idx)
+                .and_then(|pid| {
+                    active
+                        .rendered_posts
+                        .iter()
+                        .find(|rp| rp.post.id == *pid)
+                        .map(|rp| rp.post.post_number)
+                })
+                .unwrap_or((est_idx + 1) as u32);
+            (all_loaded, target_post_no)
+        });
+
+        if let Some((all_loaded, target_post_no)) = target_info {
+            if all_loaded {
+                let max_y = f32::from(self.detail_scroll_handle.max_offset().y).max(0.0);
+                if max_y > 1.0 {
+                    self.detail_scroll_handle
+                        .set_offset(point(px(0.), px(-max_y * ratio)));
+                }
+                cx.notify();
+            } else {
+                self.jump_to_post_number(target_post_no, cx);
+            }
+        } else {
+            cx.notify();
+        }
     }
 
     pub(crate) fn toggle_only_op(&mut self, cx: &mut Context<Self>) {
@@ -2629,19 +2793,21 @@ impl WorkspaceView {
 
         let target_url = trimmed.to_string();
         let window_title = title.into();
+        let proxy_url = self.app_settings.active_proxy_url().map(str::to_string);
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let url_clone = target_url.clone();
             let res = spawn_blocking_io(&tokio_rt, move || {
                 let dir = webview2_user_data_dir();
                 let cancel = Arc::new(AtomicBool::new(false));
-                run_webview_auth_cancellable(
+                run_webview_auth_cancellable_with_proxy(
                     SITE_ORIGIN,
                     AuthMode::WebBrowser {
                         url: url_clone,
                         title: window_title,
                     },
                     &dir,
+                    proxy_url.as_deref(),
                     cancel,
                 )
             })
@@ -3385,9 +3551,9 @@ impl WorkspaceView {
         }
         if removed_active {
             self.switch_workspace_tab(keep_kind.clone(), cx);
-        } else {
-            cx.notify();
         }
+        self.close_orphaned_topic_composer(None, cx);
+        cx.notify();
     }
 
     pub(crate) fn switch_workspace_tab(
@@ -3513,9 +3679,9 @@ impl WorkspaceView {
                 let next_kind = self.open_tabs[next_idx].kind.clone();
                 self.switch_workspace_tab(next_kind, cx);
             }
-        } else {
-            cx.notify();
         }
+        self.close_orphaned_topic_composer(None, cx);
+        cx.notify();
     }
 
     fn close_active_tab(&mut self, cx: &mut Context<Self>) -> bool {
@@ -3537,6 +3703,7 @@ impl WorkspaceView {
         self.detail = None;
         self.highlighted_post_number = None;
         self.message_bus.set_topic(None);
+        self.close_orphaned_topic_composer(None, cx);
         cx.notify();
     }
 
@@ -3977,6 +4144,23 @@ impl WorkspaceView {
         }
     }
 
+    fn close_orphaned_topic_composer(
+        &mut self,
+        switching_to_topic: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        let should_close = self.composer.as_ref().is_some_and(|comp| {
+            should_close_composer_for_tabs(&comp.mode, &self.open_tabs, switching_to_topic)
+        });
+        if should_close {
+            self.save_composer_draft_now(false, cx);
+            self.composer = None;
+            self.composer_minimized = false;
+            self.composer_resize_drag = None;
+            self.composer_draft_gen = self.composer_draft_gen.wrapping_add(1);
+        }
+    }
+
     pub(crate) fn close_composer(&mut self, cx: &mut Context<Self>) {
         if self.composer.take().is_some() {
             self.composer_minimized = false;
@@ -3996,8 +4180,8 @@ impl WorkspaceView {
 
     pub(crate) fn active_composer_dock_height(&self) -> f32 {
         match self.composer.as_ref().map(|c| &c.mode) {
-            Some(ComposerMode::NewTopic) => self.new_topic_composer_height.clamp(260.0, 740.0),
-            _ => self.reply_composer_height.clamp(180.0, 640.0),
+            Some(ComposerMode::NewTopic) => self.new_topic_composer_height.clamp(320.0, 740.0),
+            _ => self.reply_composer_height.clamp(210.0, 640.0),
         }
     }
 
@@ -4016,13 +4200,13 @@ impl WorkspaceView {
             .as_ref()
             .is_some_and(|c| matches!(c.mode, ComposerMode::NewTopic));
         if is_new_topic {
-            let next = (start_height + delta).clamp(260.0, 740.0);
+            let next = (start_height + delta).clamp(320.0, 740.0);
             if (next - self.new_topic_composer_height).abs() >= 0.5 {
                 self.new_topic_composer_height = next;
                 cx.notify();
             }
         } else {
-            let next = (start_height + delta).clamp(180.0, 640.0);
+            let next = (start_height + delta).clamp(210.0, 640.0);
             if (next - self.reply_composer_height).abs() >= 0.5 {
                 self.reply_composer_height = next;
                 cx.notify();
@@ -4375,62 +4559,24 @@ impl WorkspaceView {
     // ---------- Stage 3：楼层与话题互动（点赞 / 表情回应 / 书签 / 订阅等级） ----------
 
     pub(crate) fn toggle_post_like(&mut self, post_id: u64, cx: &mut Context<Self>) {
-        if !self.require_login("点赞楼层", cx) {
-            return;
-        }
-        let Some(active) = self.detail.as_mut() else {
+        let Some(active) = self.detail.as_ref() else {
             return;
         };
         let Some(prev_post) = active
             .rendered_posts
             .iter()
             .find(|r| r.post.id == post_id)
-            .map(|r| r.post.clone())
+            .map(|r| &r.post)
         else {
             return;
         };
-        let was_liked = prev_post.liked;
-        let prev_count = prev_post.like_count;
-        let topic_id = active.data.id;
-
-        active.update_post_in_place(post_id, |p| {
-            p.liked = !was_liked;
-            p.like_count = if was_liked {
-                prev_count.saturating_sub(1)
-            } else {
-                prev_count.saturating_add(1)
-            };
-        });
-        cx.notify();
-
-        let client = self.client.clone();
-        let tokio_rt = self.tokio_rt.clone();
-        cx.spawn(async move |this, cx| {
-            let res = spawn_tokio(&tokio_rt, async move {
-                if was_liked {
-                    client.unlike_post(post_id).await
-                } else {
-                    client.like_post(post_id).await
-                }
-            })
-            .await
-            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
-
-            if let Err(err) = res {
-                let _ = this.update(cx, |view, cx| {
-                    if let Some(active) = view.detail.as_mut()
-                        && active.data.id == topic_id
-                    {
-                        active.update_post_in_place(post_id, |p| {
-                            p.liked = was_liked;
-                            p.like_count = prev_count;
-                        });
-                    }
-                    view.handle_discourse_error(&err, cx);
-                });
-            }
-        })
-        .detach();
+        // 与 CFluxDo 及 Discourse Reactions 保持统一：已有任意回应时再次点击即取消当前回应，否则切换 heart
+        let target_reaction = prev_post
+            .current_user_reaction
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "heart".to_string());
+        self.toggle_post_reaction(post_id, target_reaction, cx);
     }
 
     pub(crate) fn toggle_reaction_picker(&mut self, post_id: u64, cx: &mut Context<Self>) {
@@ -4448,17 +4594,42 @@ impl WorkspaceView {
         reaction_id: String,
         cx: &mut Context<Self>,
     ) {
-        if !self.require_login("表情回应", cx) {
+        if !self.require_login("点赞与表情回应", cx) {
             return;
         }
         self.reaction_picker_post_id = None;
-        let Some(topic_id) = self.detail.as_ref().map(|d| d.data.id) else {
+        let Some(active) = self.detail.as_mut() else {
             return;
         };
-        let client = self.client.clone();
-        let tokio_rt = self.tokio_rt.clone();
+        let Some(prev_post) = active
+            .rendered_posts
+            .iter()
+            .find(|r| r.post.id == post_id)
+            .map(|r| r.post.clone())
+        else {
+            return;
+        };
+        let topic_id = active.data.id;
+        let saved_reactions = prev_post.reactions.clone();
+        let saved_current = prev_post.current_user_reaction.clone();
+        let saved_liked = prev_post.liked;
+        let saved_like_count = prev_post.like_count;
+
+        let (opt_reactions, opt_current) = apply_optimistic_reaction_toggle(
+            &saved_reactions,
+            saved_current.as_deref(),
+            &reaction_id,
+        );
+        active.update_post_in_place(post_id, |p| {
+            p.liked = opt_current.is_some();
+            p.like_count = opt_reactions.iter().map(|r| r.count).sum();
+            p.reactions = opt_reactions.clone();
+            p.current_user_reaction = opt_current.clone();
+        });
         cx.notify();
 
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let res = spawn_tokio(&tokio_rt, async move {
                 client.toggle_reaction(post_id, &reaction_id).await
@@ -4472,6 +4643,8 @@ impl WorkspaceView {
                         && active.data.id == topic_id
                     {
                         active.update_post_in_place(post_id, |p| {
+                            p.liked = updated.current_user_reaction.is_some();
+                            p.like_count = updated.reactions.iter().map(|r| r.count).sum();
                             p.reactions = updated.reactions.clone();
                             p.current_user_reaction = updated.current_user_reaction.clone();
                         });
@@ -4479,6 +4652,16 @@ impl WorkspaceView {
                     cx.notify();
                 }
                 Err(err) => {
+                    if let Some(active) = view.detail.as_mut()
+                        && active.data.id == topic_id
+                    {
+                        active.update_post_in_place(post_id, |p| {
+                            p.reactions = saved_reactions.clone();
+                            p.current_user_reaction = saved_current.clone();
+                            p.liked = saved_liked;
+                            p.like_count = saved_like_count;
+                        });
+                    }
                     view.handle_discourse_error(&err, cx);
                 }
             });
@@ -5727,6 +5910,7 @@ impl WorkspaceView {
     ) {
         self.flush_reading_timings();
         self.save_active_tab_scroll_and_cache();
+        self.close_orphaned_topic_composer(Some(topic_id), cx);
 
         let target_post = self.resolve_resume_post_number(topic_id, explicit_or_resolved_post);
 
@@ -5762,6 +5946,8 @@ impl WorkspaceView {
         self.highlighted_post_number = target_post.filter(|&n| n > 1);
         self.pending_scroll_post = target_post;
         self.post_scroll_queued = false;
+        self.timeline_scrub_drag = false;
+        self.timeline_scrub_ratio = None;
         self.clear_error_toast();
         self.detail_scroll_handle.set_offset(point(px(0.), px(0.)));
 
@@ -5816,6 +6002,7 @@ impl WorkspaceView {
                             &data.title,
                             &data.slug,
                         );
+                        view.close_orphaned_topic_composer(None, cx);
                         view.record_topic_visit(tid, &data.title, &data.slug, data.category_id);
                         let active = ActiveTopicDetail::from_data(data);
                         view.cache_topic_detail(&active);
@@ -6323,8 +6510,10 @@ impl WorkspaceView {
 
         let client = self.client.clone();
         let tokio_rt = self.tokio_rt.clone();
+        let proxy_url = self.app_settings.active_proxy_url().map(str::to_string);
         cx.spawn(async move |this, cx| {
-            let auth_res = spawn_webview_thread_cancellable(mode.clone(), cancel, delay).await;
+            let auth_res =
+                spawn_webview_thread_cancellable(mode.clone(), proxy_url, cancel, delay).await;
             match auth_res {
                 Ok(result) => {
                     let applied = Self::sync_webview_result_to_session(
@@ -6622,9 +6811,11 @@ impl WorkspaceView {
         let tokio_rt = self.tokio_rt.clone();
         let had_user = self.current_user.is_some();
         let cancel = Arc::new(AtomicBool::new(false));
+        let proxy_url = self.app_settings.active_proxy_url().map(str::to_string);
 
         cx.spawn(async move |this, cx| {
-            let auth_res = spawn_webview_thread_cancellable(mode.clone(), cancel, delay).await;
+            let auth_res =
+                spawn_webview_thread_cancellable(mode.clone(), proxy_url, cancel, delay).await;
 
             match auth_res {
                 Ok(result) => {
@@ -6866,6 +7057,7 @@ impl Render for WorkspaceView {
 
         let topic_width = px(self.topic_list_width);
         let is_dragging_composer = self.composer_resize_drag.is_some();
+        let is_scrubbing_timeline = self.timeline_scrub_drag;
 
         v_flex()
             .id("workspace-root")
@@ -6874,18 +7066,25 @@ impl Render for WorkspaceView {
             .font_family(font_family)
             .bg(bg_color)
             .text_color(text_color)
-            .when(is_dragging_composer, |el| {
+            .when(is_dragging_composer || is_scrubbing_timeline, |el| {
                 el.on_mouse_move(cx.listener(|view, ev: &MouseMoveEvent, _, cx| {
                     if ev.pressed_button != Some(MouseButton::Left) {
                         view.end_composer_resize_drag(cx);
+                        view.end_timeline_scrub(cx);
                         return;
                     }
-                    view.update_composer_resize_drag(f32::from(ev.position.y), cx);
+                    if view.composer_resize_drag.is_some() {
+                        view.update_composer_resize_drag(f32::from(ev.position.y), cx);
+                    }
+                    if view.timeline_scrub_drag {
+                        view.update_timeline_scrub(f32::from(ev.position.y), cx);
+                    }
                 }))
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(|view, _, _, cx| {
                         view.end_composer_resize_drag(cx);
+                        view.end_timeline_scrub(cx);
                     }),
                 )
             })
@@ -7155,5 +7354,134 @@ mod tests {
         );
         assert!(tabs[1].pinned);
         assert!(!tabs[2].pinned);
+    }
+
+    #[test]
+    fn optimistic_reaction_toggle_handles_switch_cancel_and_new() {
+        use linuxdo_discourse::PostReaction;
+
+        // 1. 空集合新增 heart
+        let (r1, cur1) = super::apply_optimistic_reaction_toggle(&[], None, "heart");
+        assert_eq!(
+            r1,
+            vec![PostReaction {
+                id: "heart".into(),
+                count: 1
+            }]
+        );
+        assert_eq!(cur1.as_deref(), Some("heart"));
+
+        // 2. 已有 heart(1) 与 +1(2)，从 heart 切换到 +1：heart 归零被移除，+1 增为 3
+        let base = vec![
+            PostReaction {
+                id: "+1".into(),
+                count: 2,
+            },
+            PostReaction {
+                id: "heart".into(),
+                count: 1,
+            },
+        ];
+        let (r2, cur2) = super::apply_optimistic_reaction_toggle(&base, Some("heart"), "+1");
+        assert_eq!(
+            r2,
+            vec![PostReaction {
+                id: "+1".into(),
+                count: 3
+            }]
+        );
+        assert_eq!(cur2.as_deref(), Some("+1"));
+
+        // 3. 再次点击当前已选中的 +1 取消回应
+        let (r3, cur3) = super::apply_optimistic_reaction_toggle(&r2, cur2.as_deref(), "+1");
+        assert_eq!(
+            r3,
+            vec![PostReaction {
+                id: "+1".into(),
+                count: 2
+            }]
+        );
+        assert_eq!(cur3, None);
+
+        // 4. 多人计数（heart count=5）时切换到全新回应 clap：原回应减为 4，新增 clap(1)
+        let popular = vec![PostReaction {
+            id: "heart".into(),
+            count: 5,
+        }];
+        let (r4, cur4) = super::apply_optimistic_reaction_toggle(&popular, Some("heart"), "clap");
+        assert_eq!(
+            r4,
+            vec![
+                PostReaction {
+                    id: "heart".into(),
+                    count: 4
+                },
+                PostReaction {
+                    id: "clap".into(),
+                    count: 1
+                },
+            ]
+        );
+        assert_eq!(cur4.as_deref(), Some("clap"));
+    }
+
+    #[test]
+    fn composer_closes_only_when_bound_topic_is_removed_or_unpinned_replaced() {
+        let unpinned_200 = super::WorkspaceTab {
+            kind: super::WorkspaceTabKind::Topic(200),
+            title: "帖 200".into(),
+            slug: "t200".into(),
+            scroll_y: 0.0,
+            pinned: false,
+        };
+        let mut pinned_200 = unpinned_200.clone();
+        pinned_200.pinned = true;
+
+        let new_topic = super::ComposerMode::NewTopic;
+        assert!(!super::should_close_composer_for_tabs(
+            &new_topic,
+            std::slice::from_ref(&unpinned_200),
+            Some(300)
+        ));
+        assert!(!super::should_close_composer_for_tabs(
+            &new_topic,
+            &[],
+            None
+        ));
+
+        let reply_200 = super::ComposerMode::Reply {
+            topic_id: 200,
+            topic_title: "帖 200".into(),
+            reply_to_post_number: None,
+            reply_to_username: None,
+        };
+        // 切换至另一帖子时：未固定则关闭，已固定则保留，切回同帖则保留
+        assert!(super::should_close_composer_for_tabs(
+            &reply_200,
+            std::slice::from_ref(&unpinned_200),
+            Some(300)
+        ));
+        assert!(!super::should_close_composer_for_tabs(
+            &reply_200,
+            std::slice::from_ref(&pinned_200),
+            Some(300)
+        ));
+        assert!(!super::should_close_composer_for_tabs(
+            &reply_200,
+            std::slice::from_ref(&unpinned_200),
+            Some(200)
+        ));
+
+        // 标签关闭后（switching_to_topic = None）：仅当绑定标签已移出 open_tabs 时关闭
+        assert!(super::should_close_composer_for_tabs(
+            &reply_200,
+            &[],
+            None
+        ));
+        assert!(!super::should_close_composer_for_tabs(
+            &reply_200,
+            std::slice::from_ref(&unpinned_200),
+            None
+        ));
     }
 }
