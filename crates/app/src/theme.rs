@@ -1,6 +1,10 @@
 //! Anthropic Claude 风格（Warm Parchment / Warm Charcoal）极简双色主题系统。
 
-use std::{borrow::Cow, collections::HashSet};
+use std::{
+    borrow::Cow,
+    collections::HashSet,
+    sync::OnceLock,
+};
 
 use gpui_kit::{
     App, Global, Hsla, Rgba, SharedString, WindowAppearance, px, rgb, rgba,
@@ -304,6 +308,46 @@ pub struct UiFontConfig {
 
 impl Global for UiFontConfig {}
 
+/// 内置 FontAwesome 7 Free 运行时字体族与 Solid 字重配置。
+#[derive(Debug, Clone)]
+pub struct FaFontConfig {
+    pub solid_family: SharedString,
+    pub solid_weight_black: bool,
+    pub regular_family: SharedString,
+    pub brands_family: SharedString,
+}
+
+impl Default for FaFontConfig {
+    fn default() -> Self {
+        Self {
+            solid_family: "Font Awesome 7 Free".into(),
+            solid_weight_black: true,
+            regular_family: "Font Awesome 7 Free".into(),
+            brands_family: "Font Awesome 7 Brands".into(),
+        }
+    }
+}
+
+static FA_FONT_CONFIG: OnceLock<FaFontConfig> = OnceLock::new();
+
+/// 返回已注册的 FontAwesome 7 字体族配置（未初始化时回退默认族名）。
+pub fn fa_font_config() -> FaFontConfig {
+    FA_FONT_CONFIG.get().cloned().unwrap_or_default()
+}
+
+fn register_embedded_font(cx: &mut App, label: &str, bytes: &'static [u8]) -> Vec<String> {
+    let before: HashSet<String> = cx.text_system().all_font_names().into_iter().collect();
+    if let Err(err) = cx.text_system().add_fonts(vec![Cow::Borrowed(bytes)]) {
+        tracing::warn!(font = label, "运行时注册内置 FontAwesome 7 字体失败: {err:#}");
+        return Vec::new();
+    }
+    cx.text_system()
+        .all_font_names()
+        .into_iter()
+        .filter(|name| !before.contains(name))
+        .collect()
+}
+
 /// 从已注册字体族列表中按优先级挑选霞鹜文楷屏幕阅读版或常规霞鹜文楷。
 pub fn resolve_fallback_wenkai_font(available: &[String]) -> Option<String> {
     available
@@ -328,7 +372,7 @@ pub fn resolve_fallback_wenkai_font(available: &[String]) -> Option<String> {
         })
 }
 
-/// 启动时加载并锁定界面字体（优先运行时注册「霞鹜文楷 屏幕阅读版」，以对齐 CFluxDo 视觉基准）。
+/// 启动时加载并锁定界面字体（优先运行时注册「霞鹜文楷 屏幕阅读版」，并注册内置 FontAwesome 7 图标字体）。
 pub fn init_ui_fonts(cx: &mut App) {
     let before: HashSet<String> = cx.text_system().all_font_names().into_iter().collect();
     let mut loaded_family: Option<String> = None;
@@ -363,6 +407,80 @@ pub fn init_ui_fonts(cx: &mut App) {
             }
         }
     }
+
+    // 注册内置 FontAwesome 7 Free (Solid 900 / Regular 400 / Brands 400)
+    const FA_SOLID_BYTES: &[u8] = include_bytes!("../assets/fonts/Font-Awesome-7-Free-Solid-900.otf");
+    const FA_REGULAR_BYTES: &[u8] =
+        include_bytes!("../assets/fonts/Font-Awesome-7-Free-Regular-400.otf");
+    const FA_BRANDS_BYTES: &[u8] =
+        include_bytes!("../assets/fonts/Font-Awesome-7-Brands-Regular-400.otf");
+
+    let solid_added = register_embedded_font(cx, "FontAwesome7-Solid", FA_SOLID_BYTES);
+    let regular_added = register_embedded_font(cx, "FontAwesome7-Regular", FA_REGULAR_BYTES);
+    let brands_added = register_embedded_font(cx, "FontAwesome7-Brands", FA_BRANDS_BYTES);
+    let all_names = cx.text_system().all_font_names();
+
+    let (solid_family, solid_weight_black) = solid_added
+        .iter()
+        .find(|n| n.to_ascii_lowercase().contains("solid"))
+        .map(|n| (n.clone(), false))
+        .or_else(|| {
+            solid_added
+                .iter()
+                .find(|n| n.to_ascii_lowercase().contains("font awesome 7 free"))
+                .map(|n| (n.clone(), true))
+        })
+        .or_else(|| solid_added.first().map(|n| (n.clone(), true)))
+        .or_else(|| {
+            all_names
+                .iter()
+                .find(|n| n.to_ascii_lowercase().contains("font awesome 7 free solid"))
+                .map(|n| (n.clone(), false))
+        })
+        .or_else(|| {
+            all_names
+                .iter()
+                .find(|n| n.eq_ignore_ascii_case("Font Awesome 7 Free"))
+                .map(|n| (n.clone(), true))
+        })
+        .unwrap_or_else(|| ("Font Awesome 7 Free".to_string(), true));
+
+    let regular_family = regular_added
+        .first()
+        .cloned()
+        .or_else(|| {
+            all_names
+                .iter()
+                .find(|n| n.eq_ignore_ascii_case("Font Awesome 7 Free"))
+                .cloned()
+        })
+        .unwrap_or_else(|| solid_family.clone());
+
+    let brands_family = brands_added
+        .first()
+        .cloned()
+        .or_else(|| {
+            all_names
+                .iter()
+                .find(|n| n.to_ascii_lowercase().contains("font awesome 7 brands"))
+                .cloned()
+        })
+        .unwrap_or_else(|| "Font Awesome 7 Brands".to_string());
+
+    let fa_cfg = FaFontConfig {
+        solid_family: solid_family.into(),
+        solid_weight_black,
+        regular_family: regular_family.into(),
+        brands_family: brands_family.into(),
+    };
+    tracing::info!(
+        solid = %fa_cfg.solid_family,
+        solid_weight_black = fa_cfg.solid_weight_black,
+        regular = %fa_cfg.regular_family,
+        brands = %fa_cfg.brands_family,
+        "已注册内置 FontAwesome 7 字体族"
+    );
+    let _ = FA_FONT_CONFIG.set(fa_cfg);
 
     let resolved = loaded_family
         .or_else(|| resolve_fallback_wenkai_font(&cx.text_system().all_font_names()))

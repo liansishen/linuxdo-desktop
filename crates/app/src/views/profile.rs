@@ -11,7 +11,7 @@ use gpui_kit::{
         input::{Input, Textarea},
         v_flex,
     },
-    div, img, prelude::FluentBuilder as _, px,
+    Hsla, div, img, prelude::FluentBuilder as _, px, rgb,
 };
 use linuxdo_auth_webview::AuthMode;
 use linuxdo_core::time::format_relative_cn;
@@ -20,7 +20,9 @@ use linuxdo_discourse::{
     resolve_avatar_url,
 };
 
-use super::components::{format_compact_count, render_round_avatar, resolve_fa_icon};
+use super::components::{
+    format_compact_count, render_fa_glyph, render_round_avatar, resolve_fa_icon,
+};
 use crate::{
     theme::{ClaudePalette, resolve_category_color},
     workspace::{ProfileTab, SITE_ORIGIN, WorkspaceView},
@@ -1985,9 +1987,9 @@ impl WorkspaceView {
         };
 
         let tier_defs = [
-            ("金徽章", 1u32, palette.warning),
-            ("银徽章", 2u32, palette.accent),
-            ("铜徽章", 3u32, palette.success),
+            ("金徽章", 1u32, Hsla::from(rgb(0xD9A404))),
+            ("银徽章", 2u32, Hsla::from(rgb(0x94A0AD))),
+            ("铜徽章", 3u32, Hsla::from(rgb(0xC47F3E))),
         ];
 
         v_flex()
@@ -2008,7 +2010,7 @@ impl WorkspaceView {
                 Some(
                     v_flex()
                         .w_full()
-                        .gap_2()
+                        .gap_2p5()
                         .child(
                             h_flex()
                                 .items_center()
@@ -2039,134 +2041,160 @@ impl WorkspaceView {
                                 ),
                         )
                         .child(
-                            h_flex()
+                            v_flex()
                                 .w_full()
-                                .flex_wrap()
                                 .gap_2p5()
-                                .children(tier_badges.into_iter().map(|b| {
-                                    let ub_id = b.user_badge_id;
-                                    let image_url = b
-                                        .image_url
-                                        .as_deref()
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                        .map(&normalize_badge_image_url);
-                                    let icon_visual = if let Some(url) = image_url {
-                                        img(url)
-                                            .w(px(26.))
-                                            .h(px(26.))
-                                            .object_fit(ObjectFit::Contain)
-                                            .into_any_element()
-                                    } else {
-                                        let lucide = resolve_fa_icon(b.icon.as_deref())
-                                            .unwrap_or(LucideIcon::Star);
-                                        Icon::new(lucide)
-                                            .size(px(17.))
-                                            .text_color(tier_accent)
-                                            .into_any_element()
-                                    };
+                                .children(tier_badges.chunks(3).map(|row_items| {
+                                    let empty_slots = 3usize.saturating_sub(row_items.len());
+                                    h_flex()
+                                        .w_full()
+                                        .gap_3()
+                                        .items_stretch()
+                                        .children(row_items.iter().copied().map(|b| {
+                                            let ub_id = b.user_badge_id;
+                                            let image_url = b
+                                                .image_url
+                                                .as_deref()
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                                .map(&normalize_badge_image_url);
+                                            let icon_visual = if let Some(url) = image_url {
+                                                img(url)
+                                                    .w(px(26.))
+                                                    .h(px(26.))
+                                                    .object_fit(ObjectFit::Contain)
+                                                    .into_any_element()
+                                            } else if let Some(glyph) = render_fa_glyph(
+                                                b.icon.as_deref(),
+                                                px(18.),
+                                                tier_accent,
+                                            ) {
+                                                glyph
+                                            } else {
+                                                let lucide = resolve_fa_icon(b.icon.as_deref())
+                                                    .unwrap_or(LucideIcon::Star);
+                                                Icon::new(lucide)
+                                                    .size(px(17.))
+                                                    .text_color(tier_accent)
+                                                    .into_any_element()
+                                            };
 
-                                    v_flex()
-                                        .id(("profile-badge-card", ub_id as usize))
-                                        .w(px(272.))
-                                        .p_3()
-                                        .gap_1p5()
-                                        .rounded(px(10.))
-                                        .bg(palette.background)
-                                        .border_1()
-                                        .border_color(if b.is_favorite {
-                                            palette.accent.opacity(0.6)
-                                        } else {
-                                            palette.border.opacity(0.7)
-                                        })
-                                        .child(
-                                            h_flex()
-                                                .items_center()
+                                            v_flex()
+                                                .id(("profile-badge-card", ub_id as usize))
+                                                .flex_1()
+                                                .min_w_0()
+                                                .min_h(px(116.))
                                                 .justify_between()
+                                                .p_3()
                                                 .gap_2()
+                                                .rounded(px(10.))
+                                                .bg(palette.background)
+                                                .border_1()
+                                                .border_color(if b.is_favorite {
+                                                    palette.accent.opacity(0.6)
+                                                } else {
+                                                    palette.border.opacity(0.7)
+                                                })
                                                 .child(
-                                                    h_flex()
-                                                        .items_center()
-                                                        .gap_2p5()
-                                                        .min_w_0()
-                                                        .flex_1()
+                                                    v_flex()
+                                                        .gap_1p5()
                                                         .child(
-                                                            div()
-                                                                .w(px(34.))
-                                                                .h(px(34.))
-                                                                .flex_shrink_0()
-                                                                .rounded(px(8.))
-                                                                .bg(tier_accent.opacity(0.14))
-                                                                .border_1()
-                                                                .border_color(
-                                                                    tier_accent.opacity(0.32),
-                                                                )
-                                                                .flex()
+                                                            h_flex()
                                                                 .items_center()
-                                                                .justify_center()
-                                                                .child(icon_visual),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .truncate()
-                                                                .text_size(px(13.5))
-                                                                .font_semibold()
-                                                                .text_color(palette.text_primary)
-                                                                .child(b.name.clone()),
-                                                        )
-                                                        .when(b.count > 1, |row| {
-                                                            row.child(
-                                                                div()
-                                                                    .px_1p5()
-                                                                    .py(px(1.))
-                                                                    .rounded(px(5.))
-                                                                    .bg(palette.surface2)
-                                                                    .text_size(px(11.))
-                                                                    .text_color(
-                                                                        palette.text_secondary,
+                                                                .justify_between()
+                                                                .gap_2()
+                                                                .child(
+                                                                    h_flex()
+                                                                        .items_center()
+                                                                        .gap_2p5()
+                                                                        .min_w_0()
+                                                                        .flex_1()
+                                                                        .child(
+                                                                            div()
+                                                                                .w(px(34.))
+                                                                                .h(px(34.))
+                                                                                .flex_shrink_0()
+                                                                                .rounded(px(8.))
+                                                                                .bg(tier_accent.opacity(0.14))
+                                                                                .border_1()
+                                                                                .border_color(
+                                                                                    tier_accent.opacity(0.32),
+                                                                                )
+                                                                                .flex()
+                                                                                .items_center()
+                                                                                .justify_center()
+                                                                                .child(icon_visual),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .truncate()
+                                                                                .text_size(px(13.5))
+                                                                                .font_semibold()
+                                                                                .text_color(palette.text_primary)
+                                                                                .child(b.name.clone()),
+                                                                        )
+                                                                        .when(b.count > 1, |row| {
+                                                                            row.child(
+                                                                                div()
+                                                                                    .flex_shrink_0()
+                                                                                    .px_1p5()
+                                                                                    .py(px(1.))
+                                                                                    .rounded(px(5.))
+                                                                                    .bg(palette.surface2)
+                                                                                    .text_size(px(11.))
+                                                                                    .text_color(
+                                                                                        palette.text_secondary,
+                                                                                    )
+                                                                                    .child(format!("×{}", b.count)),
+                                                                            )
+                                                                        }),
+                                                                )
+                                                                .when(is_self && b.can_favorite, |row| {
+                                                                    row.child(
+                                                                        Button::new((
+                                                                            "profile-badge-fav-btn",
+                                                                            ub_id as usize,
+                                                                        ))
+                                                                        .ghost()
+                                                                        .small()
+                                                                        .icon(LucideIcon::Star)
+                                                                        .label(if b.is_favorite {
+                                                                            "已展示"
+                                                                        } else {
+                                                                            "展示"
+                                                                        })
+                                                                        .tooltip("切换是否在资料卡片置顶展示该徽章")
+                                                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                                                            view.toggle_badge_favorite(ub_id, cx);
+                                                                        })),
                                                                     )
-                                                                    .child(format!("×{}", b.count)),
+                                                                }),
+                                                        )
+                                                        .when(!b.description.trim().is_empty(), |col| {
+                                                            col.child(
+                                                                div()
+                                                                    .text_size(px(12.))
+                                                                    .line_height(px(17.))
+                                                                    .text_color(palette.text_secondary)
+                                                                    .child(b.description.clone()),
                                                             )
                                                         }),
                                                 )
-                                                .when(is_self && b.can_favorite, |row| {
-                                                    row.child(
-                                                        Button::new((
-                                                            "profile-badge-fav-btn",
-                                                            ub_id as usize,
-                                                        ))
-                                                        .ghost()
-                                                        .small()
-                                                        .icon(LucideIcon::Star)
-                                                        .label(if b.is_favorite {
-                                                            "已展示"
-                                                        } else {
-                                                            "展示"
-                                                        })
-                                                        .tooltip("切换是否在资料卡片置顶展示该徽章")
-                                                        .on_click(cx.listener(move |view, _, _, cx| {
-                                                            view.toggle_badge_favorite(ub_id, cx);
-                                                        })),
-                                                    )
-                                                }),
-                                        )
-                                        .when(!b.description.trim().is_empty(), |col| {
-                                            col.child(
-                                                div()
-                                                    .text_size(px(12.))
-                                                    .text_color(palette.text_secondary)
-                                                    .child(b.description.clone()),
-                                            )
-                                        })
-                                        .child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .text_color(palette.text_muted)
-                                                .child(format!(
-                                                    "获得于 {} · 全站 {} 人拥有",
-                                                    format_relative_cn(&b.granted_at),
-                                                    format_compact_count(b.grant_count)
-                                                )),
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .text_color(palette.text_muted)
+                                                        .child(format!(
+                                                            "获得于 {} · 全站 {} 人拥有",
+                                                            format_relative_cn(&b.granted_at),
+                                                            format_compact_count(b.grant_count)
+                                                        )),
+                                                )
+                                                .into_any_element()
+                                        }))
+                                        .children(
+                                            (0..empty_slots)
+                                                .map(|_| div().flex_1().min_w_0().into_any_element()),
                                         )
                                 })),
                         ),

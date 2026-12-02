@@ -1,8 +1,8 @@
 //! 公共桌面 UI 原语：真圆形头像、板块图标映射与紧凑数字缩写。
 
 use gpui_kit::{
-    AnyElement, AnyView, App, Hsla, IntoElement, ObjectFit, ParentElement as _, Pixels,
-    SharedString, StyleRefinement, Styled, StyledImage as _, Window,
+    AnyElement, AnyView, App, FontWeight, Hsla, IntoElement, ObjectFit, ParentElement as _,
+    Pixels, SharedString, StyleRefinement, Styled, StyledImage as _, Window,
     assets::IconName as LucideIcon,
     component::{
         Icon, StyledExt as _,
@@ -252,8 +252,46 @@ pub(crate) fn resolve_fa_icon(raw: Option<&str>) -> Option<LucideIcon> {
 }
 
 /// 判断板块是否拥有可识别图标、上传 Logo 或私密锁标志（无汉字回退）。
+/// 使用内置 FontAwesome 7 Free 字体渲染真实矢量图标；未收录图标名返回 `None` 以便回退。
+pub(crate) fn render_fa_glyph(
+    raw: Option<&str>,
+    size: Pixels,
+    color: Hsla,
+) -> Option<AnyElement> {
+    let spec = super::fa_icons::lookup_fa_icon(raw)?;
+    let glyph = spec.glyph()?;
+    let cfg = crate::theme::fa_font_config();
+    let (family, weight) = match spec.style {
+        super::fa_icons::FaStyle::Solid => (
+            cfg.solid_family,
+            if cfg.solid_weight_black {
+                FontWeight::BLACK
+            } else {
+                FontWeight::NORMAL
+            },
+        ),
+        super::fa_icons::FaStyle::Regular => (cfg.regular_family, FontWeight::NORMAL),
+        super::fa_icons::FaStyle::Brands => (cfg.brands_family, FontWeight::NORMAL),
+    };
+    Some(
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .font_family(family)
+            .font_weight(weight)
+            .text_size(size)
+            .line_height(size)
+            .text_color(color)
+            .child(glyph)
+            .into_any_element(),
+    )
+}
+
 pub(crate) fn has_category_mark(cat: &SiteCategory) -> bool {
-    resolve_fa_icon(cat.icon.as_deref()).is_some()
+    super::fa_icons::lookup_fa_icon(cat.icon.as_deref()).is_some()
+        || resolve_fa_icon(cat.icon.as_deref()).is_some()
         || cat
             .uploaded_logo_url
             .as_deref()
@@ -261,12 +299,16 @@ pub(crate) fn has_category_mark(cat: &SiteCategory) -> bool {
         || cat.read_restricted
 }
 
-/// 按与 CFluxDo 一致的优先级渲染板块图标：`icon` 矢量 → `uploaded_logo` 原图 → 私密锁 → 纯净彩色圆点。
+/// 按与 CFluxDo 一致的优先级渲染板块图标：FA7 矢量图标 → Lucide 回退 → `uploaded_logo` 原图 → 私密锁 → 纯净彩色圆点。
 pub(crate) fn render_category_icon(
     cat: &SiteCategory,
     color: Hsla,
     size: Pixels,
 ) -> AnyElement {
+    if let Some(el) = render_fa_glyph(cat.icon.as_deref(), size * 0.88, color) {
+        return el;
+    }
+
     if let Some(icon) = resolve_fa_icon(cat.icon.as_deref()) {
         return Icon::new(icon)
             .size(size * 0.88)
