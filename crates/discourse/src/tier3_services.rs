@@ -20,17 +20,17 @@ use linuxdo_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tracing::{debug, warn};
 use url::Url;
 use wreq::{
     Method,
-    header::{
-        ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, HeaderMap, HeaderValue, ORIGIN, REFERER, USER_AGENT,
-    },
+    header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue, ORIGIN, REFERER, USER_AGENT},
 };
 
 use crate::{
-    client::{DiscourseClient, extract_response_meta},
+    client::{DiscourseClient, extract_response_meta, sanitize_url_for_log, summarize_body_for_log},
     error::DiscourseError,
+    scheduler::RequestPriority,
 };
 
 fn http_status_err(status: u16, msg: impl Into<String>) -> DiscourseError {
@@ -841,17 +841,17 @@ impl DiscourseClient {
         url: &str,
         origin: &str,
     ) -> Result<String, DiscourseError> {
+        let _permit = self
+            .acquire_scheduler_permit_for_tier3(RequestPriority::Normal)
+            .await?;
         let http = self.clone_main_http_for_tier3();
-        let (ua, lang) = self.current_ua_and_lang_for_tier3();
-        let mut builder = http
-            .get(url)
-            .header(USER_AGENT, ua)
+        let mut builder = self
+            .apply_browser_identity_headers_for_tier3(http.get(url), Some("u=1, i"))
             .header(ACCEPT, "application/json, text/plain, */*")
-            .header(ACCEPT_LANGUAGE, lang)
-            .header("X-Requested-With", "XMLHttpRequest");
-        if let Ok(orig) = wreq::header::HeaderValue::from_str(origin) {
-            builder = builder.header(ORIGIN, orig);
-        }
+            .header("X-Requested-With", "XMLHttpRequest")
+            .header("Sec-Fetch-Site", "same-origin")
+            .header("Sec-Fetch-Mode", "cors")
+            .header("Sec-Fetch-Dest", "empty");
         if let Ok(refr) = wreq::header::HeaderValue::from_str(&format!("{origin}/")) {
             builder = builder.header(REFERER, refr);
         }
@@ -861,21 +861,15 @@ impl DiscourseClient {
             .await
             .map_err(|e| DiscourseError::Network(e.to_string()))?;
         let status = resp.status().as_u16();
-        let (cf_mitigated, content_type, retry_after) = extract_response_meta(&resp);
+        let meta = extract_response_meta(&resp);
         let text = resp
             .text()
             .await
             .map_err(|e| DiscourseError::Network(e.to_string()))?;
 
-        if let Some(err) = self.check_tier3_cf_challenge(
-            &Method::GET,
-            url,
-            status,
-            cf_mitigated.as_deref(),
-            content_type.as_deref(),
-            retry_after,
-            &text,
-        ) {
+        if let Some(err) =
+            self.check_tier3_cf_challenge(&Method::GET, url, status, &meta, &text)
+        {
             return Err(err);
         }
         if status == 401 || status == 403 {
@@ -884,12 +878,30 @@ impl DiscourseClient {
                 "子站点尚未完成 OAuth 授权，请在顶部生态卡片点击「连接授权」或使用内置浏览器授权",
             ));
         }
+        let safe_url = sanitize_url_for_log(url);
+        if status == 429 {
+            let preview = summarize_body_for_log(&text);
+            warn!(
+                url = %safe_url,
+                cf_mitigated = ?meta.cf_mitigated,
+                content_type = ?meta.content_type,
+                retry_after = ?meta.retry_after,
+                cf_ray = ?meta.cf_ray,
+                server = ?meta.server,
+                body_preview = %preview,
+                "生态子站接口触发 429 速率限制"
+            );
+            return Err(DiscourseError::RateLimited {
+                retry_after_secs: meta.retry_after,
+            });
+        }
         if !(200..300).contains(&status) {
             return Err(http_status_err(
                 status,
                 text.chars().take(200).collect::<String>(),
             ));
         }
+        debug!(url = %safe_url, status, "生态子站接口请求完成");
         Ok(text)
     }
 

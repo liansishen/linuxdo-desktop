@@ -10962,7 +10962,7 @@ impl WorkspaceView {
             .is_some_and(|t| t.posts_count > active.data.posts_count);
         let elapsed = active.last_synced_at.elapsed();
         let should_sync =
-            (list_has_more && elapsed >= Duration::from_secs(5)) || elapsed >= Duration::from_secs(30);
+            (list_has_more && elapsed >= Duration::from_secs(5)) || elapsed >= Duration::from_secs(120);
         if !should_sync {
             return;
         }
@@ -10973,7 +10973,13 @@ impl WorkspaceView {
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let res = spawn_tokio(&tokio_rt, async move {
-                client.fetch_topic_detail(topic_id, Some(near_post)).await
+                client
+                    .fetch_topic_detail_with_priority(
+                        topic_id,
+                        Some(near_post),
+                        linuxdo_discourse::RequestPriority::Low,
+                    )
+                    .await
             })
             .await
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));

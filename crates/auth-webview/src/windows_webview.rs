@@ -384,12 +384,7 @@ pub(crate) fn run_webview_auth_win32(
                 | AuthMode::WebBrowser { .. }
         )
     {
-        inject_cookies_into_webview(
-            &webview,
-            site_origin,
-            injected_cookies,
-            mode.is_cf_challenge(),
-        );
+        inject_cookies_into_webview(&webview, site_origin, injected_cookies);
     }
 
     // 顺序屏障：确保前面清理/注入的 Cookie 已落地后再读取初始基线并触发导航
@@ -915,12 +910,11 @@ fn clear_cf_clearance_cookie(
     }
 }
 
-/// 将内存会话中的 Cookie 预注入到 WebView2 CookieManager，确保弹窗（如过盾/生态站/网页视图）启动时带登录态
+/// 将内存会话中的非 CF 过盾 Cookie 预注入到 WebView2 CookieManager，始终保持 `cf_clearance` 从 WebView2 单向流出。
 fn inject_cookies_into_webview(
     webview: &ICoreWebView2,
     site_origin: &str,
     cookies: &[StoredCookie],
-    skip_cf_clearance: bool,
 ) {
     if cookies.is_empty() {
         return;
@@ -938,7 +932,8 @@ fn inject_cookies_into_webview(
         if c.name.trim().is_empty() || c.value.is_empty() {
             continue;
         }
-        if skip_cf_clearance && c.name.eq_ignore_ascii_case("cf_clearance") {
+        let lower_name = c.name.trim().to_ascii_lowercase();
+        if lower_name == "cf_clearance" || lower_name.starts_with("cf_chl_") {
             continue;
         }
         let domain = if c.domain.trim().is_empty() {
@@ -978,8 +973,8 @@ fn inject_cookies_into_webview(
     }
     debug!(
         injected,
-        skip_cf_clearance,
-        "已向 WebView2 CookieManager 预注入会话 Cookie"
+        cf_one_way_only = true,
+        "已向 WebView2 CookieManager 预注入会话 Cookie（跳过 cf_clearance）"
     );
 }
 

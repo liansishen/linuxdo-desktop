@@ -12,7 +12,8 @@ use url::Url;
 use wreq::{
     Client, Method,
     header::{
-        ACCEPT, ACCEPT_LANGUAGE, HeaderMap, HeaderValue, LOCATION, ORIGIN, REFERER, USER_AGENT,
+        ACCEPT, ACCEPT_ENCODING, ACCEPT_LANGUAGE, HeaderMap, HeaderValue, LOCATION, ORIGIN,
+        OrigHeaderMap, REFERER, USER_AGENT,
     },
 };
 use wreq_util::{Emulation, Platform, Profile};
@@ -49,6 +50,7 @@ use crate::{
 
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
 const DEFAULT_ACCEPT_LANGUAGE: &str = "zh-CN,zh;q=0.9,en;q=0.8";
+const BROWSER_ACCEPT_ENCODING: &str = "gzip, deflate, br, zstd";
 const CSRF_FAILURE_COOLDOWN: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -108,6 +110,190 @@ fn parse_ua_major(ua: &str, token: &str) -> Option<u32> {
     } else {
         digits.parse::<u32>().ok()
     }
+}
+
+/// 由真实 Chromium/Edge User-Agent 推导出的低熵 Client Hints 请求头。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientHints {
+    pub sec_ch_ua: String,
+    pub sec_ch_ua_mobile: &'static str,
+    pub sec_ch_ua_platform: &'static str,
+}
+
+/// 严格按 Chromium GREASE 规则从真实 UA 主版本号推导 `sec-ch-ua*` 三件套。
+pub fn build_client_hints(user_agent: &str) -> Option<ClientHints> {
+    let major = parse_ua_major(user_agent, "Chrome/")?;
+    let brand = if user_agent.contains("Edg/") {
+        "Microsoft Edge"
+    } else {
+        "Google Chrome"
+    };
+    const GREASEY_CHARS: [&str; 11] = [" ", "(", ":", "-", ".", "/", ")", ";", "=", "?", "_"];
+    const GREASED_VERSIONS: [&str; 3] = ["8", "99", "24"];
+    const ORDERS: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let m = major as usize;
+    let greasey_brand = format!(
+        "Not{}A{}Brand",
+        GREASEY_CHARS[m % GREASEY_CHARS.len()],
+        GREASEY_CHARS[(m + 1) % GREASEY_CHARS.len()],
+    );
+    let greasey_ver = GREASED_VERSIONS[m % GREASED_VERSIONS.len()];
+    let order = ORDERS[m % ORDERS.len()];
+    let mut slots = [String::new(), String::new(), String::new()];
+    slots[order[0]] = format!(r#""{greasey_brand}";v="{greasey_ver}""#);
+    slots[order[1]] = format!(r#""Chromium";v="{major}""#);
+    slots[order[2]] = format!(r#""{brand}";v="{major}""#);
+
+    let sec_ch_ua_mobile = if user_agent.contains(" Mobile") {
+        "?1"
+    } else {
+        "?0"
+    };
+    let sec_ch_ua_platform = if user_agent.contains("Windows") {
+        r#""Windows""#
+    } else if user_agent.contains("Macintosh") {
+        r#""macOS""#
+    } else if user_agent.contains("Android") {
+        r#""Android""#
+    } else if user_agent.contains("CrOS") {
+        r#""Chrome OS""#
+    } else if user_agent.contains("Linux") {
+        r#""Linux""#
+    } else {
+        r#""Windows""#
+    };
+
+    Some(ClientHints {
+        sec_ch_ua: slots.join(", "),
+        sec_ch_ua_mobile,
+        sec_ch_ua_platform,
+    })
+}
+
+/// 构造对齐 Chromium/Edge 网络栈的标准 HTTP/2 请求头排列顺序。
+fn build_chromium_orig_headers() -> OrigHeaderMap {
+    let mut map = OrigHeaderMap::new();
+    for name in [
+        "content-length",
+        "sec-ch-ua",
+        "sec-ch-ua-mobile",
+        "sec-ch-ua-platform",
+        "upgrade-insecure-requests",
+        "user-agent",
+        "accept",
+        "content-type",
+        "x-csrf-token",
+        "x-requested-with",
+        "discourse-present",
+        "discourse-track-view",
+        "discourse-track-view-topic-id",
+        "x-silence-logger",
+        "dont-chunk",
+        "x-shared-session-key",
+        "origin",
+        "sec-fetch-site",
+        "sec-fetch-mode",
+        "sec-fetch-user",
+        "sec-fetch-dest",
+        "referer",
+        "accept-encoding",
+        "accept-language",
+        "cookie",
+        "priority",
+    ] {
+        map.insert(name);
+    }
+    map
+}
+
+/// 为请求注入与当前真实浏览器 UA 一致的身份头、`Client Hints`、`Accept-Encoding` 与可选 `priority`。
+fn apply_browser_identity_headers(
+    mut builder: wreq::RequestBuilder,
+    ua: &str,
+    accept_lang: &str,
+    priority: Option<&'static str>,
+) -> wreq::RequestBuilder {
+    builder = builder
+        .header(USER_AGENT, ua)
+        .header(ACCEPT_LANGUAGE, accept_lang)
+        .header(ACCEPT_ENCODING, HeaderValue::from_static(BROWSER_ACCEPT_ENCODING));
+    if let Some(hints) = build_client_hints(ua) {
+        if let Ok(v) = HeaderValue::from_str(&hints.sec_ch_ua) {
+            builder = builder.header("sec-ch-ua", v);
+        }
+        builder = builder
+            .header("sec-ch-ua-mobile", HeaderValue::from_static(hints.sec_ch_ua_mobile))
+            .header(
+                "sec-ch-ua-platform",
+                HeaderValue::from_static(hints.sec_ch_ua_platform),
+            );
+    }
+    if let Some(prio) = priority {
+        builder = builder.header("priority", HeaderValue::from_static(prio));
+    }
+    builder
+}
+
+fn registrable_domain_key(host: &str) -> Option<String> {
+    let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if clean.is_empty() || clean.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    let parts: Vec<&str> = clean.split('.').collect();
+    if parts.len() <= 2 {
+        return Some(clean);
+    }
+    const SECOND_LEVEL_PUBLIC_SUFFIXES: [&str; 10] = [
+        "co", "com", "net", "org", "edu", "gov", "ac", "mil", "ne", "or",
+    ];
+    let tail_len = if parts.len() >= 3
+        && parts[parts.len() - 1].len() == 2
+        && SECOND_LEVEL_PUBLIC_SUFFIXES.contains(&parts[parts.len() - 2])
+    {
+        3
+    } else {
+        2
+    };
+    Some(parts[parts.len() - tail_len..].join("."))
+}
+
+/// 按 Fetch 规范推导 `Sec-Fetch-Site`（区分同源、同站子域与跨站 CDN/长轮询域名）。
+fn compute_sec_fetch_site(target_url: &str, base_url: &str) -> &'static str {
+    let Ok(target) = Url::parse(target_url) else {
+        return "same-origin";
+    };
+    let Ok(base) = Url::parse(base_url) else {
+        return "same-origin";
+    };
+    let Some(t_host) = target.host_str().map(str::to_ascii_lowercase) else {
+        return "same-origin";
+    };
+    let Some(b_host) = base.host_str().map(str::to_ascii_lowercase) else {
+        return "same-origin";
+    };
+    if target.scheme().eq_ignore_ascii_case(base.scheme())
+        && t_host == b_host
+        && target.port_or_known_default() == base.port_or_known_default()
+    {
+        return "same-origin";
+    }
+    if target.scheme().eq_ignore_ascii_case(base.scheme())
+        && let (Some(tk), Some(bk)) = (
+            registrable_domain_key(&t_host),
+            registrable_domain_key(&b_host),
+        )
+        && tk == bk
+    {
+        return "same-site";
+    }
+    "cross-site"
 }
 
 /// 根据真实浏览器 User-Agent 主版本选择最接近的 BoringSSL + HTTP/2 指纹预设。
@@ -193,6 +379,7 @@ fn build_single_client(
 ) -> Result<Client, DiscourseError> {
     let mut builder = Client::builder()
         .emulation(build_emulation_for_profile(profile))
+        .orig_headers(build_chromium_orig_headers())
         .timeout(Duration::from_secs(timeout_secs))
         .connect_timeout(Duration::from_secs(10));
     if let Some(store) = cookie_store {
@@ -473,9 +660,20 @@ impl DiscourseClient {
             self.set_accept_language(lang);
         }
         if !session.user_agent.trim().is_empty() {
+            let ua_changed = self
+                .inner
+                .user_agent
+                .read()
+                .map(|prev| prev.as_str() != session.user_agent.as_str())
+                .unwrap_or(true);
             if let Ok(mut ua) = self.inner.user_agent.write() {
                 *ua = session.user_agent.clone();
             }
+            let ua_major = parse_ua_major(&session.user_agent, "Edg/")
+                .or_else(|| parse_ua_major(&session.user_agent, "Chrome/"));
+            let sec_ch_ua = build_client_hints(&session.user_agent)
+                .map(|h| h.sec_ch_ua)
+                .unwrap_or_default();
             let target_profile = resolve_browser_emulation(&session.user_agent);
             let current_profile = self
                 .inner
@@ -514,13 +712,22 @@ impl DiscourseClient {
                         }
                         info!(
                             ?target_profile,
-                            "已按 WebView2 真实 UA 同步浏览器 TLS/HTTP2 指纹"
+                            ?ua_major,
+                            sec_ch_ua = %sec_ch_ua,
+                            "已按 WebView2 真实 UA 同步浏览器 TLS/HTTP2 指纹与 Client Hints"
                         );
                     }
                     Err(err) => {
                         warn!("按 UA 更新浏览器 TLS 指纹客户端失败（保留现有实例）: {err}");
                     }
                 }
+            } else if ua_changed {
+                debug!(
+                    ?current_profile,
+                    ?ua_major,
+                    sec_ch_ua = %sec_ch_ua,
+                    "已按 WebView2 真实 UA 同步动态 Client Hints"
+                );
             }
         }
         if let Ok(mut csrf) = self.inner.csrf_token.write() {
@@ -667,13 +874,18 @@ impl DiscourseClient {
         let accept_lang = self.accept_language();
         self.inner.scheduler.record_direct_request();
         let http_no_redirect = self.http_no_redirect();
-        let mut builder = http_no_redirect
-            .post(&url)
-            .header(USER_AGENT, ua)
-            .header(ACCEPT, "application/json, text/javascript, */*; q=0.01")
-            .header(ACCEPT_LANGUAGE, accept_lang)
-            .header("X-Requested-With", "XMLHttpRequest")
-            .header("X-CSRF-Token", csrf);
+        let mut builder = apply_browser_identity_headers(
+            http_no_redirect.post(&url),
+            &ua,
+            &accept_lang,
+            Some("u=1, i"),
+        )
+        .header(ACCEPT, "application/json, text/javascript, */*; q=0.01")
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("Sec-Fetch-Mode", "cors")
+        .header("Sec-Fetch-Dest", "empty")
+        .header("X-Requested-With", "XMLHttpRequest")
+        .header("X-CSRF-Token", csrf);
 
         if let Ok(ref_val) = HeaderValue::from_str(&format!("{}/", self.inner.base_url)) {
             builder = builder.header(REFERER, ref_val);
@@ -688,7 +900,7 @@ impl DiscourseClient {
             .map_err(|e| DiscourseError::Network(e.to_string()))?;
 
         let status = resp.status().as_u16();
-        let (cf_mitigated, content_type, retry_after) = extract_response_meta(&resp);
+        let meta = extract_response_meta(&resp);
         let text = resp
             .text()
             .await
@@ -700,9 +912,7 @@ impl DiscourseClient {
             &safe_url,
             &url,
             status,
-            cf_mitigated.as_deref(),
-            content_type.as_deref(),
-            retry_after,
+            &meta,
             &text,
         ) {
             return Err(err);
@@ -714,9 +924,21 @@ impl DiscourseClient {
         }
 
         if status == 429 {
-            self.inner.scheduler.report_rate_limited(retry_after);
+            self.inner.scheduler.report_rate_limited(meta.retry_after);
+            let preview = summarize_body_for_log(&text);
+            warn!(
+                method = "POST",
+                url = %safe_url,
+                cf_mitigated = ?meta.cf_mitigated,
+                content_type = ?meta.content_type,
+                retry_after = ?meta.retry_after,
+                cf_ray = ?meta.cf_ray,
+                server = ?meta.server,
+                body_preview = %preview,
+                "OTP 接口触发 429 速率限制"
+            );
             return Err(DiscourseError::RateLimited {
-                retry_after_secs: retry_after,
+                retry_after_secs: meta.retry_after,
             });
         }
         if status == 401 || status == 403 || (300..400).contains(&status) {
@@ -870,11 +1092,22 @@ impl DiscourseClient {
             .map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
-    /// 拉取指定话题详情（可选指定目标楼层号）。
+    /// 拉取指定话题详情（可选指定目标楼层号，默认常规优先级）。
     pub async fn fetch_topic_detail(
         &self,
         topic_id: u64,
         post_number: Option<u32>,
+    ) -> Result<TopicDetailData, DiscourseError> {
+        self.fetch_topic_detail_with_priority(topic_id, post_number, RequestPriority::Normal)
+            .await
+    }
+
+    /// 按指定调度优先级拉取指定话题详情（后台静默同步可用 `Low` 避免与前景抢占）。
+    pub async fn fetch_topic_detail_with_priority(
+        &self,
+        topic_id: u64,
+        post_number: Option<u32>,
+        priority: RequestPriority,
     ) -> Result<TopicDetailData, DiscourseError> {
         let mut url = match post_number {
             Some(no) => format!("{}/t/{topic_id}/{no}.json", self.inner.base_url),
@@ -889,7 +1122,7 @@ impl DiscourseClient {
         }
 
         let (_status, text) = self
-            .send_text_allow_statuses(Method::GET, &url, Some(extra), None, &[])
+            .send_text_with_priority(Method::GET, &url, Some(extra), None, &[], Some(priority))
             .await?;
         parse_topic_detail_json(&text, &self.inner.base_url).map_err(|e| {
             let preview: String = text.chars().take(120).collect();
@@ -2701,26 +2934,28 @@ impl DiscourseClient {
         } else {
             self.http_cdn()
         };
-        let mut req = http
-            .get(target_url)
-            .header(USER_AGENT, ua)
-            .header(ACCEPT_LANGUAGE, accept_lang)
-            .header(
-                ACCEPT,
-                HeaderValue::from_static(
-                    "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
-                ),
-            )
-            .header("Sec-Fetch-Dest", HeaderValue::from_static("image"))
-            .header("Sec-Fetch-Mode", HeaderValue::from_static("no-cors"))
-            .header(
-                "Sec-Fetch-Site",
-                HeaderValue::from_static(if same_origin {
-                    "same-origin"
-                } else {
-                    "cross-site"
-                }),
-            );
+        let mut req = apply_browser_identity_headers(
+            http.get(target_url),
+            &ua,
+            &accept_lang,
+            Some("i"),
+        )
+        .header(
+            ACCEPT,
+            HeaderValue::from_static(
+                "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+            ),
+        )
+        .header("Sec-Fetch-Dest", HeaderValue::from_static("image"))
+        .header("Sec-Fetch-Mode", HeaderValue::from_static("no-cors"))
+        .header(
+            "Sec-Fetch-Site",
+            HeaderValue::from_static(if same_origin {
+                "same-origin"
+            } else {
+                "cross-site"
+            }),
+        );
 
         if is_site_or_configured_cdn(target_url, &self.inner.base_url, cdn_cfg)
             && let Ok(ref_val) = HeaderValue::from_str(&format!("{}/", self.inner.base_url))
@@ -2945,34 +3180,72 @@ impl DiscourseClient {
         let extra_site = extra_headers
             .and_then(|h| h.get("sec-fetch-site"))
             .and_then(|v| v.to_str().ok());
+        let has_extra_accept = extra_headers.is_some_and(|h| h.contains_key(ACCEPT));
+        let has_extra_priority = extra_headers.is_some_and(|h| h.contains_key("priority"));
+        let has_extra_dest = extra_headers.is_some_and(|h| h.contains_key("sec-fetch-dest"));
+        let has_extra_mode = extra_headers.is_some_and(|h| h.contains_key("sec-fetch-mode"));
+        let has_extra_user = extra_headers.is_some_and(|h| h.contains_key("sec-fetch-user"));
+        let has_extra_upgrade =
+            extra_headers.is_some_and(|h| h.contains_key("upgrade-insecure-requests"));
+        let has_extra_present = extra_headers.is_some_and(|h| h.contains_key("discourse-present"));
+        let has_extra_xhr = extra_headers.is_some_and(|h| h.contains_key("x-requested-with"));
+        let has_extra_referer = extra_headers.is_some_and(|h| h.contains_key(REFERER));
+        let has_extra_origin = extra_headers.is_some_and(|h| h.contains_key(ORIGIN));
 
-        let mut builder = http_client
-            .request(method.clone(), url)
-            .header(USER_AGENT, ua)
-            .header(ACCEPT_LANGUAGE, accept_lang);
+        let default_prio = if has_extra_priority {
+            None
+        } else if is_html_doc {
+            Some("u=0, i")
+        } else {
+            Some("u=1, i")
+        };
 
-        if !extra_headers.is_some_and(|h| h.contains_key(ACCEPT)) {
+        let mut builder = apply_browser_identity_headers(
+            http_client.request(method.clone(), url),
+            &ua,
+            &accept_lang,
+            default_prio,
+        );
+
+        if !has_extra_accept {
             builder = builder.header(ACCEPT, "application/json, text/javascript, */*; q=0.01");
         }
         if extra_site.is_none() {
-            builder = builder.header("Sec-Fetch-Site", "same-origin");
+            builder = builder.header(
+                "Sec-Fetch-Site",
+                compute_sec_fetch_site(url, &self.inner.base_url),
+            );
         }
 
         if is_html_doc {
-            builder = builder
-                .header("Sec-Fetch-Dest", "document")
-                .header("Sec-Fetch-Mode", "navigate")
-                .header("Sec-Fetch-User", "?1")
-                .header("Upgrade-Insecure-Requests", "1");
+            if !has_extra_dest {
+                builder = builder.header("Sec-Fetch-Dest", "document");
+            }
+            if !has_extra_mode {
+                builder = builder.header("Sec-Fetch-Mode", "navigate");
+            }
+            if !has_extra_user {
+                builder = builder.header("Sec-Fetch-User", "?1");
+            }
+            if !has_extra_upgrade {
+                builder = builder.header("Upgrade-Insecure-Requests", "1");
+            }
         } else {
-            builder = builder
-                .header("Sec-Fetch-Dest", "empty")
-                .header("Sec-Fetch-Mode", "cors")
-                .header("Discourse-Present", "true")
-                .header("X-Requested-With", "XMLHttpRequest");
+            if !has_extra_dest {
+                builder = builder.header("Sec-Fetch-Dest", "empty");
+            }
+            if !has_extra_mode {
+                builder = builder.header("Sec-Fetch-Mode", "cors");
+            }
+            if !has_extra_present {
+                builder = builder.header("Discourse-Present", "true");
+            }
+            if !has_extra_xhr {
+                builder = builder.header("X-Requested-With", "XMLHttpRequest");
+            }
         }
 
-        if !extra_headers.is_some_and(|h| h.contains_key(REFERER))
+        if !has_extra_referer
             && extra_site != Some("none")
             && let Ok(ref_val) = HeaderValue::from_str(&format!("{}/", self.inner.base_url))
         {
@@ -2980,10 +3253,13 @@ impl DiscourseClient {
         }
 
         if method != Method::GET && method != Method::HEAD {
-            if let Ok(origin_val) = HeaderValue::from_str(&self.inner.base_url) {
+            if !has_extra_origin
+                && let Ok(origin_val) = HeaderValue::from_str(&self.inner.base_url)
+            {
                 builder = builder.header(ORIGIN, origin_val);
             }
-            if let Ok(guard) = self.inner.csrf_token.read()
+            if !extra_headers.is_some_and(|h| h.contains_key("x-csrf-token"))
+                && let Ok(guard) = self.inner.csrf_token.read()
                 && let Some(csrf) = guard.as_deref().filter(|s| !s.is_empty())
                 && let Ok(csrf_val) = HeaderValue::from_str(csrf)
             {
@@ -3034,7 +3310,7 @@ impl DiscourseClient {
         };
 
         let status = resp.status().as_u16();
-        let (cf_mitigated, content_type, retry_after) = extract_response_meta(&resp);
+        let meta = extract_response_meta(&resp);
 
         let text = match resp.text().await {
             Ok(text) => text,
@@ -3049,9 +3325,7 @@ impl DiscourseClient {
             &safe_url,
             url,
             status,
-            cf_mitigated.as_deref(),
-            content_type.as_deref(),
-            retry_after,
+            &meta,
             &text,
         ) {
             return Err(err);
@@ -3067,10 +3341,21 @@ impl DiscourseClient {
             return Err(DiscourseError::Unauthorized);
         }
         if status == 429 {
-            self.inner.scheduler.report_rate_limited(retry_after);
-            warn!(method = %method, url = %safe_url, retry_after = ?retry_after, "接口触发 429 速率限制");
+            self.inner.scheduler.report_rate_limited(meta.retry_after);
+            let preview = summarize_body_for_log(&text);
+            warn!(
+                method = %method,
+                url = %safe_url,
+                cf_mitigated = ?meta.cf_mitigated,
+                content_type = ?meta.content_type,
+                retry_after = ?meta.retry_after,
+                cf_ray = ?meta.cf_ray,
+                server = ?meta.server,
+                body_preview = %preview,
+                "接口触发 429 速率限制"
+            );
             return Err(DiscourseError::RateLimited {
-                retry_after_secs: retry_after,
+                retry_after_secs: meta.retry_after,
             });
         }
 
@@ -3083,28 +3368,37 @@ impl DiscourseClient {
     }
 
     /// 区分普通 CF 挑战（403/503/无证 429）与持证挑战型 429，防止 429 惩罚窗内反复过盾。
-    #[allow(clippy::too_many_arguments)]
     fn classify_cf_challenge_error(
         &self,
         method: &Method,
         safe_url: &str,
         raw_url: &str,
         status: u16,
-        cf_mitigated: Option<&str>,
-        content_type: Option<&str>,
-        retry_after: Option<u64>,
+        meta: &ResponseMeta,
         body: &str,
     ) -> Option<DiscourseError> {
-        if !is_cf_challenge(status, cf_mitigated, content_type, body) {
+        if !is_cf_challenge(
+            status,
+            meta.cf_mitigated.as_deref(),
+            meta.content_type.as_deref(),
+            body,
+        ) {
             return None;
         }
+        let preview = summarize_body_for_log(body);
         if status == 429 && self.has_cf_clearance() {
-            let wait = self.inner.scheduler.report_cf_rate_challenge(retry_after);
+            let wait = self.inner.scheduler.report_cf_rate_challenge(meta.retry_after);
             let wait_secs = wait.as_secs().max(1);
             warn!(
                 method = %method,
                 url = %safe_url,
                 wait_secs,
+                cf_mitigated = ?meta.cf_mitigated,
+                content_type = ?meta.content_type,
+                retry_after = ?meta.retry_after,
+                cf_ray = ?meta.cf_ray,
+                server = ?meta.server,
+                body_preview = %preview,
                 "请求命中 Cloudflare 429 速率质询（已持 cf_clearance），进入冷却并暂停后台请求"
             );
             return Some(DiscourseError::RateLimited {
@@ -3112,9 +3406,20 @@ impl DiscourseClient {
             });
         }
         if status == 429 {
-            self.inner.scheduler.report_rate_limited(retry_after);
+            self.inner.scheduler.report_rate_limited(meta.retry_after);
         }
-        warn!(method = %method, url = %safe_url, status, "请求命中 Cloudflare 挑战");
+        warn!(
+            method = %method,
+            url = %safe_url,
+            status,
+            cf_mitigated = ?meta.cf_mitigated,
+            content_type = ?meta.content_type,
+            retry_after = ?meta.retry_after,
+            cf_ray = ?meta.cf_ray,
+            server = ?meta.server,
+            body_preview = %preview,
+            "请求命中 Cloudflare 挑战"
+        );
         Some(DiscourseError::CfChallenge {
             url: raw_url.to_string(),
             status,
@@ -3165,6 +3470,22 @@ impl DiscourseClient {
         (ua, self.accept_language())
     }
 
+    pub(crate) fn apply_browser_identity_headers_for_tier3(
+        &self,
+        builder: wreq::RequestBuilder,
+        priority: Option<&'static str>,
+    ) -> wreq::RequestBuilder {
+        let (ua, lang) = self.current_ua_and_lang_for_tier3();
+        apply_browser_identity_headers(builder, &ua, &lang, priority)
+    }
+
+    pub(crate) async fn acquire_scheduler_permit_for_tier3(
+        &self,
+        priority: RequestPriority,
+    ) -> Result<SchedulerPermit, DiscourseError> {
+        self.inner.scheduler.acquire(priority).await
+    }
+
     pub(crate) fn build_external_client_for_tier3(
         &self,
         timeout_secs: u64,
@@ -3178,6 +3499,7 @@ impl DiscourseClient {
             .unwrap_or(Profile::Edge148);
         let mut builder = Client::builder()
             .emulation(build_emulation_for_profile(profile))
+            .orig_headers(build_chromium_orig_headers())
             .redirect(wreq::redirect::Policy::limited(10))
             .timeout(Duration::from_secs(timeout_secs))
             .connect_timeout(Duration::from_secs(15));
@@ -3209,10 +3531,47 @@ impl DiscourseClient {
     ) -> Result<(u16, Option<String>, String), DiscourseError> {
         let client = self.http_no_redirect();
         let (ua, lang) = self.current_ua_and_lang_for_tier3();
-        let mut builder = client
-            .request(method.clone(), raw_url)
-            .header(USER_AGENT, ua)
-            .header(ACCEPT_LANGUAGE, lang);
+        let is_xhr = extra_headers
+            .as_ref()
+            .is_some_and(|h| h.contains_key("x-requested-with"))
+            || json_body.is_some();
+        let has_extra_priority = extra_headers
+            .as_ref()
+            .is_some_and(|h| h.contains_key("priority"));
+        let default_prio = if has_extra_priority {
+            None
+        } else if is_xhr {
+            Some("u=1, i")
+        } else {
+            Some("u=0, i")
+        };
+
+        let mut builder = apply_browser_identity_headers(
+            client.request(method.clone(), raw_url),
+            &ua,
+            &lang,
+            default_prio,
+        );
+        if is_xhr {
+            let has_site = extra_headers
+                .as_ref()
+                .is_some_and(|h| h.contains_key("sec-fetch-site"));
+            let has_mode = extra_headers
+                .as_ref()
+                .is_some_and(|h| h.contains_key("sec-fetch-mode"));
+            let has_dest = extra_headers
+                .as_ref()
+                .is_some_and(|h| h.contains_key("sec-fetch-dest"));
+            if !has_site {
+                builder = builder.header("Sec-Fetch-Site", "same-origin");
+            }
+            if !has_mode {
+                builder = builder.header("Sec-Fetch-Mode", "cors");
+            }
+            if !has_dest {
+                builder = builder.header("Sec-Fetch-Dest", "empty");
+            }
+        }
         if let Some(headers) = extra_headers {
             builder = builder.headers(headers);
         }
@@ -3230,22 +3589,15 @@ impl DiscourseClient {
             .get(LOCATION)
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
-        let (cf_mitigated, content_type, retry_after) = extract_response_meta(&resp);
+        let meta = extract_response_meta(&resp);
         let text = resp
             .text()
             .await
             .map_err(|e| DiscourseError::Network(e.to_string()))?;
 
         if !(300..400).contains(&status)
-            && let Some(err) = self.check_tier3_cf_challenge(
-                &method,
-                raw_url,
-                status,
-                cf_mitigated.as_deref(),
-                content_type.as_deref(),
-                retry_after,
-                &text,
-            )
+            && let Some(err) =
+                self.check_tier3_cf_challenge(&method, raw_url, status, &meta, &text)
         {
             return Err(err);
         }
@@ -3253,9 +3605,22 @@ impl DiscourseClient {
             return Err(DiscourseError::Unauthorized);
         }
         if status == 429 {
-            self.inner.scheduler.report_rate_limited(retry_after);
+            self.inner.scheduler.report_rate_limited(meta.retry_after);
+            let safe_url = sanitize_url_for_log(raw_url);
+            let preview = summarize_body_for_log(&text);
+            warn!(
+                method = %method,
+                url = %safe_url,
+                cf_mitigated = ?meta.cf_mitigated,
+                content_type = ?meta.content_type,
+                retry_after = ?meta.retry_after,
+                cf_ray = ?meta.cf_ray,
+                server = ?meta.server,
+                body_preview = %preview,
+                "Tier3 请求触发 429 速率限制"
+            );
             return Err(DiscourseError::RateLimited {
-                retry_after_secs: retry_after,
+                retry_after_secs: meta.retry_after,
             });
         }
         Ok((status, location, text))
@@ -3333,28 +3698,16 @@ impl DiscourseClient {
         )))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn check_tier3_cf_challenge(
         &self,
         method: &Method,
         raw_url: &str,
         status: u16,
-        cf_mitigated: Option<&str>,
-        content_type: Option<&str>,
-        retry_after: Option<u64>,
+        meta: &ResponseMeta,
         text: &str,
     ) -> Option<DiscourseError> {
         let safe_url = sanitize_url_for_log(raw_url);
-        self.classify_cf_challenge_error(
-            method,
-            &safe_url,
-            raw_url,
-            status,
-            cf_mitigated,
-            content_type,
-            retry_after,
-            text,
-        )
+        self.classify_cf_challenge_error(method, &safe_url, raw_url, status, meta, text)
     }
 }
 
@@ -3486,30 +3839,50 @@ fn rewrite_media_url_with_cdn(
     (trimmed.to_string(), false)
 }
 
-fn sanitize_url_for_log(raw: &str) -> String {
+pub(crate) fn sanitize_url_for_log(raw: &str) -> String {
     match Url::parse(raw) {
         Ok(u) => format!("{}://{}{}", u.scheme(), u.host_str().unwrap_or(""), u.path()),
         Err(_) => raw.split('?').next().unwrap_or(raw).to_string(),
     }
 }
 
-pub(crate) fn extract_response_meta(resp: &wreq::Response) -> (Option<String>, Option<String>, Option<u64>) {
-    let cf_mitigated = resp
-        .headers()
-        .get("cf-mitigated")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+pub(crate) fn summarize_body_for_log(body: &str) -> String {
+    let normalized: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    normalized.chars().take(120).collect()
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ResponseMeta {
+    pub cf_mitigated: Option<String>,
+    pub content_type: Option<String>,
+    pub retry_after: Option<u64>,
+    pub cf_ray: Option<String>,
+    pub server: Option<String>,
+}
+
+pub(crate) fn extract_response_meta(resp: &wreq::Response) -> ResponseMeta {
+    let header_str = |name: &str| {
+        resp.headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
+    let cf_mitigated = header_str("cf-mitigated");
+    let content_type = header_str("content-type");
     let retry_after = resp
         .headers()
         .get("retry-after")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok());
-    (cf_mitigated, content_type, retry_after)
+    let cf_ray = header_str("cf-ray");
+    let server = header_str("server");
+    ResponseMeta {
+        cf_mitigated,
+        content_type,
+        retry_after,
+        cf_ray,
+        server,
+    }
 }
 
 #[cfg(test)]
@@ -3634,5 +4007,60 @@ mod tests {
                 }) if s >= 1
             ));
         });
+    }
+
+    #[test]
+    fn builds_matching_chromium_client_hints_for_edge_158() {
+        let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.4370.45";
+        let hints = build_client_hints(ua).expect("Edge 158 UA 应生成 Client Hints");
+        // major=158: m%11=4 ("."), (m+1)%11=5 ("/"), m%3=2 ("24"), m%6=2 ([1, 0, 2])
+        assert_eq!(
+            hints.sec_ch_ua,
+            r#""Chromium";v="158", "Not.A/Brand";v="24", "Microsoft Edge";v="158""#
+        );
+        assert_eq!(hints.sec_ch_ua_mobile, "?0");
+        assert_eq!(hints.sec_ch_ua_platform, r#""Windows""#);
+    }
+
+    #[test]
+    fn builds_matching_chromium_client_hints_for_chrome_131() {
+        let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+        let hints = build_client_hints(ua).expect("Chrome 131 UA 应生成 Client Hints");
+        // major=131: m%11=10 ("_"), (m+1)%11=0 (" "), m%3=2 ("24"), m%6=5 ([2, 1, 0])
+        assert_eq!(
+            hints.sec_ch_ua,
+            r#""Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24""#
+        );
+        assert_eq!(hints.sec_ch_ua_mobile, "?0");
+        assert_eq!(hints.sec_ch_ua_platform, r#""Windows""#);
+    }
+
+    #[test]
+    fn computes_sec_fetch_site_for_same_origin_same_site_and_cross_site() {
+        assert_eq!(
+            compute_sec_fetch_site("https://linux.do/latest.json", "https://linux.do"),
+            "same-origin"
+        );
+        assert_eq!(
+            compute_sec_fetch_site(
+                "https://credit.linux.do/api/v1/oauth/user-info",
+                "https://linux.do"
+            ),
+            "same-site"
+        );
+        assert_eq!(
+            compute_sec_fetch_site(
+                "https://connect.linux.do/oauth2/authorize",
+                "https://linux.do"
+            ),
+            "same-site"
+        );
+        assert_eq!(
+            compute_sec_fetch_site(
+                "https://ping.ldstatic.com/message-bus/abc/poll",
+                "https://linux.do"
+            ),
+            "cross-site"
+        );
     }
 }
