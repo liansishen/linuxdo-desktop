@@ -41,6 +41,8 @@ pub enum AuthMode {
     },
     /// 内置 WebView2 轻量网页浏览窗口（不自动关闭，用户关窗后返回）。
     WebBrowser { url: String, title: String },
+    /// 离线/自包含 HTML 内容预览窗口（供 Mermaid / KaTeX / 音视频播放按需使用，关窗即释放）。
+    HtmlViewer { html: String, title: String },
 }
 
 impl AuthMode {
@@ -117,6 +119,7 @@ pub fn target_url_for_mode(site_origin: &str, mode: &AuthMode) -> String {
                 origin.to_string()
             }
         }
+        AuthMode::HtmlViewer { .. } => "about:blank".to_string(),
     }
 }
 
@@ -531,6 +534,16 @@ mod tests {
                 }
             ),
             "https://github.com/rust-lang/rust"
+        );
+        assert_eq!(
+            target_url_for_mode(
+                "https://linux.do",
+                &AuthMode::HtmlViewer {
+                    html: "<h1>Hi</h1>".to_string(),
+                    title: "Preview".to_string(),
+                }
+            ),
+            "about:blank"
         );
         assert!(is_cf_silent_timeout_err(&anyhow::anyhow!(
             "{CF_SILENT_TIMEOUT_PREFIX} 12s"

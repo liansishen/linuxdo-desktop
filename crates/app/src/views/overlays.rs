@@ -133,6 +133,18 @@ impl WorkspaceView {
             layers.push(scroll_demo);
         }
 
+        if let Some(ai_overlay) = self.render_ai_assistant_overlay(&palette, cx) {
+            layers.push(ai_overlay);
+        }
+
+        if let Some(eco_overlay) = self.render_ecosystem_overlay(&palette, cx) {
+            layers.push(eco_overlay);
+        }
+
+        if let Some(dl_overlay) = self.render_downloads_overlay(&palette, cx) {
+            layers.push(dl_overlay);
+        }
+
         if let Some(toast) = self.render_floating_toast(&palette, cx) {
             layers.push(toast);
         }

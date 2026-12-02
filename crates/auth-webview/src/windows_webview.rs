@@ -142,7 +142,12 @@ impl PopupState {
         }
         let (webview, site_origin) = {
             let mut s = state_rc.borrow_mut();
-            if s.finished.is_some() || matches!(s.mode, AuthMode::WebBrowser { .. }) {
+            if s.finished.is_some()
+                || matches!(
+                    s.mode,
+                    AuthMode::WebBrowser { .. } | AuthMode::HtmlViewer { .. }
+                )
+            {
                 return;
             }
             if s.sampling_in_flight {
@@ -220,7 +225,7 @@ impl PopupState {
                         s.navigations_completed,
                     )
                 }
-                AuthMode::WebBrowser { .. } => false,
+                AuthMode::WebBrowser { .. } | AuthMode::HtmlViewer { .. } => false,
             };
 
             let curr_cf = find_cookie_value(&cookies, "cf_clearance");
@@ -325,7 +330,10 @@ pub(crate) fn run_webview_auth_win32(
     let accept_language = detect_system_accept_language();
 
     // 读取初始 Cookie 快照，确保只在登录或过盾取得新凭据后自动关闭
-    let (initial_cookies, initial_t, initial_cf) = if matches!(mode, AuthMode::WebBrowser { .. }) {
+    let (initial_cookies, initial_t, initial_cf) = if matches!(
+        mode,
+        AuthMode::WebBrowser { .. } | AuthMode::HtmlViewer { .. }
+    ) {
         (Vec::new(), None, None)
     } else {
         let cookies = read_initial_cookies_blocking(&webview, site_origin).unwrap_or_default();
@@ -434,7 +442,10 @@ pub(crate) fn run_webview_auth_win32(
     }
 
     // 启动仅存活于弹窗生命周期的轮询定时器（检测挑战页 JS 自动写 Cookie 与超时/取消控制）
-    if !matches!(mode, AuthMode::WebBrowser { .. }) {
+    if !matches!(
+        mode,
+        AuthMode::WebBrowser { .. } | AuthMode::HtmlViewer { .. }
+    ) {
         let poll_ms = if mode.is_silent_hidden() {
             CF_SILENT_POLL_INTERVAL_MS
         } else {
@@ -445,12 +456,26 @@ pub(crate) fn run_webview_auth_win32(
         }
     }
 
-    let target_url = target_url_for_mode(site_origin, &mode);
-    let url_wide = to_wide_null(&target_url);
+    match &mode {
+        AuthMode::HtmlViewer { html, .. } => {
+            let html_wide = to_wide_null(html);
+            unsafe {
+                webview
+                    .NavigateToString(PCWSTR::from_raw(html_wide.as_ptr()))
+                    .context("加载 WebView2 HTML 内容失败")?;
+            }
+        }
+        _ => {
+            let target_url = target_url_for_mode(site_origin, &mode);
+            let url_wide = to_wide_null(&target_url);
+            unsafe {
+                webview
+                    .Navigate(PCWSTR::from_raw(url_wide.as_ptr()))
+                    .context("导航至目标页面失败")?;
+            }
+        }
+    }
     unsafe {
-        webview
-            .Navigate(PCWSTR::from_raw(url_wide.as_ptr()))
-            .context("导航至目标页面失败")?;
         if !mode.is_silent_hidden() {
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = UpdateWindow(hwnd);
@@ -530,6 +555,13 @@ fn create_auth_window(mode: &AuthMode) -> Result<HWND> {
                 "内置浏览器 - Linux.do Desktop".to_string()
             } else {
                 format!("{title} - 内置浏览器")
+            }
+        }
+        AuthMode::HtmlViewer { title, .. } => {
+            if title.trim().is_empty() {
+                "内容预览 - Linux.do Desktop".to_string()
+            } else {
+                format!("{title} - Linux.do Desktop")
             }
         }
     };
@@ -923,7 +955,10 @@ extern "system" fn auth_window_proc(
         }
         WM_CLOSE => {
             if let Some(state_rc) = borrow_window_state(hwnd) {
-                let is_browser = matches!(state_rc.borrow().mode, AuthMode::WebBrowser { .. });
+                let is_browser = matches!(
+                    state_rc.borrow().mode,
+                    AuthMode::WebBrowser { .. } | AuthMode::HtmlViewer { .. }
+                );
                 if is_browser {
                     {
                         let mut s = state_rc.borrow_mut();

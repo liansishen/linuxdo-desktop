@@ -9063,6 +9063,7 @@ dependencies = [
  "tokio",
  "tokio-btls",
  "tokio-socks",
+ "tokio-util",
  "tower",
  "tower-http",
  "url",

@@ -222,6 +222,55 @@ pub fn delete_account_session(username: &str) -> Result<()> {
     clear_session_for_key(&key)
 }
 
+/// 将任意命名敏感密钥（如 AI API Key）写入 Windows 凭据管理器。
+pub fn save_named_secret(account: &str, value: &str) -> Result<()> {
+    let key = account.trim();
+    if key.is_empty() {
+        bail!("凭据键名不能为空");
+    }
+    let entry = Entry::new(KEYRING_SERVICE, key)
+        .context("初始化 Windows 凭据管理器条目失败")?;
+    entry
+        .set_secret(value.as_bytes())
+        .context("写入密钥至 Windows 凭据管理器失败")?;
+    Ok(())
+}
+
+/// 从 Windows 凭据管理器读取命名敏感密钥；不存在时返回 `Ok(None)`。
+pub fn load_named_secret(account: &str) -> Result<Option<String>> {
+    let key = account.trim();
+    if key.is_empty() {
+        return Ok(None);
+    }
+    let entry = Entry::new(KEYRING_SERVICE, key)
+        .context("初始化 Windows 凭据管理器条目失败")?;
+    match entry.get_secret() {
+        Ok(bytes) => {
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            let text = String::from_utf8(bytes).context("凭据内容不是有效 UTF-8 文本")?;
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(err) => Err(err).context("读取 Windows 凭据管理器密钥失败"),
+    }
+}
+
+/// 从 Windows 凭据管理器删除指定命名密钥；记录不存在时视作成功。
+pub fn delete_named_secret(account: &str) -> Result<()> {
+    let key = account.trim();
+    if key.is_empty() {
+        return Ok(());
+    }
+    clear_session_for_key(key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,5 +375,6 @@ mod tests {
         let decoded_legacy = decode_session_bytes(&legacy_utf16_bytes).unwrap().unwrap();
         assert_eq!(decoded_legacy, decoded_utf8);
         assert!(decode_session_bytes(&[]).unwrap().is_none());
+        assert!(load_named_secret("").unwrap().is_none());
     }
 }

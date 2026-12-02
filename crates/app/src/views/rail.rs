@@ -198,6 +198,49 @@ impl WorkspaceView {
                             view.open_settings_panel(cx);
                         }),
                     ))
+                    .child(self.render_rail_action_button(
+                        "rail-ai-assistant-btn",
+                        LucideIcon::Bot,
+                        "AI 助手",
+                        self.ai_assistant_overlay.open,
+                        RailBadge::None,
+                        palette,
+                        cx.listener(|view, _, window, cx| {
+                            view.open_ai_assistant_overlay(true, Some(window), cx);
+                        }),
+                    ))
+                    .child(self.render_rail_action_button(
+                        "rail-ecosystem-btn",
+                        LucideIcon::Compass,
+                        "生态中心",
+                        self.ecosystem_overlay.open,
+                        RailBadge::None,
+                        palette,
+                        cx.listener(|view, _, _, cx| {
+                            view.open_ecosystem_overlay(
+                                crate::views::tier3_tools::EcosystemTab::Ldc,
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(self.render_rail_action_button(
+                        "rail-downloads-btn",
+                        LucideIcon::Download,
+                        "下载管理",
+                        self.downloads_overlay.open,
+                        {
+                            let n = self.active_downloads_count();
+                            if n > 0 {
+                                RailBadge::Count(n)
+                            } else {
+                                RailBadge::None
+                            }
+                        },
+                        palette,
+                        cx.listener(|view, _, _, cx| {
+                            view.open_downloads_overlay(cx);
+                        }),
+                    ))
                     .child(self.render_rail_cf_button(
                         is_auto_verifying,
                         has_cf_alert,

@@ -10,3 +10,4 @@ pub mod settings;
 pub mod shell;
 pub mod time;
 pub mod tray;
+pub mod updater;

@@ -663,6 +663,38 @@ impl WorkspaceView {
                                         .on_click(cx.listener(|view, _, window, cx| {
                                             view.open_crypto_dialog(window, cx);
                                         })),
+                                )
+                                .child(
+                                    Button::new("composer-ai-polish-btn")
+                                        .ghost()
+                                        .small()
+                                        .disabled(self.composer_ai_loading)
+                                        .icon(LucideIcon::Sparkles)
+                                        .label("AI 润色")
+                                        .tooltip("使用已配置的 AI 模型润色并优化正文 Markdown")
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.run_composer_ai_action(
+                                                crate::views::tier3_tools::ComposerAiMode::Polish,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("composer-ai-translate-btn")
+                                        .ghost()
+                                        .small()
+                                        .disabled(self.composer_ai_loading)
+                                        .icon(LucideIcon::Globe)
+                                        .label("AI 翻译")
+                                        .tooltip("使用已配置的 AI 模型对正文执行中英互译")
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.run_composer_ai_action(
+                                                crate::views::tier3_tools::ComposerAiMode::Translate,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
                                 ),
                         )
                         .when(emoji_picker_open, |bar| {

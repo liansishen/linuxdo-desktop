@@ -6,7 +6,7 @@ use gpui_kit::{
     App, Global, Hsla, Rgba, SharedString, WindowAppearance, px, rgb, rgba,
     component::{Theme, ThemeMode},
 };
-use linuxdo_core::settings::FontPreset;
+use linuxdo_core::settings::{FontPreset, MojianAccent, ThemeSkin};
 
 /// 根据系统窗口外观判断是否属于深色系。
 pub fn is_window_appearance_dark(appearance: WindowAppearance) -> bool {
@@ -50,6 +50,24 @@ impl ClaudePalette {
 
     /// 根据明暗模式及纯黑（OLED）选项构建对应的 Claude 设计令牌。
     pub fn resolve_with_options(dark: bool, pure_black: bool) -> Self {
+        Self::resolve_with_skin(ThemeSkin::Claude, MojianAccent::Cinnabar, dark, pure_black)
+    }
+
+    /// 根据皮肤风格（Claude / 墨笺 / VS Code）、墨笺强调色、明暗模式与纯黑选项解析界面调色板。
+    pub fn resolve_with_skin(
+        skin: ThemeSkin,
+        mojian_accent: MojianAccent,
+        dark: bool,
+        pure_black: bool,
+    ) -> Self {
+        match skin {
+            ThemeSkin::Claude => Self::resolve_claude(dark, pure_black),
+            ThemeSkin::Mojian => Self::resolve_mojian(mojian_accent, dark, pure_black),
+            ThemeSkin::VsCode => Self::resolve_vscode(dark, pure_black),
+        }
+    }
+
+    fn resolve_claude(dark: bool, pure_black: bool) -> Self {
         if !dark {
             Self {
                 dark: false,
@@ -112,6 +130,165 @@ impl ClaudePalette {
                 success: rgb(0x52B788).into(),
                 warning: rgb(0xE5A93C).into(),
                 error: rgb(0xE76F51).into(),
+            }
+        }
+    }
+
+    fn resolve_mojian(mojian_accent: MojianAccent, dark: bool, pure_black: bool) -> Self {
+        let accent_hex = match (mojian_accent, dark) {
+            (MojianAccent::Cinnabar, false) => 0xB23A26_u32,
+            (MojianAccent::Cinnabar, true) => 0xE3735A,
+            (MojianAccent::Indigo, false) => 0x2C5A78,
+            (MojianAccent::Indigo, true) => 0x84B2D3,
+            (MojianAccent::Pine, false) => 0x3B6A4E,
+            (MojianAccent::Pine, true) => 0x87BE9C,
+            (MojianAccent::Ochre, false) => 0x875B22,
+            (MojianAccent::Ochre, true) => 0xDCAA66,
+        };
+        let accent: Hsla = rgb(accent_hex).into();
+        let accent_soft: Hsla = rgba((accent_hex << 8) | 0x24).into();
+        let mut hover = accent;
+        hover.l = if dark {
+            (hover.l + 0.06).min(0.88)
+        } else {
+            (hover.l - 0.05).max(0.15)
+        };
+        let mut active = accent;
+        active.l = if dark {
+            (active.l - 0.05).max(0.20)
+        } else {
+            (active.l - 0.10).max(0.10)
+        };
+
+        if !dark {
+            Self {
+                dark: false,
+                background: rgb(0xF6F2EA).into(),
+                surface1: rgb(0xFBF8F2).into(),
+                surface2: rgb(0xEEE8DC).into(),
+                surface3: rgb(0xE3DBCD).into(),
+                text_primary: rgb(0x1D1B18).into(),
+                text_secondary: rgb(0x4A453E).into(),
+                text_muted: rgb(0x68615A).into(),
+                border: rgb(0xE3DBCD).into(),
+                border_strong: rgb(0xCDC3B1).into(),
+                accent,
+                accent_hover: hover,
+                accent_active: active,
+                accent_soft,
+                on_accent: rgb(0xFFFFFF).into(),
+                success: rgb(0x2F6450).into(),
+                warning: rgb(0x977633).into(),
+                error: rgb(0xB23A26).into(),
+            }
+        } else if pure_black {
+            Self {
+                dark: true,
+                background: rgb(0x000000).into(),
+                surface1: rgb(0x0B0C0F).into(),
+                surface2: rgb(0x101215).into(),
+                surface3: rgb(0x1A1E24).into(),
+                text_primary: rgb(0xECE6DA).into(),
+                text_secondary: rgb(0xBDB5A7).into(),
+                text_muted: rgb(0x9A9385).into(),
+                border: rgb(0x1E2228).into(),
+                border_strong: rgb(0x30363E).into(),
+                accent,
+                accent_hover: hover,
+                accent_active: active,
+                accent_soft,
+                on_accent: rgb(0x000000).into(),
+                success: rgb(0x78B39C).into(),
+                warning: rgb(0xCFAE6A).into(),
+                error: rgb(0xE3735A).into(),
+            }
+        } else {
+            Self {
+                dark: true,
+                background: rgb(0x12161C).into(),
+                surface1: rgb(0x0D1015).into(),
+                surface2: rgb(0x181D25).into(),
+                surface3: rgb(0x232934).into(),
+                text_primary: rgb(0xECE6DA).into(),
+                text_secondary: rgb(0xBDB5A7).into(),
+                text_muted: rgb(0x9A9385).into(),
+                border: rgb(0x242A33).into(),
+                border_strong: rgb(0x343C47).into(),
+                accent,
+                accent_hover: hover,
+                accent_active: active,
+                accent_soft,
+                on_accent: rgb(0x12161C).into(),
+                success: rgb(0x78B39C).into(),
+                warning: rgb(0xCFAE6A).into(),
+                error: rgb(0xE3735A).into(),
+            }
+        }
+    }
+
+    fn resolve_vscode(dark: bool, pure_black: bool) -> Self {
+        if !dark {
+            Self {
+                dark: false,
+                background: rgb(0xFFFFFF).into(),
+                surface1: rgb(0xF8F8F8).into(),
+                surface2: rgb(0xEFEFEF).into(),
+                surface3: rgb(0xE8E8E8).into(),
+                text_primary: rgb(0x3B3B3B).into(),
+                text_secondary: rgb(0x525252).into(),
+                text_muted: rgb(0x616161).into(),
+                border: rgb(0xE5E5E5).into(),
+                border_strong: rgb(0xC8C8C8).into(),
+                accent: rgb(0x005FB8).into(),
+                accent_hover: rgb(0x004E98).into(),
+                accent_active: rgb(0x003F7D).into(),
+                accent_soft: rgba(0x005FB822).into(),
+                on_accent: rgb(0xFFFFFF).into(),
+                success: rgb(0x107C10).into(),
+                warning: rgb(0xCA5010).into(),
+                error: rgb(0xC50F1F).into(),
+            }
+        } else if pure_black {
+            Self {
+                dark: true,
+                background: rgb(0x000000).into(),
+                surface1: rgb(0x0D0D0D).into(),
+                surface2: rgb(0x161616).into(),
+                surface3: rgb(0x222222).into(),
+                text_primary: rgb(0xCCCCCC).into(),
+                text_secondary: rgb(0xA8A8A8).into(),
+                text_muted: rgb(0x858585).into(),
+                border: rgb(0x262626).into(),
+                border_strong: rgb(0x3A3A3A).into(),
+                accent: rgb(0x0078D4).into(),
+                accent_hover: rgb(0x1A86DC).into(),
+                accent_active: rgb(0x006CBE).into(),
+                accent_soft: rgba(0x0078D42E).into(),
+                on_accent: rgb(0xFFFFFF).into(),
+                success: rgb(0x4EC9B0).into(),
+                warning: rgb(0xCCA700).into(),
+                error: rgb(0xF14C4C).into(),
+            }
+        } else {
+            Self {
+                dark: true,
+                background: rgb(0x1F1F1F).into(),
+                surface1: rgb(0x181818).into(),
+                surface2: rgb(0x252526).into(),
+                surface3: rgb(0x2A2D2E).into(),
+                text_primary: rgb(0xCCCCCC).into(),
+                text_secondary: rgb(0xA8A8A8).into(),
+                text_muted: rgb(0x858585).into(),
+                border: rgb(0x2B2B2B).into(),
+                border_strong: rgb(0x3C3C3C).into(),
+                accent: rgb(0x0078D4).into(),
+                accent_hover: rgb(0x1A86DC).into(),
+                accent_active: rgb(0x006CBE).into(),
+                accent_soft: rgba(0x0078D42E).into(),
+                on_accent: rgb(0xFFFFFF).into(),
+                success: rgb(0x4EC9B0).into(),
+                warning: rgb(0xCCA700).into(),
+                error: rgb(0xF14C4C).into(),
             }
         }
     }
@@ -219,8 +396,11 @@ pub fn resolve_ui_font_family(
     }
 }
 
-/// 运行时动态切换主题明暗、纯黑（OLED）选项、字体预设、自定义字体与全局字号缩放百分比。
+/// 运行时动态切换皮肤风格、墨笺强调色、主题明暗、纯黑（OLED）选项、字体预设、自定义字体与全局字号缩放百分比。
+#[allow(clippy::too_many_arguments)]
 pub fn apply_appearance_settings(
+    skin: ThemeSkin,
+    mojian_accent: MojianAccent,
     dark: bool,
     pure_black: bool,
     font_preset: FontPreset,
@@ -244,7 +424,7 @@ pub fn apply_appearance_settings(
         mono_font,
     });
 
-    apply_claude_theme(dark, pure_black, cx);
+    apply_claude_theme(skin, mojian_accent, dark, pure_black, cx);
     let scale = f32::from(scale_percent.clamp(80, 150)) / 100.0;
     Theme::update(cx, |theme| {
         theme.font_size = px(15.5 * scale);
@@ -252,12 +432,18 @@ pub fn apply_appearance_settings(
     });
 }
 
-/// 将 Claude 暖色调色板及全局字体配置注入 `gpui_component::Theme`。
+/// 将主题调色板及全局字体配置注入 `gpui_component::Theme`。
 ///
 /// 必须先调用 [`Theme::change`] 切换明暗预设，再通过独立的 [`Theme::update`] 覆写色板，
 /// 避免预设重新覆盖自定义颜色与字体配置。
-pub fn apply_claude_theme(dark: bool, pure_black: bool, cx: &mut App) {
-    let palette = ClaudePalette::resolve_with_options(dark, pure_black);
+pub fn apply_claude_theme(
+    skin: ThemeSkin,
+    mojian_accent: MojianAccent,
+    dark: bool,
+    pure_black: bool,
+    cx: &mut App,
+) {
+    let palette = ClaudePalette::resolve_with_skin(skin, mojian_accent, dark, pure_black);
     let font_cfg = cx.try_global::<UiFontConfig>().cloned();
     cx.set_global(palette);
 
@@ -467,5 +653,49 @@ mod tests {
         assert_eq!(oled_dark.surface1, oled_surface1);
         assert_ne!(normal_dark.background, oled_dark.background);
         assert_eq!(light_with_flag.background, light_bg);
+    }
+
+    #[test]
+    fn resolves_mojian_accents_and_vscode_palettes_distinctly() {
+        let accents = [
+            MojianAccent::Cinnabar,
+            MojianAccent::Indigo,
+            MojianAccent::Pine,
+            MojianAccent::Ochre,
+        ];
+        let mut light_accents = Vec::new();
+        for accent in accents {
+            let light = ClaudePalette::resolve_with_skin(ThemeSkin::Mojian, accent, false, false);
+            let dark = ClaudePalette::resolve_with_skin(ThemeSkin::Mojian, accent, true, false);
+            let oled = ClaudePalette::resolve_with_skin(ThemeSkin::Mojian, accent, true, true);
+            assert!(!light.dark);
+            assert!(dark.dark);
+            assert!(oled.dark);
+            assert_ne!(light.background, dark.background);
+            assert_eq!(oled.background, gpui_kit::rgb(0x000000).into());
+            light_accents.push(light.accent);
+        }
+        for i in 0..light_accents.len() {
+            for j in (i + 1)..light_accents.len() {
+                assert_ne!(light_accents[i], light_accents[j]);
+            }
+        }
+
+        let vs_light = ClaudePalette::resolve_with_skin(
+            ThemeSkin::VsCode,
+            MojianAccent::Cinnabar,
+            false,
+            false,
+        );
+        let vs_dark =
+            ClaudePalette::resolve_with_skin(ThemeSkin::VsCode, MojianAccent::Cinnabar, true, false);
+        let vs_oled =
+            ClaudePalette::resolve_with_skin(ThemeSkin::VsCode, MojianAccent::Cinnabar, true, true);
+        let claude_dark =
+            ClaudePalette::resolve_with_skin(ThemeSkin::Claude, MojianAccent::Cinnabar, true, false);
+        assert!(!vs_light.dark);
+        assert!(vs_dark.dark);
+        assert_ne!(vs_dark.background, claude_dark.background);
+        assert_eq!(vs_oled.background, gpui_kit::rgb(0x000000).into());
     }
 }

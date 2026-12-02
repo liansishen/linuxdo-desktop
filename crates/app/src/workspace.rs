@@ -34,7 +34,8 @@ use linuxdo_auth_webview::{
 use linuxdo_core::{
     credentials::{
         PersistedSession, StoredCookie, clear_session, delete_account_session,
-        load_account_session, load_session, save_account_session, save_session,
+        delete_named_secret, load_account_session, load_named_secret, load_session,
+        save_account_session, save_named_secret, save_session,
     },
     deeplink::register_discourse_protocol,
     local_state::{
@@ -43,24 +44,26 @@ use linuxdo_core::{
     logging::read_recent_log_lines,
     paths::{app_data_dir, logs_dir, webview2_user_data_dir},
     settings::{
-        AppSettings, FontPreset, ThemeModePreference, export_settings_backup_json,
-        import_settings_backup_json, save_settings,
+        AiProviderKind, AppSettings, FontPreset, MojianAccent, ThemeModePreference, ThemeSkin,
+        export_settings_backup_json, import_settings_backup_json, save_settings,
     },
     shell::{open_external_url, open_local_directory, write_image_to_system_clipboard},
     tray::{
         TrayCommand, TrayHandle, find_current_process_main_window, hide_window_by_hwnd,
         show_and_restore_window_by_hwnd, start_system_tray,
     },
+    updater::ReleaseCheckResult,
 };
 use linuxdo_discourse::{
-    BookmarkEntry, ChatChannelItem, ChatMessageItem, ComposerLengthKind, CurrentUser,
-    DiscourseClient, DiscourseError, GroupItem, MessageBusEvent, MessageBusHandle,
-    MyChatChannels, NotificationItem, PostBoost, PostPoll, PostReaction, PostRevisionDetail,
-    RateLimitConfig, SearchPostHit, SearchUserHit, SiteCategory, SiteInfo, SitePostLimits,
-    TopPeriod, TopicAiSummary, TopicDetailData, TopicFeedFilter, TopicListItem, TopicListPage,
-    TopicPost, TrustLevelProgress, UserActionItem, UserBadgeItem, UserCardInfo, UserProfile,
-    UserSummaryStats, build_fallback_trust_level_progress, parse_topic_ai_summary_value,
-    resolve_avatar_url, resolve_composer_min_length, resolve_topic_title_limits, spawn_message_bus,
+    AiChatMessage, AiCompletionRequest, BookmarkEntry, ChatChannelItem, ChatMessageItem,
+    ComposerLengthKind, CurrentUser, DiscourseClient, DiscourseError, GroupItem,
+    MessageBusEvent, MessageBusHandle, MyChatChannels, NotificationItem, PostBoost, PostPoll,
+    PostReaction, PostRevisionDetail, RateLimitConfig, SearchPostHit, SearchUserHit, SiteCategory,
+    SiteInfo, SitePostLimits, TopPeriod, TopicAiSummary, TopicDetailData, TopicFeedFilter,
+    TopicListItem, TopicListPage, TopicPost, TrustLevelProgress, UserActionItem, UserBadgeItem,
+    UserCardInfo, UserProfile, UserSummaryStats, build_fallback_trust_level_progress,
+    parse_topic_ai_summary_value, resolve_avatar_url, resolve_composer_min_length,
+    resolve_topic_title_limits, spawn_message_bus,
 };
 use linuxdo_media::{DiskMediaCache, MediaCacheStats};
 use linuxdo_richtext::{
@@ -79,6 +82,9 @@ use crate::{
     crypto_toolbox::{CryptoAlgorithmKind, decrypt_with_algorithm, encrypt_with_algorithm},
     smooth_scroll::SmoothScrollDriver,
     theme::{ClaudePalette, apply_appearance_settings, is_window_appearance_dark},
+    views::tier3_tools::{
+        AiAssistantOverlayState, DownloadsOverlayState, EcosystemOverlayState,
+    },
 };
 
 /// 站点根地址（支持统一传递给 HTML 预处理、WebView2、浏览器 OAuth 与 Discourse 客户端）。
@@ -474,6 +480,7 @@ pub(crate) enum SettingsCategory {
     ContentFilter,
     NetworkProxy,
     Shortcuts,
+    AiTools,
     DataAbout,
 }
 
@@ -1795,7 +1802,7 @@ pub struct WorkspaceView {
     pub(crate) nav_back_stack: Vec<NavSnapshot>,
     pub(crate) nav_forward_stack: Vec<NavSnapshot>,
     nav_restoring: bool,
-    window_handle: AnyWindowHandle,
+    pub(crate) window_handle: AnyWindowHandle,
     tray_handle: Option<TrayHandle>,
     main_hwnd: Option<isize>,
     force_quit: bool,
@@ -1829,6 +1836,33 @@ pub struct WorkspaceView {
     pub(crate) last_detected_clipboard_text: Option<String>,
     pub(crate) recent_logs_preview: String,
     pub(crate) rate_limit_advanced_open: bool,
+
+    // 第三梯队（Tier 3）：AI 助手 / 主题扩展 / 下载管理器 / 生态中心 / 应用更新
+    pub(crate) settings_ai_base_url_input: Entity<InputState>,
+    pub(crate) settings_ai_model_input: Entity<InputState>,
+    pub(crate) settings_ai_api_key_input: Entity<InputState>,
+    pub(crate) settings_ai_system_prompt_input: Entity<TextareaState>,
+    pub(crate) ai_api_key_saved: bool,
+    pub(crate) ai_api_key_cached: String,
+    pub(crate) ai_test_in_flight: bool,
+    pub(crate) ai_test_status: Option<(bool, String)>,
+    pub(crate) settings_update_repo_input: Entity<InputState>,
+    pub(crate) settings_update_mirror_input: Entity<InputState>,
+    pub(crate) update_check_in_flight: bool,
+    pub(crate) update_latest_release: Option<ReleaseCheckResult>,
+    pub(crate) update_has_newer: bool,
+    pub(crate) update_status_message: Option<String>,
+    update_boot_checked: bool,
+    pub(crate) nested_view_enabled: bool,
+    pub(crate) ai_assistant_overlay: AiAssistantOverlayState,
+    pub(crate) ai_assistant_prompt_input: Entity<TextareaState>,
+    pub(crate) ai_assistant_scroll_handle: ScrollHandle,
+    pub(crate) composer_ai_loading: bool,
+    pub(crate) ecosystem_overlay: EcosystemOverlayState,
+    pub(crate) eco_cdk_project_input: Entity<InputState>,
+    pub(crate) eco_store_search_input: Entity<InputState>,
+    pub(crate) downloads_overlay: DownloadsOverlayState,
+    pub(crate) download_seq: u64,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -1950,6 +1984,43 @@ impl WorkspaceView {
                 .auto_grow(4, 10)
                 .placeholder("导出后的 JSON 配置会填充于此，也可粘贴备份 JSON 进行恢复...")
         });
+        let settings_ai_base_url_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("例如 https://api.openai.com/v1 或 http://127.0.0.1:11434/v1")
+        });
+        let settings_ai_model_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("例如 gpt-4o-mini / claude-3-7-sonnet-latest / gemini-2.5-flash")
+        });
+        let settings_ai_api_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("输入新 API 密钥（留空按保存不覆盖已有密钥）")
+        });
+        let settings_ai_system_prompt_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 5)
+                .placeholder("输入 AI 默认系统提示词...")
+        });
+        let settings_update_repo_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("GitHub Releases 仓库（格式 owner/repo）")
+        });
+        let settings_update_mirror_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("可选 GitHub 加速镜像前缀（如 https://ghfast.top，留空直连）")
+        });
+        let ai_assistant_prompt_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 5)
+                .placeholder("向 AI 助手提问（例如：请提炼帖子的核心观点或给出复现步骤）...")
+        });
+        let eco_cdk_project_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入 CDK 项目 ID 后回车或点击查询...")
+        });
+        let eco_store_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("搜索 LD 士多商品关键词，回车检索...")
+        });
+        let ai_api_key_cached = load_named_secret("ai:api_key")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let ai_api_key_saved = !ai_api_key_cached.is_empty();
 
         let weak_keys = cx.weak_entity();
         let key_intercept_sub = cx.intercept_keystrokes(move |event, window, app| {
@@ -2034,6 +2105,16 @@ impl WorkspaceView {
                 window,
                 Self::on_chat_search_input_event,
             ),
+            cx.subscribe_in(
+                &eco_cdk_project_input,
+                window,
+                Self::on_eco_cdk_project_input_event,
+            ),
+            cx.subscribe_in(
+                &eco_store_search_input,
+                window,
+                Self::on_eco_store_search_input_event,
+            ),
             cx.observe_window_bounds(window, Self::on_window_bounds_changed),
             cx.observe_window_appearance(window, Self::on_window_appearance_changed),
             cx.observe_window_activation(window, Self::on_window_activation_changed),
@@ -2070,6 +2151,8 @@ impl WorkspaceView {
             )
         {
             apply_appearance_settings(
+                initial_settings.theme_skin,
+                initial_settings.mojian_accent,
                 initial_dark,
                 initial_settings.pure_black_dark,
                 initial_settings.font_preset,
@@ -2293,6 +2376,32 @@ impl WorkspaceView {
             recent_logs_preview: initial_logs_preview,
             rate_limit_advanced_open: false,
 
+            settings_ai_base_url_input,
+            settings_ai_model_input,
+            settings_ai_api_key_input,
+            settings_ai_system_prompt_input,
+            ai_api_key_saved,
+            ai_api_key_cached,
+            ai_test_in_flight: false,
+            ai_test_status: None,
+            settings_update_repo_input,
+            settings_update_mirror_input,
+            update_check_in_flight: false,
+            update_latest_release: None,
+            update_has_newer: false,
+            update_status_message: None,
+            update_boot_checked: false,
+            nested_view_enabled: false,
+            ai_assistant_overlay: AiAssistantOverlayState::default(),
+            ai_assistant_prompt_input,
+            ai_assistant_scroll_handle: ScrollHandle::new(),
+            composer_ai_loading: false,
+            ecosystem_overlay: EcosystemOverlayState::default(),
+            eco_cdk_project_input,
+            eco_store_search_input,
+            downloads_overlay: DownloadsOverlayState::default(),
+            download_seq: 0,
+
             _subscriptions: subscriptions,
         };
 
@@ -2486,6 +2595,9 @@ impl WorkspaceView {
         self.bookmark_dialog = None;
         self.post_revision_dialog = None;
         self.smooth_scroll_demo = None;
+        self.ai_assistant_overlay.open = false;
+        self.ecosystem_overlay.open = false;
+        self.downloads_overlay.open = false;
         self.tab_context_menu = None;
         self.rail_cat_context_menu = None;
     }
@@ -3498,6 +3610,21 @@ impl WorkspaceView {
             cx.notify();
             return true;
         }
+        if self.downloads_overlay.open {
+            self.downloads_overlay.open = false;
+            cx.notify();
+            return true;
+        }
+        if self.ecosystem_overlay.open {
+            self.ecosystem_overlay.open = false;
+            cx.notify();
+            return true;
+        }
+        if self.ai_assistant_overlay.open {
+            self.ai_assistant_overlay.open = false;
+            cx.notify();
+            return true;
+        }
         if self.smooth_scroll_demo.take().is_some() {
             cx.notify();
             return true;
@@ -4061,6 +4188,8 @@ impl WorkspaceView {
 
     fn apply_and_persist_appearance(&self, cx: &mut Context<Self>) {
         apply_appearance_settings(
+            self.app_settings.theme_skin,
+            self.app_settings.mojian_accent,
             self.dark_mode,
             self.app_settings.pure_black_dark,
             self.app_settings.font_preset,
@@ -4069,6 +4198,243 @@ impl WorkspaceView {
             cx,
         );
         self.persist_settings_async();
+    }
+
+    pub(crate) fn set_theme_skin(&mut self, skin: ThemeSkin, cx: &mut Context<Self>) {
+        self.app_settings.theme_skin = skin;
+        self.apply_and_persist_appearance(cx);
+        self.show_notice(format!("界面皮肤已切换为：{}", skin.display_name()), cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_mojian_accent(&mut self, accent: MojianAccent, cx: &mut Context<Self>) {
+        self.app_settings.mojian_accent = accent;
+        if matches!(self.app_settings.theme_skin, ThemeSkin::Mojian) {
+            self.apply_and_persist_appearance(cx);
+        } else {
+            self.persist_settings_async();
+        }
+        self.show_notice(format!("墨笺强调色已切换为：{}", accent.display_name()), cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_ai_provider(
+        &mut self,
+        provider: AiProviderKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.app_settings.ai_assistant.provider = provider;
+        self.app_settings.ai_assistant.base_url = provider.default_base_url().to_string();
+        self.app_settings.ai_assistant.model = provider.default_model().to_string();
+        let base_url = self.app_settings.ai_assistant.base_url.clone();
+        let model = self.app_settings.ai_assistant.model.clone();
+        self.settings_ai_base_url_input
+            .update(cx, |s, cx| s.set_value(base_url, window, cx));
+        self.settings_ai_model_input
+            .update(cx, |s, cx| s.set_value(model, window, cx));
+        self.ai_test_status = None;
+        self.persist_settings_async();
+        self.show_notice(format!("AI 接口协议已切换为：{}", provider.display_name()), cx);
+        cx.notify();
+    }
+
+    pub(crate) fn save_ai_settings_from_inputs(&mut self, cx: &mut Context<Self>) {
+        let base_url = self.settings_ai_base_url_input.read(cx).value().trim().to_string();
+        let model = self.settings_ai_model_input.read(cx).value().trim().to_string();
+        let sys_prompt = self
+            .settings_ai_system_prompt_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+
+        self.app_settings.ai_assistant.base_url = if base_url.is_empty() {
+            self.app_settings
+                .ai_assistant
+                .provider
+                .default_base_url()
+                .to_string()
+        } else {
+            base_url
+        };
+        self.app_settings.ai_assistant.model = if model.is_empty() {
+            self.app_settings
+                .ai_assistant
+                .provider
+                .default_model()
+                .to_string()
+        } else {
+            model
+        };
+        if !sys_prompt.is_empty() {
+            self.app_settings.ai_assistant.system_prompt = sys_prompt;
+        }
+        self.ai_test_status = None;
+        self.persist_settings_async();
+        self.show_notice("已保存 AI 模型与提示词设置", cx);
+        cx.notify();
+    }
+
+    pub(crate) fn save_ai_api_key_from_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = self.settings_ai_api_key_input.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            self.show_notice("请先输入要保存的新 API 密钥", cx);
+            return;
+        }
+        let key_to_save = raw.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        self.settings_ai_api_key_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+
+        cx.spawn(async move |this, cx| {
+            let res = spawn_blocking_io(&tokio_rt, move || {
+                save_named_secret("ai:api_key", &key_to_save)
+            })
+            .await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(Ok(())) => {
+                        view.ai_api_key_cached = raw;
+                        view.ai_api_key_saved = true;
+                        view.ai_test_status = None;
+                        view.show_notice("API 密钥已加密存入 Windows 凭据管理器", cx);
+                    }
+                    Ok(Err(err)) | Err(err) => {
+                        view.show_error(format!("保存 API 密钥失败: {err:#}"), false, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn clear_ai_api_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_ai_api_key_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = spawn_blocking_io(&tokio_rt, || delete_named_secret("ai:api_key")).await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(Ok(())) => {
+                        view.ai_api_key_cached.clear();
+                        view.ai_api_key_saved = false;
+                        view.ai_test_status = None;
+                        view.show_notice("已清除 Windows 凭据管理器中的 AI 密钥", cx);
+                    }
+                    Ok(Err(err)) | Err(err) => {
+                        view.show_error(format!("清除 API 密钥失败: {err:#}"), false, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn test_ai_connection(&mut self, cx: &mut Context<Self>) {
+        if self.ai_test_in_flight {
+            return;
+        }
+        self.save_ai_settings_from_inputs(cx);
+        let cfg = &self.app_settings.ai_assistant;
+        let key = self.ai_api_key_cached.trim().to_string();
+        let base_lower = cfg.base_url.to_ascii_lowercase();
+        if key.is_empty()
+            && !(base_lower.contains("://127.0.0.1") || base_lower.contains("://localhost"))
+        {
+            self.ai_test_status = Some((false, "请先保存 API 密钥再测试远端服务".to_string()));
+            cx.notify();
+            return;
+        }
+        let req = AiCompletionRequest {
+            provider: cfg.provider,
+            base_url: cfg.base_url.clone(),
+            api_key: key,
+            model: cfg.model.clone(),
+            system_prompt: "请简短回答".to_string(),
+            temperature_x100: 20,
+            max_tokens: 64,
+            messages: vec![AiChatMessage {
+                role: "user".to_string(),
+                content: "请回复：连接正常".to_string(),
+            }],
+        };
+
+        self.ai_test_in_flight = true;
+        self.ai_test_status = Some((true, "正在发送连通性验证请求...".to_string()));
+        cx.notify();
+
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move { client.call_ai_completion(&req).await })
+                .await
+                .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+            let _ = this.update(cx, |view, cx| {
+                view.ai_test_in_flight = false;
+                match res {
+                    Ok(reply) => {
+                        let preview: String = reply.trim().chars().take(48).collect();
+                        view.ai_test_status = Some((true, format!("连接成功：{preview}")));
+                        view.show_notice("AI 模型连通性测试通过", cx);
+                    }
+                    Err(err) => {
+                        view.ai_test_status = Some((false, format!("测试失败：{err}")));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn toggle_update_check_on_startup(&mut self, cx: &mut Context<Self>) {
+        self.app_settings.update_check_on_startup = !self.app_settings.update_check_on_startup;
+        self.persist_settings_async();
+        cx.notify();
+    }
+
+    pub(crate) fn save_updater_inputs(&mut self, cx: &mut Context<Self>) {
+        let repo = self.settings_update_repo_input.read(cx).value().trim().to_string();
+        let mirror = self.settings_update_mirror_input.read(cx).value().trim().to_string();
+        if !repo.is_empty() {
+            self.app_settings.update_repo = repo;
+        }
+        self.app_settings.update_mirror_prefix = mirror;
+        self.persist_settings_async();
+        self.show_notice("已保存更新仓库与镜像加速配置", cx);
+        cx.notify();
+    }
+
+    fn on_eco_cdk_project_input_event(
+        &mut self,
+        _state: &Entity<InputState>,
+        event: &InputEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, InputEvent::PressEnter { .. }) {
+            self.lookup_cdk_project(cx);
+        }
+    }
+
+    fn on_eco_store_search_input_event(
+        &mut self,
+        _state: &Entity<InputState>,
+        event: &InputEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, InputEvent::PressEnter { .. }) {
+            self.refresh_ld_store(true, cx);
+        }
     }
 
     pub(crate) fn set_theme_mode(
@@ -4378,10 +4744,25 @@ impl WorkspaceView {
     fn sync_settings_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let custom_font = self.app_settings.custom_font_family.clone();
         let proxy_url = self.app_settings.proxy_url.clone();
+        let ai_base_url = self.app_settings.ai_assistant.base_url.clone();
+        let ai_model = self.app_settings.ai_assistant.model.clone();
+        let ai_sys_prompt = self.app_settings.ai_assistant.system_prompt.clone();
+        let update_repo = self.app_settings.update_repo.clone();
+        let update_mirror = self.app_settings.update_mirror_prefix.clone();
         self.settings_custom_font_input
             .update(cx, |s, cx| s.set_value(custom_font, window, cx));
         self.settings_proxy_input
             .update(cx, |s, cx| s.set_value(proxy_url, window, cx));
+        self.settings_ai_base_url_input
+            .update(cx, |s, cx| s.set_value(ai_base_url, window, cx));
+        self.settings_ai_model_input
+            .update(cx, |s, cx| s.set_value(ai_model, window, cx));
+        self.settings_ai_system_prompt_input
+            .update(cx, |s, cx| s.set_value(ai_sys_prompt, window, cx));
+        self.settings_update_repo_input
+            .update(cx, |s, cx| s.set_value(update_repo, window, cx));
+        self.settings_update_mirror_input
+            .update(cx, |s, cx| s.set_value(update_mirror, window, cx));
     }
 
     pub(crate) fn apply_custom_font_from_input(&mut self, cx: &mut Context<Self>) {
@@ -9134,7 +9515,7 @@ impl WorkspaceView {
         self.push_toast(level, msg, action_cf, persist, cx);
     }
 
-    fn clear_loading_toast(&mut self) {
+    pub(crate) fn clear_loading_toast(&mut self) {
         if let Some(t) = &self.toast
             && t.persist
             && matches!(t.level, ToastLevel::Info)
@@ -9334,6 +9715,19 @@ impl WorkspaceView {
                     self.show_error(msg, false, cx);
                 }
             }
+        }
+
+        if !self.update_boot_checked && self.app_settings.update_check_on_startup {
+            self.update_boot_checked = true;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_secs(3))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.check_app_update(true, cx);
+                });
+            })
+            .detach();
         }
 
         cx.notify();
@@ -11085,7 +11479,7 @@ impl WorkspaceView {
             AuthMode::CfChallenge { .. } | AuthMode::CfChallengeSilent { .. } => {
                 merge_cookies_by_name(prev_snapshot.cookies, result.cookies)
             }
-            AuthMode::WebBrowser { .. } => prev_snapshot.cookies,
+            AuthMode::WebBrowser { .. } | AuthMode::HtmlViewer { .. } => prev_snapshot.cookies,
         };
         let final_ua = if result.user_agent.trim().is_empty() {
             prev_snapshot.user_agent
@@ -11322,6 +11716,7 @@ impl WorkspaceView {
                     "正在后台自动执行 Cloudflare 安全验证..."
                 }
                 AuthMode::WebBrowser { .. } => "已打开内置 WebView2 浏览器窗口",
+                AuthMode::HtmlViewer { .. } => "已打开内置 WebView2 交互视图窗口",
             },
             cx,
         );
@@ -11339,7 +11734,10 @@ impl WorkspaceView {
 
             match auth_res {
                 Ok(result) => {
-                    if matches!(mode, AuthMode::WebBrowser { .. }) {
+                    if matches!(
+                        mode,
+                        AuthMode::WebBrowser { .. } | AuthMode::HtmlViewer { .. }
+                    ) {
                         let _ = this.update(cx, |view, cx| {
                             view.webview_last_closed_at = Some(Instant::now());
                             view.auth_in_flight = false;

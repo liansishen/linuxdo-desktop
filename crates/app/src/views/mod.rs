@@ -13,6 +13,7 @@ pub mod rail;
 pub mod search_overlay;
 pub mod settings;
 pub mod tier2_overlays;
+pub mod tier3_tools;
 pub mod topic_list;
 
 use std::sync::{Arc, OnceLock};

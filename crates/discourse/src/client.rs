@@ -2780,6 +2780,77 @@ impl DiscourseClient {
             status,
         })
     }
+
+    pub(crate) fn clone_main_http_for_tier3(&self) -> Client {
+        self.http()
+    }
+
+    pub(crate) fn current_ua_and_lang_for_tier3(&self) -> (String, String) {
+        let ua = self
+            .inner
+            .user_agent
+            .read()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| DEFAULT_USER_AGENT.to_string());
+        (ua, self.accept_language())
+    }
+
+    pub(crate) fn build_external_client_for_tier3(
+        &self,
+        timeout_secs: u64,
+        with_cookies: bool,
+    ) -> Result<Client, DiscourseError> {
+        let profile = self
+            .inner
+            .active_profile
+            .read()
+            .map(|p| *p)
+            .unwrap_or(Profile::Edge148);
+        let mut builder = Client::builder()
+            .emulation(build_emulation_for_profile(profile))
+            .timeout(Duration::from_secs(timeout_secs))
+            .connect_timeout(Duration::from_secs(15));
+        if with_cookies {
+            builder = builder.cookie_provider(self.inner.cookie_store.clone());
+        }
+        if let Ok(guard) = self.inner.proxy_url.read()
+            && let Some(raw) = guard.as_deref()
+        {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let proxy = wreq::Proxy::all(trimmed)
+                    .map_err(|e| DiscourseError::Network(format!("代理配置无效: {e}")))?;
+                builder = builder.proxy(proxy);
+            }
+        }
+        builder
+            .build()
+            .map_err(|e| DiscourseError::Network(format!("构建扩展 HTTP 客户端失败: {e}")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn check_tier3_cf_challenge(
+        &self,
+        method: &Method,
+        raw_url: &str,
+        status: u16,
+        cf_mitigated: Option<&str>,
+        content_type: Option<&str>,
+        retry_after: Option<u64>,
+        text: &str,
+    ) -> Option<DiscourseError> {
+        let safe_url = sanitize_url_for_log(raw_url);
+        self.classify_cf_challenge_error(
+            method,
+            &safe_url,
+            raw_url,
+            status,
+            cf_mitigated,
+            content_type,
+            retry_after,
+            text,
+        )
+    }
 }
 
 fn sanitize_url_for_log(raw: &str) -> String {
@@ -2789,7 +2860,7 @@ fn sanitize_url_for_log(raw: &str) -> String {
     }
 }
 
-fn extract_response_meta(resp: &wreq::Response) -> (Option<String>, Option<String>, Option<u64>) {
+pub(crate) fn extract_response_meta(resp: &wreq::Response) -> (Option<String>, Option<String>, Option<u64>) {
     let cf_mitigated = resp
         .headers()
         .get("cf-mitigated")

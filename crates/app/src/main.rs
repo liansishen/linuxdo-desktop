@@ -135,6 +135,8 @@ fn main() {
                 ThemeModePreference::Dark => true,
             };
             apply_appearance_settings(
+                initial_settings.theme_skin,
+                initial_settings.mojian_accent,
                 initial_dark,
                 initial_settings.pure_black_dark,
                 initial_settings.font_preset,

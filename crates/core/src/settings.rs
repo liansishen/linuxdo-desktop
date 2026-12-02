@@ -47,6 +47,114 @@ impl ThemeModePreference {
     }
 }
 
+/// 界面主题皮肤。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeSkin {
+    #[default]
+    Claude,
+    Mojian,
+    VsCode,
+}
+
+impl ThemeSkin {
+    /// 返回面向用户展示的中文皮肤名。
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude 人文暖色",
+            Self::Mojian => "墨笺古纸",
+            Self::VsCode => "VS Code 桌面",
+        }
+    }
+}
+
+/// 墨笺皮肤强调色板。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MojianAccent {
+    #[default]
+    Cinnabar,
+    Indigo,
+    Pine,
+    Ochre,
+}
+
+impl MojianAccent {
+    /// 返回中文强调色名。
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Cinnabar => "朱砂红",
+            Self::Indigo => "黛青蓝",
+            Self::Pine => "松烟绿",
+            Self::Ochre => "赭石棕",
+        }
+    }
+}
+
+/// AI 助手接口协议类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AiProviderKind {
+    #[default]
+    OpenAiCompatible,
+    Anthropic,
+    Gemini,
+}
+
+impl AiProviderKind {
+    /// 返回协议中文名称。
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::OpenAiCompatible => "OpenAI 兼容",
+            Self::Anthropic => "Anthropic Claude",
+            Self::Gemini => "Google Gemini",
+        }
+    }
+
+    /// 返回该协议默认 API Base URL。
+    pub fn default_base_url(self) -> &'static str {
+        match self {
+            Self::OpenAiCompatible => "https://api.openai.com/v1",
+            Self::Anthropic => "https://api.anthropic.com",
+            Self::Gemini => "https://generativelanguage.googleapis.com",
+        }
+    }
+
+    /// 返回该协议推荐默认模型标识。
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Self::OpenAiCompatible => "gpt-4o-mini",
+            Self::Anthropic => "claude-3-7-sonnet-latest",
+            Self::Gemini => "gemini-2.5-flash",
+        }
+    }
+}
+
+/// 多模型 AI 助手的非敏感模型配置（API Key 单独保存于 Windows 凭据管理器）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiAssistantSettings {
+    pub provider: AiProviderKind,
+    pub base_url: String,
+    pub model: String,
+    pub system_prompt: String,
+    pub temperature_x100: u16,
+    pub max_tokens: u32,
+}
+
+impl Default for AiAssistantSettings {
+    fn default() -> Self {
+        Self {
+            provider: AiProviderKind::OpenAiCompatible,
+            base_url: AiProviderKind::OpenAiCompatible.default_base_url().to_string(),
+            model: AiProviderKind::OpenAiCompatible.default_model().to_string(),
+            system_prompt: "你是一个严谨友善的技术社区阅读与写作助手，请使用简洁准确的简体中文回答。".to_string(),
+            temperature_x100: 70,
+            max_tokens: 2048,
+        }
+    }
+}
+
 /// 持久化桌面端偏好设置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -54,6 +162,8 @@ pub struct AppSettings {
     pub dark_mode: bool,
     pub theme_mode: Option<ThemeModePreference>,
     pub pure_black_dark: bool,
+    pub theme_skin: ThemeSkin,
+    pub mojian_accent: MojianAccent,
     pub font_preset: FontPreset,
     pub custom_font_family: String,
     pub font_scale_percent: u16,
@@ -94,6 +204,10 @@ pub struct AppSettings {
     pub auto_load_on_startup: bool,
     pub smooth_scroll_enabled: bool,
     pub smooth_scroll_damping_percent: u8,
+    pub ai_assistant: AiAssistantSettings,
+    pub update_check_on_startup: bool,
+    pub update_repo: String,
+    pub update_mirror_prefix: String,
     pub network_max_concurrent: u32,
     pub network_max_per_window: u32,
     pub network_window_seconds: u32,
@@ -121,6 +235,8 @@ impl Default for AppSettings {
             dark_mode: false,
             theme_mode: None,
             pure_black_dark: false,
+            theme_skin: ThemeSkin::Claude,
+            mojian_accent: MojianAccent::Cinnabar,
             font_preset: FontPreset::WenkaiScreen,
             custom_font_family: String::new(),
             font_scale_percent: 100,
@@ -161,6 +277,10 @@ impl Default for AppSettings {
             auto_load_on_startup: false,
             smooth_scroll_enabled: false,
             smooth_scroll_damping_percent: 22,
+            ai_assistant: AiAssistantSettings::default(),
+            update_check_on_startup: true,
+            update_repo: "liansishen/linuxdo-desktop".to_string(),
+            update_mirror_prefix: String::new(),
             network_max_concurrent: 3,
             network_max_per_window: 6,
             network_window_seconds: 3,
@@ -212,6 +332,25 @@ impl AppSettings {
         out.body_font_scale_percent = out.body_font_scale_percent.clamp(80, 150);
         out.card_title_font_size = out.card_title_font_size.clamp(13, 18);
         out.smooth_scroll_damping_percent = out.smooth_scroll_damping_percent.clamp(10, 45);
+        out.ai_assistant.temperature_x100 = out.ai_assistant.temperature_x100.clamp(0, 200);
+        out.ai_assistant.max_tokens = out.ai_assistant.max_tokens.clamp(256, 16384);
+        out.ai_assistant.base_url = out.ai_assistant.base_url.trim().trim_end_matches('/').to_string();
+        if out.ai_assistant.base_url.is_empty() {
+            out.ai_assistant.base_url = out.ai_assistant.provider.default_base_url().to_string();
+        }
+        out.ai_assistant.model = out.ai_assistant.model.trim().to_string();
+        if out.ai_assistant.model.is_empty() {
+            out.ai_assistant.model = out.ai_assistant.provider.default_model().to_string();
+        }
+        out.ai_assistant.system_prompt = out.ai_assistant.system_prompt.trim().to_string();
+        if out.ai_assistant.system_prompt.is_empty() {
+            out.ai_assistant.system_prompt = AiAssistantSettings::default().system_prompt;
+        }
+        out.update_repo = out.update_repo.trim().to_string();
+        if out.update_repo.is_empty() {
+            out.update_repo = "liansishen/linuxdo-desktop".to_string();
+        }
+        out.update_mirror_prefix = out.update_mirror_prefix.trim().to_string();
         out.network_max_concurrent = out.network_max_concurrent.clamp(1, 10);
         out.network_max_per_window = out.network_max_per_window.clamp(2, 30);
         out.network_window_seconds = out.network_window_seconds.clamp(1, 10);
@@ -434,6 +573,31 @@ mod tests {
         save_settings_to(&path, &custom).unwrap();
         let reloaded = load_settings_from(&path).unwrap();
         assert_eq!(reloaded, custom);
+
+        let dirty = AppSettings {
+            ai_assistant: AiAssistantSettings {
+                provider: AiProviderKind::Anthropic,
+                base_url: " https://api.anthropic.com/ ".to_string(),
+                model: "   ".to_string(),
+                system_prompt: String::new(),
+                temperature_x100: 250,
+                max_tokens: 100,
+            },
+            theme_skin: ThemeSkin::Mojian,
+            mojian_accent: MojianAccent::Indigo,
+            update_repo: "  ".to_string(),
+            update_mirror_prefix: " https://ghfast.top ".to_string(),
+            ..Default::default()
+        }
+        .normalized();
+        assert_eq!(dirty.ai_assistant.base_url, "https://api.anthropic.com");
+        assert_eq!(dirty.ai_assistant.model, "claude-3-7-sonnet-latest");
+        assert_eq!(dirty.ai_assistant.temperature_x100, 200);
+        assert_eq!(dirty.ai_assistant.max_tokens, 256);
+        assert_eq!(dirty.theme_skin, ThemeSkin::Mojian);
+        assert_eq!(dirty.mojian_accent, MojianAccent::Indigo);
+        assert_eq!(dirty.update_repo, "liansishen/linuxdo-desktop");
+        assert_eq!(dirty.update_mirror_prefix, "https://ghfast.top");
 
         let _ = fs::remove_dir_all(&dir);
     }

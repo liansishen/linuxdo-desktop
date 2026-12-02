@@ -29,6 +29,11 @@ pub(crate) enum PaletteAction {
     ToggleReadingRail,
     ToggleFocusReading,
     GenerateAiSummary,
+    OpenAiAssistant,
+    OpenEcosystem,
+    OpenDownloads,
+    ToggleNestedView,
+    CheckUpdate,
     ReloadTopics,
     CloseAllTabs,
     SwitchCategory(u32, String),
@@ -87,6 +92,36 @@ impl WorkspaceView {
                 subtitle: "探测或流式生成当前阅读话题的核心要点总结".into(),
                 shortcut: "",
                 action: PaletteAction::GenerateAiSummary,
+            },
+            PaletteItem {
+                title: "打开多模型 AI 助手".into(),
+                subtitle: "展开对话面板进行当前帖子解析、自由问答与深度解读".into(),
+                shortcut: "",
+                action: PaletteAction::OpenAiAssistant,
+            },
+            PaletteItem {
+                title: "打开 Linux.do 生态中心".into(),
+                subtitle: "浏览 LDC 积分、CDK 分发项目与 LD 士多商品".into(),
+                shortcut: "",
+                action: PaletteAction::OpenEcosystem,
+            },
+            PaletteItem {
+                title: "打开下载管理器".into(),
+                subtitle: "查看附件与安装包下载进度、取消任务或打开下载目录".into(),
+                shortcut: "",
+                action: PaletteAction::OpenDownloads,
+            },
+            PaletteItem {
+                title: "切换树形嵌套 / 平铺楼层视图".into(),
+                subtitle: "按楼层回复层级缩进展示或切回按时间顺序平铺".into(),
+                shortcut: "",
+                action: PaletteAction::ToggleNestedView,
+            },
+            PaletteItem {
+                title: "检查应用新版本".into(),
+                subtitle: "向 GitHub Releases 查询最新桌面客户端发布信息".into(),
+                shortcut: "",
+                action: PaletteAction::CheckUpdate,
             },
             PaletteItem {
                 title: "个人中心与私信".into(),
@@ -167,6 +202,15 @@ impl WorkspaceView {
             PaletteAction::ToggleReadingRail => self.toggle_reading_rail(cx),
             PaletteAction::ToggleFocusReading => self.toggle_focus_reading_mode(cx),
             PaletteAction::GenerateAiSummary => self.request_topic_ai_summary(false, cx),
+            PaletteAction::OpenAiAssistant => {
+                self.open_ai_assistant_overlay(true, Some(window), cx);
+            }
+            PaletteAction::OpenEcosystem => {
+                self.open_ecosystem_overlay(crate::views::tier3_tools::EcosystemTab::Ldc, cx);
+            }
+            PaletteAction::OpenDownloads => self.open_downloads_overlay(cx),
+            PaletteAction::ToggleNestedView => self.toggle_nested_view(cx),
+            PaletteAction::CheckUpdate => self.check_app_update(false, cx),
             PaletteAction::ReloadTopics => self.refresh_all(cx),
             PaletteAction::CloseAllTabs => self.close_all_tabs(cx),
             PaletteAction::SwitchCategory(cid, cname) => {

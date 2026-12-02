@@ -59,6 +59,38 @@ pub struct PollBlock {
     pub fallback_options: Vec<String>,
 }
 
+/// 从 Discourse `<pre><code class="language-mermaid">` / `<div class="mermaid">` 解析出的 Mermaid 图表块。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MermaidBlock {
+    pub diagram_type: String,
+    pub source: String,
+}
+
+/// 从 Discourse `<div class="math">` 或块级 `$$...$$` 解析出的 LaTeX 公式块。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MathBlock {
+    pub latex: String,
+    pub unicode_preview: String,
+}
+
+/// 媒体或附件块类别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaBlockKind {
+    Video,
+    Audio,
+    Attachment,
+}
+
+/// 从 `<video>` / `<audio>` / `<a class="attachment">` 提取的原生媒体与附件块。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaBlock {
+    pub kind: MediaBlockKind,
+    pub url: String,
+    pub title: String,
+    pub size_label: Option<String>,
+    pub poster_url: Option<String>,
+}
+
 /// 帖子正文结构化渲染单元：普通 HTML 正文段或原生交互块。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PostContentBlock {
@@ -67,6 +99,10 @@ pub enum PostContentBlock {
     Details(DetailsBlock),
     Spoiler(SpoilerBlock),
     Poll(PollBlock),
+    Code(CodeBlock),
+    Mermaid(MermaidBlock),
+    Math(MathBlock),
+    Media(MediaBlock),
 }
 
 fn strip_common_html_noise(cooked: &str) -> String {
@@ -85,6 +121,7 @@ fn strip_common_html_noise(cooked: &str) -> String {
 fn preprocess_discourse_html_fragment(fragment: &str, base: &str, scheme: &str) -> String {
     let mut html = normalize_details_blocks(fragment);
     html = normalize_spoiler_blocks(&html);
+    html = normalize_inline_math_spans(&html);
     html = normalize_onebox_asides(&html);
     html = normalize_poll_blocks(&html);
     html = normalize_quote_asides(&html);
@@ -111,7 +148,7 @@ pub fn preprocess_discourse_html(cooked: &str, base_url: &str) -> String {
     preprocess_discourse_html_fragment(&stripped, base, &scheme)
 }
 
-/// 将帖子正文拆分为顺序渲染块（普通 HTML 块、引用卡片、交互式折叠块、剧透遮罩块、投票块）。
+/// 将帖子正文拆分为顺序渲染块（普通 HTML 块、引用卡片、折叠、剧透、投票、代码块、Mermaid、LaTeX 公式、音视频/附件）。
 pub fn parse_discourse_content_blocks(cooked: &str, base_url: &str) -> Vec<PostContentBlock> {
     if cooked.trim().is_empty() {
         return Vec::new();
@@ -136,13 +173,11 @@ pub fn parse_discourse_content_blocks(cooked: &str, base_url: &str) -> Vec<PostC
 
         let before = &stripped[cursor..matched.pos];
         if !before.trim().is_empty() {
-            let cleaned = preprocess_discourse_html_fragment(before, base, &scheme);
-            if !cleaned.trim().is_empty() {
-                blocks.push(PostContentBlock::Html(cleaned));
-            }
+            push_html_and_display_math_blocks(&mut blocks, before, base, &scheme);
         }
 
         let inner = &stripped[matched.open_end..matched.close_pos];
+        let raw_outer = &stripped[matched.pos..matched.after_close];
         match matched.kind {
             StructuredBlockKind::Quote => {
                 let quote_card = parse_single_quote_aside(matched.attrs, inner, base, &scheme);
@@ -162,16 +197,78 @@ pub fn parse_discourse_content_blocks(cooked: &str, base_url: &str) -> Vec<PostC
                 let poll = parse_single_poll_block(matched.attrs, inner);
                 blocks.push(PostContentBlock::Poll(poll));
             }
+            StructuredBlockKind::MermaidDiv => {
+                let source = decode_basic_entities(&strip_tags_preserve_whitespace(inner))
+                    .replace("\r\n", "\n")
+                    .trim_matches('\n')
+                    .to_string();
+                if !source.trim().is_empty() {
+                    let diagram_type = detect_mermaid_diagram_type(&source);
+                    blocks.push(PostContentBlock::Mermaid(MermaidBlock {
+                        diagram_type,
+                        source,
+                    }));
+                }
+            }
+            StructuredBlockKind::Pre => {
+                if let Some(code_block) = parse_single_code_block(matched.attrs, inner) {
+                    if code_block
+                        .language
+                        .as_deref()
+                        .is_some_and(|l| l.eq_ignore_ascii_case("mermaid"))
+                    {
+                        let diagram_type = detect_mermaid_diagram_type(&code_block.code);
+                        blocks.push(PostContentBlock::Mermaid(MermaidBlock {
+                            diagram_type,
+                            source: code_block.code,
+                        }));
+                    } else {
+                        blocks.push(PostContentBlock::Code(code_block));
+                    }
+                }
+            }
+            StructuredBlockKind::MathDiv => {
+                let latex = extract_latex_from_math_inner(inner);
+                if !latex.is_empty() {
+                    let unicode_preview = render_latex_to_unicode(&latex);
+                    blocks.push(PostContentBlock::Math(MathBlock {
+                        latex,
+                        unicode_preview,
+                    }));
+                }
+            }
+            StructuredBlockKind::Video => {
+                if let Some(media) =
+                    parse_media_tag_block(MediaBlockKind::Video, matched.attrs, inner, base, &scheme)
+                {
+                    blocks.push(PostContentBlock::Media(media));
+                } else {
+                    push_html_and_display_math_blocks(&mut blocks, raw_outer, base, &scheme);
+                }
+            }
+            StructuredBlockKind::Audio => {
+                if let Some(media) =
+                    parse_media_tag_block(MediaBlockKind::Audio, matched.attrs, inner, base, &scheme)
+                {
+                    blocks.push(PostContentBlock::Media(media));
+                } else {
+                    push_html_and_display_math_blocks(&mut blocks, raw_outer, base, &scheme);
+                }
+            }
+            StructuredBlockKind::Attachment => {
+                if let Some(media) = parse_attachment_block(matched.attrs, inner, base, &scheme) {
+                    blocks.push(PostContentBlock::Media(media));
+                } else {
+                    push_html_and_display_math_blocks(&mut blocks, raw_outer, base, &scheme);
+                }
+            }
         }
         cursor = matched.after_close;
     }
 
     let tail = &stripped[cursor..];
     if !tail.trim().is_empty() {
-        let cleaned = preprocess_discourse_html_fragment(tail, base, &scheme);
-        if !cleaned.trim().is_empty() {
-            blocks.push(PostContentBlock::Html(cleaned));
-        }
+        push_html_and_display_math_blocks(&mut blocks, tail, base, &scheme);
     }
 
     if blocks.is_empty() {
@@ -190,6 +287,12 @@ enum StructuredBlockKind {
     Details,
     Spoiler,
     Poll,
+    MermaidDiv,
+    Pre,
+    MathDiv,
+    Video,
+    Audio,
+    Attachment,
 }
 
 struct MatchedStructuredBlock<'a> {
@@ -256,6 +359,49 @@ fn find_next_structured_block<'a>(
         find_next_matching_tag_block(input, lower, cursor, "div", StructuredBlockKind::Poll, |a| {
             attrs_has_class(a, "poll")
         }),
+        find_next_matching_tag_block(
+            input,
+            lower,
+            cursor,
+            "div",
+            StructuredBlockKind::MermaidDiv,
+            |a| attrs_has_class(a, "mermaid"),
+        ),
+        find_next_matching_tag_block(
+            input,
+            lower,
+            cursor,
+            "div",
+            StructuredBlockKind::MathDiv,
+            |a| attrs_has_class(a, "math"),
+        ),
+        find_next_matching_tag_block(input, lower, cursor, "pre", StructuredBlockKind::Pre, |_| {
+            true
+        }),
+        find_next_matching_tag_block(
+            input,
+            lower,
+            cursor,
+            "video",
+            StructuredBlockKind::Video,
+            |_| true,
+        ),
+        find_next_matching_tag_block(
+            input,
+            lower,
+            cursor,
+            "audio",
+            StructuredBlockKind::Audio,
+            |_| true,
+        ),
+        find_next_matching_tag_block(
+            input,
+            lower,
+            cursor,
+            "a",
+            StructuredBlockKind::Attachment,
+            |a| attrs_has_class(a, "attachment"),
+        ),
     ];
     candidates.into_iter().flatten().min_by_key(|m| m.pos)
 }
@@ -1355,6 +1501,506 @@ fn absolutize_attr(input: &str, attr: &str, base: &str, scheme: &str) -> String 
     result
 }
 
+fn normalize_inline_math_spans(input: &str) -> String {
+    transform_tag_block_with_predicate(
+        input,
+        "span",
+        |attrs| attrs_has_class(attrs, "math"),
+        |_, inner| {
+            let latex = extract_latex_from_math_inner(inner);
+            if latex.is_empty() {
+                String::new()
+            } else {
+                let preview = render_latex_to_unicode(&latex);
+                format!("<code>{}</code>", escape_html_attr(&preview))
+            }
+        },
+    )
+}
+
+fn push_cleaned_html_block(
+    blocks: &mut Vec<PostContentBlock>,
+    raw: &str,
+    base: &str,
+    scheme: &str,
+) {
+    if raw.trim().is_empty() {
+        return;
+    }
+    let cleaned = preprocess_discourse_html_fragment(raw, base, scheme);
+    if !cleaned.trim().is_empty() {
+        blocks.push(PostContentBlock::Html(cleaned));
+    }
+}
+
+fn extract_paragraph_display_latex(inner: &str) -> Option<String> {
+    let plain = decode_basic_entities(&strip_all_tags(inner));
+    let trimmed = plain.trim();
+    let latex = if let Some(inner_dl) = trimmed.strip_prefix("$$").and_then(|s| s.strip_suffix("$$")) {
+        inner_dl.trim()
+    } else {
+        trimmed
+            .strip_prefix("\\[")
+            .and_then(|s| s.strip_suffix("\\]"))?
+            .trim()
+    };
+    if latex.is_empty() {
+        None
+    } else {
+        Some(latex.to_string())
+    }
+}
+
+fn push_html_and_display_math_blocks(
+    blocks: &mut Vec<PostContentBlock>,
+    fragment: &str,
+    base: &str,
+    scheme: &str,
+) {
+    let lower = fragment.to_ascii_lowercase();
+    let mut cursor = 0usize;
+
+    while cursor < fragment.len() {
+        let Some(p_pos) = find_tag_start(&lower, cursor, "p") else {
+            break;
+        };
+        let Some((_, open_end)) = read_open_tag(fragment, p_pos, "p") else {
+            break;
+        };
+        let (close_pos, after_close) = find_matching_close_end(fragment, &lower, open_end, "p");
+        let p_inner = &fragment[open_end..close_pos];
+        if let Some(latex) = extract_paragraph_display_latex(p_inner) {
+            push_cleaned_html_block(blocks, &fragment[cursor..p_pos], base, scheme);
+            let unicode_preview = render_latex_to_unicode(&latex);
+            blocks.push(PostContentBlock::Math(MathBlock {
+                latex,
+                unicode_preview,
+            }));
+            cursor = after_close;
+        } else {
+            let next_start = after_close;
+            if next_start <= cursor {
+                break;
+            }
+            // 不拆分普通段落，继续寻找后续是否含独立公式段
+            let mut look = next_start;
+            let mut found_math_after = None;
+            while let Some(np) = find_tag_start(&lower, look, "p") {
+                let Some((_, nopen)) = read_open_tag(fragment, np, "p") else {
+                    break;
+                };
+                let (nclose, nafter) = find_matching_close_end(fragment, &lower, nopen, "p");
+                if let Some(latex) = extract_paragraph_display_latex(&fragment[nopen..nclose]) {
+                    found_math_after = Some((np, nafter, latex));
+                    break;
+                }
+                look = nafter;
+            }
+            if let Some((np, nafter, latex)) = found_math_after {
+                push_cleaned_html_block(blocks, &fragment[cursor..np], base, scheme);
+                let unicode_preview = render_latex_to_unicode(&latex);
+                blocks.push(PostContentBlock::Math(MathBlock {
+                    latex,
+                    unicode_preview,
+                }));
+                cursor = nafter;
+            } else {
+                break;
+            }
+        }
+    }
+
+    push_cleaned_html_block(blocks, &fragment[cursor..], base, scheme);
+}
+
+fn parse_single_code_block(pre_attrs: &str, pre_inner: &str) -> Option<CodeBlock> {
+    let pre_inner_lower = pre_inner.to_ascii_lowercase();
+    let (code_attrs, code_raw) = if let Some(code_pos) = find_tag_start(&pre_inner_lower, 0, "code")
+        && let Some((attrs, code_open_end)) = read_open_tag(pre_inner, code_pos, "code")
+    {
+        let (code_close_pos, _) =
+            find_matching_close_end(pre_inner, &pre_inner_lower, code_open_end, "code");
+        (Some(attrs), &pre_inner[code_open_end..code_close_pos])
+    } else {
+        (None, pre_inner)
+    };
+
+    let language = code_attrs
+        .and_then(extract_code_language)
+        .or_else(|| extract_code_language(pre_attrs));
+    let cleaned = decode_basic_entities(&strip_tags_preserve_whitespace(code_raw));
+    let code = cleaned
+        .replace("\r\n", "\n")
+        .trim_matches('\n')
+        .to_string();
+    if code.trim().is_empty() {
+        None
+    } else {
+        Some(CodeBlock { language, code })
+    }
+}
+
+fn detect_mermaid_diagram_type(source: &str) -> String {
+    for raw in source.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with("%%") {
+            continue;
+        }
+        let head = trimmed.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+        return match head.as_str() {
+            "flowchart" | "graph" => "流程图 (Flowchart)".to_string(),
+            "sequencediagram" => "时序图 (Sequence)".to_string(),
+            "classdiagram" => "类图 (Class)".to_string(),
+            "statediagram" | "statediagram-v2" => "状态图 (State)".to_string(),
+            "erdiagram" => "ER 关系图".to_string(),
+            "gantt" => "甘特图 (Gantt)".to_string(),
+            "pie" => "饼图 (Pie)".to_string(),
+            "mindmap" => "思维导图 (Mindmap)".to_string(),
+            "gitgraph" => "Git 分支图".to_string(),
+            _ => "Mermaid 图表".to_string(),
+        };
+    }
+    "Mermaid 图表".to_string()
+}
+
+fn extract_latex_from_math_inner(inner: &str) -> String {
+    let lower = inner.to_ascii_lowercase();
+    if let Some(ann_pos) = find_tag_start(&lower, 0, "annotation")
+        && let Some((attrs, open_end)) = read_open_tag(inner, ann_pos, "annotation")
+        && attrs.to_ascii_lowercase().contains("x-tex")
+    {
+        let (close_pos, _) = find_matching_close_end(inner, &lower, open_end, "annotation");
+        let tex = decode_basic_entities(inner[open_end..close_pos].trim());
+        if !tex.trim().is_empty() {
+            return tex.trim().to_string();
+        }
+    }
+
+    let plain = decode_basic_entities(&strip_tags_preserve_whitespace(inner));
+    let mut trimmed = plain.trim();
+    if let Some(s) = trimmed.strip_prefix("$$").and_then(|s| s.strip_suffix("$$")) {
+        trimmed = s.trim();
+    } else if let Some(s) = trimmed.strip_prefix("\\[").and_then(|s| s.strip_suffix("\\]")) {
+        trimmed = s.trim();
+    } else if trimmed.starts_with('$') && trimmed.ends_with('$') && trimmed.len() >= 2 {
+        trimmed = trimmed[1..trimmed.len() - 1].trim();
+    }
+    trimmed.to_string()
+}
+
+fn extract_brace_group(input: &str) -> Option<(&str, &str)> {
+    let rest = input.trim_start();
+    if !rest.starts_with('{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (idx, ch) in rest.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some((&rest[1..idx], &rest[idx + 1..]));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn superscript_char(ch: char) -> Option<char> {
+    Some(match ch {
+        '0' => '⁰',
+        '1' => '¹',
+        '2' => '²',
+        '3' => '³',
+        '4' => '⁴',
+        '5' => '⁵',
+        '6' => '⁶',
+        '7' => '⁷',
+        '8' => '⁸',
+        '9' => '⁹',
+        '+' => '⁺',
+        '-' => '⁻',
+        'n' => 'ⁿ',
+        'i' => 'ⁱ',
+        _ => return None,
+    })
+}
+
+fn subscript_char(ch: char) -> Option<char> {
+    Some(match ch {
+        '0' => '₀',
+        '1' => '₁',
+        '2' => '₂',
+        '3' => '₃',
+        '4' => '₄',
+        '5' => '₅',
+        '6' => '₆',
+        '7' => '₇',
+        '8' => '₈',
+        '9' => '₉',
+        '+' => '₊',
+        '-' => '₋',
+        '=' => '₌',
+        'i' => 'ᵢ',
+        'j' => 'ⱼ',
+        'n' => 'ₙ',
+        _ => return None,
+    })
+}
+
+/// 将常用 LaTeX 公式语法转换为清晰易读的 Unicode 数学排版预览文本。
+pub fn render_latex_to_unicode(latex: &str) -> String {
+    let mut s = latex.trim().replace("\r\n", "\n");
+    for cmd in ["\\left", "\\right", "\\displaystyle", "\\quad", "\\qquad"] {
+        s = s.replace(cmd, " ");
+    }
+
+    // 处理 \frac{a}{b} -> (a)/(b) 或 a/b
+    while let Some(pos) = s.find("\\frac") {
+        let after = &s[pos + 5..];
+        if let Some((num, rest1)) = extract_brace_group(after)
+            && let Some((den, rest2)) = extract_brace_group(rest1)
+        {
+            let n = render_latex_to_unicode(num);
+            let d = render_latex_to_unicode(den);
+            let formatted = if n.chars().count() <= 2 && d.chars().count() <= 2 {
+                format!("{n}/{d}")
+            } else {
+                format!("({n})/({d})")
+            };
+            s = format!("{}{}{}", &s[..pos], formatted, rest2);
+        } else {
+            s.replace_range(pos..pos + 5, "frac");
+        }
+    }
+
+    // 处理 \sqrt{x} -> √(x)
+    while let Some(pos) = s.find("\\sqrt") {
+        let after = &s[pos + 5..];
+        if let Some((arg, rest)) = extract_brace_group(after) {
+            let inner = render_latex_to_unicode(arg);
+            let formatted = if inner.chars().count() == 1 {
+                format!("√{inner}")
+            } else {
+                format!("√({inner})")
+            };
+            s = format!("{}{}{}", &s[..pos], formatted, rest);
+        } else {
+            s.replace_range(pos..pos + 5, "√");
+        }
+    }
+
+    // 处理 \text{...} / \mathrm{...} / \mathbf{...}
+    for wrap in ["\\text", "\\mathrm", "\\mathbf", "\\mathcal", "\\operatorname"] {
+        while let Some(pos) = s.find(wrap) {
+            let after = &s[pos + wrap.len()..];
+            if let Some((arg, rest)) = extract_brace_group(after) {
+                s = format!("{}{}{}", &s[..pos], arg, rest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    const COMMANDS: &[(&str, &str)] = &[
+        ("\\Longleftrightarrow", "⟺"),
+        ("\\Leftrightarrow", "⇔"),
+        ("\\Rightarrow", "⇒"),
+        ("\\Leftarrow", "⇐"),
+        ("\\rightarrow", "→"),
+        ("\\leftarrow", "←"),
+        ("\\leftrightarrow", "↔"),
+        ("\\infty", "∞"),
+        ("\\approx", "≈"),
+        ("\\equiv", "≡"),
+        ("\\partial", "∂"),
+        ("\\nabla", "∇"),
+        ("\\forall", "∀"),
+        ("\\exists", "∃"),
+        ("\\emptyset", "∅"),
+        ("\\notin", "∉"),
+        ("\\subseteq", "⊆"),
+        ("\\subset", "⊂"),
+        ("\\lambda", "λ"),
+        ("\\Lambda", "Λ"),
+        ("\\alpha", "α"),
+        ("\\beta", "β"),
+        ("\\gamma", "γ"),
+        ("\\Gamma", "Γ"),
+        ("\\delta", "δ"),
+        ("\\Delta", "Δ"),
+        ("\\epsilon", "ε"),
+        ("\\varepsilon", "ε"),
+        ("\\theta", "θ"),
+        ("\\Theta", "Θ"),
+        ("\\sigma", "σ"),
+        ("\\Sigma", "Σ"),
+        ("\\omega", "ω"),
+        ("\\Omega", "Ω"),
+        ("\\varphi", "φ"),
+        ("\\phi", "φ"),
+        ("\\Phi", "Φ"),
+        ("\\times", "×"),
+        ("\\cdot", "·"),
+        ("\\circ", "∘"),
+        ("\\prod", "∏"),
+        ("\\sum", "∑"),
+        ("\\int", "∫"),
+        ("\\neq", "≠"),
+        ("\\leq", "≤"),
+        ("\\geq", "≥"),
+        ("\\le", "≤"),
+        ("\\ge", "≥"),
+        ("\\pm", "±"),
+        ("\\mp", "∓"),
+        ("\\div", "÷"),
+        ("\\in", "∈"),
+        ("\\cup", "∪"),
+        ("\\cap", "∩"),
+        ("\\to", "→"),
+        ("\\pi", "π"),
+        ("\\Pi", "Π"),
+        ("\\mu", "μ"),
+        ("\\eta", "η"),
+        ("\\rho", "ρ"),
+        ("\\tau", "τ"),
+        ("\\chi", "χ"),
+        ("\\psi", "ψ"),
+        ("\\Psi", "Ψ"),
+    ];
+    for &(cmd, rep) in COMMANDS {
+        s = s.replace(cmd, rep);
+    }
+
+    // 处理简单上/下标（^{...}, ^x, _{...}, _x）
+    let mut out = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if (ch == '^' || ch == '_') && i + 1 < chars.len() {
+            let is_sup = ch == '^';
+            if chars[i + 1] == '{' {
+                let mut end = i + 2;
+                while end < chars.len() && chars[end] != '}' {
+                    end += 1;
+                }
+                if end < chars.len() {
+                    let group: String = chars[i + 2..end].iter().collect();
+                    let mapped: Option<String> = group
+                        .chars()
+                        .map(|c| {
+                            if is_sup {
+                                superscript_char(c)
+                            } else {
+                                subscript_char(c)
+                            }
+                        })
+                        .collect();
+                    if let Some(m) = mapped {
+                        out.push_str(&m);
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            } else if let Some(m) = if is_sup {
+                superscript_char(chars[i + 1])
+            } else {
+                subscript_char(chars[i + 1])
+            } {
+                out.push(m);
+                i += 2;
+                continue;
+            }
+        }
+        if ch != '{' && ch != '}' {
+            out.push(ch);
+        }
+        i += 1;
+    }
+
+    collapse_whitespace(&out)
+}
+
+fn parse_media_tag_block(
+    kind: MediaBlockKind,
+    attrs: &str,
+    inner: &str,
+    base: &str,
+    scheme: &str,
+) -> Option<MediaBlock> {
+    let raw_src = extract_attr(attrs, "src").or_else(|| {
+        let lower = inner.to_ascii_lowercase();
+        let src_pos = find_tag_start(&lower, 0, "source")?;
+        let (src_attrs, _) = read_open_tag(inner, src_pos, "source")?;
+        extract_attr(src_attrs, "src")
+    })?;
+    let url = resolve_url(&raw_src, base, scheme);
+    if url.trim().is_empty() {
+        return None;
+    }
+    let poster_url = extract_attr(attrs, "poster")
+        .map(|p| resolve_url(&p, base, scheme))
+        .filter(|s| !s.trim().is_empty());
+    let title = extract_attr(attrs, "title")
+        .or_else(|| {
+            Url::parse(&url)
+                .ok()
+                .and_then(|u| u.path_segments()?.next_back().map(str::to_string))
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| match kind {
+            MediaBlockKind::Video => "视频媒体".to_string(),
+            MediaBlockKind::Audio => "音频文件".to_string(),
+            MediaBlockKind::Attachment => "下载附件".to_string(),
+        });
+
+    Some(MediaBlock {
+        kind,
+        url,
+        title,
+        size_label: None,
+        poster_url,
+    })
+}
+
+fn parse_attachment_block(
+    attrs: &str,
+    inner: &str,
+    base: &str,
+    scheme: &str,
+) -> Option<MediaBlock> {
+    let raw_href = extract_attr(attrs, "href")?;
+    let url = resolve_url(&raw_href, base, scheme);
+    if url.trim().is_empty() {
+        return None;
+    }
+    let inner_text = collapse_whitespace(&decode_basic_entities(&strip_all_tags(inner)));
+    let title = if inner_text.is_empty() {
+        Url::parse(&url)
+            .ok()
+            .and_then(|u| u.path_segments()?.next_back().map(str::to_string))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "下载附件".to_string())
+    } else {
+        inner_text
+    };
+    let size_label = extract_attr(attrs, "data-size")
+        .or_else(|| extract_attr(attrs, "title"))
+        .filter(|s| s.to_ascii_lowercase().contains("kb") || s.to_ascii_lowercase().contains("mb"));
+
+    Some(MediaBlock {
+        kind: MediaBlockKind::Attachment,
+        url,
+        title,
+        size_label,
+        poster_url: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1620,5 +2266,92 @@ mod tests {
         assert_eq!(poll.fallback_options, vec!["选项甲", "选项乙 & 丙"]);
 
         assert!(matches!(&blocks[6], PostContentBlock::Html(h) if h.contains("结尾总结")));
+    }
+
+    #[test]
+    fn converts_latex_expressions_to_readable_unicode() {
+        assert_eq!(render_latex_to_unicode(r"\frac{1}{2} + \sqrt{x}"), "1/2 + √x");
+        assert_eq!(
+            render_latex_to_unicode(r"\sum_{i=1}^{n} x_i^2 \to \infty"),
+            "∑ᵢ₌₁ⁿ xᵢ² → ∞"
+        );
+        let sum_rendered = render_latex_to_unicode(r"\alpha \leq \beta \Rightarrow x^2 + y_0");
+        assert!(sum_rendered.contains('α'));
+        assert!(sum_rendered.contains('≤'));
+        assert!(sum_rendered.contains('β'));
+        assert!(sum_rendered.contains('⇒'));
+        assert!(sum_rendered.contains('²'));
+        assert!(sum_rendered.contains('₀'));
+    }
+
+    #[test]
+    fn parses_code_mermaid_math_and_media_blocks_in_order() {
+        let cooked = r##"
+<p>前置段落包含行内公式 <span class="math">\alpha + \beta</span>。</p>
+<pre><code class="lang-rust">fn main() {
+    println!("hi");
+}
+</code></pre>
+<pre><code class="language-mermaid">flowchart TD
+    A --&gt; B
+</code></pre>
+<div class="math">$$\frac{a}{b} \approx \pi$$</div>
+<p>$$E = mc^2$$</p>
+<video controls poster="/uploads/poster.jpg"><source src="/uploads/demo.mp4"></video>
+<audio controls src="https://cdn.example.com/clip.mp3"></audio>
+<a class="attachment" href="/uploads/short-url/spec.zip">设计规范包.zip</a>
+"##;
+
+        let blocks = parse_discourse_content_blocks(cooked, "https://linux.do");
+        assert_eq!(blocks.len(), 8);
+
+        assert!(matches!(&blocks[0], PostContentBlock::Html(h) if h.contains("α + β")));
+
+        let PostContentBlock::Code(cb) = &blocks[1] else {
+            panic!("第 2 块应为 Code");
+        };
+        assert_eq!(cb.language.as_deref(), Some("rust"));
+        assert!(cb.code.contains("fn main()"));
+
+        let PostContentBlock::Mermaid(mb) = &blocks[2] else {
+            panic!("第 3 块应为 Mermaid");
+        };
+        assert_eq!(mb.diagram_type, "流程图 (Flowchart)");
+        assert!(mb.source.contains("A --> B"));
+
+        let PostContentBlock::Math(math1) = &blocks[3] else {
+            panic!("第 4 块应为 MathDiv");
+        };
+        assert_eq!(math1.latex, r"\frac{a}{b} \approx \pi");
+        assert!(math1.unicode_preview.contains("a/b ≈ π"));
+
+        let PostContentBlock::Math(math2) = &blocks[4] else {
+            panic!("第 5 块应为段落公式");
+        };
+        assert_eq!(math2.latex, "E = mc^2");
+        assert_eq!(math2.unicode_preview, "E = mc²");
+
+        let PostContentBlock::Media(vid) = &blocks[5] else {
+            panic!("第 6 块应为 Video");
+        };
+        assert_eq!(vid.kind, MediaBlockKind::Video);
+        assert_eq!(vid.url, "https://linux.do/uploads/demo.mp4");
+        assert_eq!(
+            vid.poster_url.as_deref(),
+            Some("https://linux.do/uploads/poster.jpg")
+        );
+
+        let PostContentBlock::Media(aud) = &blocks[6] else {
+            panic!("第 7 块应为 Audio");
+        };
+        assert_eq!(aud.kind, MediaBlockKind::Audio);
+        assert_eq!(aud.url, "https://cdn.example.com/clip.mp3");
+
+        let PostContentBlock::Media(att) = &blocks[7] else {
+            panic!("第 8 块应为 Attachment");
+        };
+        assert_eq!(att.kind, MediaBlockKind::Attachment);
+        assert_eq!(att.url, "https://linux.do/uploads/short-url/spec.zip");
+        assert_eq!(att.title, "设计规范包.zip");
     }
 }

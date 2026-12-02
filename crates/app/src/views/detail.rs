@@ -25,13 +25,20 @@ use gpui_kit::{
 use linuxdo_core::time::format_relative_cn;
 use linuxdo_discourse::{PostPoll, TopicDetailData, TopicPost};
 use linuxdo_richtext::{
-    CodeBlock, DetailsBlock, PollBlock, PostContentBlock, PostImage, QuoteCardBlock,
-    SpoilerBlock, apply_pangu_spacing, apply_pangu_spacing_html, extract_internal_topic_id,
+    CodeBlock, DetailsBlock, MathBlock, MediaBlock, MediaBlockKind, MermaidBlock, PollBlock,
+    PostContentBlock, PostImage, QuoteCardBlock, SpoilerBlock, apply_pangu_spacing,
+    apply_pangu_spacing_html, extract_internal_topic_id,
 };
 
-use super::components::{
-    build_text_tooltip, format_compact_count, quote_shell_style, render_category_icon,
-    render_round_avatar, style_rich_text_view,
+use super::{
+    components::{
+        build_text_tooltip, format_compact_count, quote_shell_style, render_category_icon,
+        render_round_avatar, style_rich_text_view,
+    },
+    tier3_tools::{
+        build_latex_viewer_html, build_media_player_html, build_mermaid_viewer_html,
+        build_nested_rendered_rows,
+    },
 };
 use crate::{
     theme::{ClaudePalette, resolve_category_color},
@@ -359,12 +366,22 @@ impl WorkspaceView {
                                                                         let mut divider_inserted = false;
                                                                         let pangu_on = self.app_settings.display_pangu_spacing;
                                                                         let current_uname = self.current_user.as_ref().map(|u| u.username.as_str());
+                                                                        let display_rows: Vec<(usize, &RenderedPost)> =
+                                                                            if self.nested_view_enabled {
+                                                                                build_nested_rendered_rows(&visible_posts, 4)
+                                                                                    .into_iter()
+                                                                                    .map(|r| (r.depth, r.rendered))
+                                                                                    .collect()
+                                                                            } else {
+                                                                                visible_posts.into_iter().map(|rp| (0, rp)).collect()
+                                                                            };
                                                                         let mut rendered_items: Vec<AnyElement> =
-                                                                            Vec::with_capacity(visible_posts.len());
-                                                                        for rp in visible_posts {
+                                                                            Vec::with_capacity(display_rows.len());
+                                                                        for (nested_depth, rp) in display_rows {
                                                                             let can_edit_post = rp.post.can_edit
                                                                                 || current_uname.is_some_and(|u| u == rp.post.username);
-                                                                            let show_divider = !divider_inserted
+                                                                            let show_divider = !self.nested_view_enabled
+                                                                                && !divider_inserted
                                                                                 && target_divider_no.is_some_and(|t| rp.post.post_number >= t);
                                                                             if show_divider {
                                                                                 divider_inserted = true;
@@ -383,6 +400,7 @@ impl WorkspaceView {
                                                                                 self.render_post_item(
                                                                                     detail.id,
                                                                                     rp,
+                                                                                    nested_depth,
                                                                                     can_edit_post,
                                                                                     show_divider,
                                                                                     images_expanded,
@@ -1031,6 +1049,33 @@ impl WorkspaceView {
                                     })
                             })
                             .child(
+                                Button::new("hdr-nested-view-btn")
+                                    .ghost()
+                                    .small()
+                                    .icon(LucideIcon::Layers)
+                                    .label(if self.nested_view_enabled {
+                                        "树形视图"
+                                    } else {
+                                        "平铺视图"
+                                    })
+                                    .tooltip("切换树形嵌套回复视图与时间序平铺视图")
+                                    .when(self.nested_view_enabled, |b| b.primary())
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.toggle_nested_view(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("hdr-ai-assistant-btn")
+                                    .ghost()
+                                    .small()
+                                    .icon(LucideIcon::Bot)
+                                    .label("AI 助手")
+                                    .tooltip("打开多模型 AI 助手并绑定当前帖子上下文")
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.open_ai_assistant_overlay(true, Some(window), cx);
+                                    })),
+                            )
+                            .child(
                                 Button::new("hdr-topic-read-later-btn")
                                     .ghost()
                                     .small()
@@ -1305,6 +1350,7 @@ impl WorkspaceView {
         &self,
         topic_id: u64,
         rendered: &RenderedPost,
+        nested_depth: usize,
         can_edit_post: bool,
         show_last_read_divider: bool,
         images_expanded: bool,
@@ -1372,13 +1418,23 @@ impl WorkspaceView {
                 )
             })
             .child(
-                v_flex()
+                div()
                     .w_full()
                     .min_w_0()
-                    .py_5()
-                    .gap_3()
-                    .border_b_1()
-                    .border_color(palette.border.opacity(0.65))
+                    .when(nested_depth > 0, |wrap| {
+                        wrap.pl(px((nested_depth.min(4) as f32) * 20.0))
+                    })
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .min_w_0()
+                            .when(nested_depth > 0, |c| {
+                                c.pl_3().border_l_2().border_color(palette.accent.opacity(0.38))
+                            })
+                            .py_5()
+                            .gap_3()
+                            .border_b_1()
+                            .border_color(palette.border.opacity(0.65))
                     // 1. 头部：左（紧包裹的圆形头像 + 昵称/@username + 身份/方案/设备徽章），右（CFluxDo 风格被回复指示胶囊 + 时间 + #楼号）
                     .child(
                         h_flex()
@@ -1724,8 +1780,14 @@ impl WorkspaceView {
                                 ),
                         )
                     })
-                    // 2c. 楼层代码块一键复制条
-                    .when(!rendered.code_blocks.is_empty(), |post_col| {
+                    // 2c. 兜底代码块复制条（仅在未拆分原生 Code 块时展示，避免重复）
+                    .when(
+                        !rendered.code_blocks.is_empty()
+                            && !rendered
+                                .content_blocks
+                                .iter()
+                                .any(|b| matches!(b, PostContentBlock::Code(_))),
+                        |post_col| {
                         let code_blocks = rendered.code_blocks.clone();
                         post_col.child(Self::render_post_code_copy_bar(
                             post.id,
@@ -2269,6 +2331,7 @@ impl WorkspaceView {
                                 })),
                         )
                     }),
+                ),
             )
     }
 
@@ -3006,7 +3069,492 @@ impl WorkspaceView {
                 PostContentBlock::Poll(poll_block) => {
                     self.render_poll_block(scope_prefix, post, block_idx, poll_block, palette, weak_view)
                 }
+                PostContentBlock::Code(code_blk) => Self::render_code_block(
+                    scope_prefix,
+                    post_id_usize,
+                    block_idx,
+                    code_blk,
+                    palette,
+                    weak_view,
+                ),
+                PostContentBlock::Mermaid(mermaid_blk) => Self::render_mermaid_block(
+                    scope_prefix,
+                    post_id_usize,
+                    block_idx,
+                    mermaid_blk,
+                    palette,
+                    weak_view,
+                ),
+                PostContentBlock::Math(math_blk) => Self::render_math_block(
+                    scope_prefix,
+                    post_id_usize,
+                    block_idx,
+                    math_blk,
+                    palette,
+                    weak_view,
+                ),
+                PostContentBlock::Media(media_blk) => Self::render_media_block(
+                    scope_prefix,
+                    post_id_usize,
+                    block_idx,
+                    media_blk,
+                    palette,
+                    weak_view,
+                ),
             }))
+            .into_any_element()
+    }
+
+    fn content_scope_offset(scope_prefix: &str) -> usize {
+        if scope_prefix.starts_with("quoted") || scope_prefix.starts_with('q') {
+            10_000_000
+        } else {
+            0
+        }
+    }
+
+    fn render_code_block(
+        scope_prefix: &'static str,
+        post_id_usize: usize,
+        block_idx: usize,
+        code_blk: &CodeBlock,
+        palette: &ClaudePalette,
+        weak_view: &WeakEntity<Self>,
+    ) -> AnyElement {
+        let lang_label = code_blk
+            .language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("text");
+        let fence = if code_blk.code.contains("```") {
+            "````"
+        } else {
+            "```"
+        };
+        let fenced_md = format!("{fence}{lang_label}\n{}\n{fence}", code_blk.code);
+        let uid = Self::content_scope_offset(scope_prefix) + post_id_usize * 200 + block_idx;
+
+        let code_copy = code_blk.code.clone();
+        let lang_copy = code_blk.language.clone();
+        let weak_copy = weak_view.clone();
+
+        v_flex()
+            .w_full()
+            .rounded(px(8.))
+            .bg(palette.surface1)
+            .border_1()
+            .border_color(palette.border)
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(palette.border.opacity(0.65))
+                    .bg(palette.surface2.opacity(0.5))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(Icon::new(LucideIcon::Code).size(px(13.)).text_color(palette.accent))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_semibold()
+                                    .text_color(palette.text_secondary)
+                                    .child(lang_label.to_string()),
+                            ),
+                    )
+                    .child(
+                        Button::new(("post-code-copy", uid))
+                            .ghost()
+                            .small()
+                            .icon(LucideIcon::Copy)
+                            .label("复制代码")
+                            .tooltip("复制完整代码片段到剪贴板")
+                            .on_click(move |_, _, cx| {
+                                let c = code_copy.clone();
+                                let l = lang_copy.clone();
+                                let _ = weak_copy.update(cx, |view, cx| {
+                                    view.copy_code_block(c, l, block_idx, cx);
+                                });
+                            }),
+                    ),
+            )
+            .child(
+                div().p_2().child(
+                    style_rich_text_view(
+                        TextView::markdown(("post-code-tv", uid), fenced_md),
+                        palette,
+                        true,
+                    )
+                    .w_full()
+                    .text_size(px(13.5))
+                    .selectable(true),
+                ),
+            )
+            .into_any_element()
+    }
+
+    fn render_mermaid_block(
+        scope_prefix: &'static str,
+        post_id_usize: usize,
+        block_idx: usize,
+        mermaid_blk: &MermaidBlock,
+        palette: &ClaudePalette,
+        weak_view: &WeakEntity<Self>,
+    ) -> AnyElement {
+        let uid = Self::content_scope_offset(scope_prefix) + post_id_usize * 200 + block_idx;
+        let diagram_type = if mermaid_blk.diagram_type.trim().is_empty() {
+            "diagram"
+        } else {
+            mermaid_blk.diagram_type.trim()
+        };
+        let preview_lines: String = mermaid_blk
+            .source
+            .lines()
+            .take(12)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let copy_src = mermaid_blk.source.clone();
+        let view_src = mermaid_blk.source.clone();
+        let view_type = diagram_type.to_string();
+        let palette_dark = palette.dark;
+        let weak_copy = weak_view.clone();
+        let weak_open = weak_view.clone();
+
+        v_flex()
+            .w_full()
+            .rounded(px(8.))
+            .bg(palette.surface1)
+            .border_1()
+            .border_color(palette.border)
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(palette.border.opacity(0.65))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(Icon::new(LucideIcon::Layers).size(px(13.)).text_color(palette.accent))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_semibold()
+                                    .text_color(palette.text_secondary)
+                                    .child(format!("Mermaid 图表 · {diagram_type}")),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Button::new(("post-mermaid-copy", uid))
+                                    .ghost()
+                                    .small()
+                                    .icon(LucideIcon::Copy)
+                                    .label("复制源码")
+                                    .tooltip("复制 Mermaid 源码到剪贴板")
+                                    .on_click(move |_, _, cx| {
+                                        let src = copy_src.clone();
+                                        let _ = weak_copy.update(cx, |view, cx| {
+                                            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(src));
+                                            view.show_notice("已复制 Mermaid 图表源码", cx);
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new(("post-mermaid-render", uid))
+                                    .primary()
+                                    .small()
+                                    .icon(LucideIcon::Sparkles)
+                                    .label("WebView2 渲染图表")
+                                    .tooltip("在独立交互预览窗口中使用 Mermaid.js 渲染 SVG 图表")
+                                    .on_click(move |_, _, cx| {
+                                        let html = build_mermaid_viewer_html(&view_type, &view_src, palette_dark);
+                                        let title = format!("Mermaid 图表预览 · {view_type}");
+                                        let _ = weak_open.update(cx, |view, cx| {
+                                            view.open_html_viewer_window(title, html, cx);
+                                        });
+                                    }),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .p_3()
+                    .font_family("Cascadia Mono")
+                    .text_size(px(12.5))
+                    .text_color(palette.text_secondary)
+                    .child(preview_lines),
+            )
+            .into_any_element()
+    }
+
+    fn render_math_block(
+        scope_prefix: &'static str,
+        post_id_usize: usize,
+        block_idx: usize,
+        math_blk: &MathBlock,
+        palette: &ClaudePalette,
+        weak_view: &WeakEntity<Self>,
+    ) -> AnyElement {
+        let uid = Self::content_scope_offset(scope_prefix) + post_id_usize * 200 + block_idx;
+        let copy_tex = math_blk.latex.clone();
+        let view_tex = math_blk.latex.clone();
+        let view_uni = math_blk.unicode_preview.clone();
+        let palette_dark = palette.dark;
+        let weak_copy = weak_view.clone();
+        let weak_open = weak_view.clone();
+
+        v_flex()
+            .w_full()
+            .rounded(px(8.))
+            .bg(palette.surface1)
+            .border_1()
+            .border_color(palette.border)
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(palette.border.opacity(0.65))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(Icon::new(LucideIcon::BookOpen).size(px(13.)).text_color(palette.accent))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_semibold()
+                                    .text_color(palette.text_secondary)
+                                    .child("LaTeX 数学公式"),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Button::new(("post-math-copy", uid))
+                                    .ghost()
+                                    .small()
+                                    .icon(LucideIcon::Copy)
+                                    .label("复制 LaTeX")
+                                    .tooltip("复制原始 LaTeX 公式源码")
+                                    .on_click(move |_, _, cx| {
+                                        let tex = copy_tex.clone();
+                                        let _ = weak_copy.update(cx, |view, cx| {
+                                            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(tex));
+                                            view.show_notice("已复制 LaTeX 公式源码", cx);
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new(("post-math-katex", uid))
+                                    .ghost()
+                                    .small()
+                                    .icon(LucideIcon::Sparkles)
+                                    .label("KaTeX 渲染")
+                                    .tooltip("在独立窗口中使用 KaTeX 渲染高清数学排版")
+                                    .on_click(move |_, _, cx| {
+                                        let html = build_latex_viewer_html(&view_tex, &view_uni, palette_dark);
+                                        let _ = weak_open.update(cx, |view, cx| {
+                                            view.open_html_viewer_window("LaTeX 公式预览".to_string(), html, cx);
+                                        });
+                                    }),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .px_4()
+                    .py_3()
+                    .text_size(px(15.5))
+                    .font_semibold()
+                    .text_color(palette.text_primary)
+                    .child(math_blk.unicode_preview.clone()),
+            )
+            .into_any_element()
+    }
+
+    fn render_media_block(
+        scope_prefix: &'static str,
+        post_id_usize: usize,
+        block_idx: usize,
+        media_blk: &MediaBlock,
+        palette: &ClaudePalette,
+        weak_view: &WeakEntity<Self>,
+    ) -> AnyElement {
+        let uid = Self::content_scope_offset(scope_prefix) + post_id_usize * 200 + block_idx;
+        let (icon, kind_label, is_playable, is_video) = match media_blk.kind {
+            MediaBlockKind::Video => (LucideIcon::Film, "视频媒体", true, true),
+            MediaBlockKind::Audio => (LucideIcon::Music, "音频媒体", true, false),
+            MediaBlockKind::Attachment => (LucideIcon::Paperclip, "附件文件", false, false),
+        };
+        let title_display = if media_blk.title.trim().is_empty() {
+            kind_label.to_string()
+        } else {
+            media_blk.title.clone()
+        };
+        let sub_desc = match &media_blk.size_label {
+            Some(sz) if !sz.trim().is_empty() => format!("{kind_label} · {sz}"),
+            _ => kind_label.to_string(),
+        };
+
+        let url_play = media_blk.url.clone();
+        let title_play = title_display.clone();
+        let poster_play = media_blk.poster_url.clone();
+        let palette_dark = palette.dark;
+
+        let url_dl = media_blk.url.clone();
+        let name_dl = if media_blk.title.trim().is_empty() {
+            None
+        } else {
+            Some(media_blk.title.clone())
+        };
+        let url_ext = media_blk.url.clone();
+        let title_ext = title_display.clone();
+        let url_copy = media_blk.url.clone();
+
+        let weak_play = weak_view.clone();
+        let weak_dl = weak_view.clone();
+        let weak_ext = weak_view.clone();
+        let weak_copy = weak_view.clone();
+
+        h_flex()
+            .w_full()
+            .p_3()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .rounded(px(8.))
+            .bg(palette.surface1)
+            .border_1()
+            .border_color(palette.border)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .w(px(34.))
+                            .h(px(34.))
+                            .rounded(px(8.))
+                            .bg(palette.accent_soft)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(Icon::new(icon).size(px(16.)).text_color(palette.accent)),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(13.5))
+                                    .font_semibold()
+                                    .text_color(palette.text_primary)
+                                    .child(title_display),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(palette.text_muted)
+                                    .child(sub_desc),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_1p5()
+                    .when(is_playable, |row| {
+                        let u = url_play.clone();
+                        let t = title_play.clone();
+                        let p = poster_play.clone();
+                        let wp = weak_play.clone();
+                        row.child(
+                            Button::new(("post-media-play", uid))
+                                .primary()
+                                .small()
+                                .icon(LucideIcon::Eye)
+                                .label("内置播放")
+                                .tooltip("使用 WebView2 内置 HTML5 播放器打开")
+                                .on_click(move |_, _, cx| {
+                                    let html = build_media_player_html(
+                                        &u,
+                                        &t,
+                                        is_video,
+                                        p.as_deref(),
+                                        palette_dark,
+                                    );
+                                    let _ = wp.update(cx, |view, cx| {
+                                        view.open_html_viewer_window(t.clone(), html, cx);
+                                    });
+                                }),
+                        )
+                    })
+                    .child(
+                        Button::new(("post-media-dl", uid))
+                            .ghost()
+                            .small()
+                            .icon(LucideIcon::Download)
+                            .label(if is_playable { "下载" } else { "下载附件" })
+                            .tooltip("加入桌面端下载管理器")
+                            .on_click(move |_, _, cx| {
+                                let u = url_dl.clone();
+                                let n = name_dl.clone();
+                                let _ = weak_dl.update(cx, |view, cx| {
+                                    view.start_file_download(u, n, cx);
+                                });
+                            }),
+                    )
+                    .child(if is_playable {
+                        Button::new(("post-media-open", uid))
+                            .ghost()
+                            .small()
+                            .icon(LucideIcon::Globe)
+                            .tooltip("在浏览器中打开原媒体链接")
+                            .on_click(move |_, _, cx| {
+                                let u = url_ext.clone();
+                                let t = title_ext.clone();
+                                let _ = weak_ext.update(cx, |view, cx| {
+                                    view.open_external_link(&u, t, cx);
+                                });
+                            })
+                    } else {
+                        Button::new(("post-media-copy", uid))
+                            .ghost()
+                            .small()
+                            .icon(LucideIcon::Copy)
+                            .tooltip("复制附件下载地址")
+                            .on_click(move |_, _, cx| {
+                                let u = url_copy.clone();
+                                let _ = weak_copy.update(cx, |view, cx| {
+                                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(u));
+                                    view.show_notice("已复制附件下载链接", cx);
+                                });
+                            })
+                    }),
+            )
             .into_any_element()
     }
 

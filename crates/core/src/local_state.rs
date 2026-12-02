@@ -97,6 +97,31 @@ impl WindowLayoutState {
     }
 }
 
+/// 单个下载任务的状态枚举。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadStatus {
+    #[default]
+    Downloading,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// 本地持久化下载任务记录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadRecord {
+    pub id: String,
+    pub url: String,
+    pub filename: String,
+    pub save_path: String,
+    pub total_bytes: Option<u64>,
+    pub downloaded_bytes: u64,
+    pub status: DownloadStatus,
+    pub error: Option<String>,
+    pub created_at_epoch: i64,
+}
+
 /// 持久化到本地 `local_state.json` 的用户本地状态。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -108,6 +133,8 @@ pub struct LocalAppState {
     pub layout: WindowLayoutState,
     #[serde(default)]
     pub search_history: Vec<String>,
+    #[serde(default)]
+    pub downloads: Vec<DownloadRecord>,
 }
 
 /// 获取当前 Unix 秒级时间戳。
@@ -217,6 +244,22 @@ impl LocalAppState {
     pub fn clear_search_history(&mut self) {
         self.search_history.clear();
     }
+
+    /// 新增或原地更新一条本地下载任务记录（置顶并限制上限 100 条）。
+    pub fn upsert_download_record(&mut self, record: DownloadRecord) {
+        if let Some(slot) = self.downloads.iter_mut().find(|d| d.id == record.id) {
+            *slot = record;
+        } else {
+            self.downloads.insert(0, record);
+            self.downloads.truncate(MAX_LOCAL_ENTRIES);
+        }
+    }
+
+    /// 清除所有非进行中的已完成/失败/取消下载记录。
+    pub fn clear_finished_downloads(&mut self) {
+        self.downloads
+            .retain(|d| matches!(d.status, DownloadStatus::Downloading));
+    }
 }
 
 /// 从指定路径读取本地状态。
@@ -319,6 +362,33 @@ mod tests {
         assert_eq!(search_st.search_history, vec!["Rust GPUI"]);
         search_st.clear_search_history();
         assert!(search_st.search_history.is_empty());
+
+        let mut dl_st = LocalAppState::default();
+        dl_st.upsert_download_record(DownloadRecord {
+            id: "d1".into(),
+            url: "https://example.com/a.zip".into(),
+            filename: "a.zip".into(),
+            save_path: "C:/Downloads/a.zip".into(),
+            total_bytes: Some(100),
+            downloaded_bytes: 50,
+            status: DownloadStatus::Downloading,
+            error: None,
+            created_at_epoch: 1,
+        });
+        dl_st.upsert_download_record(DownloadRecord {
+            id: "d2".into(),
+            url: "https://example.com/b.exe".into(),
+            filename: "b.exe".into(),
+            save_path: "C:/Downloads/b.exe".into(),
+            total_bytes: Some(200),
+            downloaded_bytes: 200,
+            status: DownloadStatus::Completed,
+            error: None,
+            created_at_epoch: 2,
+        });
+        dl_st.clear_finished_downloads();
+        assert_eq!(dl_st.downloads.len(), 1);
+        assert_eq!(dl_st.downloads[0].id, "d1");
 
         let _ = fs::remove_dir_all(&dir);
     }

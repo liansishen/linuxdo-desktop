@@ -13,7 +13,9 @@ use gpui_kit::{
     },
     div, prelude::FluentBuilder as _, px, rgba,
 };
-use linuxdo_core::settings::{FontPreset, ThemeModePreference};
+use linuxdo_core::settings::{
+    AiProviderKind, FontPreset, MojianAccent, ThemeModePreference, ThemeSkin,
+};
 use linuxdo_discourse::{SiteCategory, TopicListItem};
 use linuxdo_richtext::apply_pangu_spacing;
 
@@ -149,6 +151,13 @@ impl WorkspaceView {
                 desc: "15 项按键绑定与录制",
                 icon: Icon::new(LucideIcon::Command),
                 keywords: "快捷键 键盘 录键 搜索 刷新 发帖 回复 导航 固定 顶部 底部 点赞 收藏 主题 标签 设置 恢复默认",
+            },
+            CategoryNavMeta {
+                category: SettingsCategory::AiTools,
+                label: "AI 助手与模型",
+                desc: "多模型接口 / 密钥 / 提示词",
+                icon: Icon::new(LucideIcon::Bot),
+                keywords: "ai openai anthropic claude gemini 模型 密钥 api key base url 提示词 摘要 润色 翻译",
             },
             CategoryNavMeta {
                 category: SettingsCategory::DataAbout,
@@ -437,6 +446,7 @@ impl WorkspaceView {
             SettingsCategory::ContentFilter => self.render_content_filter_section(palette, cx),
             SettingsCategory::NetworkProxy => self.render_network_proxy_section(palette, cx),
             SettingsCategory::Shortcuts => self.render_shortcuts_section(palette, cx),
+            SettingsCategory::AiTools => self.render_ai_tools_section(palette, cx),
             SettingsCategory::DataAbout => {
                 let stats = self.media_stats_cache;
                 let mb = (stats.disk_bytes as f64) / (1024.0 * 1024.0);
@@ -590,6 +600,7 @@ impl WorkspaceView {
                             )
                             .child(Textarea::new(&self.settings_backup_input))
                             .into_any_element(),
+                        self.render_updater_block(palette, cx),
                         v_flex()
                             .pt_2()
                             .border_t_1()
@@ -650,9 +661,81 @@ impl WorkspaceView {
 
         Self::render_settings_card(
             "外观、字体与视觉缩放",
-            "自定义明暗主题跟随策略、OLED 纯黑深色、字体族、界面与正文独立比例缩放",
+            "自定义主题皮肤、明暗跟随策略、OLED 纯黑深色、字体族与界面/正文独立比例缩放",
             palette,
             vec![
+                v_flex()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_medium()
+                            .text_color(palette.text_primary)
+                            .child("主题皮肤"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .children(
+                                [ThemeSkin::Claude, ThemeSkin::Mojian, ThemeSkin::VsCode]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(idx, skin)| {
+                                        let active = s.theme_skin == skin;
+                                        Self::render_chip_btn(
+                                            ("set-theme-skin", idx),
+                                            skin.display_name(),
+                                            active,
+                                            palette,
+                                            cx.listener(move |view, _, _, cx| {
+                                                view.set_theme_skin(skin, cx);
+                                            }),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .when(matches!(s.theme_skin, ThemeSkin::Mojian), |col| {
+                        col.child(
+                            v_flex()
+                                .pt_1p5()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(palette.text_muted)
+                                        .child("墨笺强调色（朱砂 / 黛青 / 松烟 / 赭石）"),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .flex_wrap()
+                                        .children(
+                                            [
+                                                MojianAccent::Cinnabar,
+                                                MojianAccent::Indigo,
+                                                MojianAccent::Pine,
+                                                MojianAccent::Ochre,
+                                            ]
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(idx, accent)| {
+                                                let active = s.mojian_accent == accent;
+                                                Self::render_chip_btn(
+                                                    ("set-mojian-accent", idx),
+                                                    accent.display_name(),
+                                                    active,
+                                                    palette,
+                                                    cx.listener(move |view, _, _, cx| {
+                                                        view.set_mojian_accent(accent, cx);
+                                                    }),
+                                                )
+                                            }),
+                                        ),
+                                ),
+                        )
+                    })
+                    .into_any_element(),
                 v_flex()
                     .gap_1p5()
                     .child(
@@ -2265,6 +2348,370 @@ impl WorkspaceView {
                             .child(Icon::new(IconName::Close).size(px(11.))),
                     )
             }))
+            .into_any_element()
+    }
+
+    fn render_ai_tools_section(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ai = &self.app_settings.ai_assistant;
+        let providers = [
+            AiProviderKind::OpenAiCompatible,
+            AiProviderKind::Anthropic,
+            AiProviderKind::Gemini,
+        ];
+
+        Self::render_settings_card(
+            "多模型 AI 助手配置",
+            "配置通用 OpenAI / Claude / Gemini 接口地址、默认模型、系统提示词与安全密钥",
+            palette,
+            vec![
+                v_flex()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_medium()
+                            .text_color(palette.text_primary)
+                            .child("API 协议预设（切换时自动填充默认 Endpoint 与模型）"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .children(providers.into_iter().enumerate().map(|(idx, p)| {
+                                let active = ai.provider == p;
+                                Self::render_chip_btn(
+                                    ("set-ai-provider", idx),
+                                    p.display_name(),
+                                    active,
+                                    palette,
+                                    cx.listener(move |view, _, window, cx| {
+                                        view.set_ai_provider(p, window, cx);
+                                    }),
+                                )
+                            })),
+                    )
+                    .into_any_element(),
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_medium()
+                            .text_color(palette.text_primary)
+                            .child("API 接口地址（Base URL）与模型名称"),
+                    )
+                    .child(Input::new(&self.settings_ai_base_url_input).small())
+                    .child(Input::new(&self.settings_ai_model_input).small())
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_medium()
+                            .text_color(palette.text_secondary)
+                            .child("默认系统提示词（System Prompt）"),
+                    )
+                    .child(Textarea::new(&self.settings_ai_system_prompt_input))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Button::new("set-ai-save-cfg-btn")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::Check)
+                                    .label("保存模型配置")
+                                    .tooltip("保存 Base URL、模型标识与系统提示词")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.save_ai_settings_from_inputs(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("set-ai-test-conn-btn")
+                                    .ghost()
+                                    .small()
+                                    .disabled(self.ai_test_in_flight)
+                                    .icon(LucideIcon::Zap)
+                                    .label(if self.ai_test_in_flight {
+                                        "测试中..."
+                                    } else {
+                                        "测试连通性"
+                                    })
+                                    .tooltip("使用当前配置向 AI 模型发送简短连通性测试请求")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.test_ai_connection(cx);
+                                    })),
+                            )
+                            .when_some(self.ai_test_status.as_ref(), |row, (ok, msg)| {
+                                row.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .text_color(if *ok { palette.success } else { palette.error })
+                                        .child(msg.clone()),
+                                )
+                            }),
+                    )
+                    .into_any_element(),
+                v_flex()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_medium()
+                                    .text_color(palette.text_primary)
+                                    .child("API 密钥（独立加密存放于 Windows 凭据管理器，绝不写入 settings.json）"),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py(px(2.))
+                                    .rounded_full()
+                                    .bg(if self.ai_api_key_saved {
+                                        palette.success.opacity(0.14)
+                                    } else {
+                                        palette.surface2
+                                    })
+                                    .text_size(px(11.5))
+                                    .text_color(if self.ai_api_key_saved {
+                                        palette.success
+                                    } else {
+                                        palette.text_muted
+                                    })
+                                    .child(if self.ai_api_key_saved {
+                                        "已安全保存密钥"
+                                    } else {
+                                        "未保存密钥"
+                                    }),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.settings_ai_api_key_input).small().mask_toggle()),
+                            )
+                            .child(
+                                Button::new("set-ai-save-key-btn")
+                                    .primary()
+                                    .small()
+                                    .icon(LucideIcon::Lock)
+                                    .label("保存密钥")
+                                    .tooltip("加密存入 Windows 凭据管理器")
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.save_ai_api_key_from_input(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("set-ai-clear-key-btn")
+                                    .ghost()
+                                    .small()
+                                    .disabled(!self.ai_api_key_saved)
+                                    .icon(IconName::Delete)
+                                    .label("清除密钥")
+                                    .tooltip("从 Windows 凭据管理器删除已存密钥")
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.clear_ai_api_key(window, cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element(),
+            ],
+        )
+    }
+
+    fn render_updater_block(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let s = &self.app_settings;
+        v_flex()
+            .gap_2()
+            .pt_1()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_medium()
+                            .text_color(palette.text_primary)
+                            .child("应用自动更新（GitHub Releases）"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(palette.text_muted)
+                            .child(format!("当前版本：v{}", env!("CARGO_PKG_VERSION"))),
+                    ),
+            )
+            .child(Self::render_toggle_row(
+                "set-auto-update-check-btn",
+                "启动后自动静默检查版本更新",
+                "在主界面完成首屏同步后后台查询最新 Release，发现更新再通知",
+                s.update_check_on_startup,
+                palette,
+                cx.listener(|view, _, _, cx| {
+                    view.toggle_update_check_on_startup(cx);
+                }),
+            ))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.settings_update_repo_input).small()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.settings_update_mirror_input).small()),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Button::new("set-update-save-btn")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Check)
+                            .label("保存更新配置")
+                            .tooltip("保存 GitHub 仓库与加速镜像前缀")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.save_updater_inputs(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("set-update-check-now-btn")
+                            .primary()
+                            .small()
+                            .disabled(self.update_check_in_flight)
+                            .icon(IconName::RefreshCw)
+                            .label(if self.update_check_in_flight {
+                                "检查中..."
+                            } else {
+                                "立即检查更新"
+                            })
+                            .tooltip("立即检查 GitHub Releases 最新版本")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.check_app_update(false, cx);
+                            })),
+                    )
+                    .when_some(self.update_status_message.as_ref(), |r, msg| {
+                        r.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(if self.update_has_newer {
+                                    palette.accent
+                                } else {
+                                    palette.text_muted
+                                })
+                                .child(msg.clone()),
+                        )
+                    }),
+            )
+            .when_some(self.update_latest_release.as_ref(), |col, rel| {
+                let installer = rel.installer_asset.clone();
+                let portable = rel.portable_asset.clone();
+                let html_url = rel.html_url.clone();
+                let summary_body: String = rel.body.chars().take(280).collect();
+                col.child(
+                    v_flex()
+                        .p_3()
+                        .gap_1p5()
+                        .rounded(px(8.))
+                        .bg(palette.background)
+                        .border_1()
+                        .border_color(if self.update_has_newer {
+                            palette.accent.opacity(0.45)
+                        } else {
+                            palette.border
+                        })
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_semibold()
+                                .text_color(palette.text_primary)
+                                .child(format!("{} ({})", rel.title, rel.tag_name)),
+                        )
+                        .when(!summary_body.is_empty(), |c| {
+                            c.child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(palette.text_secondary)
+                                    .child(summary_body),
+                            )
+                        })
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .flex_wrap()
+                                .when_some(installer, |r, asset| {
+                                    let u = asset.download_url.clone();
+                                    let n = asset.name.clone();
+                                    r.child(
+                                        Button::new("set-update-dl-installer")
+                                            .primary()
+                                            .small()
+                                            .label(format!("下载安装包 ({})", asset.name))
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                view.download_update_asset(u.clone(), n.clone(), cx);
+                                            })),
+                                    )
+                                })
+                                .when_some(portable, |r, asset| {
+                                    let u = asset.download_url.clone();
+                                    let n = asset.name.clone();
+                                    r.child(
+                                        Button::new("set-update-dl-portable")
+                                            .ghost()
+                                            .small()
+                                            .label(format!("下载便携版 ({})", asset.name))
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                view.download_update_asset(u.clone(), n.clone(), cx);
+                                            })),
+                                    )
+                                })
+                                .when(!html_url.is_empty(), |r| {
+                                    let u = html_url.clone();
+                                    r.child(
+                                        Button::new("set-update-open-page")
+                                            .ghost()
+                                            .small()
+                                            .icon(LucideIcon::Globe)
+                                            .label("打开发布页")
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                view.open_external_link(&u, "GitHub Releases", cx);
+                                            })),
+                                    )
+                                }),
+                        ),
+                )
+            })
             .into_any_element()
     }
 }

@@ -1,0 +1,2601 @@
+//! 第三梯队（Tier 3）高级工具集：
+//! - WebView2 HTML 安全查看器（Mermaid / KaTeX 公式 / HTML5 音视频播放器）
+//! - 树形嵌套楼层视图构树算法（含循环防御与最大深度截断）
+//! - 下载管理器（基于 `futures::channel::mpsc` 流式进度更新与取消控制）
+//! - 多模型 AI 助手浮层与编辑器润色/翻译
+//! - Linux.do 生态中心（LDC 积分 / CDK 分发 / LD 士多，不含 Notion）
+//! - GitHub Releases 自动更新控制
+
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use futures::{StreamExt as _, channel::mpsc};
+use gpui_kit::{
+    AnyElement, AppContext as _, ClipboardItem, Context, Focusable as _, InteractiveElement as _,
+    IntoElement, MouseButton, ParentElement as _, StatefulInteractiveElement as _, Styled, Window,
+    assets::IconName as LucideIcon,
+    component::{
+        Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+        button::{Button, ButtonVariants as _},
+        h_flex,
+        input::{Input, Textarea},
+        text::TextView,
+        v_flex,
+    },
+    div, prelude::FluentBuilder as _, px, rgba,
+};
+use linuxdo_auth_webview::{AuthMode, run_webview_auth_cancellable_with_proxy};
+use linuxdo_core::{
+    local_state::{DownloadRecord, DownloadStatus, now_epoch_secs},
+    paths::{app_data_dir, webview2_user_data_dir},
+    shell::open_local_directory,
+    updater::{apply_github_mirror, is_newer_version},
+};
+use linuxdo_discourse::{
+    AiChatMessage, AiCompletionRequest, CdkAccountInfo, CdkProjectDetail, CdkReceivedItem,
+    DiscourseError, LdStoreCategory, LdStoreProduct, LdcAccountInfo, TopicPost,
+};
+
+use super::components::style_rich_text_view;
+use crate::{
+    theme::ClaudePalette,
+    workspace::{
+        ActiveTopicDetail, RenderedPost, SITE_ORIGIN, SettingsCategory, WorkspaceView,
+        spawn_blocking_io, spawn_tokio, strip_html_plain_text,
+    },
+};
+
+/// 生态中心子页签。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum EcosystemTab {
+    #[default]
+    Ldc,
+    Cdk,
+    LdStore,
+}
+
+impl EcosystemTab {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ldc => "LDC 积分",
+            Self::Cdk => "CDK 分发",
+            Self::LdStore => "LD 士多",
+        }
+    }
+}
+
+/// AI 对话历史单轮记录。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AiConversationTurn {
+    pub role: String,
+    pub content: String,
+}
+
+/// AI 助手悬浮窗口状态。
+#[derive(Debug, Default)]
+pub(crate) struct AiAssistantOverlayState {
+    pub open: bool,
+    pub loading: bool,
+    pub bound_topic_id: Option<u64>,
+    pub error: Option<String>,
+    pub messages: Vec<AiConversationTurn>,
+}
+
+/// 生态中心浮层状态（仅覆盖 LDC / CDK / LD 士多）。
+#[derive(Debug, Default)]
+pub(crate) struct EcosystemOverlayState {
+    pub open: bool,
+    pub tab: EcosystemTab,
+    pub ldc_loading: bool,
+    pub ldc_info: Option<LdcAccountInfo>,
+    pub ldc_error: Option<String>,
+    pub cdk_loading: bool,
+    pub cdk_info: Option<CdkAccountInfo>,
+    pub cdk_received: Vec<CdkReceivedItem>,
+    pub cdk_project: Option<CdkProjectDetail>,
+    pub cdk_error: Option<String>,
+    pub store_loading: bool,
+    pub store_categories: Vec<LdStoreCategory>,
+    pub store_selected_category: Option<String>,
+    pub store_products: Vec<LdStoreProduct>,
+    pub store_total: u64,
+    pub store_has_more: bool,
+    pub store_page: u32,
+    pub store_error: Option<String>,
+}
+
+/// 下载管理器浮层状态。
+#[derive(Debug, Default)]
+pub(crate) struct DownloadsOverlayState {
+    pub open: bool,
+    pub active_cancels: HashMap<String, Arc<AtomicBool>>,
+}
+
+/// 编辑器内置 AI 辅助模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ComposerAiMode {
+    Polish,
+    Translate,
+}
+
+// =============================================================================
+// 1. WebView2 安全 HTML 构造器（Mermaid / LaTeX / 音视频播放）
+// =============================================================================
+
+/// 对文本执行 HTML 实体转义，防止 XSS 注入。
+pub(crate) fn escape_html_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// 将字符串序列化为安全内联 JS 字符串字面量，规避 `</script>` 标签闭合注入。
+fn safe_js_json_literal(raw: &str) -> String {
+    let json = serde_json::to_string(raw).unwrap_or_else(|_| "\"\"".to_string());
+    json.replace("</", "<\\/")
+}
+
+/// 校验并净化外链/媒体 URL，仅放行安全的 `http://` 或 `https://` 地址。
+pub(crate) fn sanitize_media_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn viewer_palette_css(dark: bool) -> (&'static str, &'static str, &'static str, &'static str, &'static str) {
+    if dark {
+        ("#191817", "#23211F", "#E8E1D9", "#A89F96", "#35312E")
+    } else {
+        ("#FAF8F5", "#F3EFEA", "#262320", "#6B625A", "#DDD4C7")
+    }
+}
+
+/// 构造 Mermaid 图表交互式 WebView2 预览页（支持在线 CDN 渲染及离线源码回退）。
+pub(crate) fn build_mermaid_viewer_html(diagram_type: &str, source: &str, dark: bool) -> String {
+    let (bg, card, fg, muted, border) = viewer_palette_css(dark);
+    let safe_type = escape_html_text(diagram_type);
+    let safe_src_html = escape_html_text(source);
+    let safe_src_js = safe_js_json_literal(source);
+    let theme_mode = if dark { "dark" } else { "default" };
+
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Mermaid 图表预览 - {safe_type}</title>
+  <style>
+    * {{ box-sizing: border-box; }}
+    body {{ margin: 0; padding: 20px; background: {bg}; color: {fg}; font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif; }}
+    .hdr {{ display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }}
+    .badge {{ display: inline-block; padding: 3px 10px; border-radius: 999px; border: 1px solid {border}; background: {card}; font-size: 12px; color: {muted}; }}
+    .stage {{ padding: 20px; border-radius: 12px; border: 1px solid {border}; background: {card}; overflow: auto; min-height: 240px; display: flex; justify-content: center; align-items: center; }}
+    .stage svg {{ max-width: 100%; height: auto; }}
+    .notice {{ font-size: 13px; color: {muted}; margin-top: 10px; }}
+    details {{ margin-top: 14px; border: 1px solid {border}; border-radius: 10px; background: {card}; padding: 10px 14px; }}
+    summary {{ cursor: pointer; font-size: 13px; color: {muted}; }}
+    pre {{ margin: 10px 0 0 0; font-family: "Cascadia Mono", Consolas, monospace; font-size: 13px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }}
+  </style>
+</head>
+<body>
+  <div class="hdr">
+    <span class="badge">Mermaid 图表 · {safe_type}</span>
+    <span class="badge" id="status-badge">正在加载渲染引擎...</span>
+  </div>
+  <div class="stage" id="diagram-stage"><div class="notice">正在渲染 SVG 图表，如网络受限可在下方展开源码。</div></div>
+  <details id="source-details">
+    <summary>查看 Mermaid 源码</summary>
+    <pre>{safe_src_html}</pre>
+  </details>
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+  <script>
+    (function() {{
+      const src = {safe_src_js};
+      const stage = document.getElementById("diagram-stage");
+      const badge = document.getElementById("status-badge");
+      if (!window.mermaid) {{
+        badge.textContent = "离线回退：仅展示源码";
+        stage.innerHTML = '<div class="notice">未能加载 Mermaid 渲染脚本（可能处于离线状态），请展开下方源码查看。</div>';
+        document.getElementById("source-details").open = true;
+        return;
+      }}
+      window.mermaid.initialize({{ startOnLoad: false, theme: "{theme_mode}", securityLevel: "strict" }});
+      window.mermaid.render("ld-mermaid-svg", src).then(function(res) {{
+        stage.innerHTML = res.svg;
+        badge.textContent = "渲染完成";
+      }}).catch(function(err) {{
+        badge.textContent = "渲染失败";
+        stage.innerHTML = '<div class="notice">图表语法解析异常，请查看下方源码。</div>';
+        document.getElementById("source-details").open = true;
+      }});
+    }})();
+  </script>
+</body>
+</html>"#
+    )
+}
+
+/// 构造 KaTeX 数学公式 WebView2 预览页（离线自动保留 Unicode 排版与 LaTeX 源码）。
+pub(crate) fn build_latex_viewer_html(latex: &str, unicode_preview: &str, dark: bool) -> String {
+    let (bg, card, fg, muted, border) = viewer_palette_css(dark);
+    let safe_unicode = escape_html_text(unicode_preview);
+    let safe_latex_html = escape_html_text(latex);
+    let safe_latex_js = safe_js_json_literal(latex);
+
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LaTeX 数学公式预览</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" />
+  <style>
+    * {{ box-sizing: border-box; }}
+    body {{ margin: 0; padding: 24px; background: {bg}; color: {fg}; font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif; }}
+    .card {{ padding: 20px; border-radius: 12px; border: 1px solid {border}; background: {card}; margin-bottom: 14px; overflow-x: auto; }}
+    .label {{ font-size: 12px; color: {muted}; margin-bottom: 10px; }}
+    .math-stage {{ font-size: 20px; line-height: 1.8; min-height: 48px; }}
+    pre {{ margin: 0; font-family: "Cascadia Mono", Consolas, monospace; font-size: 13px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="label" id="katex-status">KaTeX 高清排版渲染</div>
+    <div class="math-stage" id="katex-stage">{safe_unicode}</div>
+  </div>
+  <div class="card">
+    <div class="label">Unicode 近似预览</div>
+    <pre>{safe_unicode}</pre>
+  </div>
+  <div class="card">
+    <div class="label">原始 LaTeX 源码</div>
+    <pre>{safe_latex_html}</pre>
+  </div>
+  <script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+  <script>
+    (function() {{
+      const tex = {safe_latex_js};
+      const stage = document.getElementById("katex-stage");
+      const status = document.getElementById("katex-status");
+      if (window.katex && typeof window.katex.render === "function") {{
+        try {{
+          window.katex.render(tex, stage, {{ displayMode: true, throwOnError: false }});
+          status.textContent = "KaTeX 公式渲染完成";
+        }} catch (e) {{
+          status.textContent = "KaTeX 解析回退为 Unicode";
+        }}
+      }} else {{
+        status.textContent = "离线回退模式（展示 Unicode 公式）";
+      }}
+    }})();
+  </script>
+</body>
+</html>"#
+    )
+}
+
+/// 构造内置 HTML5 音视频播放器页面（仅接受安全的 `http/https` 地址）。
+pub(crate) fn build_media_player_html(
+    url: &str,
+    title: &str,
+    is_video: bool,
+    poster_url: Option<&str>,
+    dark: bool,
+) -> String {
+    let (bg, card, fg, muted, border) = viewer_palette_css(dark);
+    let safe_title = escape_html_text(title);
+    let Some(clean_url) = sanitize_media_url(url) else {
+        return format!(
+            r#"<!DOCTYPE html><html><head><meta charset="utf-8" /><title>{safe_title}</title></head>
+<body style="background:{bg};color:{fg};font-family:sans-serif;padding:24px;">
+<h3>媒体地址不受信任或格式无效</h3><p>仅支持安全播放 http:// 或 https:// 协议的音视频资源。</p></body></html>"#
+        );
+    };
+    let escaped_url = escape_html_text(&clean_url);
+    let poster_attr = poster_url
+        .and_then(sanitize_media_url)
+        .map(|p| format!(r#" poster="{}""#, escape_html_text(&p)))
+        .unwrap_or_default();
+
+    let player_tag = if is_video {
+        format!(
+            r#"<video controls playsinline preload="metadata"{poster_attr} style="width:100%;max-height:76vh;border-radius:10px;background:#000;"><source src="{escaped_url}" />当前浏览器不支持内嵌视频播放。</video>"#
+        )
+    } else {
+        format!(
+            r#"<audio controls preload="metadata" style="width:100%;"><source src="{escaped_url}" />当前浏览器不支持内嵌音频播放。</audio>"#
+        )
+    };
+
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{safe_title}</title>
+  <style>
+    body {{ margin: 0; padding: 24px; background: {bg}; color: {fg}; font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif; }}
+    .wrap {{ max-width: 960px; margin: 0 auto; padding: 20px; border-radius: 12px; border: 1px solid {border}; background: {card}; }}
+    h2 {{ margin: 0 0 12px 0; font-size: 16px; }}
+    .url {{ margin-top: 12px; font-size: 12px; color: {muted}; word-break: break-all; }}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h2>{safe_title}</h2>
+    {player_tag}
+    <div class="url">{escaped_url}</div>
+  </div>
+</body>
+</html>"#
+    )
+}
+
+// =============================================================================
+// 2. 树形嵌套楼层视图算法
+// =============================================================================
+
+/// 树形嵌套视图单行结果（按 `TopicPost` 切片构建，供算法与外部调用复用）。
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub(crate) struct NestedPostRow<'a> {
+    pub post: &'a TopicPost,
+    pub depth: usize,
+    pub parent_author: Option<String>,
+}
+
+/// 树形嵌套视图与 `RenderedPost` 对齐的零克隆行模型。
+#[derive(Clone)]
+pub(crate) struct NestedRenderedRow<'a> {
+    pub rendered: &'a RenderedPost,
+    pub depth: usize,
+}
+
+fn post_author_display(post: &TopicPost) -> String {
+    post.name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&post.username)
+        .to_string()
+}
+
+struct NestedDfsCtx<'a> {
+    max_depth: usize,
+    posts: &'a [&'a TopicPost],
+    children: &'a [Vec<usize>],
+    visited: Vec<bool>,
+    out: Vec<(usize, usize, Option<String>)>,
+}
+
+impl NestedDfsCtx<'_> {
+    fn visit(&mut self, idx: usize, depth: usize, parent_author: Option<String>) {
+        if self.visited[idx] {
+            return;
+        }
+        self.visited[idx] = true;
+        self.out
+            .push((idx, depth.min(self.max_depth), parent_author));
+        let self_author = Some(post_author_display(self.posts[idx]));
+        for &child in &self.children[idx] {
+            self.visit(child, depth + 1, self_author.clone());
+        }
+    }
+}
+
+fn compute_nested_post_order(
+    posts: &[&TopicPost],
+    max_depth: usize,
+) -> Vec<(usize, usize, Option<String>)> {
+    let mut index_by_no: HashMap<u32, usize> = HashMap::with_capacity(posts.len());
+    for (idx, post) in posts.iter().enumerate() {
+        index_by_no.insert(post.post_number, idx);
+    }
+
+    let mut parent_of: Vec<Option<usize>> = vec![None; posts.len()];
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); posts.len()];
+
+    for (idx, post) in posts.iter().enumerate() {
+        let Some(target_no) = post.reply_to_post_number else {
+            continue;
+        };
+        let Some(&p_idx) = index_by_no.get(&target_no) else {
+            continue;
+        };
+        if p_idx == idx {
+            continue;
+        }
+        // 环检测：确保不会因为异常双向回复造成 DFS 漏排或死循环
+        let mut cur = Some(p_idx);
+        let mut creates_cycle = false;
+        let mut steps = 0usize;
+        while let Some(node) = cur {
+            if node == idx || steps >= posts.len() {
+                creates_cycle = true;
+                break;
+            }
+            cur = parent_of[node];
+            steps += 1;
+        }
+        if !creates_cycle {
+            parent_of[idx] = Some(p_idx);
+            children[p_idx].push(idx);
+        }
+    }
+
+    let mut ctx = NestedDfsCtx {
+        max_depth,
+        posts,
+        children: &children,
+        visited: vec![false; posts.len()],
+        out: Vec::with_capacity(posts.len()),
+    };
+
+    for (idx, parent) in parent_of.iter().enumerate() {
+        if parent.is_none() {
+            ctx.visit(idx, 0, None);
+        }
+    }
+    // 兜底保障任何极端情况下所有节点均输出
+    for idx in 0..posts.len() {
+        if !ctx.visited[idx] {
+            ctx.visit(idx, 0, None);
+        }
+    }
+    ctx.out
+}
+
+/// 根据 `reply_to_post_number` 构建树形嵌套楼层展示序列（缺失父节点自动提升至顶层，最大缩进受限于 `max_depth`）。
+#[allow(dead_code)]
+pub(crate) fn build_nested_post_rows(
+    posts: &[TopicPost],
+    max_depth: usize,
+) -> Vec<NestedPostRow<'_>> {
+    let refs: Vec<&TopicPost> = posts.iter().collect();
+    compute_nested_post_order(&refs, max_depth)
+        .into_iter()
+        .map(|(idx, depth, parent_author)| NestedPostRow {
+            post: &posts[idx],
+            depth,
+            parent_author,
+        })
+        .collect()
+}
+
+/// 对已渲染的 `RenderedPost` 列表执行零克隆树形重排。
+pub(crate) fn build_nested_rendered_rows<'a>(
+    posts: &[&'a RenderedPost],
+    max_depth: usize,
+) -> Vec<NestedRenderedRow<'a>> {
+    let refs: Vec<&TopicPost> = posts.iter().map(|rp| &rp.post).collect();
+    compute_nested_post_order(&refs, max_depth)
+        .into_iter()
+        .map(|(idx, depth, _)| NestedRenderedRow {
+            rendered: posts[idx],
+            depth,
+        })
+        .collect()
+}
+
+// =============================================================================
+// 3. 下载路径清理与格式工具
+// =============================================================================
+
+fn default_download_dir() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .map(|home| home.join("Downloads"))
+        .unwrap_or_else(app_data_dir)
+        .join("linuxdo-desktop")
+}
+
+fn sanitize_download_filename(raw: &str) -> String {
+    let base = raw
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_matches('.');
+    let cleaned: String = base
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "download.bin".to_string()
+    } else {
+        trimmed.chars().take(120).collect()
+    }
+}
+
+fn infer_filename_from_url(url: &str) -> String {
+    let without_query = url.split(['?', '#']).next().unwrap_or(url);
+    let tail = without_query.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    sanitize_download_filename(tail)
+}
+
+fn unique_download_path(dir: &Path, filename: &str) -> PathBuf {
+    let clean = sanitize_download_filename(filename);
+    let candidate = dir.join(&clean);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path = Path::new(&clean);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("file");
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    for i in 1..=999 {
+        let next_name = if ext.is_empty() {
+            format!("{stem} ({i})")
+        } else {
+            format!("{stem} ({i}).{ext}")
+        };
+        let next_path = dir.join(next_name);
+        if !next_path.exists() {
+            return next_path;
+        }
+    }
+    dir.join(format!("{}-{clean}", now_epoch_secs()))
+}
+
+fn format_byte_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn build_topic_context_markdown(detail: &ActiveTopicDetail) -> String {
+    let mut buf = format!("# 话题：{}\n", detail.data.title);
+    if !detail.data.tags.is_empty() {
+        buf.push_str(&format!("标签：{}\n", detail.data.tags.join(", ")));
+    }
+    buf.push('\n');
+    for rp in detail.rendered_posts.iter().take(15) {
+        let author = post_author_display(&rp.post);
+        let plain = strip_html_plain_text(&rp.post.cooked);
+        let snippet: String = plain.chars().take(450).collect();
+        buf.push_str(&format!("### #{} 楼 @{author}\n{snippet}\n\n", rp.post.post_number));
+        if buf.len() > 6000 {
+            break;
+        }
+    }
+    buf
+}
+
+fn is_local_ai_endpoint(base_url: &str) -> bool {
+    let lower = base_url.trim().to_ascii_lowercase();
+    lower.contains("://127.0.0.1") || lower.contains("://localhost") || lower.contains("://[::1]")
+}
+
+// =============================================================================
+// 4. WorkspaceView 交互与浮层渲染实现
+// =============================================================================
+
+impl WorkspaceView {
+    /// 打开独立自包含 WebView2 内容预览窗口（完全不占用登录/过盾主锁）。
+    pub(crate) fn open_html_viewer_window(
+        &mut self,
+        title: String,
+        html: String,
+        cx: &mut Context<Self>,
+    ) {
+        let proxy_url = self.app_settings.active_proxy_url().map(str::to_string);
+        let tokio_rt = self.tokio_rt.clone();
+        self.show_notice(format!("正在打开预览窗口：{title}"), cx);
+        cx.spawn(async move |this, cx| {
+            let res = spawn_blocking_io(&tokio_rt, move || {
+                let dir = webview2_user_data_dir();
+                let cancel = Arc::new(AtomicBool::new(false));
+                run_webview_auth_cancellable_with_proxy(
+                    SITE_ORIGIN,
+                    AuthMode::HtmlViewer { html, title },
+                    &dir,
+                    proxy_url.as_deref(),
+                    cancel,
+                )
+            })
+            .await;
+
+            if let Ok(Err(err)) | Err(err) = res {
+                let _ = this.update(cx, |view, cx| {
+                    view.show_error(format!("打开预览窗口失败: {err:#}"), false, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// 切换帖子的树形嵌套视图与传统平铺流。
+    pub(crate) fn toggle_nested_view(&mut self, cx: &mut Context<Self>) {
+        self.nested_view_enabled = !self.nested_view_enabled;
+        let msg = if self.nested_view_enabled {
+            "已切换为树形嵌套楼层视图"
+        } else {
+            "已恢复平铺时间序楼层视图"
+        };
+        self.show_notice(msg, cx);
+        cx.notify();
+    }
+
+    // --- 下载管理器 ---
+
+    pub(crate) fn open_downloads_overlay(&mut self, cx: &mut Context<Self>) {
+        self.close_floating_overlays_only();
+        self.downloads_overlay.open = true;
+        cx.notify();
+    }
+
+    /// 将任意可下载链接加入桌面下载队列并实时持久化进度。
+    pub(crate) fn start_file_download(
+        &mut self,
+        url: String,
+        suggested_name: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(clean_url) = sanitize_media_url(&url) else {
+            self.show_error("仅支持下载 http:// 或 https:// 协议文件", false, cx);
+            return;
+        };
+        let filename = suggested_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(sanitize_download_filename)
+            .unwrap_or_else(|| infer_filename_from_url(&clean_url));
+
+        let dir = default_download_dir();
+        let dest_path = unique_download_path(&dir, &filename);
+        self.download_seq = self.download_seq.wrapping_add(1);
+        let id = format!("dl-{}-{}", now_epoch_secs(), self.download_seq);
+
+        let record = DownloadRecord {
+            id: id.clone(),
+            url: clean_url.clone(),
+            filename: dest_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&filename)
+                .to_string(),
+            save_path: dest_path.to_string_lossy().to_string(),
+            total_bytes: None,
+            downloaded_bytes: 0,
+            status: DownloadStatus::Downloading,
+            error: None,
+            created_at_epoch: now_epoch_secs(),
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.downloads_overlay
+            .active_cancels
+            .insert(id.clone(), Arc::clone(&cancel));
+        self.local_state.upsert_download_record(record.clone());
+        self.persist_local_state_async();
+        self.downloads_overlay.open = true;
+        self.show_notice(format!("开始下载：{}", record.filename), cx);
+        cx.notify();
+
+        let (prog_tx, mut prog_rx) = mpsc::unbounded::<(u64, Option<u64>)>();
+        let prog_id = id.clone();
+        cx.spawn(async move |this, cx| {
+            while let Some((downloaded, total)) = prog_rx.next().await {
+                let mut should_stop = false;
+                let _ = this.update(cx, |view, cx| {
+                    if let Some(rec) = view
+                        .local_state
+                        .downloads
+                        .iter_mut()
+                        .find(|r| r.id == prog_id)
+                    {
+                        rec.downloaded_bytes = downloaded;
+                        if total.is_some() {
+                            rec.total_bytes = total;
+                        }
+                        if !matches!(rec.status, DownloadStatus::Downloading) {
+                            should_stop = true;
+                        }
+                    } else {
+                        should_stop = true;
+                    }
+                    cx.notify();
+                });
+                if should_stop {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        let dl_cancel = Arc::clone(&cancel);
+        let dl_id = id.clone();
+        let save_path_clone = dest_path.clone();
+        let url_clone = clean_url.clone();
+
+        cx.spawn(async move |this, cx| {
+            let last_emit = std::sync::Mutex::new((Instant::now(), 0u64));
+            let res = spawn_tokio(&tokio_rt, async move {
+                client
+                    .download_file_with_progress(&url_clone, &save_path_clone, dl_cancel, move |done, total| {
+                        if let Ok(mut guard) = last_emit.lock()
+                            && (guard.0.elapsed() >= Duration::from_millis(180)
+                                || done.saturating_sub(guard.1) >= 64 * 1024
+                                || total.is_some_and(|t| done >= t))
+                        {
+                            *guard = (Instant::now(), done);
+                            let _ = prog_tx.unbounded_send((done, total));
+                        }
+                    })
+                    .await
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| {
+                let was_cancelled = view
+                    .downloads_overlay
+                    .active_cancels
+                    .remove(&dl_id)
+                    .is_some_and(|flag| flag.load(Ordering::Relaxed));
+                if let Some(mut rec) = view
+                    .local_state
+                    .downloads
+                    .iter()
+                    .find(|r| r.id == dl_id)
+                    .cloned()
+                {
+                    match res {
+                        Ok(bytes) => {
+                            rec.downloaded_bytes = bytes;
+                            if rec.total_bytes.is_none() {
+                                rec.total_bytes = Some(bytes);
+                            }
+                            rec.status = DownloadStatus::Completed;
+                            rec.error = None;
+                            view.show_notice(format!("下载完成：{}", rec.filename), cx);
+                        }
+                        Err(err) => {
+                            if was_cancelled {
+                                rec.status = DownloadStatus::Cancelled;
+                                rec.error = Some("已取消".to_string());
+                            } else {
+                                rec.status = DownloadStatus::Failed;
+                                rec.error = Some(err.to_string());
+                                view.show_error(format!("下载失败：{}", err), false, cx);
+                            }
+                        }
+                    }
+                    view.local_state.upsert_download_record(rec);
+                    view.persist_local_state_async();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn cancel_download(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(flag) = self.downloads_overlay.active_cancels.get(id) {
+            flag.store(true, Ordering::Relaxed);
+            self.show_notice("正在取消下载任务...", cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_downloads_folder(&mut self, cx: &mut Context<Self>) {
+        let dir = default_download_dir();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = spawn_blocking_io(&tokio_rt, move || {
+                fs::create_dir_all(&dir)?;
+                open_local_directory(&dir)
+            })
+            .await;
+            if let Ok(Err(err)) | Err(err) = res {
+                let _ = this.update(cx, |view, cx| {
+                    view.show_error(format!("打开下载目录失败: {err:#}"), false, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn clear_finished_downloads_now(&mut self, cx: &mut Context<Self>) {
+        self.local_state.clear_finished_downloads();
+        self.persist_local_state_async();
+        self.show_notice("已清理已完成的下载记录", cx);
+        cx.notify();
+    }
+
+    pub(crate) fn active_downloads_count(&self) -> u32 {
+        self.local_state
+            .downloads
+            .iter()
+            .filter(|r| matches!(r.status, DownloadStatus::Downloading))
+            .count() as u32
+    }
+
+    // --- AI 助手与编辑器辅助 ---
+
+    pub(crate) fn open_ai_assistant_overlay(
+        &mut self,
+        bind_current_topic: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_floating_overlays_only();
+        self.ai_assistant_overlay.open = true;
+        if bind_current_topic {
+            self.ai_assistant_overlay.bound_topic_id =
+                self.detail.as_ref().map(|d| d.data.id);
+        }
+        if let Some(win) = window {
+            let fh = self.ai_assistant_prompt_input.read(cx).focus_handle(cx);
+            fh.focus(win, cx);
+        }
+        cx.notify();
+    }
+
+    fn check_ai_ready(&self) -> Result<AiCompletionRequest, String> {
+        let cfg = &self.app_settings.ai_assistant;
+        if cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() {
+            return Err("请先在 设置中心 → AI 助手与模型 中配置接口地址与模型名称".to_string());
+        }
+        let key = self.ai_api_key_cached.trim().to_string();
+        if key.is_empty() && !is_local_ai_endpoint(&cfg.base_url) {
+            return Err("尚未配置 AI API 密钥，请前往 设置中心 → AI 助手与模型 安全保存密钥".to_string());
+        }
+        Ok(AiCompletionRequest {
+            provider: cfg.provider,
+            base_url: cfg.base_url.clone(),
+            api_key: key,
+            model: cfg.model.clone(),
+            system_prompt: cfg.system_prompt.clone(),
+            temperature_x100: cfg.temperature_x100,
+            max_tokens: cfg.max_tokens,
+            messages: Vec::new(),
+        })
+    }
+
+    pub(crate) fn send_ai_assistant_prompt(
+        &mut self,
+        preset_prompt: Option<String>,
+        include_topic_context: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ai_assistant_overlay.loading {
+            return;
+        }
+        let prompt = match preset_prompt {
+            Some(p) => p,
+            None => {
+                let raw = self
+                    .ai_assistant_prompt_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                if raw.is_empty() {
+                    return;
+                }
+                if let Some(win) = window {
+                    self.ai_assistant_prompt_input
+                        .update(cx, |s, cx| s.set_value("", win, cx));
+                }
+                raw
+            }
+        };
+
+        let mut req = match self.check_ai_ready() {
+            Ok(r) => r,
+            Err(msg) => {
+                self.ai_assistant_overlay.error = Some(msg);
+                cx.notify();
+                return;
+            }
+        };
+
+        self.ai_assistant_overlay.error = None;
+        self.ai_assistant_overlay.messages.push(AiConversationTurn {
+            role: "user".to_string(),
+            content: prompt.clone(),
+        });
+        self.ai_assistant_overlay.loading = true;
+
+        let mut messages: Vec<AiChatMessage> = Vec::new();
+        if include_topic_context
+            && self.ai_assistant_overlay.bound_topic_id.is_some()
+            && let Some(detail) = &self.detail
+            && Some(detail.data.id) == self.ai_assistant_overlay.bound_topic_id
+        {
+            let ctx_md = build_topic_context_markdown(detail);
+            messages.push(AiChatMessage {
+                role: "user".to_string(),
+                content: format!("以下是当前阅读帖子内容上下文：\n\n{ctx_md}"),
+            });
+        }
+        for turn in &self.ai_assistant_overlay.messages {
+            messages.push(AiChatMessage {
+                role: turn.role.clone(),
+                content: turn.content.clone(),
+            });
+        }
+        req.messages = messages;
+
+        cx.notify();
+
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move { client.call_ai_completion(&req).await })
+                .await
+                .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+            let _ = this.update(cx, |view, cx| {
+                view.ai_assistant_overlay.loading = false;
+                match res {
+                    Ok(answer) => {
+                        view.ai_assistant_overlay.messages.push(AiConversationTurn {
+                            role: "assistant".to_string(),
+                            content: answer,
+                        });
+                    }
+                    Err(err) => {
+                        view.ai_assistant_overlay.error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn run_composer_ai_action(
+        &mut self,
+        mode: ComposerAiMode,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.composer_ai_loading {
+            return;
+        }
+        let body = self.composer_body_input.read(cx).value().trim().to_string();
+        if body.is_empty() {
+            self.show_notice("请先在正文区输入待处理文本", cx);
+            return;
+        }
+        let mut req = match self.check_ai_ready() {
+            Ok(r) => r,
+            Err(msg) => {
+                self.show_error(msg, false, cx);
+                return;
+            }
+        };
+
+        let instruction = match mode {
+            ComposerAiMode::Polish => {
+                "请对下方论坛 Markdown 正文进行流畅度润色、纠错并优化排版；保留全部代码块、链接与技术术语，只输出最终 Markdown 正文，不要加多余开场白或总结："
+            }
+            ComposerAiMode::Translate => {
+                "如果下方内容主要为中文，请译为地道自然的英文 Markdown；如果主要为外语，请译为准确流畅的简体中文 Markdown；保留代码块与 Markdown 格式，只输出译文："
+            }
+        };
+        req.messages.push(AiChatMessage {
+            role: "user".to_string(),
+            content: format!("{instruction}\n\n{body}"),
+        });
+
+        self.composer_ai_loading = true;
+        self.show_persistent_notice("正在调用 AI 处理编辑器文本...", cx);
+        cx.notify();
+
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        let win_handle = self.window_handle;
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move { client.call_ai_completion(&req).await })
+                .await
+                .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = cx.update_window(win_handle, |_, window, cx| {
+                let _ = this.update(cx, |view, cx| {
+                    view.composer_ai_loading = false;
+                    view.clear_loading_toast();
+                    match res {
+                        Ok(updated) => {
+                            let clean = updated.trim().to_string();
+                            if !clean.is_empty() {
+                                view.composer_body_input
+                                    .update(cx, |s, cx| s.set_value(clean, window, cx));
+                                view.show_notice(
+                                    match mode {
+                                        ComposerAiMode::Polish => "AI 已完成正文润色并替换到编辑器",
+                                        ComposerAiMode::Translate => "AI 已完成翻译并替换到编辑器",
+                                    },
+                                    cx,
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            view.show_error(format!("AI 处理失败: {err}"), false, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    // --- 生态中心（LDC / CDK / LD 士多） ---
+
+    pub(crate) fn open_ecosystem_overlay(&mut self, tab: EcosystemTab, cx: &mut Context<Self>) {
+        self.close_floating_overlays_only();
+        self.ecosystem_overlay.open = true;
+        self.switch_ecosystem_tab(tab, cx);
+    }
+
+    pub(crate) fn switch_ecosystem_tab(&mut self, tab: EcosystemTab, cx: &mut Context<Self>) {
+        self.ecosystem_overlay.tab = tab;
+        match tab {
+            EcosystemTab::Ldc
+                if self.ecosystem_overlay.ldc_info.is_none()
+                    && !self.ecosystem_overlay.ldc_loading =>
+            {
+                self.refresh_ldc_account(cx);
+            }
+            EcosystemTab::Cdk
+                if self.ecosystem_overlay.cdk_info.is_none()
+                    && !self.ecosystem_overlay.cdk_loading =>
+            {
+                self.refresh_cdk_data(cx);
+            }
+            EcosystemTab::LdStore
+                if self.ecosystem_overlay.store_products.is_empty()
+                    && !self.ecosystem_overlay.store_loading =>
+            {
+                self.refresh_ld_store(true, cx);
+            }
+            _ => cx.notify(),
+        }
+    }
+
+    pub(crate) fn refresh_ldc_account(&mut self, cx: &mut Context<Self>) {
+        if self.ecosystem_overlay.ldc_loading {
+            return;
+        }
+        self.ecosystem_overlay.ldc_loading = true;
+        self.ecosystem_overlay.ldc_error = None;
+        cx.notify();
+
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move { client.fetch_ldc_account_info().await })
+                .await
+                .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+            let _ = this.update(cx, |view, cx| {
+                view.ecosystem_overlay.ldc_loading = false;
+                match res {
+                    Ok(info) => view.ecosystem_overlay.ldc_info = Some(info),
+                    Err(err) => view.ecosystem_overlay.ldc_error = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn refresh_cdk_data(&mut self, cx: &mut Context<Self>) {
+        if self.ecosystem_overlay.cdk_loading {
+            return;
+        }
+        self.ecosystem_overlay.cdk_loading = true;
+        self.ecosystem_overlay.cdk_error = None;
+        cx.notify();
+
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let c1 = client.clone();
+            let c2 = client.clone();
+            let (acc_res, hist_res) = spawn_tokio(&tokio_rt, async move {
+                futures::join!(c1.fetch_cdk_account_info(), c2.fetch_cdk_received_history(1, 20))
+            })
+            .await
+            .unwrap_or_else(|e| {
+                (
+                    Err(DiscourseError::Network(e.to_string())),
+                    Err(DiscourseError::Network(e.to_string())),
+                )
+            });
+
+            let _ = this.update(cx, |view, cx| {
+                view.ecosystem_overlay.cdk_loading = false;
+                match acc_res {
+                    Ok(info) => view.ecosystem_overlay.cdk_info = Some(info),
+                    Err(err) => view.ecosystem_overlay.cdk_error = Some(err.to_string()),
+                }
+                if let Ok(items) = hist_res {
+                    view.ecosystem_overlay.cdk_received = items;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn lookup_cdk_project(&mut self, cx: &mut Context<Self>) {
+        let pid = self
+            .eco_cdk_project_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if pid.is_empty() {
+            self.show_notice("请输入要查询的 CDK 项目 ID", cx);
+            return;
+        }
+        self.ecosystem_overlay.cdk_loading = true;
+        self.ecosystem_overlay.cdk_error = None;
+        cx.notify();
+
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move { client.fetch_cdk_project(&pid).await })
+                .await
+                .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+            let _ = this.update(cx, |view, cx| {
+                view.ecosystem_overlay.cdk_loading = false;
+                match res {
+                    Ok(proj) => view.ecosystem_overlay.cdk_project = Some(proj),
+                    Err(err) => view.ecosystem_overlay.cdk_error = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn refresh_ld_store(&mut self, reset_page: bool, cx: &mut Context<Self>) {
+        if self.ecosystem_overlay.store_loading {
+            return;
+        }
+        if reset_page || self.ecosystem_overlay.store_page == 0 {
+            self.ecosystem_overlay.store_page = 1;
+        }
+        let page = self.ecosystem_overlay.store_page;
+        let cat = self.ecosystem_overlay.store_selected_category.clone();
+        let search = {
+            let kw = self
+                .eco_store_search_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
+            if kw.is_empty() { None } else { Some(kw) }
+        };
+        let need_cats = self.ecosystem_overlay.store_categories.is_empty();
+
+        self.ecosystem_overlay.store_loading = true;
+        self.ecosystem_overlay.store_error = None;
+        cx.notify();
+
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let c_cats = client.clone();
+            let c_prods = client.clone();
+            let (cats_res, prods_res) = spawn_tokio(&tokio_rt, async move {
+                let cats_fut = async {
+                    if need_cats {
+                        Some(c_cats.fetch_ld_store_categories().await)
+                    } else {
+                        None
+                    }
+                };
+                let prods_fut = c_prods.fetch_ld_store_products(
+                    page,
+                    12,
+                    cat.as_deref(),
+                    search.as_deref(),
+                    "createdAt",
+                    "desc",
+                );
+                futures::join!(cats_fut, prods_fut)
+            })
+            .await
+            .unwrap_or_else(|e| (None, Err(DiscourseError::Network(e.to_string()))));
+
+            let _ = this.update(cx, |view, cx| {
+                view.ecosystem_overlay.store_loading = false;
+                if let Some(Ok(cats)) = cats_res {
+                    view.ecosystem_overlay.store_categories = cats;
+                }
+                match prods_res {
+                    Ok(pg) => {
+                        view.ecosystem_overlay.store_products = pg.products;
+                        view.ecosystem_overlay.store_total = pg.total;
+                        view.ecosystem_overlay.store_has_more = pg.has_more;
+                    }
+                    Err(err) => {
+                        view.ecosystem_overlay.store_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // --- 应用自动更新 ---
+
+    pub(crate) fn check_app_update(&mut self, silent: bool, cx: &mut Context<Self>) {
+        if self.update_check_in_flight {
+            return;
+        }
+        let repo = self.app_settings.update_repo.trim().to_string();
+        if repo.is_empty() {
+            if !silent {
+                self.show_error("请先填写 GitHub 仓库地址（格式 owner/repo）", false, cx);
+            }
+            return;
+        }
+        let current_ver = env!("CARGO_PKG_VERSION").to_string();
+        let mirror = self.app_settings.update_mirror_prefix.clone();
+        self.update_check_in_flight = true;
+        if !silent {
+            self.update_status_message = Some("正在检查 GitHub 最新版本...".to_string());
+        }
+        cx.notify();
+
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move {
+                client
+                    .fetch_latest_github_release(&repo, &current_ver, &mirror)
+                    .await
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| {
+                view.update_check_in_flight = false;
+                match res {
+                    Ok(rel) => {
+                        let newer = is_newer_version(env!("CARGO_PKG_VERSION"), &rel.latest_version);
+                        view.update_has_newer = newer;
+                        if newer {
+                            let msg = format!("发现新版本 v{}（当前 v{}）", rel.latest_version, rel.current_version);
+                            view.update_status_message = Some(msg.clone());
+                            view.show_notice(format!("{msg}，请在设置中心 → 数据与关于 中下载更新"), cx);
+                        } else if !silent {
+                            let msg = format!("当前已是最新版本 v{}", rel.current_version);
+                            view.update_status_message = Some(msg.clone());
+                            view.show_notice(msg, cx);
+                        } else {
+                            view.update_status_message =
+                                Some(format!("已是最新版本 v{}", rel.current_version));
+                        }
+                        view.update_latest_release = Some(rel);
+                    }
+                    Err(err) => {
+                        view.update_status_message = Some(format!("检查更新失败：{err}"));
+                        if !silent {
+                            view.show_error(format!("检查更新失败：{err}"), false, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn download_update_asset(
+        &mut self,
+        raw_url: String,
+        filename: String,
+        cx: &mut Context<Self>,
+    ) {
+        let final_url = apply_github_mirror(&raw_url, &self.app_settings.update_mirror_prefix);
+        self.start_file_download(final_url, Some(filename), cx);
+    }
+
+    // --- 浮层 UI 渲染 ---
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_overlay_frame(
+        id: &'static str,
+        title: &'static str,
+        icon: LucideIcon,
+        max_w_px: f32,
+        palette: &ClaudePalette,
+        on_close: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
+        header_extra: Option<AnyElement>,
+        body: AnyElement,
+        cx: &mut Context<Self>,
+        on_backdrop_click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x0000006E))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, _, _, cx| {
+                    on_backdrop_click(view, cx);
+                    cx.notify();
+                }),
+            )
+            .child(
+                v_flex()
+                    .id((id, 1usize))
+                    .w(px(max_w_px))
+                    .max_w_full()
+                    .h(px(640.))
+                    .max_h_full()
+                    .rounded(px(14.))
+                    .bg(palette.surface1)
+                    .border_1()
+                    .border_color(palette.border_strong)
+                    .overflow_hidden()
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .px_4()
+                            .py_3()
+                            .border_b_1()
+                            .border_color(palette.border)
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(Icon::new(icon).size(px(17.)).text_color(palette.accent))
+                                    .child(
+                                        div()
+                                            .text_size(px(15.))
+                                            .font_bold()
+                                            .text_color(palette.text_primary)
+                                            .child(title),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .when_some(header_extra, |r, el| r.child(el))
+                                    .child(
+                                        Button::new((id, 2usize))
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::Close)
+                                            .tooltip("关闭窗口 (Esc)")
+                                            .on_click(on_close),
+                                    ),
+                            ),
+                    )
+                    .child(body),
+            )
+            .into_any_element()
+    }
+
+    pub(crate) fn render_downloads_overlay(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.downloads_overlay.open {
+            return None;
+        }
+        let records = &self.local_state.downloads;
+        let active_cnt = self.active_downloads_count();
+
+        let header_actions = h_flex()
+            .gap_1p5()
+            .child(
+                Button::new("dl-open-dir-btn")
+                    .ghost()
+                    .small()
+                    .icon(LucideIcon::Folder)
+                    .label("打开目录")
+                    .tooltip("打开本地下载文件夹")
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.open_downloads_folder(cx);
+                    })),
+            )
+            .child(
+                Button::new("dl-clear-done-btn")
+                    .ghost()
+                    .small()
+                    .icon(LucideIcon::Trash)
+                    .label("清理已完成")
+                    .tooltip("移除已完成、失败或取消的历史记录")
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.clear_finished_downloads_now(cx);
+                    })),
+            )
+            .into_any_element();
+
+        let body = v_flex()
+            .flex_1()
+            .min_h_0()
+            .child(
+                h_flex()
+                    .px_4()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(palette.border.opacity(0.6))
+                    .justify_between()
+                    .text_size(px(12.))
+                    .text_color(palette.text_muted)
+                    .child(format!(
+                        "共 {} 项记录 · 进行中 {} 项",
+                        records.len(),
+                        active_cnt
+                    ))
+                    .child("支持多线程断点取消与进度持久保存"),
+            )
+            .child(
+                div()
+                    .id("downloads-list-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_4()
+                    .child(if records.is_empty() {
+                        v_flex()
+                            .py_12()
+                            .items_center()
+                            .gap_2()
+                            .text_size(px(13.5))
+                            .text_color(palette.text_muted)
+                            .child(Icon::new(LucideIcon::Download).size(px(28.)))
+                            .child("暂无下载任务，可在帖子媒体/附件或设置更新中触发下载")
+                            .into_any_element()
+                    } else {
+                        v_flex()
+                            .gap_2p5()
+                            .children(records.iter().enumerate().map(|(idx, rec)| {
+                                let dl_id = rec.id.clone();
+                                let ratio = rec
+                                    .total_bytes
+                                    .filter(|&t| t > 0)
+                                    .map(|t| (rec.downloaded_bytes as f32 / t as f32).clamp(0.0, 1.0))
+                                    .unwrap_or(0.0);
+                                let (status_text, status_color) = match rec.status {
+                                    DownloadStatus::Downloading => ("下载中", palette.accent),
+                                    DownloadStatus::Completed => ("已完成", palette.success),
+                                    DownloadStatus::Failed => ("失败", palette.error),
+                                    DownloadStatus::Cancelled => ("已取消", palette.text_muted),
+                                };
+                                let size_desc = match rec.total_bytes {
+                                    Some(total) if total > 0 => format!(
+                                        "{} / {} ({:.0}%)",
+                                        format_byte_size(rec.downloaded_bytes),
+                                        format_byte_size(total),
+                                        ratio * 100.0
+                                    ),
+                                    _ => format!("已下载 {}", format_byte_size(rec.downloaded_bytes)),
+                                };
+
+                                v_flex()
+                                    .p_3()
+                                    .gap_2()
+                                    .rounded(px(10.))
+                                    .bg(palette.background)
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(13.5))
+                                                    .font_semibold()
+                                                    .text_color(palette.text_primary)
+                                                    .child(rec.filename.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_2()
+                                                    .py(px(2.))
+                                                    .rounded_full()
+                                                    .bg(status_color.opacity(0.14))
+                                                    .text_size(px(11.5))
+                                                    .text_color(status_color)
+                                                    .child(status_text),
+                                            ),
+                                    )
+                                    .when(
+                                        matches!(rec.status, DownloadStatus::Downloading)
+                                            && rec.total_bytes.is_some_and(|t| t > 0),
+                                        |col| {
+                                            col.child(
+                                                div()
+                                                    .w_full()
+                                                    .h(px(6.))
+                                                    .rounded_full()
+                                                    .bg(palette.surface2)
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        div()
+                                                            .h_full()
+                                                            .w(gpui_kit::relative(ratio))
+                                                            .bg(palette.accent),
+                                                    ),
+                                            )
+                                        },
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(12.))
+                                                    .text_color(palette.text_muted)
+                                                    .child(format!("{size_desc} · {}", rec.save_path)),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_1()
+                                                    .when(
+                                                        matches!(rec.status, DownloadStatus::Downloading),
+                                                        |r| {
+                                                            let id_c = dl_id.clone();
+                                                            r.child(
+                                                                Button::new(("dl-cancel", idx))
+                                                                    .ghost()
+                                                                    .small()
+                                                                    .label("取消")
+                                                                    .tooltip("终止该下载任务")
+                                                                    .on_click(cx.listener(
+                                                                        move |view, _, _, cx| {
+                                                                            view.cancel_download(
+                                                                                &id_c, cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                            )
+                                                        },
+                                                    )
+                                                    .when(
+                                                        matches!(rec.status, DownloadStatus::Completed),
+                                                        |r| {
+                                                            r.child(
+                                                                Button::new(("dl-folder", idx))
+                                                                    .ghost()
+                                                                    .small()
+                                                                    .icon(LucideIcon::Folder)
+                                                                    .label("目录")
+                                                                    .tooltip("打开下载文件所在目录")
+                                                                    .on_click(cx.listener(
+                                                                        |view, _, _, cx| {
+                                                                            view.open_downloads_folder(cx);
+                                                                        },
+                                                                    )),
+                                                            )
+                                                        },
+                                                    ),
+                                            ),
+                                    )
+                                    .when_some(rec.error.clone(), |col, err_txt| {
+                                        col.child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(palette.error)
+                                                .child(err_txt),
+                                        )
+                                    })
+                            }))
+                            .into_any_element()
+                    }),
+            )
+            .into_any_element();
+
+        Some(Self::render_overlay_frame(
+            "downloads-overlay-backdrop",
+            "下载管理器",
+            LucideIcon::Download,
+            680.0,
+            palette,
+            cx.listener(|view, _, _, cx| {
+                view.downloads_overlay.open = false;
+                cx.notify();
+            }),
+            Some(header_actions),
+            body,
+            cx,
+            |view, _| {
+                view.downloads_overlay.open = false;
+            },
+        ))
+    }
+
+    pub(crate) fn render_ai_assistant_overlay(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.ai_assistant_overlay.open {
+            return None;
+        }
+        let cfg = &self.app_settings.ai_assistant;
+        let bound_topic_title = self
+            .ai_assistant_overlay
+            .bound_topic_id
+            .and_then(|tid| self.detail.as_ref().filter(|d| d.data.id == tid))
+            .map(|d| d.data.title.clone());
+
+        let header_actions = h_flex()
+            .gap_1p5()
+            .child(
+                div()
+                    .px_2()
+                    .py(px(3.))
+                    .rounded(px(6.))
+                    .bg(palette.surface2)
+                    .text_size(px(11.5))
+                    .text_color(palette.text_secondary)
+                    .child(format!("{} · {}", cfg.provider.display_name(), cfg.model)),
+            )
+            .child(
+                Button::new("ai-open-settings-btn")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Settings)
+                    .tooltip("打开 AI 模型与密钥设置")
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.ai_assistant_overlay.open = false;
+                        view.settings_category = SettingsCategory::AiTools;
+                        view.open_settings_panel(cx);
+                    })),
+            )
+            .child(
+                Button::new("ai-clear-chat-btn")
+                    .ghost()
+                    .small()
+                    .icon(LucideIcon::Trash)
+                    .label("清空")
+                    .tooltip("清空当前对话记录")
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.ai_assistant_overlay.messages.clear();
+                        view.ai_assistant_overlay.error = None;
+                        cx.notify();
+                    })),
+            )
+            .into_any_element();
+
+        let body = v_flex()
+            .flex_1()
+            .min_h_0()
+            .when_some(bound_topic_title, |col, title| {
+                col.child(
+                    h_flex()
+                        .px_4()
+                        .py_2()
+                        .gap_2()
+                        .flex_wrap()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(palette.border.opacity(0.6))
+                        .bg(palette.background.opacity(0.7))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(palette.text_secondary)
+                                .child(format!("已绑定帖子上下文：{title}")),
+                        )
+                        .child(
+                            Button::new("ai-preset-sum-btn")
+                                .ghost()
+                                .small()
+                                .icon(LucideIcon::Sparkles)
+                                .label("总结核心")
+                                .tooltip("请 AI 总结该帖主要内容与讨论脉络")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.send_ai_assistant_prompt(
+                                        Some("请用清晰条目总结这篇帖子的核心问题、各方观点和已有结论。".to_string()),
+                                        true,
+                                        None,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new("ai-preset-deep-btn")
+                                .ghost()
+                                .small()
+                                .label("深度解读")
+                                .tooltip("请 AI 分析技术方案细节与潜在注意点")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.send_ai_assistant_prompt(
+                                        Some("请深度分析帖子中涉及的技术细节、优缺点以及需要注意的坑。".to_string()),
+                                        true,
+                                        None,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .id("ai-chat-history-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.ai_assistant_scroll_handle)
+                    .p_4()
+                    .child(if self.ai_assistant_overlay.messages.is_empty() {
+                        v_flex()
+                            .py_12()
+                            .items_center()
+                            .gap_2()
+                            .text_size(px(13.5))
+                            .text_color(palette.text_muted)
+                            .child(Icon::new(LucideIcon::Bot).size(px(30.)).text_color(palette.accent))
+                            .child("欢迎使用多模型 AI 助手，支持直接问答与帖子上下文深度分析")
+                            .into_any_element()
+                    } else {
+                        v_flex()
+                            .gap_3()
+                            .children(self.ai_assistant_overlay.messages.iter().enumerate().map(|(idx, turn)| {
+                                let is_user = turn.role == "user";
+                                let copy_txt = turn.content.clone();
+                                v_flex()
+                                    .w_full()
+                                    .p_3()
+                                    .gap_1p5()
+                                    .rounded(px(10.))
+                                    .bg(if is_user {
+                                        palette.accent_soft
+                                    } else {
+                                        palette.background
+                                    })
+                                    .border_1()
+                                    .border_color(if is_user {
+                                        palette.accent.opacity(0.35)
+                                    } else {
+                                        palette.border
+                                    })
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .font_semibold()
+                                                    .text_color(if is_user {
+                                                        palette.accent
+                                                    } else {
+                                                        palette.text_secondary
+                                                    })
+                                                    .child(if is_user { "你" } else { "AI 助手" }),
+                                            )
+                                            .child(
+                                                Button::new(("ai-copy-turn", idx))
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(LucideIcon::Copy)
+                                                    .tooltip("复制该条消息")
+                                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                                        cx.write_to_clipboard(ClipboardItem::new_string(copy_txt.clone()));
+                                                        view.show_notice("已复制 AI 消息内容", cx);
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        style_rich_text_view(
+                                            TextView::markdown(("ai-turn-md", idx), turn.content.clone()),
+                                            palette,
+                                            true,
+                                        )
+                                        .w_full()
+                                        .text_size(px(13.5))
+                                        .selectable(true),
+                                    )
+                            }))
+                            .when(self.ai_assistant_overlay.loading, |col| {
+                                col.child(
+                                    h_flex()
+                                        .p_2p5()
+                                        .gap_2()
+                                        .items_center()
+                                        .text_size(px(13.))
+                                        .text_color(palette.text_muted)
+                                        .child(Icon::new(IconName::LoaderCircle).size(px(15.)))
+                                        .child("AI 正在思考并生成回复..."),
+                                )
+                            })
+                            .into_any_element()
+                    }),
+            )
+            .when_some(self.ai_assistant_overlay.error.clone(), |col, err| {
+                col.child(
+                    div()
+                        .mx_4()
+                        .mb_2()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.))
+                        .bg(palette.error.opacity(0.12))
+                        .text_size(px(12.5))
+                        .text_color(palette.error)
+                        .child(err),
+                )
+            })
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .p_3()
+                    .gap_2()
+                    .items_end()
+                    .border_t_1()
+                    .border_color(palette.border)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Textarea::new(&self.ai_assistant_prompt_input)),
+                    )
+                    .child(
+                        Button::new("ai-send-prompt-btn")
+                            .primary()
+                            .small()
+                            .disabled(self.ai_assistant_overlay.loading)
+                            .icon(IconName::Check)
+                            .label("发送")
+                            .tooltip("发送问题至 AI 模型")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.send_ai_assistant_prompt(None, true, Some(window), cx);
+                            })),
+                    ),
+            )
+            .into_any_element();
+
+        Some(Self::render_overlay_frame(
+            "ai-assistant-backdrop",
+            "多模型 AI 助手",
+            LucideIcon::Bot,
+            760.0,
+            palette,
+            cx.listener(|view, _, _, cx| {
+                view.ai_assistant_overlay.open = false;
+                cx.notify();
+            }),
+            Some(header_actions),
+            body,
+            cx,
+            |view, _| {
+                view.ai_assistant_overlay.open = false;
+            },
+        ))
+    }
+
+    pub(crate) fn render_ecosystem_overlay(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.ecosystem_overlay.open {
+            return None;
+        }
+        let eco = &self.ecosystem_overlay;
+        let tabs = [EcosystemTab::Ldc, EcosystemTab::Cdk, EcosystemTab::LdStore];
+
+        let tab_bar = h_flex()
+            .gap_1()
+            .children(tabs.into_iter().enumerate().map(|(idx, tab)| {
+                let active = eco.tab == tab;
+                Button::new(("eco-tab", idx))
+                    .ghost()
+                    .small()
+                    .label(tab.label())
+                    .tooltip(format!("切换至 {}", tab.label()))
+                    .when(active, |b| b.primary())
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.switch_ecosystem_tab(tab, cx);
+                    }))
+            }))
+            .into_any_element();
+
+        let content: AnyElement = match eco.tab {
+            EcosystemTab::Ldc => v_flex()
+                .p_5()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_semibold()
+                                .text_color(palette.text_primary)
+                                .child("credit.linux.do (LDC) 积分账户"),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .child(
+                                    Button::new("eco-ldc-web-btn")
+                                        .ghost()
+                                        .small()
+                                        .icon(LucideIcon::Globe)
+                                        .label("打开官网")
+                                        .tooltip("前往 credit.linux.do")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.open_external_link(
+                                                "https://credit.linux.do",
+                                                "Linux.do Credit",
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("eco-ldc-refresh-btn")
+                                        .primary()
+                                        .small()
+                                        .disabled(eco.ldc_loading)
+                                        .icon(IconName::RefreshCw)
+                                        .label("刷新积分")
+                                        .tooltip("重新获取 LDC 账户余额")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.refresh_ldc_account(cx);
+                                        })),
+                                ),
+                        ),
+                )
+                .when_some(eco.ldc_error.clone(), |col, err| {
+                    col.child(
+                        div()
+                            .p_3()
+                            .rounded(px(8.))
+                            .bg(palette.error.opacity(0.12))
+                            .text_size(px(12.5))
+                            .text_color(palette.error)
+                            .child(err),
+                    )
+                })
+                .child(if let Some(info) = &eco.ldc_info {
+                    v_flex()
+                        .p_4()
+                        .gap_2p5()
+                        .rounded(px(10.))
+                        .bg(palette.background)
+                        .border_1()
+                        .border_color(palette.border)
+                        .child(
+                            div()
+                                .text_size(px(15.))
+                                .font_bold()
+                                .text_color(palette.text_primary)
+                                .child(format!("{} (@{}) · TL{}", info.nickname, info.username, info.trust_level)),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_4()
+                                .flex_wrap()
+                                .child(Self::render_eco_stat("可用余额", &info.available_balance, palette.accent, palette))
+                                .child(Self::render_eco_stat("累计收入", &info.total_receive, palette.success, palette))
+                                .child(Self::render_eco_stat("累计支出", &info.total_payment, palette.text_primary, palette))
+                                .child(Self::render_eco_stat("支付评分", &info.pay_score.to_string(), palette.text_secondary, palette)),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .py_10()
+                        .text_size(px(13.))
+                        .text_color(palette.text_muted)
+                        .child(if eco.ldc_loading {
+                            "正在拉取 LDC 账户数据..."
+                        } else {
+                            "暂无数据，请点击右上角「刷新积分」（未授权时可先点「打开官网」登录）"
+                        })
+                        .into_any_element()
+                })
+                .into_any_element(),
+
+            EcosystemTab::Cdk => v_flex()
+                .p_5()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_semibold()
+                                .text_color(palette.text_primary)
+                                .child("cdk.linux.do 分发项目与领取记录"),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .child(
+                                    Button::new("eco-cdk-web-btn")
+                                        .ghost()
+                                        .small()
+                                        .icon(LucideIcon::Globe)
+                                        .label("打开 CDK")
+                                        .tooltip("访问 cdk.linux.do")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.open_external_link(
+                                                "https://cdk.linux.do",
+                                                "Linux.do CDK",
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("eco-cdk-refresh-btn")
+                                        .primary()
+                                        .small()
+                                        .disabled(eco.cdk_loading)
+                                        .icon(IconName::RefreshCw)
+                                        .label("刷新")
+                                        .tooltip("刷新 CDK 用户信息与已领取历史")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.refresh_cdk_data(cx);
+                                        })),
+                                ),
+                        ),
+                )
+                .when_some(eco.cdk_info.as_ref(), |col, info| {
+                    col.child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(8.))
+                            .bg(palette.background)
+                            .border_1()
+                            .border_color(palette.border)
+                            .text_size(px(12.5))
+                            .text_color(palette.text_secondary)
+                            .child(format!(
+                                "当前账号：{} (@{}) · 社区积分 {} · 信任等级 TL{}",
+                                info.nickname, info.username, info.score, info.trust_level
+                            )),
+                    )
+                })
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&self.eco_cdk_project_input).small()),
+                        )
+                        .child(
+                            Button::new("eco-cdk-lookup-btn")
+                                .primary()
+                                .small()
+                                .disabled(eco.cdk_loading)
+                                .label("查询项目")
+                                .tooltip("按项目 ID 查询分发库存与详情")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.lookup_cdk_project(cx);
+                                })),
+                        ),
+                )
+                .when_some(eco.cdk_error.clone(), |col, err| {
+                    col.child(
+                        div()
+                            .p_2p5()
+                            .rounded(px(8.))
+                            .bg(palette.error.opacity(0.12))
+                            .text_size(px(12.))
+                            .text_color(palette.error)
+                            .child(err),
+                    )
+                })
+                .when_some(eco.cdk_project.as_ref(), |col, proj| {
+                    col.child(
+                        v_flex()
+                            .p_3()
+                            .gap_1()
+                            .rounded(px(10.))
+                            .bg(palette.background)
+                            .border_1()
+                            .border_color(palette.accent.opacity(0.45))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_bold()
+                                    .text_color(palette.text_primary)
+                                    .child(format!("项目 #{} · {}", proj.id, proj.name)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(palette.text_secondary)
+                                    .child(format!(
+                                        "发起人：{} · 剩余 {}/{} · 最低 TL{} · {}",
+                                        proj.creator_username,
+                                        proj.available_items,
+                                        proj.total_items,
+                                        proj.minimum_trust_level,
+                                        if proj.is_received { "已领取" } else { "未领取" }
+                                    )),
+                            )
+                            .when_some(proj.received_content.clone(), |c, val| {
+                                let copy_v = val.clone();
+                                c.child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .text_color(palette.accent)
+                                                .child(format!("兑换内容：{val}")),
+                                        )
+                                        .child(
+                                            Button::new("eco-cdk-proj-copy")
+                                                .ghost()
+                                                .small()
+                                                .icon(LucideIcon::Copy)
+                                                .tooltip("复制已领取的兑换码")
+                                                .on_click(cx.listener(move |view, _, _, cx| {
+                                                    cx.write_to_clipboard(ClipboardItem::new_string(copy_v.clone()));
+                                                    view.show_notice("已复制 CDK 内容", cx);
+                                                })),
+                                        ),
+                                )
+                            }),
+                    )
+                })
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .children(eco.cdk_received.iter().enumerate().map(|(idx, item)| {
+                            let content_copy = item.content.clone();
+                            h_flex()
+                                .p_2p5()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .rounded(px(8.))
+                                .bg(palette.background)
+                                .border_1()
+                                .border_color(palette.border)
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(13.))
+                                                .font_medium()
+                                                .text_color(palette.text_primary)
+                                                .child(item.project_name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(12.))
+                                                .text_color(palette.text_muted)
+                                                .child(format!("{} · {}", item.content, item.received_at)),
+                                        ),
+                                )
+                                .child(
+                                    Button::new(("eco-cdk-copy", idx))
+                                        .ghost()
+                                        .small()
+                                        .icon(LucideIcon::Copy)
+                                        .tooltip("复制该条 CDK 兑换内容")
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(content_copy.clone()));
+                                            view.show_notice("已复制 CDK 内容", cx);
+                                        })),
+                                )
+                        })),
+                )
+                .into_any_element(),
+
+            EcosystemTab::LdStore => v_flex()
+                .p_5()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&self.eco_store_search_input).small()),
+                        )
+                        .child(
+                            Button::new("eco-store-search-btn")
+                                .primary()
+                                .small()
+                                .disabled(eco.store_loading)
+                                .icon(IconName::Search)
+                                .label("检索")
+                                .tooltip("按关键词搜索 LD 士多商品")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.refresh_ld_store(true, cx);
+                                })),
+                        ),
+                )
+                .when(!eco.store_categories.is_empty(), |col| {
+                    col.child(
+                        h_flex()
+                            .gap_1p5()
+                            .flex_wrap()
+                            .child(
+                                Button::new("eco-store-cat-all")
+                                    .ghost()
+                                    .small()
+                                    .label("全部分类")
+                                    .when(eco.store_selected_category.is_none(), |b| b.primary())
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.ecosystem_overlay.store_selected_category = None;
+                                        view.refresh_ld_store(true, cx);
+                                    })),
+                            )
+                            .children(eco.store_categories.iter().enumerate().map(|(idx, cat)| {
+                                let cid = cat.id.clone();
+                                let active = eco.store_selected_category.as_deref() == Some(cid.as_str());
+                                Button::new(("eco-store-cat", idx))
+                                    .ghost()
+                                    .small()
+                                    .label(format!("{} ({})", cat.name, cat.product_count))
+                                    .when(active, |b| b.primary())
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.ecosystem_overlay.store_selected_category = Some(cid.clone());
+                                        view.refresh_ld_store(true, cx);
+                                    }))
+                            })),
+                    )
+                })
+                .when_some(eco.store_error.clone(), |col, err| {
+                    col.child(
+                        div()
+                            .p_2p5()
+                            .rounded(px(8.))
+                            .bg(palette.error.opacity(0.12))
+                            .text_size(px(12.))
+                            .text_color(palette.error)
+                            .child(err),
+                    )
+                })
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .children(eco.store_products.iter().enumerate().map(|(idx, item)| {
+                            let url = item.product_url.clone();
+                            let title = item.name.clone();
+                            h_flex()
+                                .p_3()
+                                .justify_between()
+                                .items_center()
+                                .gap_3()
+                                .rounded(px(10.))
+                                .bg(palette.background)
+                                .border_1()
+                                .border_color(palette.border)
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(13.5))
+                                                .font_semibold()
+                                                .text_color(palette.text_primary)
+                                                .child(item.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(12.))
+                                                .text_color(palette.text_muted)
+                                                .child(item.description.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .text_color(palette.accent)
+                                                .child(format!(
+                                                    "价格 {} · 库存 {} · 已售 {}{}",
+                                                    item.price,
+                                                    item.stock,
+                                                    item.sold_count,
+                                                    item.seller_name
+                                                        .as_deref()
+                                                        .map(|s| format!(" · 卖家 {s}"))
+                                                        .unwrap_or_default()
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    Button::new(("eco-store-open", idx))
+                                        .ghost()
+                                        .small()
+                                        .icon(LucideIcon::Link2)
+                                        .label("查看")
+                                        .tooltip("打开商品详情页面")
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.open_external_link(&url, title.clone(), cx);
+                                        })),
+                                )
+                        })),
+                )
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .pt_1()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(palette.text_muted)
+                                .child(format!("第 {} 页 · 共 {} 件商品", eco.store_page.max(1), eco.store_total)),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .child(
+                                    Button::new("eco-store-prev-btn")
+                                        .ghost()
+                                        .small()
+                                        .disabled(eco.store_page <= 1 || eco.store_loading)
+                                        .icon(IconName::ChevronLeft)
+                                        .label("上一页")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            if view.ecosystem_overlay.store_page > 1 {
+                                                view.ecosystem_overlay.store_page -= 1;
+                                                view.refresh_ld_store(false, cx);
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    Button::new("eco-store-next-btn")
+                                        .ghost()
+                                        .small()
+                                        .disabled(!eco.store_has_more || eco.store_loading)
+                                        .icon(IconName::ChevronRight)
+                                        .label("下一页")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            if view.ecosystem_overlay.store_has_more {
+                                                view.ecosystem_overlay.store_page += 1;
+                                                view.refresh_ld_store(false, cx);
+                                            }
+                                        })),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        };
+
+        let scroll_body = div()
+            .id("ecosystem-body-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(content)
+            .into_any_element();
+
+        Some(Self::render_overlay_frame(
+            "ecosystem-overlay-backdrop",
+            "Linux.do 生态中心",
+            LucideIcon::Compass,
+            780.0,
+            palette,
+            cx.listener(|view, _, _, cx| {
+                view.ecosystem_overlay.open = false;
+                cx.notify();
+            }),
+            Some(tab_bar),
+            scroll_body,
+            cx,
+            |view, _| {
+                view.ecosystem_overlay.open = false;
+            },
+        ))
+    }
+
+    fn render_eco_stat(
+        label: &'static str,
+        value: &str,
+        value_color: gpui_kit::Hsla,
+        palette: &ClaudePalette,
+    ) -> AnyElement {
+        v_flex()
+            .px_3()
+            .py_2()
+            .rounded(px(8.))
+            .bg(palette.surface1)
+            .border_1()
+            .border_color(palette.border.opacity(0.6))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(palette.text_muted)
+                    .child(label),
+            )
+            .child(
+                div()
+                    .text_size(px(16.))
+                    .font_bold()
+                    .text_color(value_color)
+                    .child(value.to_string()),
+            )
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    fn mock_post(id: u64, post_number: u32, username: &str, reply_to: Option<u32>) -> TopicPost {
+        TopicPost {
+            id,
+            post_number,
+            post_type: 1,
+            username: username.to_string(),
+            name: None,
+            avatar_url: None,
+            cooked: "<p>body</p>".to_string(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            like_count: 0,
+            liked: false,
+            bookmarked: false,
+            bookmark_id: None,
+            reactions: Vec::new(),
+            current_user_reaction: None,
+            can_edit: false,
+            raw: None,
+            reply_count: 0,
+            reply_to_post_number: reply_to,
+            reply_to_user: None,
+            moderator: false,
+            admin: false,
+            accepted_answer: false,
+            read: false,
+            ios_device_name: None,
+            can_boost: false,
+            boosts: Vec::new(),
+            polls: Vec::new(),
+            polls_votes: HashMap::new(),
+            version: 1,
+        }
+    }
+
+    #[test]
+    fn builds_nested_post_rows_with_depth_cap_and_orphan_promotion() {
+        let posts = vec![
+            mock_post(1, 1, "op", None),
+            mock_post(2, 2, "alice", Some(1)),
+            mock_post(3, 3, "bob", Some(2)),
+            mock_post(4, 4, "carol", Some(3)),
+            mock_post(5, 5, "dave", Some(4)),
+            mock_post(6, 6, "eve", Some(5)),
+            mock_post(7, 7, "orphan", Some(999)),
+            mock_post(8, 8, "top2", None),
+        ];
+        let rows = build_nested_post_rows(&posts, 3);
+        let summary: Vec<(u32, usize)> = rows.iter().map(|r| (r.post.post_number, r.depth)).collect();
+        assert_eq!(
+            summary,
+            vec![(1, 0), (2, 1), (3, 2), (4, 3), (5, 3), (6, 3), (7, 0), (8, 0)]
+        );
+        assert_eq!(rows[1].parent_author.as_deref(), Some("op"));
+        assert_eq!(rows[6].parent_author, None);
+    }
+
+    #[test]
+    fn handles_cyclic_reply_references_without_infinite_loop() {
+        let posts = vec![
+            mock_post(1, 1, "a", Some(2)),
+            mock_post(2, 2, "b", Some(1)),
+        ];
+        let rows = build_nested_post_rows(&posts, 4);
+        assert_eq!(rows.len(), 2);
+        let ids: HashSet<u32> = rows.iter().map(|r| r.post.post_number).collect();
+        assert_eq!(ids, HashSet::from([1, 2]));
+    }
+
+    #[test]
+    fn escapes_untrusted_html_and_rejects_javascript_media_urls() {
+        let mermaid = build_mermaid_viewer_html("flowchart<script>", "A--></script><img onerror=alert(1)>", true);
+        assert!(!mermaid.contains("</script><img"));
+        assert!(mermaid.contains("&lt;script&gt;"));
+
+        let latex = build_latex_viewer_html("</script><b>x</b>", "x", false);
+        assert!(latex.contains("&lt;/script&gt;&lt;b&gt;x&lt;/b&gt;"));
+
+        assert_eq!(sanitize_media_url("javascript:alert(1)"), None);
+        assert_eq!(
+            sanitize_media_url("https://linux.do/uploads/video.mp4"),
+            Some("https://linux.do/uploads/video.mp4".to_string())
+        );
+
+        let rejected = build_media_player_html("javascript:alert(1)", "bad", true, None, false);
+        assert!(!rejected.contains("javascript:alert"));
+        assert!(!rejected.contains("<video"));
+    }
+}
