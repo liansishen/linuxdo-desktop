@@ -14,10 +14,10 @@ use gpui_kit::{
 use linuxdo_auth_webview::AuthMode;
 use linuxdo_discourse::TopicFeedFilter;
 
-use super::components::{render_category_mark_or_square, render_round_avatar};
+use super::components::render_category_mark_or_square;
 use crate::{
     theme::{ClaudePalette, resolve_category_color},
-    workspace::{OrderedCategory, SITE_ORIGIN, WorkspaceView},
+    workspace::{OrderedCategory, SITE_ORIGIN, ToastLevel, WorkspaceView},
 };
 
 impl WorkspaceView {
@@ -34,10 +34,6 @@ impl WorkspaceView {
             layers.push(self.render_category_drawer_overlay(&palette, cx));
         }
 
-        if self.account_panel_open {
-            layers.push(self.render_account_panel_overlay(&palette, cx));
-        }
-
         if let Some(notifs) = self.render_notifications_overlay(&palette, cx) {
             layers.push(notifs);
         }
@@ -52,14 +48,6 @@ impl WorkspaceView {
 
         if let Some(composer) = self.render_composer_overlay(&palette, cx) {
             layers.push(composer);
-        }
-
-        if let Some(profile) = self.render_profile_overlay(&palette, cx) {
-            layers.push(profile);
-        }
-
-        if let Some(settings) = self.render_settings_overlay(&palette, cx) {
-            layers.push(settings);
         }
 
         if let Some(cmd) = self.render_command_palette_overlay(&palette, cx) {
@@ -473,123 +461,75 @@ impl WorkspaceView {
             .into_any_element()
     }
 
-    fn render_account_panel_overlay(
+    /// 窗口顶部居中 CFluxDo 语义胶囊提示：四态徽章、可选过盾直达、不阻断下方正文滚动与输入。
+    fn render_floating_toast(
         &self,
         palette: &ClaudePalette,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let left_offset = self.rail_width() + px(10.);
+    ) -> Option<AnyElement> {
+        let toast = self.toast.as_ref()?;
+        let (accent_color, icon_el): (gpui_kit::Hsla, Icon) = match toast.level {
+            ToastLevel::Info => (palette.accent, Icon::new(IconName::Info)),
+            ToastLevel::Success => (palette.success, Icon::new(IconName::Check)),
+            ToastLevel::Warning => (
+                palette.warning,
+                Icon::new(gpui_kit::assets::IconName::ShieldAlert),
+            ),
+            ToastLevel::Error => (palette.error, Icon::new(IconName::CircleAlert)),
+        };
 
-        div()
-            .id("account-backdrop")
-            .absolute()
-            .inset_0()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|view, _, _, cx| {
-                    view.account_panel_open = false;
-                    cx.notify();
-                }),
-            )
-            .child(
-                v_flex()
-                    .id("account-popover-card")
-                    .absolute()
-                    .left(left_offset)
-                    .bottom(px(14.))
-                    .w(px(336.))
-                    .p_4()
-                    .gap_3()
-                    .rounded(px(12.))
-                    .bg(palette.surface1)
-                    .border_1()
-                    .border_color(palette.border_strong)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .map(|card| match &self.current_user {
-                        Some(user) => {
-                            let avatar_url = linuxdo_discourse::resolve_avatar_url(
-                                &user.avatar_template,
-                                SITE_ORIGIN,
-                                96,
-                            );
-                            let display_name = user
-                                .name
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or(&user.username);
-
-                            card.child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_3()
-                                    .pb_2p5()
-                                    .border_b_1()
-                                    .border_color(palette.border)
-                                    .child(render_round_avatar(
-                                        avatar_url.as_deref(),
-                                        display_name,
-                                        px(42.),
-                                        palette,
-                                        Some(palette.accent.opacity(0.55)),
-                                        false,
-                                    ))
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap_0p5()
-                                            .child(
-                                                div()
-                                                    .text_size(px(15.))
-                                                    .font_semibold()
-                                                    .truncate()
-                                                    .text_color(palette.text_primary)
-                                                    .child(display_name.to_string()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(13.))
-                                                    .text_color(palette.text_muted)
-                                                    .child(format!(
-                                                        "@{} · 信任等级 TL{}",
-                                                        user.username, user.trust_level
-                                                    )),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                Button::new("acc-reauth-browser-btn")
-                                    .ghost()
-                                    .small()
-                                    .disabled(self.oauth_waiting || self.auth_in_flight)
-                                    .icon(IconName::ExternalLink)
-                                    .label("使用系统浏览器 OAuth 重新授权")
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.start_browser_oauth(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("acc-switch-webview-btn")
-                                    .ghost()
+        Some(
+            div()
+                .id("top-toast-host")
+                .absolute()
+                .top(px(14.))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .px_6()
+                .child(
+                    h_flex()
+                        .id("top-toast-capsule")
+                        .max_w(px(560.))
+                        .px_3p5()
+                        .py_2()
+                        .gap_2p5()
+                        .items_center()
+                        .rounded_full()
+                        .bg(palette.surface1)
+                        .border_1()
+                        .border_color(accent_color.opacity(0.55))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .w(px(22.))
+                                .h(px(22.))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(accent_color.opacity(0.16))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon_el.size(px(13.)).text_color(accent_color)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(13.))
+                                .font_medium()
+                                .text_color(palette.text_primary)
+                                .child(toast.message.clone()),
+                        )
+                        .when(toast.action_cf, |row| {
+                            row.child(
+                                Button::new("toast-cf-btn")
+                                    .primary()
                                     .small()
                                     .disabled(self.auth_in_flight)
-                                    .icon(IconName::CircleUser)
-                                    .label("打开 WebView2 切换账号")
+                                    .label("立即过盾")
                                     .on_click(cx.listener(|view, _, _, cx| {
-                                        view.account_panel_open = false;
-                                        view.start_webview_auth(AuthMode::Login, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("acc-cf-btn")
-                                    .ghost()
-                                    .small()
-                                    .disabled(self.auth_in_flight)
-                                    .icon(IconName::Globe)
-                                    .label("手动打开 WebView2 过 CF 盾")
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.account_panel_open = false;
                                         view.start_webview_auth(
                                             AuthMode::CfChallenge {
                                                 target_url: format!("{SITE_ORIGIN}/challenge"),
@@ -598,231 +538,16 @@ impl WorkspaceView {
                                         );
                                     })),
                             )
-                            .child(
-                                div()
-                                    .pt_1p5()
-                                    .border_t_1()
-                                    .border_color(palette.border)
-                                    .child(
-                                        Button::new("acc-logout-btn")
-                                            .ghost()
-                                            .small()
-                                            .icon(IconName::Delete)
-                                            .label("退出登录（清除系统凭据）")
-                                            .on_click(cx.listener(|view, _, _, cx| {
-                                                view.account_panel_open = false;
-                                                view.logout(cx);
-                                            })),
-                                    ),
-                            )
-                        }
-                        None => card
-                            .child(
-                                v_flex()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_size(px(15.))
-                                            .font_semibold()
-                                            .text_color(palette.text_primary)
-                                            .child("登录 Linux.do 账号"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(13.))
-                                            .text_color(palette.text_secondary)
-                                            .child("推荐通过系统默认浏览器授权，可直接复用已有登录态或 Google / GitHub / Passkey OAuth。"),
-                                    ),
-                            )
-                            .child(
-                                Button::new("login-browser-oauth-btn")
-                                    .primary()
-                                    .small()
-                                    .disabled(self.auth_in_flight)
-                                    .icon(IconName::ExternalLink)
-                                    .label(if self.oauth_waiting {
-                                        "等待浏览器回调（点此重开）"
-                                    } else {
-                                        "系统浏览器 OAuth 一键授权（推荐）"
-                                    })
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.start_browser_oauth(cx);
-                                    })),
-                            )
-                            .when(self.oauth_waiting, |c| {
-                                c.child(
-                                    h_flex()
-                                        .p_2p5()
-                                        .rounded(px(8.))
-                                        .bg(palette.accent_soft)
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .text_size(px(13.))
-                                                .text_color(palette.text_primary)
-                                                .child("请在浏览器中点击「授权」完成回调"),
-                                        )
-                                        .child(
-                                            Button::new("cancel-oauth-wait-btn")
-                                                .ghost()
-                                                .small()
-                                                .label("取消等待")
-                                                .on_click(cx.listener(|view, _, _, cx| {
-                                                    view.cancel_browser_oauth(cx);
-                                                })),
-                                        ),
-                                )
-                            })
-                            .when(self.pending_oauth_otp.is_some(), |c| {
-                                c.child(
-                                    v_flex()
-                                        .p_2p5()
-                                        .gap_2()
-                                        .rounded(px(8.))
-                                        .bg(palette.warning.opacity(0.14))
-                                        .border_1()
-                                        .border_color(palette.warning.opacity(0.4))
-                                        .child(
-                                            div()
-                                                .text_size(px(13.))
-                                                .text_color(palette.text_primary)
-                                                .child("已取得授权一次性口令，过盾后可直接续兑登录会话。"),
-                                        )
-                                        .child(
-                                            h_flex()
-                                                .gap_1p5()
-                                                .child(
-                                                    Button::new("retry-otp-redeem-btn")
-                                                        .primary()
-                                                        .small()
-                                                        .label("继续完成登录")
-                                                        .on_click(cx.listener(|view, _, _, cx| {
-                                                            view.retry_pending_oauth_otp(cx);
-                                                        })),
-                                                )
-                                                .child(
-                                                    Button::new("otp-cf-help-btn")
-                                                        .ghost()
-                                                        .small()
-                                                        .label("先过 CF 盾")
-                                                        .on_click(cx.listener(|view, _, _, cx| {
-                                                            view.account_panel_open = false;
-                                                            view.start_webview_auth(
-                                                                AuthMode::CfChallenge {
-                                                                    target_url: format!(
-                                                                        "{SITE_ORIGIN}/challenge"
-                                                                    ),
-                                                                },
-                                                                cx,
-                                                            );
-                                                        })),
-                                                ),
-                                        ),
-                                )
-                            })
-                            .child(
-                                Button::new("login-webview-fallback-btn")
-                                    .ghost()
-                                    .small()
-                                    .disabled(self.auth_in_flight)
-                                    .icon(IconName::User)
-                                    .label(if self.auth_in_flight {
-                                        "WebView2 认证窗口运行中..."
-                                    } else {
-                                        "WebView2 网页弹窗登录（备用）"
-                                    })
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.account_panel_open = false;
-                                        view.start_webview_auth(AuthMode::Login, cx);
-                                    })),
-                            ),
-                    }),
-            )
-            .into_any_element()
-    }
-
-    fn render_floating_toast(
-        &self,
-        palette: &ClaudePalette,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let (is_error, message) = if let Some(err) = &self.error_banner {
-            (true, err.clone())
-        } else if let Some(notice) = &self.status_notice {
-            (false, notice.clone())
-        } else {
-            return None;
-        };
-
-        let show_quick_cf = is_error && self.cf_challenge_url.is_some();
-
-        Some(
-            h_flex()
-                .id("floating-toast-card")
-                .absolute()
-                .right(px(20.))
-                .bottom(px(20.))
-                .max_w(px(440.))
-                .px_3()
-                .py_2()
-                .gap_2p5()
-                .items_center()
-                .rounded(px(10.))
-                .bg(palette.surface1)
-                .border_1()
-                .border_color(if is_error {
-                    palette.error.opacity(0.55)
-                } else {
-                    palette.border_strong
-                })
-                .child(
-                    Icon::new(if is_error {
-                        IconName::CircleAlert
-                    } else {
-                        IconName::Info
-                    })
-                    .size(px(16.))
-                    .text_color(if is_error {
-                        palette.error
-                    } else {
-                        palette.accent
-                    }),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(13.5))
-                        .text_color(palette.text_primary)
-                        .child(message),
-                )
-                .when(show_quick_cf, |toast| {
-                    toast.child(
-                        Button::new("toast-cf-btn")
-                            .primary()
-                            .small()
-                            .disabled(self.auth_in_flight)
-                            .label("立即过盾")
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.start_webview_auth(
-                                    AuthMode::CfChallenge {
-                                        target_url: format!("{SITE_ORIGIN}/challenge"),
-                                    },
-                                    cx,
-                                );
-                            })),
-                    )
-                })
-                .child(
-                    Button::new("toast-close-btn")
-                        .ghost()
-                        .small()
-                        .icon(IconName::Close)
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.clear_toast(is_error, cx);
-                        })),
+                        })
+                        .child(
+                            Button::new("toast-close-btn")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.clear_toast(cx);
+                                })),
+                        ),
                 )
                 .into_any_element(),
         )

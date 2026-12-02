@@ -15,7 +15,10 @@ use linuxdo_core::time::format_relative_cn;
 use linuxdo_discourse::NotificationItem;
 
 use super::components::render_round_avatar;
-use crate::{theme::ClaudePalette, workspace::WorkspaceView};
+use crate::{
+    theme::ClaudePalette,
+    workspace::{NotificationTypeFilter, WorkspaceView},
+};
 
 fn notification_meta(kind: u32) -> (&'static str, LucideIcon) {
     match kind {
@@ -136,9 +139,9 @@ impl WorkspaceView {
                                         ),
                                 ),
                         )
-                        // 2. 全部 / 仅未读切换条
+                        // 2. 全部 / 未读 + 类型筛选条
                         .child(
-                            h_flex()
+                            v_flex()
                                 .px_4()
                                 .py_2()
                                 .gap_1p5()
@@ -146,54 +149,109 @@ impl WorkspaceView {
                                 .border_b_1()
                                 .border_color(palette.border.opacity(0.6))
                                 .child(
-                                    div()
-                                        .id("notif-filter-all")
-                                        .px_2p5()
-                                        .py(px(3.))
-                                        .rounded(px(6.))
-                                        .cursor_pointer()
-                                        .text_size(px(12.5))
-                                        .bg(if !state.unread_only {
-                                            palette.accent_soft
-                                        } else {
-                                            palette.surface2
-                                        })
-                                        .text_color(if !state.unread_only {
-                                            palette.accent
-                                        } else {
-                                            palette.text_secondary
-                                        })
-                                        .on_click(cx.listener(|view, _, _, cx| {
-                                            view.set_notifications_unread_only(false, cx);
-                                        }))
-                                        .child("全部消息"),
+                                    h_flex()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .id("notif-filter-all")
+                                                .px_2p5()
+                                                .py(px(3.))
+                                                .rounded(px(6.))
+                                                .cursor_pointer()
+                                                .text_size(px(12.5))
+                                                .bg(if !state.unread_only {
+                                                    palette.accent_soft
+                                                } else {
+                                                    palette.surface2
+                                                })
+                                                .text_color(if !state.unread_only {
+                                                    palette.accent
+                                                } else {
+                                                    palette.text_secondary
+                                                })
+                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                    view.set_notifications_unread_only(false, cx);
+                                                }))
+                                                .child("全部消息"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("notif-filter-unread")
+                                                .px_2p5()
+                                                .py(px(3.))
+                                                .rounded(px(6.))
+                                                .cursor_pointer()
+                                                .text_size(px(12.5))
+                                                .bg(if state.unread_only {
+                                                    palette.accent_soft
+                                                } else {
+                                                    palette.surface2
+                                                })
+                                                .text_color(if state.unread_only {
+                                                    palette.accent
+                                                } else {
+                                                    palette.text_secondary
+                                                })
+                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                    view.set_notifications_unread_only(true, cx);
+                                                }))
+                                                .child("仅看未读"),
+                                        ),
                                 )
                                 .child(
-                                    div()
-                                        .id("notif-filter-unread")
-                                        .px_2p5()
-                                        .py(px(3.))
-                                        .rounded(px(6.))
-                                        .cursor_pointer()
-                                        .text_size(px(12.5))
-                                        .bg(if state.unread_only {
-                                            palette.accent_soft
-                                        } else {
-                                            palette.surface2
-                                        })
-                                        .text_color(if state.unread_only {
-                                            palette.accent
-                                        } else {
-                                            palette.text_secondary
-                                        })
-                                        .on_click(cx.listener(|view, _, _, cx| {
-                                            view.set_notifications_unread_only(true, cx);
-                                        }))
-                                        .child("仅看未读"),
+                                    h_flex()
+                                        .gap_1()
+                                        .flex_wrap()
+                                        .children(
+                                            [
+                                                (NotificationTypeFilter::All, "全部类型"),
+                                                (NotificationTypeFilter::Replies, "回复"),
+                                                (NotificationTypeFilter::Mentions, "提及"),
+                                                (NotificationTypeFilter::Likes, "赞与回应"),
+                                                (NotificationTypeFilter::Messages, "私信"),
+                                            ]
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(idx, (kind, label))| {
+                                                let active = state.type_filter == kind;
+                                                div()
+                                                    .id(("notif-type-chip", idx))
+                                                    .px_2()
+                                                    .py(px(2.))
+                                                    .rounded(px(6.))
+                                                    .cursor_pointer()
+                                                    .text_size(px(11.5))
+                                                    .bg(if active {
+                                                        palette.accent_soft
+                                                    } else {
+                                                        palette.surface1
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if active {
+                                                        palette.accent.opacity(0.45)
+                                                    } else {
+                                                        palette.border.opacity(0.6)
+                                                    })
+                                                    .text_color(if active {
+                                                        palette.accent
+                                                    } else {
+                                                        palette.text_muted
+                                                    })
+                                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                                        view.set_notifications_type_filter(kind, cx);
+                                                    }))
+                                                    .child(label)
+                                            }),
+                                        ),
                                 ),
                         )
                         // 3. 通知列表
-                        .child(
+                        .child({
+                            let filtered_items: Vec<&NotificationItem> = state
+                                .items
+                                .iter()
+                                .filter(|item| state.type_filter.matches(item.notification_type))
+                                .collect();
                             div()
                                 .id("notifications-list-scroll")
                                 .flex_1()
@@ -211,7 +269,7 @@ impl WorkspaceView {
                                         .child(Icon::new(IconName::LoaderCircle))
                                         .child("正在拉取通知记录...")
                                         .into_any_element()
-                                } else if state.items.is_empty() {
+                                } else if filtered_items.is_empty() {
                                     v_flex()
                                         .py_10()
                                         .items_center()
@@ -220,9 +278,9 @@ impl WorkspaceView {
                                         .text_color(palette.text_muted)
                                         .child(Icon::new(LucideIcon::Bell).size(px(26.)))
                                         .child(if state.unread_only {
-                                            "暂无未读通知"
+                                            "当前筛选下暂无未读通知"
                                         } else {
-                                            "当前还没有收到通知"
+                                            "当前筛选下暂无通知记录"
                                         })
                                         .into_any_element()
                                 } else {
@@ -230,12 +288,12 @@ impl WorkspaceView {
                                     v_flex()
                                         .w_full()
                                         .gap_1p5()
-                                        .children(state.items.iter().map(|item| {
+                                        .children(filtered_items.into_iter().map(|item| {
                                             Self::render_notif_row(item, palette, weak_view.clone())
                                         }))
                                         .into_any_element()
-                                }),
-                        ),
+                                })
+                        }),
                 )
                 .into_any_element(),
         )

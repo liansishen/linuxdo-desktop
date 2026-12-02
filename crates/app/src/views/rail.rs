@@ -11,8 +11,15 @@ use gpui_kit::{
 use super::components::{render_category_icon, render_round_avatar};
 use crate::{
     theme::{ClaudePalette, resolve_category_color},
-    workspace::{SITE_ORIGIN, WorkspaceView},
+    workspace::{SITE_ORIGIN, WorkspaceTabKind, WorkspaceView},
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RailBadge {
+    None,
+    Dot,
+    Count(u32),
+}
 
 impl WorkspaceView {
     /// 渲染左侧 `NavigationRail`：默认 72px 窄图标栏，可一键切换 180px 图文宽栏。
@@ -49,7 +56,7 @@ impl WorkspaceView {
                         },
                         "收起导航栏",
                         false,
-                        false,
+                        RailBadge::None,
                         palette,
                         cx.listener(|view, _, _, cx| {
                             view.toggle_rail_expanded(cx);
@@ -60,7 +67,7 @@ impl WorkspaceView {
                         IconName::LayoutDashboard,
                         "首页话题流",
                         home_active,
-                        false,
+                        RailBadge::None,
                         palette,
                         cx.listener(|view, _, _, cx| {
                             view.drawer_open = false;
@@ -72,7 +79,7 @@ impl WorkspaceView {
                         LucideIcon::SquarePen,
                         "发布新帖",
                         self.composer.is_some(),
-                        false,
+                        RailBadge::None,
                         palette,
                         cx.listener(|view, _, window, cx| {
                             view.open_new_topic_composer(window, cx);
@@ -83,7 +90,7 @@ impl WorkspaceView {
                         IconName::Search,
                         "全站搜索",
                         self.search_overlay.open,
-                        false,
+                        RailBadge::None,
                         palette,
                         cx.listener(|view, _, window, cx| {
                             view.open_global_search(window, cx);
@@ -94,7 +101,11 @@ impl WorkspaceView {
                         LucideIcon::Bell,
                         "通知中心",
                         self.notifications_panel.open,
-                        self.unread_notifications_count > 0,
+                        if self.unread_notifications_count > 0 {
+                            RailBadge::Count(self.unread_notifications_count)
+                        } else {
+                            RailBadge::None
+                        },
                         palette,
                         cx.listener(|view, _, _, cx| {
                             view.open_notifications_panel(cx);
@@ -105,7 +116,11 @@ impl WorkspaceView {
                         LucideIcon::MessagesSquare,
                         "聊天室",
                         self.chat_overlay.open,
-                        self.chat_unread_total > 0,
+                        if self.chat_unread_total > 0 {
+                            RailBadge::Count(self.chat_unread_total)
+                        } else {
+                            RailBadge::None
+                        },
                         palette,
                         cx.listener(|view, _, window, cx| {
                             view.open_chat_panel(window, cx);
@@ -148,7 +163,7 @@ impl WorkspaceView {
                                         IconName::Plus,
                                         "全部板块与标签",
                                         self.drawer_open,
-                                        false,
+                                        RailBadge::None,
                                         palette,
                                         cx.listener(|view, _, _, cx| {
                                             view.toggle_drawer(cx);
@@ -166,7 +181,7 @@ impl WorkspaceView {
                     .h(px(1.))
                     .bg(palette.border),
             )
-            // 底部固定操作区：命令面板 / 个人与私信 / 设置 / 过 CF 盾 / 亮暗主题 / 登录入口
+            // 底部固定操作区：命令面板 / 设置 / 过 CF 盾 / 亮暗主题 / 个人与登录入口
             .child(
                 v_flex()
                     .px_2()
@@ -176,29 +191,18 @@ impl WorkspaceView {
                         LucideIcon::Command,
                         "命令面板",
                         self.command_palette_open,
-                        false,
+                        RailBadge::None,
                         palette,
                         cx.listener(|view, _, window, cx| {
                             view.toggle_command_palette(window, cx);
                         }),
                     ))
                     .child(self.render_rail_action_button(
-                        "rail-profile-btn",
-                        LucideIcon::User,
-                        "个人与私信",
-                        self.profile_panel.open,
-                        false,
-                        palette,
-                        cx.listener(|view, _, _, cx| {
-                            view.open_profile_panel(None, cx);
-                        }),
-                    ))
-                    .child(self.render_rail_action_button(
                         "rail-settings-btn",
                         IconName::Settings,
                         "设置中心",
-                        self.settings_open,
-                        false,
+                        matches!(self.active_tab, Some(WorkspaceTabKind::Settings)),
+                        RailBadge::None,
                         palette,
                         cx.listener(|view, _, _, cx| {
                             view.open_settings_panel(cx);
@@ -206,13 +210,21 @@ impl WorkspaceView {
                     ))
                     .child(self.render_rail_action_button(
                         "rail-cf-btn",
-                        IconName::Globe,
+                        if has_cf_alert {
+                            LucideIcon::ShieldAlert
+                        } else {
+                            LucideIcon::Shield
+                        },
                         "过 CF 盾验证",
-                        false,
                         has_cf_alert,
+                        if has_cf_alert {
+                            RailBadge::Dot
+                        } else {
+                            RailBadge::None
+                        },
                         palette,
                         cx.listener(|view, _, _, cx| {
-                            view.close_all_overlays(cx);
+                            view.close_floating_overlays_only();
                             view.start_webview_auth(
                                 linuxdo_auth_webview::AuthMode::CfChallenge {
                                     target_url: format!("{SITE_ORIGIN}/challenge"),
@@ -234,7 +246,7 @@ impl WorkspaceView {
                             "切换暖炭黑"
                         },
                         false,
-                        false,
+                        RailBadge::None,
                         palette,
                         cx.listener(|view, _, _, cx| {
                             view.toggle_theme(cx);
@@ -255,7 +267,7 @@ impl WorkspaceView {
         icon: impl Into<Icon>,
         label: &'static str,
         active: bool,
-        badge_dot: bool,
+        badge: RailBadge,
         palette: ClaudePalette,
         on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
     ) -> AnyElement {
@@ -310,8 +322,9 @@ impl WorkspaceView {
                                     .relative()
                                     .flex_shrink_0()
                                     .child(icon_el.size(px(20.)).text_color(icon_color))
-                                    .when(badge_dot, |dot_wrap| {
-                                        dot_wrap.child(
+                                    .map(|icon_wrap| match badge {
+                                        RailBadge::None => icon_wrap,
+                                        RailBadge::Dot => icon_wrap.child(
                                             div()
                                                 .absolute()
                                                 .top(px(-2.))
@@ -320,7 +333,33 @@ impl WorkspaceView {
                                                 .h(px(7.))
                                                 .rounded_full()
                                                 .bg(palette.warning),
-                                        )
+                                        ),
+                                        RailBadge::Count(n) if n > 0 => {
+                                            let badge_text = if n > 99 {
+                                                "99+".to_string()
+                                            } else {
+                                                n.to_string()
+                                            };
+                                            icon_wrap.child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(-6.))
+                                                    .right(px(-9.))
+                                                    .min_w(px(16.))
+                                                    .h(px(15.))
+                                                    .px_1()
+                                                    .rounded_full()
+                                                    .bg(palette.accent)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(9.5))
+                                                    .font_semibold()
+                                                    .text_color(palette.on_accent)
+                                                    .child(badge_text),
+                                            )
+                                        }
+                                        RailBadge::Count(_) => icon_wrap,
                                     }),
                             )
                             .when(expanded, |row| {
@@ -445,7 +484,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let expanded = self.rail_expanded;
-        let open = self.account_panel_open;
+        let open = matches!(self.active_tab, Some(WorkspaceTabKind::Profile(None)));
 
         div()
             .id("rail-account-btn")
@@ -464,10 +503,7 @@ impl WorkspaceView {
             })
             .hover(|s| s.bg(palette.surface2))
             .on_click(cx.listener(|view, _, _, cx| {
-                let next = !view.account_panel_open;
-                view.close_all_overlays(cx);
-                view.account_panel_open = next;
-                cx.notify();
+                view.open_profile_panel(None, cx);
             }))
             .child(match &self.current_user {
                 Some(user) => {

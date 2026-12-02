@@ -38,9 +38,9 @@ const DEFAULT_ACCEPT_LANGUAGE: &str = "zh-CN,zh;q=0.9,en;q=0.8";
 
 struct ClientInner {
     base_url: String,
-    http: Client,
-    http_no_redirect: Client,
-    http_long_poll: Client,
+    http: RwLock<Client>,
+    http_no_redirect: RwLock<Client>,
+    http_long_poll: RwLock<Client>,
     cookie_store: Arc<SharedCookieStore>,
     user_agent: RwLock<String>,
     csrf_token: RwLock<Option<String>>,
@@ -64,39 +64,104 @@ struct CsrfResponse {
     csrf: String,
 }
 
+fn build_single_client(
+    cookie_store: Arc<SharedCookieStore>,
+    timeout_secs: u64,
+    disable_redirect: bool,
+    proxy_url: Option<&str>,
+) -> Result<Client, DiscourseError> {
+    let mut builder = Client::builder()
+        .cookie_provider(cookie_store)
+        .timeout(Duration::from_secs(timeout_secs))
+        .connect_timeout(Duration::from_secs(10));
+    if disable_redirect {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
+    if let Some(raw) = proxy_url {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let proxy = reqwest::Proxy::all(trimmed)
+                .map_err(|e| DiscourseError::Network(format!("代理配置无效: {e}")))?;
+            builder = builder.proxy(proxy);
+        }
+    }
+    builder
+        .build()
+        .map_err(|e| DiscourseError::Network(format!("初始化 HTTP 客户端失败: {e}")))
+}
+
+fn build_http_clients(
+    cookie_store: &Arc<SharedCookieStore>,
+    proxy_url: Option<&str>,
+) -> Result<(Client, Client, Client), DiscourseError> {
+    let http = build_single_client(cookie_store.clone(), 20, false, proxy_url)?;
+    let http_no_redirect = build_single_client(cookie_store.clone(), 20, true, proxy_url)?;
+    let http_long_poll = build_single_client(cookie_store.clone(), 45, false, proxy_url)?;
+    Ok((http, http_no_redirect, http_long_poll))
+}
+
 impl DiscourseClient {
     /// 创建针对指定站点根 URL（如 `https://linux.do`）的客户端实例。
     pub fn new(base_url: impl Into<String>) -> anyhow::Result<Self> {
         let base_url = base_url.into().trim_end_matches('/').to_string();
         let cookie_store = Arc::new(SharedCookieStore::new());
-        let http = Client::builder()
-            .cookie_provider(cookie_store.clone())
-            .timeout(Duration::from_secs(20))
-            .connect_timeout(Duration::from_secs(10))
-            .build()?;
-        let http_no_redirect = Client::builder()
-            .cookie_provider(cookie_store.clone())
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(20))
-            .connect_timeout(Duration::from_secs(10))
-            .build()?;
-        let http_long_poll = Client::builder()
-            .cookie_provider(cookie_store.clone())
-            .timeout(Duration::from_secs(45))
-            .connect_timeout(Duration::from_secs(10))
-            .build()?;
+        let (http, http_no_redirect, http_long_poll) =
+            build_http_clients(&cookie_store, None).map_err(|e| anyhow::anyhow!("{e}"))?;
 
         Ok(Self {
             inner: Arc::new(ClientInner {
                 base_url,
-                http,
-                http_no_redirect,
-                http_long_poll,
+                http: RwLock::new(http),
+                http_no_redirect: RwLock::new(http_no_redirect),
+                http_long_poll: RwLock::new(http_long_poll),
                 cookie_store,
                 user_agent: RwLock::new(DEFAULT_USER_AGENT.to_string()),
                 csrf_token: RwLock::new(None),
             }),
         })
+    }
+
+    fn http(&self) -> Client {
+        self.inner
+            .http
+            .read()
+            .expect("HTTP 客户端锁被污染")
+            .clone()
+    }
+
+    fn http_no_redirect(&self) -> Client {
+        self.inner
+            .http_no_redirect
+            .read()
+            .expect("HTTP 无重定向客户端锁被污染")
+            .clone()
+    }
+
+    fn http_long_poll(&self) -> Client {
+        self.inner
+            .http_long_poll
+            .read()
+            .expect("HTTP 长轮询客户端锁被污染")
+            .clone()
+    }
+
+    /// 运行时热更新网络代理（支持 HTTP/HTTPS/SOCKS5；传 `None` 或空串恢复直连与系统代理）。
+    pub fn set_proxy(&self, proxy_url: Option<&str>) -> Result<(), DiscourseError> {
+        let normalized = proxy_url.map(str::trim).filter(|s| !s.is_empty());
+        let (http, http_no_redirect, http_long_poll) =
+            build_http_clients(&self.inner.cookie_store, normalized)?;
+        *self.inner.http.write().expect("HTTP 客户端写锁被污染") = http;
+        *self
+            .inner
+            .http_no_redirect
+            .write()
+            .expect("HTTP 无重定向客户端写锁被污染") = http_no_redirect;
+        *self
+            .inner
+            .http_long_poll
+            .write()
+            .expect("HTTP 长轮询客户端写锁被污染") = http_long_poll;
+        Ok(())
     }
 
     pub fn base_url(&self) -> &str {
@@ -202,9 +267,8 @@ impl DiscourseClient {
             .map(|s| s.clone())
             .unwrap_or_else(|_| DEFAULT_USER_AGENT.to_string());
 
-        let mut builder = self
-            .inner
-            .http_no_redirect
+        let http_no_redirect = self.http_no_redirect();
+        let mut builder = http_no_redirect
             .post(&url)
             .header(USER_AGENT, ua)
             .header(ACCEPT, "application/json, text/javascript, */*; q=0.01")
@@ -783,9 +847,10 @@ impl DiscourseClient {
         extra.insert("X-SILENCE-LOGGER", HeaderValue::from_static("true"));
         extra.insert("Dont-Chunk", HeaderValue::from_static("true"));
 
+        let long_poll = self.http_long_poll();
         let (_status, text) = self
             .send_request_with_client(
-                &self.inner.http_long_poll,
+                &long_poll,
                 Method::POST,
                 &url,
                 Some(extra),
@@ -991,9 +1056,10 @@ impl DiscourseClient {
                 serde_json::Value::Number(reply_id.into()),
             );
         }
+        let http = self.http();
         let (_status, text) = self
             .send_request_with_client(
-                &self.inner.http,
+                &http,
                 Method::POST,
                 &url,
                 None,
@@ -1027,9 +1093,10 @@ impl DiscourseClient {
             "emoji": emoji,
             "react_action": if add { "add" } else { "remove" },
         });
+        let http = self.http();
         let (_status, _text) = self
             .send_request_with_client(
-                &self.inner.http,
+                &http,
                 Method::PUT,
                 &url,
                 None,
@@ -1133,9 +1200,8 @@ impl DiscourseClient {
             .map(|s| s.clone())
             .unwrap_or_else(|_| DEFAULT_USER_AGENT.to_string());
 
-        let mut req = self
-            .inner
-            .http
+        let http = self.http();
+        let mut req = http
             .get(url)
             .header(USER_AGENT, ua)
             .header(ACCEPT_LANGUAGE, DEFAULT_ACCEPT_LANGUAGE);
@@ -1190,8 +1256,9 @@ impl DiscourseClient {
         form: Option<Vec<(String, String)>>,
         allowed_non_2xx: &[u16],
     ) -> Result<(u16, String), DiscourseError> {
+        let http = self.http();
         self.send_request_with_client(
-            &self.inner.http,
+            &http,
             method,
             url,
             extra_headers,

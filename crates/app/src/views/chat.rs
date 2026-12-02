@@ -487,35 +487,68 @@ impl WorkspaceView {
         data: &serde_json::Value,
         cx: &mut Context<Self>,
     ) {
-        if !self.chat_overlay.open || self.chat_overlay.active_channel_id != Some(channel_id) {
-            return;
-        }
         let kind = data.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        match kind {
-            "sent" | "edit" | "processed" | "refresh" | "restore" => {
-                if let Some(raw_msg) = data.get("chat_message")
-                    && let Some(msg) = linuxdo_discourse::parse_chat_message_value(
-                        raw_msg,
-                        channel_id,
-                        crate::workspace::SITE_ORIGIN,
-                    )
-                {
-                    let msg_id = msg.id;
-                    let is_new = !self.chat_overlay.messages.iter().any(|m| m.id == msg_id);
-                    let preview = format_chat_message_text(&msg);
-                    merge_chat_messages(&mut self.chat_overlay.messages, vec![msg]);
-                    if let Some(ch) =
-                        find_channel_mut(&mut self.chat_overlay.channels, channel_id)
-                    {
-                        ch.last_message_preview = Some(preview);
-                        ch.unread_count = 0;
+        let is_viewing_channel =
+            self.chat_overlay.open && self.chat_overlay.active_channel_id == Some(channel_id);
+
+        if matches!(kind, "sent" | "edit" | "processed" | "refresh" | "restore")
+            && let Some(raw_msg) = data.get("chat_message")
+            && let Some(msg) = linuxdo_discourse::parse_chat_message_value(
+                raw_msg,
+                channel_id,
+                crate::workspace::SITE_ORIGIN,
+            )
+        {
+            let is_other_user = self
+                .current_user
+                .as_ref()
+                .is_none_or(|u| !u.username.eq_ignore_ascii_case(&msg.username));
+            let preview = format_chat_message_text(&msg);
+
+            if !is_viewing_channel {
+                if kind == "sent" && is_other_user {
+                    self.chat_unread_total = self.chat_unread_total.saturating_add(1);
+                    if let Some(ch) = find_channel_mut(&mut self.chat_overlay.channels, channel_id) {
+                        ch.last_message_preview = Some(preview.clone());
+                        ch.unread_count = ch.unread_count.saturating_add(1);
                     }
-                    if is_new && kind == "sent" {
-                        self.mark_active_chat_read(channel_id, Some(msg_id));
-                    }
+                    self.maybe_send_windows_toast(
+                        true,
+                        format!("Linux.do 聊天 · @{}", msg.username),
+                        preview,
+                    );
                     cx.notify();
                 }
+                return;
             }
+
+            let msg_id = msg.id;
+            let is_new = !self.chat_overlay.messages.iter().any(|m| m.id == msg_id);
+            let sender_name = msg.username.clone();
+            merge_chat_messages(&mut self.chat_overlay.messages, vec![msg]);
+            if let Some(ch) = find_channel_mut(&mut self.chat_overlay.channels, channel_id) {
+                ch.last_message_preview = Some(preview.clone());
+                ch.unread_count = 0;
+            }
+            if is_new && kind == "sent" {
+                self.mark_active_chat_read(channel_id, Some(msg_id));
+                if is_other_user {
+                    self.maybe_send_windows_toast(
+                        true,
+                        format!("Linux.do 聊天 · @{sender_name}"),
+                        preview,
+                    );
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        if !is_viewing_channel {
+            return;
+        }
+
+        match kind {
             "delete" => {
                 if let Some(deleted_id) = data.get("deleted_id").and_then(|v| v.as_u64())
                     && let Some(slot) = self

@@ -220,6 +220,10 @@ pub struct TopicDetailData {
     pub slug: String,
     pub category_id: u32,
     pub posts_count: u32,
+    #[serde(default)]
+    pub last_read_post_number: Option<u32>,
+    #[serde(default)]
+    pub highest_post_number: u32,
     pub views: u32,
     pub like_count: u32,
     #[serde(default)]
@@ -737,6 +741,10 @@ struct RawTopicDetailEnvelope {
     #[serde(default)]
     posts_count: u32,
     #[serde(default)]
+    last_read_post_number: Option<u32>,
+    #[serde(default)]
+    highest_post_number: u32,
+    #[serde(default)]
     views: u32,
     #[serde(default)]
     like_count: u32,
@@ -996,6 +1004,8 @@ pub fn parse_topic_detail_json(
         slug: raw.slug,
         category_id: raw.category_id.unwrap_or(0),
         posts_count: raw.posts_count,
+        last_read_post_number: raw.last_read_post_number,
+        highest_post_number: raw.highest_post_number.max(raw.posts_count),
         views: raw.views,
         like_count: raw.like_count,
         participant_count,
@@ -2106,6 +2116,8 @@ mod tests {
             "slug": "test-topic",
             "category_id": 4,
             "posts_count": 30,
+            "last_read_post_number": 14,
+            "highest_post_number": 32,
             "views": 1200,
             "like_count": 40,
             "participant_count": 9,
@@ -2152,6 +2164,8 @@ mod tests {
 
         let detail = parse_topic_detail_json(json, "https://linux.do").unwrap();
         assert_eq!(detail.stream_post_ids, vec![101, 102, 103]);
+        assert_eq!(detail.last_read_post_number, Some(14));
+        assert_eq!(detail.highest_post_number, 32);
         assert_eq!(detail.participant_count, 9);
         assert_eq!(detail.participants.len(), 2);
         assert_eq!(detail.participants[0].username, "neo");

@@ -4,6 +4,7 @@ pub mod credentials;
 pub mod deeplink;
 pub mod local_state;
 pub mod logging;
+pub mod notifications;
 pub mod paths;
 pub mod settings;
 pub mod shell;

@@ -66,6 +66,7 @@ const MAX_RAIL_QUICK_CATEGORIES: usize = 6;
 const MAX_VISIBLE_TOP_TAGS: usize = 18;
 
 /// 预清洗后的单楼层展示模型，避免重绘时重复执行 HTML 清洗、目录、图片与代码块抽取。
+#[derive(Clone)]
 pub(crate) struct RenderedPost {
     pub post: TopicPost,
     pub clean_html: SharedString,
@@ -147,11 +148,35 @@ pub(crate) struct SearchOverlayState {
     pub has_more_posts: bool,
 }
 
+/// 通知中心类型过滤分类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum NotificationTypeFilter {
+    #[default]
+    All,
+    Replies,
+    Mentions,
+    Likes,
+    Messages,
+}
+
+impl NotificationTypeFilter {
+    pub(crate) fn matches(self, notification_type: u32) -> bool {
+        match self {
+            Self::All => true,
+            Self::Replies => matches!(notification_type, 2 | 3 | 9),
+            Self::Mentions => notification_type == 1,
+            Self::Likes => matches!(notification_type, 5 | 25),
+            Self::Messages => matches!(notification_type, 6 | 7),
+        }
+    }
+}
+
 /// 通知中心面板状态。
 #[derive(Default)]
 pub(crate) struct NotificationsPanelState {
     pub open: bool,
     pub unread_only: bool,
+    pub type_filter: NotificationTypeFilter,
     pub loading: bool,
     pub req_gen: u64,
     pub items: Vec<NotificationItem>,
@@ -159,10 +184,29 @@ pub(crate) struct NotificationsPanelState {
     pub total_rows: usize,
 }
 
-/// 多话题顶部标签项（最多保留 8 个）。
+/// 多标签页标识：支持话题、个人中心（`None` 表示当前登录/个人页）与设置中心在右侧共享标签栏切换。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum WorkspaceTabKind {
+    Topic(u64),
+    Profile(Option<String>),
+    Settings,
+}
+
+impl WorkspaceTabKind {
+    pub(crate) fn dom_key(&self) -> String {
+        match self {
+            Self::Topic(id) => format!("topic-{id}"),
+            Self::Profile(None) => "profile-self".to_string(),
+            Self::Profile(Some(uname)) => format!("profile-{}", uname.to_lowercase()),
+            Self::Settings => "settings".to_string(),
+        }
+    }
+}
+
+/// 右栏顶部多标签项（最多保留 12 个）。
 #[derive(Debug, Clone)]
-pub(crate) struct TopicTab {
-    pub topic_id: u64,
+pub(crate) struct WorkspaceTab {
+    pub kind: WorkspaceTabKind,
     pub title: String,
     #[allow(dead_code)]
     pub slug: String,
@@ -182,10 +226,27 @@ pub(crate) enum ProfileTab {
     LocalHistory,
 }
 
+/// 顶部居中语义提示级别（对齐 CFluxDo Toast）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToastLevel {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+/// 顶部居中 Toast 状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ToastState {
+    pub level: ToastLevel,
+    pub message: String,
+    pub action_cf: bool,
+    pub persist: bool,
+}
+
 /// 个人主页、书签、私信与历史面板状态。
 #[derive(Default)]
 pub(crate) struct ProfilePanelState {
-    pub open: bool,
     pub target_username: String,
     pub active_tab: ProfileTab,
     #[allow(dead_code)]
@@ -219,6 +280,7 @@ pub(crate) struct ChatOverlayState {
 }
 
 /// 已进入渲染态的详情数据（含预清洗楼层与已加载 ID 索引）。
+#[derive(Clone)]
 pub(crate) struct ActiveTopicDetail {
     pub data: TopicDetailData,
     pub rendered_posts: Vec<RenderedPost>,
@@ -291,15 +353,74 @@ impl ActiveTopicDetail {
         }
     }
 
-    fn next_missing_post_ids(&self, limit: usize) -> Vec<u64> {
+    fn first_loaded_stream_index(&self) -> Option<usize> {
         self.data
             .stream_post_ids
+            .iter()
+            .position(|id| self.loaded_post_ids.contains(id))
+    }
+
+    fn last_loaded_stream_index(&self) -> Option<usize> {
+        self.data
+            .stream_post_ids
+            .iter()
+            .rposition(|id| self.loaded_post_ids.contains(id))
+    }
+
+    pub(crate) fn earlier_remaining_count(&self) -> usize {
+        let Some(first_idx) = self.first_loaded_stream_index() else {
+            return 0;
+        };
+        self.data.stream_post_ids[..first_idx]
+            .iter()
+            .filter(|id| !self.loaded_post_ids.contains(id))
+            .count()
+    }
+
+    fn earlier_missing_post_ids(&self, limit: usize) -> Vec<u64> {
+        let Some(first_idx) = self.first_loaded_stream_index() else {
+            return Vec::new();
+        };
+        let mut missing: Vec<u64> = self.data.stream_post_ids[..first_idx]
+            .iter()
+            .copied()
+            .filter(|id| !self.loaded_post_ids.contains(id))
+            .collect();
+        if missing.len() > limit {
+            missing.drain(0..(missing.len() - limit));
+        }
+        missing
+    }
+
+    pub(crate) fn later_remaining_count(&self) -> usize {
+        let start = self.last_loaded_stream_index().map(|i| i + 1).unwrap_or(0);
+        self.data.stream_post_ids[start..]
+            .iter()
+            .filter(|id| !self.loaded_post_ids.contains(id))
+            .count()
+    }
+
+    fn next_missing_post_ids(&self, limit: usize) -> Vec<u64> {
+        let start = self.last_loaded_stream_index().map(|i| i + 1).unwrap_or(0);
+        self.data.stream_post_ids[start..]
             .iter()
             .copied()
             .filter(|id| !self.loaded_post_ids.contains(id))
             .take(limit)
             .collect()
     }
+}
+
+fn estimated_post_scroll_weight(rp: &RenderedPost) -> f32 {
+    let text_len = rp.clean_html.len() as f32;
+    let line_breaks = rp.clean_html.matches('\n').count() as f32;
+    let img_weight = (rp.images.len() as f32) * 180.0;
+    let code_weight = rp
+        .code_blocks
+        .iter()
+        .map(|cb| (cb.code.lines().count() as f32) * 20.0 + 44.0)
+        .sum::<f32>();
+    110.0 + ((text_len / 48.0).max(line_breaks) * 24.0 + img_weight + code_weight).min(1800.0)
 }
 
 /// 侧边抽屉整理后的分类项（用于区分一级与二级分类缩进）。
@@ -486,7 +607,6 @@ pub struct WorkspaceView {
     pub(crate) drawer_open: bool,
     pub(crate) feed_menu_open: bool,
     pub(crate) search_expanded: bool,
-    pub(crate) account_panel_open: bool,
     pub(crate) reading_rail_visible: bool,
     pub(crate) lightbox: Option<LightboxState>,
     pub(crate) quoted_post_preview: Option<QuotedPostPreview>,
@@ -495,7 +615,6 @@ pub struct WorkspaceView {
     pub(crate) notifications_panel: NotificationsPanelState,
     pub(crate) command_palette_open: bool,
     pub(crate) profile_panel: ProfilePanelState,
-    pub(crate) settings_open: bool,
     pub(crate) chat_overlay: ChatOverlayState,
     pub(crate) focus_reading_mode: bool,
     pub(crate) reaction_picker_post_id: Option<u64>,
@@ -511,8 +630,7 @@ pub struct WorkspaceView {
     pub(crate) pending_oauth_otp: Option<String>,
     pending_oauth_api_key: Option<String>,
     pub(crate) cf_challenge_url: Option<String>,
-    pub(crate) status_notice: Option<String>,
-    pub(crate) error_banner: Option<String>,
+    pub(crate) toast: Option<ToastState>,
     pub(crate) toast_gen: u64,
 
     // 导航与过滤
@@ -544,6 +662,7 @@ pub struct WorkspaceView {
     // 右栏详情阅读与计时上报
     pub(crate) detail: Option<ActiveTopicDetail>,
     pub(crate) detail_loading: bool,
+    pub(crate) loading_earlier_posts: bool,
     pub(crate) loading_more_posts: bool,
     pub(crate) posts_load_more_failed: bool,
     pub(crate) posts_auto_load_queued: bool,
@@ -557,6 +676,8 @@ pub struct WorkspaceView {
     pub(crate) composer_tags_input: Entity<InputState>,
     pub(crate) composer_body_input: Entity<TextareaState>,
     composer_draft_gen: u64,
+    pub(crate) composer_dock_height: f32,
+    pub(crate) composer_minimized: bool,
     pub(crate) command_palette_input: Entity<InputState>,
     pub(crate) pm_recipients_input: Entity<InputState>,
     pub(crate) pm_title_input: Entity<InputState>,
@@ -564,7 +685,10 @@ pub struct WorkspaceView {
     pub(crate) chat_input: Entity<TextareaState>,
     pub(crate) chat_channel_scroll: ScrollHandle,
     pub(crate) chat_message_scroll: ScrollHandle,
-    pub(crate) open_tabs: Vec<TopicTab>,
+    pub(crate) open_tabs: Vec<WorkspaceTab>,
+    pub(crate) active_tab: Option<WorkspaceTabKind>,
+    pub(crate) topic_detail_cache: HashMap<u64, ActiveTopicDetail>,
+    pub(crate) highlighted_post_number: Option<u32>,
     pub(crate) pending_scroll_post: Option<u32>,
     pub(crate) pending_scroll_y: Option<f32>,
     pub(crate) post_scroll_queued: bool,
@@ -664,7 +788,6 @@ impl WorkspaceView {
             drawer_open: false,
             feed_menu_open: false,
             search_expanded: false,
-            account_panel_open: false,
             reading_rail_visible: true,
             lightbox: None,
             quoted_post_preview: None,
@@ -673,7 +796,6 @@ impl WorkspaceView {
             notifications_panel: NotificationsPanelState::default(),
             command_palette_open: false,
             profile_panel: ProfilePanelState::default(),
-            settings_open: false,
             chat_overlay: ChatOverlayState::default(),
             focus_reading_mode: false,
             reaction_picker_post_id: None,
@@ -688,8 +810,12 @@ impl WorkspaceView {
             pending_oauth_otp: None,
             pending_oauth_api_key: None,
             cf_challenge_url: None,
-            status_notice: Some("正在加载本地会话与社区动态...".to_string()),
-            error_banner: None,
+            toast: Some(ToastState {
+                level: ToastLevel::Info,
+                message: "正在加载本地会话与社区动态...".to_string(),
+                action_cf: false,
+                persist: true,
+            }),
             toast_gen: 0,
 
             feed_filter: TopicFeedFilter::Latest,
@@ -718,6 +844,7 @@ impl WorkspaceView {
 
             detail: None,
             detail_loading: false,
+            loading_earlier_posts: false,
             loading_more_posts: false,
             posts_load_more_failed: false,
             posts_auto_load_queued: false,
@@ -731,6 +858,8 @@ impl WorkspaceView {
             composer_tags_input,
             composer_body_input,
             composer_draft_gen: 0,
+            composer_dock_height: 290.0,
+            composer_minimized: false,
             command_palette_input,
             pm_recipients_input,
             pm_title_input,
@@ -739,6 +868,9 @@ impl WorkspaceView {
             chat_channel_scroll: ScrollHandle::new(),
             chat_message_scroll: ScrollHandle::new(),
             open_tabs: Vec::new(),
+            active_tab: None,
+            topic_detail_cache: HashMap::new(),
+            highlighted_post_number: None,
             pending_scroll_post: None,
             pending_scroll_y: None,
             post_scroll_queued: false,
@@ -780,23 +912,26 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    pub(crate) fn close_all_overlays(&mut self, cx: &mut Context<Self>) {
+    /// 仅收起临时弹出悬浮层，保留停靠编辑器与右侧标签页上下文。
+    pub(crate) fn close_floating_overlays_only(&mut self) {
         self.drawer_open = false;
         self.feed_menu_open = false;
-        self.account_panel_open = false;
         self.lightbox = None;
         self.quoted_post_preview = None;
-        self.composer = None;
         self.search_overlay.open = false;
         self.notifications_panel.open = false;
         self.command_palette_open = false;
-        self.profile_panel.open = false;
-        self.settings_open = false;
         if self.chat_overlay.open {
             self.chat_overlay.open = false;
             self.message_bus.set_chat_channel(None);
         }
         self.reaction_picker_post_id = None;
+    }
+
+    pub(crate) fn close_all_overlays(&mut self, cx: &mut Context<Self>) {
+        self.close_floating_overlays_only();
+        self.composer = None;
+        self.composer_minimized = false;
         cx.notify();
     }
 
@@ -952,7 +1087,7 @@ impl WorkspaceView {
                 }
                 match res {
                     Ok(data) => {
-                        view.status_notice = None;
+                        view.clear_loading_toast();
                         let target_post = data
                             .posts
                             .iter()
@@ -972,7 +1107,7 @@ impl WorkspaceView {
                         }
                     }
                     Err(err) => {
-                        view.status_notice = None;
+                        view.clear_loading_toast();
                         view.handle_discourse_error(&err, cx);
                     }
                 }
@@ -1063,7 +1198,9 @@ impl WorkspaceView {
                 }
                 match res {
                     Ok(data) => {
-                        view.status_notice = None;
+                        view.clear_loading_toast();
+                        let mut found_notice: Option<String> = None;
+                        let mut snapshot_to_cache: Option<ActiveTopicDetail> = None;
                         if let Some(active) = view.detail.as_mut()
                             && active.data.id == topic_id
                         {
@@ -1071,7 +1208,9 @@ impl WorkspaceView {
                             active.append_posts(posts);
                             let op_user = active
                                 .rendered_posts
-                                .first()
+                                .iter()
+                                .find(|rp| rp.post.post_number == 1)
+                                .or_else(|| active.rendered_posts.first())
                                 .map(|rp| rp.post.username.clone())
                                 .unwrap_or_default();
                             if let Some(found) = active
@@ -1082,15 +1221,23 @@ impl WorkspaceView {
                                 if view.only_op_filter && found.post.username != op_user {
                                     view.only_op_filter = false;
                                 }
+                                view.highlighted_post_number = Some(target_no);
                                 view.pending_scroll_post = Some(target_no);
-                                view.show_notice(format!("已定位至 #{target_no} 楼"), cx);
+                                found_notice = Some(format!("已定位至 #{target_no} 楼"));
                             } else {
-                                view.show_notice(format!("未找到 #{target_no} 楼，可能已被删除"), cx);
+                                found_notice = Some(format!("未找到 #{target_no} 楼，可能已被删除"));
                             }
+                            snapshot_to_cache = Some(active.clone());
+                        }
+                        if let Some(snapshot) = snapshot_to_cache {
+                            view.cache_topic_detail(&snapshot);
+                        }
+                        if let Some(msg) = found_notice {
+                            view.show_notice(msg, cx);
                         }
                     }
                     Err(err) => {
-                        view.status_notice = None;
+                        view.clear_loading_toast();
                         view.handle_discourse_error(&err, cx);
                     }
                 }
@@ -1100,7 +1247,7 @@ impl WorkspaceView {
         .detach();
     }
 
-    /// 按当前渲染楼层集合或标签记录估算并应用等待中的滚动位置。
+    /// 按当前渲染楼层权重或标签记录估算并应用等待中的滚动位置。
     pub(crate) fn apply_pending_post_scroll(&mut self, max_offset_y: f32) -> bool {
         if let Some(target_y) = self.pending_scroll_y.take() {
             if max_offset_y > 1.0 {
@@ -1118,7 +1265,9 @@ impl WorkspaceView {
         };
         let op_username = active
             .rendered_posts
-            .first()
+            .iter()
+            .find(|rp| rp.post.post_number == 1)
+            .or_else(|| active.rendered_posts.first())
             .map(|rp| rp.post.username.as_str())
             .unwrap_or("");
         let visible_posts: Vec<&RenderedPost> = active
@@ -1134,10 +1283,20 @@ impl WorkspaceView {
             .iter()
             .position(|rp| rp.post.post_number >= target_no)
             .unwrap_or(total - 1);
-        let ratio = if total <= 1 {
+        let ratio = if total <= 1 || idx == 0 {
             0.0
         } else {
-            (idx as f32 / (total - 1) as f32).clamp(0.0, 1.0)
+            let weights: Vec<f32> = visible_posts
+                .iter()
+                .map(|rp| estimated_post_scroll_weight(rp))
+                .collect();
+            let prefix: f32 = weights[..idx].iter().sum();
+            let tail_sum: f32 = weights[..total.saturating_sub(1)].iter().sum();
+            if tail_sum > 1.0 {
+                (prefix / tail_sum).clamp(0.0, 1.0)
+            } else {
+                (idx as f32 / (total - 1) as f32).clamp(0.0, 1.0)
+            }
         };
         let y = (max_offset_y * ratio).clamp(0.0, max_offset_y);
         self.detail_scroll_handle.set_offset(point(px(0.), px(-y)));
@@ -1189,13 +1348,24 @@ impl WorkspaceView {
     }
 
     fn handle_escape_shortcut(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.lightbox.take().is_some()
-            || self.quoted_post_preview.take().is_some()
-            || self.composer.take().is_some()
-        {
-            self.composer_draft_gen = self.composer_draft_gen.wrapping_add(1);
+        if self.lightbox.take().is_some() || self.quoted_post_preview.take().is_some() {
             cx.notify();
             return true;
+        }
+        if self.composer.is_some() {
+            if self.app_settings.docked_composer {
+                if !self.composer_minimized {
+                    self.composer_minimized = true;
+                    cx.notify();
+                    return true;
+                }
+            } else {
+                self.composer = None;
+                self.composer_minimized = false;
+                self.composer_draft_gen = self.composer_draft_gen.wrapping_add(1);
+                cx.notify();
+                return true;
+            }
         }
         if self.command_palette_open {
             self.command_palette_open = false;
@@ -1212,26 +1382,16 @@ impl WorkspaceView {
             cx.notify();
             return true;
         }
-        if self.profile_panel.open {
-            self.profile_panel.open = false;
-            cx.notify();
-            return true;
-        }
-        if self.settings_open {
-            self.settings_open = false;
-            cx.notify();
-            return true;
-        }
         if self.chat_overlay.open {
             self.close_chat_panel(cx);
             return true;
         }
         if self.drawer_open
             || self.feed_menu_open
-            || self.account_panel_open
             || self.reaction_picker_post_id.is_some()
         {
-            self.close_all_overlays(cx);
+            self.close_floating_overlays_only();
+            cx.notify();
             return true;
         }
         if self.focus_reading_mode {
@@ -1285,30 +1445,52 @@ impl WorkspaceView {
         target_username: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let uname = match target_username {
-            Some(u) if !u.trim().is_empty() => u.trim().to_string(),
-            _ => {
-                if !self.require_login("打开个人中心与私信", cx) {
-                    return;
-                }
-                self.current_user
+        let normalized_other = target_username
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+            .filter(|u| {
+                !self
+                    .current_user
                     .as_ref()
-                    .map(|u| u.username.clone())
-                    .unwrap_or_default()
-            }
+                    .is_some_and(|cur| cur.username.eq_ignore_ascii_case(u))
+            });
+        let kind = WorkspaceTabKind::Profile(normalized_other.clone());
+        let tab_title = match &normalized_other {
+            None => self
+                .current_user
+                .as_ref()
+                .map(|u| format!("个人 · @{}", u.username))
+                .unwrap_or_else(|| "登录 / 个人中心".to_string()),
+            Some(u) => format!("用户 · @{u}"),
         };
-        if uname.is_empty() {
+
+        self.close_floating_overlays_only();
+        self.save_active_tab_scroll_and_cache();
+        self.upsert_open_tab(kind.clone(), &tab_title, "profile");
+        self.active_tab = Some(kind);
+
+        let fetch_uname = normalized_other
+            .or_else(|| self.current_user.as_ref().map(|u| u.username.clone()));
+
+        let Some(uname) = fetch_uname else {
+            self.profile_panel = ProfilePanelState::default();
+            cx.notify();
             return;
-        }
-        let was_same = self.profile_panel.open && self.profile_panel.target_username == uname;
-        self.close_all_overlays(cx);
-        if was_same {
+        };
+
+        if self.profile_panel.target_username.eq_ignore_ascii_case(&uname)
+            && (self.profile_panel.profile.is_some() || self.profile_panel.loading_header)
+        {
+            cx.notify();
             return;
         }
 
+        self.load_profile_target_data(uname, cx);
+    }
+
+    fn load_profile_target_data(&mut self, uname: String, cx: &mut Context<Self>) {
         let req_gen = self.profile_panel.req_gen.wrapping_add(1);
         self.profile_panel = ProfilePanelState {
-            open: true,
             target_username: uname.clone(),
             active_tab: ProfileTab::CreatedTopics,
             loading_header: true,
@@ -1325,7 +1507,7 @@ impl WorkspaceView {
 
         let client = self.client.clone();
         let tokio_rt = self.tokio_rt.clone();
-        let header_user = uname.clone();
+        let header_user = uname;
         cx.spawn(async move |this, cx| {
             let (prof_res, sum_res) = spawn_tokio(&tokio_rt, async move {
                 let c2 = client.clone();
@@ -1359,14 +1541,6 @@ impl WorkspaceView {
         .detach();
 
         self.load_profile_tab_data(cx);
-    }
-
-    pub(crate) fn close_profile_panel(&mut self, cx: &mut Context<Self>) {
-        if self.profile_panel.open {
-            self.profile_panel.open = false;
-            self.profile_panel.pm_composer_open = false;
-            cx.notify();
-        }
     }
 
     pub(crate) fn switch_profile_tab(&mut self, tab: ProfileTab, cx: &mut Context<Self>) {
@@ -1531,7 +1705,6 @@ impl WorkspaceView {
                                 .update(cx, |s, cx| s.set_value("", window, cx));
                             view.show_notice("站内私信已发送成功", cx);
                             if let Some(tid) = out.topic_id {
-                                view.close_profile_panel(cx);
                                 view.select_topic(tid, Some(1), cx);
                             } else if view.profile_panel.active_tab == ProfileTab::PmSent {
                                 view.load_profile_tab_data(cx);
@@ -1549,14 +1722,12 @@ impl WorkspaceView {
     // --- 设置中心、本地持久化与多账号切换 ---
 
     pub(crate) fn open_settings_panel(&mut self, cx: &mut Context<Self>) {
-        let was_open = self.settings_open;
-        self.close_all_overlays(cx);
-        self.settings_open = !was_open;
-        if self.settings_open {
-            self.refresh_media_cache_stats(cx);
-        } else {
-            cx.notify();
-        }
+        self.close_floating_overlays_only();
+        self.save_active_tab_scroll_and_cache();
+        self.upsert_open_tab(WorkspaceTabKind::Settings, "设置中心", "settings");
+        self.active_tab = Some(WorkspaceTabKind::Settings);
+        self.refresh_media_cache_stats(cx);
+        cx.notify();
     }
 
     fn persist_settings_async(&self) {
@@ -1676,7 +1847,6 @@ impl WorkspaceView {
     }
 
     pub(crate) fn switch_account(&mut self, username: String, cx: &mut Context<Self>) {
-        self.settings_open = false;
         self.show_persistent_notice(format!("正在切换至账号 @{username}..."), cx);
         let client = self.client.clone();
         let tokio_rt = self.tokio_rt.clone();
@@ -1689,7 +1859,7 @@ impl WorkspaceView {
                 Ok(Ok(opt)) => opt,
                 Ok(Err(err)) | Err(err) => {
                     let _ = this.update(cx, |view, cx| {
-                        view.status_notice = None;
+                        view.clear_loading_toast();
                         view.show_error(format!("读取账号 @{username} 凭据失败: {err:#}"), false, cx);
                     });
                     return;
@@ -1697,7 +1867,7 @@ impl WorkspaceView {
             };
             let Some(session) = loaded_opt else {
                 let _ = this.update(cx, |view, cx| {
-                    view.status_notice = None;
+                    view.clear_loading_toast();
                     view.show_notice(format!("账号 @{username} 的本地凭据已不存在，请重新登录"), cx);
                 });
                 return;
@@ -1717,6 +1887,7 @@ impl WorkspaceView {
             let _ = this.update(cx, |view, cx| match user_res {
                 Ok(Some(user)) => {
                     view.set_current_user(Some(user.clone()));
+                    view.sync_self_profile_tab_after_auth(cx);
                     view.local_state.active_account = Some(user.username.clone());
                     view.persist_current_account_slot();
                     view.notifications_panel.items.clear();
@@ -1732,6 +1903,7 @@ impl WorkspaceView {
                 }
                 Ok(None) => {
                     view.set_current_user(None);
+                    view.sync_self_profile_tab_after_auth(cx);
                     view.show_notice(
                         format!("账号 @{username} 会话已过期，请通过登录面板重新授权"),
                         cx,
@@ -1782,53 +1954,202 @@ impl WorkspaceView {
         self.persist_local_state_async();
     }
 
-    fn upsert_open_tab(&mut self, topic_id: u64, title: &str, slug: &str) {
-        let existing_scroll = self
-            .open_tabs
-            .iter()
-            .find(|t| t.topic_id == topic_id)
-            .map(|t| t.scroll_y)
-            .unwrap_or(0.0);
-        self.open_tabs.retain(|t| t.topic_id != topic_id);
-        self.open_tabs.push(TopicTab {
-            topic_id,
-            title: title.to_string(),
-            slug: slug.to_string(),
-            scroll_y: existing_scroll,
-        });
-        while self.open_tabs.len() > 8 {
-            self.open_tabs.remove(0);
+    fn cache_topic_detail(&mut self, detail: &ActiveTopicDetail) {
+        self.topic_detail_cache.insert(detail.data.id, detail.clone());
+        if self.topic_detail_cache.len() > 12 {
+            let active_ids: HashSet<u64> = self
+                .open_tabs
+                .iter()
+                .filter_map(|t| match t.kind {
+                    WorkspaceTabKind::Topic(id) => Some(id),
+                    _ => None,
+                })
+                .collect();
+            let evict_id = self
+                .topic_detail_cache
+                .keys()
+                .copied()
+                .find(|id| !active_ids.contains(id) && Some(*id) != self.selected_topic_id)
+                .or_else(|| {
+                    self.topic_detail_cache
+                        .keys()
+                        .copied()
+                        .find(|id| Some(*id) != self.selected_topic_id)
+                });
+            if let Some(id) = evict_id {
+                self.topic_detail_cache.remove(&id);
+            }
         }
     }
 
-    pub(crate) fn switch_topic_tab(&mut self, topic_id: u64, cx: &mut Context<Self>) {
-        if self.selected_topic_id == Some(topic_id) {
-            return;
-        }
-        let saved_y = self
-            .open_tabs
-            .iter()
-            .find(|t| t.topic_id == topic_id)
-            .map(|t| t.scroll_y)
-            .filter(|&y| y < -1.0);
-        self.select_topic(topic_id, None, cx);
-        self.pending_scroll_y = saved_y;
-    }
-
-    pub(crate) fn close_topic_tab(&mut self, topic_id: u64, cx: &mut Context<Self>) {
-        let Some(pos) = self.open_tabs.iter().position(|t| t.topic_id == topic_id) else {
+    fn save_active_tab_scroll_and_cache(&mut self) {
+        let Some(prev_kind) = self.active_tab.clone() else {
             return;
         };
-        self.open_tabs.remove(pos);
-        if self.selected_topic_id == Some(topic_id) {
-            if let Some(next_tab) = self.open_tabs.last().cloned() {
-                self.select_topic(next_tab.topic_id, None, cx);
-            } else {
+        if let Some(prev_tab) = self.open_tabs.iter_mut().find(|t| t.kind == prev_kind) {
+            match prev_kind {
+                WorkspaceTabKind::Topic(_) => {
+                    prev_tab.scroll_y = f32::from(self.detail_scroll_handle.offset().y);
+                }
+                WorkspaceTabKind::Profile(_) | WorkspaceTabKind::Settings => {}
+            }
+        }
+        if let WorkspaceTabKind::Topic(prev_tid) = prev_kind
+            && let Some(active) = self.detail.as_ref()
+            && active.data.id == prev_tid
+        {
+            let snapshot = active.clone();
+            self.cache_topic_detail(&snapshot);
+        }
+    }
+
+    fn upsert_open_tab(&mut self, kind: WorkspaceTabKind, title: &str, slug: &str) {
+        if let Some(existing) = self.open_tabs.iter_mut().find(|t| t.kind == kind) {
+            existing.title = title.to_string();
+            existing.slug = slug.to_string();
+            return;
+        }
+        self.open_tabs.push(WorkspaceTab {
+            kind,
+            title: title.to_string(),
+            slug: slug.to_string(),
+            scroll_y: 0.0,
+        });
+        while self.open_tabs.len() > 12 {
+            let remove_idx = self
+                .open_tabs
+                .iter()
+                .position(|t| self.active_tab.as_ref() != Some(&t.kind))
+                .unwrap_or(0);
+            let removed = self.open_tabs.remove(remove_idx);
+            if let WorkspaceTabKind::Topic(tid) = removed.kind {
+                self.topic_detail_cache.remove(&tid);
+            }
+        }
+    }
+
+    pub(crate) fn switch_workspace_tab(
+        &mut self,
+        kind: WorkspaceTabKind,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_tab.as_ref() == Some(&kind) {
+            return;
+        }
+        self.save_active_tab_scroll_and_cache();
+
+        match kind {
+            WorkspaceTabKind::Topic(topic_id) => {
+                let saved_y = self
+                    .open_tabs
+                    .iter()
+                    .find(|t| t.kind == WorkspaceTabKind::Topic(topic_id))
+                    .map(|t| t.scroll_y)
+                    .filter(|&y| y < -1.0);
+                if let Some(cached) = self.topic_detail_cache.get(&topic_id).cloned() {
+                    self.flush_reading_timings();
+                    self.detail_req_gen = self.detail_req_gen.wrapping_add(1);
+                    self.active_tab = Some(WorkspaceTabKind::Topic(topic_id));
+                    self.selected_topic_id = Some(topic_id);
+                    self.message_bus.set_topic(Some(topic_id));
+                    if self.ai_summary_topic_id != Some(topic_id) {
+                        self.topic_ai_summary = None;
+                        self.ai_summary_topic_id = None;
+                        self.ai_summary_loading = false;
+                        self.ai_summary_expanded = false;
+                        self.ai_summary_error = None;
+                        self.message_bus.set_ai_summary_topic(None);
+                    }
+                    self.detail_loading = false;
+                    self.loading_earlier_posts = false;
+                    self.loading_more_posts = false;
+                    self.posts_load_more_failed = false;
+                    self.posts_auto_load_queued = false;
+                    self.only_op_filter = false;
+                    self.highlighted_post_number = None;
+                    self.pending_scroll_post = None;
+                    self.pending_scroll_y = saved_y;
+                    self.post_scroll_queued = false;
+                    self.clear_error_toast();
+                    if saved_y.is_none() {
+                        self.detail_scroll_handle.set_offset(point(px(0.), px(0.)));
+                    }
+                    let post_numbers: Vec<u32> = cached
+                        .rendered_posts
+                        .iter()
+                        .map(|rp| rp.post.post_number)
+                        .collect();
+                    self.detail = Some(cached);
+                    self.topic_opened_at = Some((topic_id, Instant::now(), post_numbers));
+                    cx.notify();
+                } else {
+                    self.select_topic(topic_id, None, cx);
+                    if saved_y.is_some() {
+                        self.pending_scroll_y = saved_y;
+                    }
+                }
+            }
+            WorkspaceTabKind::Profile(target_opt) => {
+                let title = match &target_opt {
+                    None => self
+                        .current_user
+                        .as_ref()
+                        .map(|u| format!("个人 · @{}", u.username))
+                        .unwrap_or_else(|| "登录 / 个人中心".to_string()),
+                    Some(u) => format!("用户 · @{u}"),
+                };
                 self.flush_reading_timings();
+                let next_kind = WorkspaceTabKind::Profile(target_opt.clone());
+                self.upsert_open_tab(next_kind.clone(), &title, "profile");
+                self.active_tab = Some(next_kind);
+
+                let fetch_uname = target_opt
+                    .or_else(|| self.current_user.as_ref().map(|u| u.username.clone()));
+                if let Some(uname) = fetch_uname
+                    && (!self.profile_panel.target_username.eq_ignore_ascii_case(&uname)
+                        || self.profile_panel.profile.is_none())
+                {
+                    self.load_profile_target_data(uname, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            WorkspaceTabKind::Settings => {
+                self.flush_reading_timings();
+                self.upsert_open_tab(WorkspaceTabKind::Settings, "设置中心", "settings");
+                self.active_tab = Some(WorkspaceTabKind::Settings);
+                self.refresh_media_cache_stats(cx);
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn close_workspace_tab(
+        &mut self,
+        kind: WorkspaceTabKind,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pos) = self.open_tabs.iter().position(|t| t.kind == kind) else {
+            return;
+        };
+        if let WorkspaceTabKind::Topic(tid) = &kind {
+            self.topic_detail_cache.remove(tid);
+        }
+        self.open_tabs.remove(pos);
+
+        if self.active_tab.as_ref() == Some(&kind) {
+            if self.open_tabs.is_empty() {
+                self.flush_reading_timings();
+                self.active_tab = None;
                 self.selected_topic_id = None;
                 self.detail = None;
+                self.highlighted_post_number = None;
                 self.message_bus.set_topic(None);
                 cx.notify();
+            } else {
+                let next_idx = pos.min(self.open_tabs.len() - 1);
+                let next_kind = self.open_tabs[next_idx].kind.clone();
+                self.switch_workspace_tab(next_kind, cx);
             }
         } else {
             cx.notify();
@@ -1836,10 +2157,10 @@ impl WorkspaceView {
     }
 
     fn close_active_tab(&mut self, cx: &mut Context<Self>) -> bool {
-        if let Some(tid) = self.selected_topic_id
-            && self.open_tabs.iter().any(|t| t.topic_id == tid)
+        if let Some(kind) = self.active_tab.clone()
+            && self.open_tabs.iter().any(|t| t.kind == kind)
         {
-            self.close_topic_tab(tid, cx);
+            self.close_workspace_tab(kind, cx);
             return true;
         }
         false
@@ -1847,9 +2168,12 @@ impl WorkspaceView {
 
     pub(crate) fn close_all_tabs(&mut self, cx: &mut Context<Self>) {
         self.open_tabs.clear();
+        self.topic_detail_cache.clear();
+        self.active_tab = None;
         self.flush_reading_timings();
         self.selected_topic_id = None;
         self.detail = None;
+        self.highlighted_post_number = None;
         self.message_bus.set_topic(None);
         cx.notify();
     }
@@ -1889,14 +2213,62 @@ impl WorkspaceView {
         self.message_bus.set_user(uid);
     }
 
+    fn sync_self_profile_tab_after_auth(&mut self, cx: &mut Context<Self>) {
+        let self_kind = WorkspaceTabKind::Profile(None);
+        let new_title = self
+            .current_user
+            .as_ref()
+            .map(|u| format!("个人 · @{}", u.username))
+            .unwrap_or_else(|| "登录 / 个人中心".to_string());
+        if let Some(tab) = self.open_tabs.iter_mut().find(|t| t.kind == self_kind) {
+            tab.title = new_title;
+        }
+        if let Some(user) = self.current_user.clone() {
+            if self.active_tab == Some(WorkspaceTabKind::Profile(None))
+                && !self
+                    .profile_panel
+                    .target_username
+                    .eq_ignore_ascii_case(&user.username)
+            {
+                self.load_profile_target_data(user.username, cx);
+            }
+        } else if self.active_tab == Some(WorkspaceTabKind::Profile(None)) {
+            self.profile_panel = ProfilePanelState::default();
+        }
+    }
+
     pub(crate) fn require_login(&mut self, action_label: &str, cx: &mut Context<Self>) -> bool {
         if self.current_user.is_some() && self.client.has_auth_token() {
             return true;
         }
-        self.close_all_overlays(cx);
-        self.account_panel_open = true;
+        self.open_profile_panel(None, cx);
         self.show_notice(format!("{action_label}需要先登录 Linux.do 账号"), cx);
         false
+    }
+
+    /// 触发 Windows 原生桌面 Toast 弹窗（受全局与分类开关控制，在后台阻塞线程执行）。
+    pub(crate) fn maybe_send_windows_toast(
+        &self,
+        is_chat: bool,
+        title: impl Into<String>,
+        body: impl Into<String>,
+    ) {
+        if !self.app_settings.windows_toast_enabled {
+            return;
+        }
+        if is_chat && !self.app_settings.windows_toast_for_chat {
+            return;
+        }
+        if !is_chat && !self.app_settings.windows_toast_for_notifications {
+            return;
+        }
+        let title = title.into();
+        let body = body.into();
+        self.tokio_rt.spawn_blocking(move || {
+            if let Err(err) = linuxdo_core::notifications::show_windows_toast(&title, &body) {
+                debug!("弹出 Windows 原生通知失败: {err:#}");
+            }
+        });
     }
 
     /// 监听并消费后台 MessageBus 实时推送事件。
@@ -1939,6 +2311,20 @@ impl WorkspaceView {
             };
             if self.unread_notifications_count > prev {
                 self.show_notice("收到新的社区通知，点击左侧铃铛图标查看", cx);
+                let delta = self.unread_notifications_count - prev;
+                let title = "Linux.do 社区新通知";
+                let body = if delta > 1 {
+                    format!(
+                        "您有 {delta} 条新提醒（当前共 {} 条未读），点击查看详情",
+                        self.unread_notifications_count
+                    )
+                } else {
+                    format!(
+                        "您收到 1 条新社区提醒（当前共 {} 条未读）",
+                        self.unread_notifications_count
+                    )
+                };
+                self.maybe_send_windows_toast(false, title, body);
             }
             if self.notifications_panel.open {
                 self.load_notifications(cx);
@@ -2051,7 +2437,8 @@ impl WorkspaceView {
         let default_cat = self
             .selected_category_id
             .or_else(|| self.ordered_categories.first().map(|c| c.category.id));
-        self.close_all_overlays(cx);
+        self.close_floating_overlays_only();
+        self.composer_minimized = false;
         self.composer_draft_gen = self.composer_draft_gen.wrapping_add(1);
         self.composer_title_input
             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -2091,7 +2478,8 @@ impl WorkspaceView {
         let topic_title = active.data.title.clone();
         let draft_seq = active.data.draft_sequence;
 
-        self.close_all_overlays(cx);
+        self.close_floating_overlays_only();
+        self.composer_minimized = false;
         self.composer_draft_gen = self.composer_draft_gen.wrapping_add(1);
         self.composer_body_input
             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -2135,7 +2523,8 @@ impl WorkspaceView {
             .find(|rp| rp.post.id == post_id)
             .and_then(|rp| rp.post.raw.clone());
 
-        self.close_all_overlays(cx);
+        self.close_floating_overlays_only();
+        self.composer_minimized = false;
         self.composer_draft_gen = self.composer_draft_gen.wrapping_add(1);
         self.composer_body_input.update(cx, |s, cx| {
             s.set_value(cached_raw.as_deref().unwrap_or(""), window, cx)
@@ -2202,9 +2591,29 @@ impl WorkspaceView {
 
     pub(crate) fn close_composer(&mut self, cx: &mut Context<Self>) {
         if self.composer.take().is_some() {
+            self.composer_minimized = false;
             self.composer_draft_gen = self.composer_draft_gen.wrapping_add(1);
             cx.notify();
         }
+    }
+
+    pub(crate) fn toggle_composer_minimized(&mut self, cx: &mut Context<Self>) {
+        if self.composer.is_some() {
+            self.composer_minimized = !self.composer_minimized;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn cycle_composer_dock_height(&mut self, cx: &mut Context<Self>) {
+        self.composer_dock_height = if self.composer_dock_height < 260.0 {
+            310.0
+        } else if self.composer_dock_height < 360.0 {
+            420.0
+        } else {
+            240.0
+        };
+        self.composer_minimized = false;
+        cx.notify();
     }
 
     pub(crate) fn toggle_composer_preview(&mut self, cx: &mut Context<Self>) {
@@ -2480,6 +2889,7 @@ impl WorkspaceView {
                 match res {
                     Ok(SubmitRes::Created(out)) => {
                         view.composer = None;
+                        view.composer_minimized = false;
                         if out.enqueued {
                             view.show_notice(
                                 format!("内容已成功提交审核队列（待审 {} 条）", out.pending_count),
@@ -2498,6 +2908,9 @@ impl WorkspaceView {
                                 if let Some(seq) = out.draft_sequence {
                                     active.data.draft_sequence = seq;
                                 }
+                                let snapshot = active.clone();
+                                view.cache_topic_detail(&snapshot);
+                                view.highlighted_post_number = Some(new_no);
                                 view.pending_scroll_post = Some(new_no);
                                 view.show_notice(format!("回复成功（#{new_no} 楼）"), cx);
                             } else if let Some(tid) = target_tid {
@@ -2514,10 +2927,13 @@ impl WorkspaceView {
                     Ok(SubmitRes::Updated(target_tid, post)) => {
                         let post_no = post.post_number;
                         view.composer = None;
+                        view.composer_minimized = false;
                         if let Some(active) = view.detail.as_mut()
                             && active.data.id == target_tid
                         {
                             active.upsert_post(post);
+                            let snapshot = active.clone();
+                            view.cache_topic_detail(&snapshot);
                         }
                         view.show_notice(format!("已保存对 #{post_no} 楼的编辑"), cx);
                     }
@@ -2991,6 +3407,17 @@ impl WorkspaceView {
         }
     }
 
+    pub(crate) fn set_notifications_type_filter(
+        &mut self,
+        filter: NotificationTypeFilter,
+        cx: &mut Context<Self>,
+    ) {
+        if self.notifications_panel.type_filter != filter {
+            self.notifications_panel.type_filter = filter;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn load_notifications(&mut self, cx: &mut Context<Self>) {
         self.notifications_panel.req_gen = self.notifications_panel.req_gen.wrapping_add(1);
         let req_gen = self.notifications_panel.req_gen;
@@ -3085,50 +3512,61 @@ impl WorkspaceView {
         }
     }
 
-    /// 展示 3 秒后自动消失的轻量通知 Toast（仅当 `toast_gen` 未被后续提示更新时清除）。
-    pub(crate) fn show_notice(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
-        self.status_notice = Some(msg.into());
-        self.toast_gen = self.toast_gen.wrapping_add(1);
-        let ticket = self.toast_gen;
-        cx.notify();
-
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(3)).await;
-            let _ = this.update(cx, |view, cx| {
-                if view.toast_gen == ticket {
-                    view.status_notice = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+    fn infer_notice_level(msg: &str) -> ToastLevel {
+        if msg.contains("失败") || msg.contains("异常") || msg.contains("失效") {
+            ToastLevel::Warning
+        } else if msg.contains("成功")
+            || msg.contains("已保存")
+            || msg.contains("已发送")
+            || msg.contains("已清空")
+            || msg.contains("已复制")
+            || msg.contains("已标记")
+            || msg.contains("已切换")
+            || msg.contains("已登录")
+            || msg.contains("已定位")
+            || msg.contains("已移除")
+            || msg.contains("已加入")
+            || msg.contains("已完成")
+            || msg.contains("已恢复")
+        {
+            ToastLevel::Success
+        } else {
+            ToastLevel::Info
+        }
     }
 
-    /// 展示常驻状态提示（用于浏览器 OAuth / WebView2 进行中等等待态），同时作废之前的自动关闭计时。
-    pub(crate) fn show_persistent_notice(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
-        self.status_notice = Some(msg.into());
-        self.toast_gen = self.toast_gen.wrapping_add(1);
-        cx.notify();
-    }
-
-    /// 展示错误 Toast；`persist == false` 时 6 秒后自动收起，`persist == true` 保留直至人工处理（如 CF 盾）。
-    pub(crate) fn show_error(
+    /// 推送顶部居中 CFluxDo 语义胶囊提示；同文案防抖仅重置定时，不重复闪烁。
+    pub(crate) fn push_toast(
         &mut self,
+        level: ToastLevel,
         msg: impl Into<String>,
+        action_cf: bool,
         persist: bool,
         cx: &mut Context<Self>,
     ) {
-        self.error_banner = Some(msg.into());
+        let message = msg.into();
         self.toast_gen = self.toast_gen.wrapping_add(1);
         let ticket = self.toast_gen;
+        self.toast = Some(ToastState {
+            level,
+            message,
+            action_cf,
+            persist,
+        });
         cx.notify();
 
         if !persist {
+            let secs = match level {
+                ToastLevel::Info | ToastLevel::Success => 3,
+                ToastLevel::Warning | ToastLevel::Error => 5,
+            };
             cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(Duration::from_secs(6)).await;
+                cx.background_executor()
+                    .timer(Duration::from_secs(secs))
+                    .await;
                 let _ = this.update(cx, |view, cx| {
                     if view.toast_gen == ticket {
-                        view.error_banner = None;
+                        view.toast = None;
                         cx.notify();
                     }
                 });
@@ -3137,14 +3575,57 @@ impl WorkspaceView {
         }
     }
 
-    /// 手动关闭 Toast 提示，并使已挂起的定时关闭失效。
-    pub(crate) fn clear_toast(&mut self, is_error: bool, cx: &mut Context<Self>) {
-        self.toast_gen = self.toast_gen.wrapping_add(1);
-        if is_error {
-            self.error_banner = None;
+    /// 展示 3 秒后自动消失的轻量通知 Toast（仅当 `toast_gen` 未被后续提示更新时清除）。
+    pub(crate) fn show_notice(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        let text = msg.into();
+        let level = Self::infer_notice_level(&text);
+        self.push_toast(level, text, false, false, cx);
+    }
+
+    /// 展示常驻状态提示（用于浏览器 OAuth / WebView2 进行中等等待态），同时作废之前的自动关闭计时。
+    pub(crate) fn show_persistent_notice(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.push_toast(ToastLevel::Info, msg, false, true, cx);
+    }
+
+    /// 展示错误 Toast；`persist == false` 时 5 秒后自动收起，`persist == true` 保留直至人工处理（如 CF 盾）。
+    pub(crate) fn show_error(
+        &mut self,
+        msg: impl Into<String>,
+        persist: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let action_cf = self.cf_challenge_url.is_some();
+        let level = if persist && action_cf {
+            ToastLevel::Warning
         } else {
-            self.status_notice = None;
+            ToastLevel::Error
+        };
+        self.push_toast(level, msg, action_cf, persist, cx);
+    }
+
+    fn clear_loading_toast(&mut self) {
+        if let Some(t) = &self.toast
+            && t.persist
+            && matches!(t.level, ToastLevel::Info)
+        {
+            self.toast_gen = self.toast_gen.wrapping_add(1);
+            self.toast = None;
         }
+    }
+
+    fn clear_error_toast(&mut self) {
+        if let Some(t) = &self.toast
+            && matches!(t.level, ToastLevel::Warning | ToastLevel::Error)
+        {
+            self.toast_gen = self.toast_gen.wrapping_add(1);
+            self.toast = None;
+        }
+    }
+
+    /// 手动关闭 Toast 提示，并使已挂起的定时关闭失效。
+    pub(crate) fn clear_toast(&mut self, cx: &mut Context<Self>) {
+        self.toast_gen = self.toast_gen.wrapping_add(1);
+        self.toast = None;
         cx.notify();
     }
 
@@ -3185,6 +3666,9 @@ impl WorkspaceView {
                 Ok((s, ls, sess)) => (s, ls, Ok(sess)),
                 Err(err) => (AppSettings::default(), LocalAppState::default(), Err(err)),
             };
+
+            let loaded_settings = loaded_settings.normalized();
+            let _ = client.set_proxy(loaded_settings.active_proxy_url());
 
             let _ = this.update(cx, |view, cx| {
                 view.dark_mode = loaded_settings.dark_mode;
@@ -3304,9 +3788,7 @@ impl WorkspaceView {
         match topics_res {
             Ok(page) => {
                 self.cf_challenge_url = None;
-                if self.cf_challenge_url.is_none() {
-                    self.error_banner = None;
-                }
+                self.clear_error_toast();
                 self.topics = page.topics;
                 self.has_more_topics = page.has_more;
                 self.next_topics_page = page.next_page;
@@ -3314,21 +3796,24 @@ impl WorkspaceView {
                 self.topic_list_state
                     .reset_with_uniform_height(self.filtered_indices.len(), TOPIC_ROW_HEIGHT_HINT);
 
-                if self.status_notice.as_deref() == Some("正在加载本地会话与社区动态...")
-                    || self
-                        .status_notice
-                        .as_deref()
-                        .is_some_and(|s| s.contains("正在同步数据"))
-                {
-                    self.status_notice = None;
-                }
+                self.clear_loading_toast();
                 if let Some(msg) = load_err_msg {
                     self.show_error(msg, false, cx);
+                } else if self.app_settings.auto_load_on_startup
+                    && self.selected_topic_id.is_none()
+                    && let Some(&first_idx) = self.filtered_indices.first()
+                    && let Some(first_topic) = self.topics.get(first_idx)
+                {
+                    let tid = first_topic.id;
+                    self.select_topic(tid, None, cx);
                 }
             }
             Err(err) => {
                 self.handle_discourse_error(&err, cx);
-                if self.error_banner.is_none()
+                if !self
+                    .toast
+                    .as_ref()
+                    .is_some_and(|t| matches!(t.level, ToastLevel::Warning | ToastLevel::Error))
                     && let Some(msg) = load_err_msg
                 {
                     self.show_error(msg, false, cx);
@@ -3481,7 +3966,7 @@ impl WorkspaceView {
         self.has_more_topics = false;
         self.next_topics_page = 1;
         self.cf_challenge_url = None;
-        self.error_banner = None;
+        self.clear_error_toast();
         self.topics.clear();
         self.filtered_indices.clear();
         self.topic_list_state.reset(0);
@@ -3541,7 +4026,7 @@ impl WorkspaceView {
         let page = self.next_topics_page;
         self.topics_loading_more = true;
         self.topics_load_more_failed = false;
-        self.error_banner = None;
+        self.clear_error_toast();
 
         let filter = self.feed_filter;
         let category = self.category_tuple();
@@ -3601,22 +4086,50 @@ impl WorkspaceView {
         .detach();
     }
 
+    /// 计算打开帖子时应当跳往的目标楼层（显式楼层优先，其次遵循上次阅读记录）。
+    fn resolve_resume_post_number(
+        &self,
+        topic_id: u64,
+        explicit_post: Option<u32>,
+    ) -> Option<u32> {
+        if explicit_post.is_some() {
+            return explicit_post;
+        }
+        if !self.app_settings.auto_jump_last_read {
+            return None;
+        }
+        self.topics
+            .iter()
+            .find(|t| t.id == topic_id)
+            .and_then(|t| t.last_read_post_number)
+            .filter(|&n| n > 1)
+    }
+
     pub(crate) fn select_topic(
         &mut self,
         topic_id: u64,
         post_number: Option<u32>,
         cx: &mut Context<Self>,
     ) {
+        self.select_topic_internal(topic_id, post_number, post_number.is_none(), cx);
+    }
+
+    fn select_topic_internal(
+        &mut self,
+        topic_id: u64,
+        explicit_or_resolved_post: Option<u32>,
+        allow_detail_resume_fallback: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.flush_reading_timings();
-        if let Some(prev_tid) = self.selected_topic_id
-            && let Some(prev_tab) = self.open_tabs.iter_mut().find(|t| t.topic_id == prev_tid)
-        {
-            prev_tab.scroll_y = f32::from(self.detail_scroll_handle.offset().y);
-        }
+        self.save_active_tab_scroll_and_cache();
+
+        let target_post = self.resolve_resume_post_number(topic_id, explicit_or_resolved_post);
 
         self.detail_req_gen = self.detail_req_gen.wrapping_add(1);
         let req_gen = self.detail_req_gen;
 
+        self.active_tab = Some(WorkspaceTabKind::Topic(topic_id));
         self.selected_topic_id = Some(topic_id);
         self.message_bus.set_topic(Some(topic_id));
         if self.ai_summary_topic_id != Some(topic_id) {
@@ -3633,18 +4146,19 @@ impl WorkspaceView {
             topic.unseen = false;
             topic.unread_posts = 0;
             topic.new_posts = 0;
-            topic.last_read_post_number = Some(topic.posts_count.max(1));
         }
         self.detail_loading = true;
+        self.loading_earlier_posts = false;
         self.loading_more_posts = false;
         self.posts_load_more_failed = false;
         self.posts_auto_load_queued = false;
         self.only_op_filter = false;
         self.lightbox = None;
         self.quoted_post_preview = None;
-        self.pending_scroll_post = post_number;
+        self.highlighted_post_number = target_post.filter(|&n| n > 1);
+        self.pending_scroll_post = target_post;
         self.post_scroll_queued = false;
-        self.error_banner = None;
+        self.clear_error_toast();
         self.detail_scroll_handle.set_offset(point(px(0.), px(0.)));
 
         let client = self.client.clone();
@@ -3654,7 +4168,7 @@ impl WorkspaceView {
 
         cx.spawn(async move |this, cx| {
             let res = spawn_tokio(&tokio_rt, async move {
-                client.fetch_topic_detail(topic_id, post_number).await
+                client.fetch_topic_detail(topic_id, target_post).await
             })
             .await
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
@@ -3663,19 +4177,47 @@ impl WorkspaceView {
                 if view.detail_req_gen != req_gen {
                     return;
                 }
-                view.detail_loading = false;
                 match res {
                     Ok(data) => {
                         view.cf_challenge_url = None;
+                        if let Some(topic) = view.topics.iter_mut().find(|t| t.id == topic_id)
+                            && data.last_read_post_number.is_some()
+                        {
+                            topic.last_read_post_number = data.last_read_post_number;
+                        }
+
+                        if allow_detail_resume_fallback
+                            && view.app_settings.auto_jump_last_read
+                            && target_post.is_none()
+                            && let Some(resume_no) = data.last_read_post_number.filter(|&n| n > 1)
+                        {
+                            let in_loaded_window =
+                                data.posts.iter().any(|p| p.post_number == resume_no);
+                            if !in_loaded_window {
+                                view.select_topic_internal(topic_id, Some(resume_no), false, cx);
+                                return;
+                            }
+                            view.highlighted_post_number = Some(resume_no);
+                            view.pending_scroll_post = Some(resume_no);
+                        }
+
+                        view.detail_loading = false;
                         let post_numbers: Vec<u32> =
                             data.posts.iter().map(|p| p.post_number).collect();
                         let tid = data.id;
-                        view.upsert_open_tab(tid, &data.title, &data.slug);
+                        view.upsert_open_tab(
+                            WorkspaceTabKind::Topic(tid),
+                            &data.title,
+                            &data.slug,
+                        );
                         view.record_topic_visit(tid, &data.title, &data.slug, data.category_id);
-                        view.detail = Some(ActiveTopicDetail::from_data(data));
+                        let active = ActiveTopicDetail::from_data(data);
+                        view.cache_topic_detail(&active);
+                        view.detail = Some(active);
                         view.topic_opened_at = Some((tid, Instant::now(), post_numbers));
                     }
                     Err(err) => {
+                        view.detail_loading = false;
                         view.handle_discourse_error(&err, cx);
                     }
                 }
@@ -3687,8 +4229,72 @@ impl WorkspaceView {
 
     pub(crate) fn refresh_current_topic(&mut self, cx: &mut Context<Self>) {
         if let Some(tid) = self.selected_topic_id {
-            self.select_topic(tid, None, cx);
+            self.topic_detail_cache.remove(&tid);
+            self.select_topic_internal(tid, None, true, cx);
         }
+    }
+
+    /// 向上补载当前展示窗口之前的前序楼层（每次最多 20 条）。
+    pub(crate) fn load_earlier_posts(&mut self, cx: &mut Context<Self>) {
+        if self.detail_loading || self.loading_earlier_posts {
+            return;
+        }
+        let Some(detail) = self.detail.as_ref() else {
+            return;
+        };
+        let topic_id = detail.data.id;
+        let earlier_ids = detail.earlier_missing_post_ids(POSTS_LOAD_BATCH);
+        if earlier_ids.is_empty() {
+            return;
+        }
+        let anchor_post_no = detail.rendered_posts.first().map(|rp| rp.post.post_number);
+
+        let req_gen = self.detail_req_gen;
+        self.loading_earlier_posts = true;
+        self.clear_error_toast();
+
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move {
+                client.fetch_posts_by_ids(topic_id, &earlier_ids).await
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| {
+                if view.detail_req_gen != req_gen {
+                    return;
+                }
+                view.loading_earlier_posts = false;
+                match res {
+                    Ok(posts) => {
+                        let loaded_count = posts.len();
+                        if let Some(active) = view.detail.as_mut()
+                            && active.data.id == topic_id
+                        {
+                            active.append_posts(posts);
+                            let snapshot = active.clone();
+                            view.cache_topic_detail(&snapshot);
+                            if let Some(anchor) = anchor_post_no {
+                                view.pending_scroll_post = Some(anchor);
+                                view.post_scroll_queued = false;
+                            }
+                        }
+                        if loaded_count > 0 {
+                            view.show_notice(format!("已向上加载前序 {loaded_count} 层"), cx);
+                        }
+                    }
+                    Err(err) => {
+                        view.handle_discourse_error(&err, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn load_more_posts(&mut self, cx: &mut Context<Self>) {
@@ -3707,7 +4313,7 @@ impl WorkspaceView {
         let req_gen = self.detail_req_gen;
         self.loading_more_posts = true;
         self.posts_load_more_failed = false;
-        self.error_banner = None;
+        self.clear_error_toast();
 
         let client = self.client.clone();
         let tokio_rt = self.tokio_rt.clone();
@@ -3733,6 +4339,8 @@ impl WorkspaceView {
                             && active.data.id == topic_id
                         {
                             active.append_posts(posts);
+                            let snapshot = active.clone();
+                            view.cache_topic_detail(&snapshot);
                         }
                         if let Some((opened_tid, _, ref mut recorded)) = view.topic_opened_at
                             && opened_tid == topic_id
@@ -3795,7 +4403,7 @@ impl WorkspaceView {
         }
 
         self.oauth_waiting = true;
-        self.error_banner = None;
+        self.clear_error_toast();
         self.show_persistent_notice("正在生成授权密钥并注册 discourse:// 回调协议...", cx);
 
         let tokio_rt = self.tokio_rt.clone();
@@ -3877,7 +4485,7 @@ impl WorkspaceView {
     }
 
     fn redeem_oauth_otp(&mut self, otp: String, cx: &mut Context<Self>) {
-        self.error_banner = None;
+        self.clear_error_toast();
         self.show_persistent_notice("正在使用授权口令兑换 Linux.do 登录会话...", cx);
 
         let client = self.client.clone();
@@ -3951,7 +4559,6 @@ impl WorkspaceView {
                         view.pending_oauth_otp = None;
                         view.pending_oauth_api_key = None;
                         view.cf_challenge_url = None;
-                        view.account_panel_open = false;
 
                         view.refresh_all(cx);
                         if view.selected_topic_id.is_some() {
@@ -3961,6 +4568,7 @@ impl WorkspaceView {
                         if let Some(ref user) = verified_user {
                             info!("系统浏览器 OAuth 登录成功: @{}", user.username);
                             view.set_current_user(Some(user.clone()));
+                            view.sync_self_profile_tab_after_auth(cx);
                             view.persist_current_account_slot();
                             view.refresh_chat_unread_silent(cx);
                             view.show_notice(
@@ -3993,7 +4601,7 @@ impl WorkspaceView {
                                 cx,
                             );
                         } else {
-                            view.error_banner = None;
+                            view.clear_error_toast();
                         }
                         cx.notify();
                     });
@@ -4001,7 +4609,7 @@ impl WorkspaceView {
                 Err(DiscourseError::CfChallenge { url, status }) => {
                     let _ = this.update(cx, |view, cx| {
                         view.cf_challenge_url = Some(url);
-                        view.status_notice = None;
+                        view.clear_loading_toast();
                         view.show_error(
                             format!(
                                 "兑换授权口令遇到 Cloudflare 验证（HTTP {status}），请先过 CF 盾，通过后将自动继续登录"
@@ -4019,7 +4627,7 @@ impl WorkspaceView {
                             view.pending_oauth_otp = None;
                             view.pending_oauth_api_key = None;
                         }
-                        view.status_notice = None;
+                        view.clear_loading_toast();
                         view.show_error(format!("授权口令兑换失败: {msg}"), false, cx);
                     });
                 }
@@ -4040,7 +4648,7 @@ impl WorkspaceView {
         let list_was_empty = self.topics.is_empty();
 
         self.auth_in_flight = true;
-        self.error_banner = None;
+        self.clear_error_toast();
         self.show_persistent_notice(
             match mode {
                 AuthMode::Login => "已打开 WebView2 登录窗口，请在弹出的窗口中完成登录...",
@@ -4138,7 +4746,7 @@ impl WorkspaceView {
                                     cx,
                                 );
                             } else {
-                                view.error_banner = None;
+                                view.clear_error_toast();
                             }
                             view.show_persistent_notice(
                                 "已完成 Cloudflare 验证，正在自动续兑浏览器 OAuth 口令...",
@@ -4155,6 +4763,7 @@ impl WorkspaceView {
                         if let Some(ref user) = verified_user {
                             info!("WebView2 会话生效，当前用户: @{}", user.username);
                             view.set_current_user(Some(user.clone()));
+                            view.sync_self_profile_tab_after_auth(cx);
                             view.persist_current_account_slot();
                             if user_changed {
                                 view.refresh_chat_unread_silent(cx);
@@ -4163,6 +4772,7 @@ impl WorkspaceView {
                             view.pending_oauth_api_key = None;
                         } else if matches!(mode, AuthMode::CfChallenge { .. }) && !had_user {
                             view.set_current_user(None);
+                            view.sync_self_profile_tab_after_auth(cx);
                         }
                         if had_cf_block || verified_user.is_some() {
                             view.message_bus.resume_after_cf();
@@ -4211,7 +4821,7 @@ impl WorkspaceView {
                                 cx,
                             );
                         } else {
-                            view.error_banner = None;
+                            view.clear_error_toast();
                         }
                         cx.notify();
                     });
@@ -4223,7 +4833,7 @@ impl WorkspaceView {
                         if msg.contains("取消") || msg.contains("用户关闭") {
                             view.show_notice("已取消 WebView2 弹窗操作", cx);
                         } else {
-                            view.status_notice = None;
+                            view.clear_loading_toast();
                             view.show_error(format!("WebView2 操作未完成: {msg}"), false, cx);
                         }
                     });
@@ -4237,7 +4847,9 @@ impl WorkspaceView {
         self.flush_reading_timings();
         self.client.clear_session();
         self.set_current_user(None);
+        self.sync_self_profile_tab_after_auth(cx);
         self.composer = None;
+        self.composer_minimized = false;
         self.notifications_panel.open = false;
         self.notifications_panel.items.clear();
         self.chat_overlay = ChatOverlayState::default();
@@ -4248,7 +4860,7 @@ impl WorkspaceView {
         self.pending_oauth_otp = None;
         self.pending_oauth_api_key = None;
         self.cf_challenge_url = None;
-        self.error_banner = None;
+        self.clear_error_toast();
         self.show_notice("已退出登录，已清除 Windows 凭据管理器中的会话", cx);
 
         if matches!(

@@ -1,4 +1,4 @@
-//! 原生 Markdown 编辑器浮层：支持发布新话题、回复/引用楼层、编辑原帖与双端草稿防抖。
+//! 原生 Markdown 编辑器：默认采用非阻塞底部停靠抽屉（支持高度调节与折叠最小化），可选设置切换回模态浮层。
 
 use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
@@ -21,20 +21,174 @@ use crate::{
 };
 
 impl WorkspaceView {
-    /// 渲染居中 Markdown 发帖/回复/编辑浮层。
+    /// 渲染右栏底部的非阻塞停靠编辑器抽屉（当开启 `docked_composer` 时调用）。
+    pub(crate) fn render_docked_composer(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.app_settings.docked_composer {
+            return None;
+        }
+        let state = self.composer.as_ref()?;
+        let (header_title, header_sub, submit_label) = Self::composer_labels(&state.mode);
+
+        if self.composer_minimized {
+            return Some(
+                h_flex()
+                    .id("composer-dock-minimized")
+                    .w_full()
+                    .h(px(38.))
+                    .flex_shrink_0()
+                    .px_4()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .bg(palette.surface1)
+                    .border_t_2()
+                    .border_color(palette.accent.opacity(0.5))
+                    .child(
+                        h_flex()
+                            .id("composer-dock-min-title")
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .flex_1()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.toggle_composer_minimized(cx);
+                            }))
+                            .child(
+                                Icon::new(LucideIcon::SquarePen)
+                                    .size(px(14.5))
+                                    .text_color(palette.accent),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_semibold()
+                                    .text_color(palette.text_primary)
+                                    .child(format!("{header_title}（已折叠）")),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(palette.text_muted)
+                                    .child(header_sub),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .flex_shrink_0()
+                            .child(
+                                Button::new("composer-restore-btn")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::ChevronUp)
+                                    .label("展开编辑")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.toggle_composer_minimized(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("composer-min-close-btn")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Close)
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.close_composer(cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let card = self.render_composer_card(
+            true,
+            header_title,
+            header_sub,
+            submit_label,
+            palette,
+            cx,
+        );
+        Some(
+            div()
+                .id("composer-dock-container")
+                .w_full()
+                .h(px(self.composer_dock_height))
+                .flex_shrink_0()
+                .border_t_2()
+                .border_color(palette.accent.opacity(0.45))
+                .bg(palette.surface1)
+                .overflow_hidden()
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
+    /// 渲染居中 Markdown 发帖/回复/编辑浮层（仅当关闭 `docked_composer` 时回退启用）。
     pub(crate) fn render_composer_overlay(
         &self,
         palette: &ClaudePalette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        if self.app_settings.docked_composer {
+            return None;
+        }
         let state = self.composer.as_ref()?;
-        let body_preview_source = if state.preview_mode {
-            self.composer_body_input.read(cx).value().to_string()
-        } else {
-            String::new()
-        };
+        let (header_title, header_sub, submit_label) = Self::composer_labels(&state.mode);
+        let card = self.render_composer_card(
+            false,
+            header_title,
+            header_sub,
+            submit_label,
+            palette,
+            cx,
+        );
 
-        let (header_title, header_sub, submit_label) = match &state.mode {
+        Some(
+            div()
+                .id("composer-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x00000072))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_6()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|view, _, _, cx| {
+                        view.close_composer(cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .id("composer-card")
+                        .w(px(760.))
+                        .max_w_full()
+                        .h(px(620.))
+                        .max_h_full()
+                        .rounded(px(14.))
+                        .bg(palette.surface1)
+                        .border_1()
+                        .border_color(palette.border_strong)
+                        .overflow_hidden()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(card),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn composer_labels(mode: &ComposerMode) -> (String, String, &'static str) {
+        match mode {
             ComposerMode::NewTopic => (
                 "发布新话题".to_string(),
                 "支持完整 Markdown、代码块、<details> 折叠与 [spoiler] 剧透语法".to_string(),
@@ -58,360 +212,364 @@ impl WorkspaceView {
                 "修改后的正文将实时覆盖原楼层并记录版本修订".to_string(),
                 "保存修改",
             ),
-        };
+        }
+    }
 
+    fn render_composer_card(
+        &self,
+        is_docked: bool,
+        header_title: String,
+        header_sub: String,
+        submit_label: &'static str,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(state) = self.composer.as_ref() else {
+            return div().into_any_element();
+        };
+        let body_preview_source = if state.preview_mode {
+            self.composer_body_input.read(cx).value().to_string()
+        } else {
+            String::new()
+        };
         let is_new_topic = matches!(state.mode, ComposerMode::NewTopic);
         let selected_cat = state.selected_category_id;
         let weak_view = cx.weak_entity();
+        let height_label = if self.composer_dock_height < 260.0 {
+            "紧凑"
+        } else if self.composer_dock_height < 360.0 {
+            "标准"
+        } else {
+            "宽裕"
+        };
 
-        Some(
-            div()
-                .id("composer-backdrop")
-                .absolute()
-                .inset_0()
-                .bg(rgba(0x00000072))
-                .flex()
-                .items_center()
-                .justify_center()
-                .p_6()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|view, _, _, cx| {
-                        view.close_composer(cx);
-                    }),
-                )
-                .child(
-                    v_flex()
-                        .id("composer-card")
-                        .w(px(760.))
-                        .max_w_full()
-                        .max_h(px(680.))
-                        .rounded(px(14.))
-                        .bg(palette.surface1)
-                        .border_1()
-                        .border_color(palette.border_strong)
-                        .overflow_hidden()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        // 1. 顶部标题与编辑/预览切换
-                        .child(
-                            h_flex()
-                                .px_4()
-                                .py_3()
-                                .items_center()
-                                .justify_between()
-                                .gap_3()
-                                .border_b_1()
-                                .border_color(palette.border)
-                                .child(
-                                    v_flex()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .gap(px(2.))
-                                        .child(
-                                            h_flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(
-                                                    Icon::new(LucideIcon::SquarePen)
-                                                        .size(px(16.))
-                                                        .text_color(palette.accent),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(15.5))
-                                                        .font_semibold()
-                                                        .text_color(palette.text_primary)
-                                                        .child(header_title),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(12.5))
-                                                .text_color(palette.text_muted)
-                                                .child(header_sub),
-                                        ),
-                                )
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .child(
-                                            Button::new("composer-toggle-preview-btn")
-                                                .ghost()
-                                                .small()
-                                                .icon(LucideIcon::Eye)
-                                                .label(if state.preview_mode {
-                                                    "返回编辑"
-                                                } else {
-                                                    "实时预览"
-                                                })
-                                                .on_click(cx.listener(|view, _, _, cx| {
-                                                    view.toggle_composer_preview(cx);
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("composer-close-btn")
-                                                .ghost()
-                                                .small()
-                                                .icon(IconName::Close)
-                                                .on_click(cx.listener(|view, _, _, cx| {
-                                                    view.close_composer(cx);
-                                                })),
-                                        ),
-                                ),
-                        )
-                        // 2. NewTopic 专属：标题、板块挑选、标签输入
-                        .when(is_new_topic, |col| {
-                            let quick_cats: Vec<_> = self
-                                .ordered_categories
-                                .iter()
-                                .filter(|oc| !oc.is_child)
-                                .take(10)
-                                .map(|oc| oc.category.clone())
-                                .collect();
-                            col.child(
-                                v_flex()
-                                    .px_4()
-                                    .pt_3()
-                                    .pb_2()
-                                    .gap_2()
-                                    .border_b_1()
-                                    .border_color(palette.border.opacity(0.6))
-                                    .child(Input::new(&self.composer_title_input))
-                                    .child(
-                                        h_flex()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.5))
-                                                    .text_color(palette.text_muted)
-                                                    .child("板块:"),
-                                            )
-                                            .children(quick_cats.into_iter().map(|cat| {
-                                                let cid = cat.id;
-                                                let active = selected_cat == Some(cid);
-                                                let dot_color =
-                                                    resolve_category_color(&cat.color, palette.dark);
-                                                h_flex()
-                                                    .id(("composer-cat-chip", cid as usize))
-                                                    .items_center()
-                                                    .gap_1()
-                                                    .px_2p5()
-                                                    .py(px(3.))
-                                                    .rounded_full()
-                                                    .cursor_pointer()
-                                                    .bg(if active {
-                                                        palette.accent_soft
-                                                    } else {
-                                                        palette.surface2
-                                                    })
-                                                    .border_1()
-                                                    .border_color(if active {
-                                                        palette.accent
-                                                    } else {
-                                                        palette.border
-                                                    })
-                                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                                        view.select_composer_category(cid, cx);
-                                                    }))
-                                                    .child(
-                                                        div()
-                                                            .w(px(7.))
-                                                            .h(px(7.))
-                                                            .rounded_full()
-                                                            .bg(dot_color),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(12.5))
-                                                            .text_color(if active {
-                                                                palette.accent
-                                                            } else {
-                                                                palette.text_secondary
-                                                            })
-                                                            .child(cat.name),
-                                                    )
-                                            })),
-                                    )
-                                    .child(Input::new(&self.composer_tags_input).small()),
-                            )
-                        })
-                        // 3. Markdown 快捷工具栏
-                        .when(!state.preview_mode, |col| {
-                            const SNIPPETS: [(&str, &str, &str); 8] = [
-                                ("b", "B 粗体", "**粗体文本**"),
-                                ("i", "I 斜体", "*斜体文本*"),
-                                ("c", "</> 代码", "`代码`"),
-                                ("blk", "代码块", "\n```rust\n\n```\n"),
-                                ("q", "引用", "\n> 引用内容\n"),
-                                ("lnk", "链接", "[链接标题](https://)"),
-                                (
-                                    "det",
-                                    "折叠",
-                                    "\n<details><summary>展开详情</summary>\n\n</details>\n",
-                                ),
-                                ("sp", "剧透", "[spoiler]剧透内容[/spoiler]"),
-                            ];
-                            col.child(
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .overflow_hidden()
+            // 1. 顶部标题与控制按钮
+            .child(
+                h_flex()
+                    .px_4()
+                    .py_2()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .border_b_1()
+                    .border_color(palette.border)
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .flex_1()
+                            .gap(px(1.))
+                            .child(
                                 h_flex()
-                                    .px_4()
-                                    .py_1p5()
-                                    .gap_1()
-                                    .flex_wrap()
-                                    .bg(palette.background)
-                                    .border_b_1()
-                                    .border_color(palette.border.opacity(0.6))
-                                    .children(SNIPPETS.into_iter().enumerate().map(
-                                        |(idx, (_key, label, snippet))| {
-                                            Button::new(("composer-fmt", idx))
-                                                .ghost()
-                                                .small()
-                                                .label(label)
-                                                .on_click(cx.listener(move |view, _, window, cx| {
-                                                    view.insert_markdown_snippet(
-                                                        snippet, window, cx,
-                                                    );
-                                                }))
-                                        },
-                                    )),
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Icon::new(LucideIcon::SquarePen)
+                                            .size(px(15.))
+                                            .text_color(palette.accent),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(14.5))
+                                            .font_semibold()
+                                            .text_color(palette.text_primary)
+                                            .child(header_title),
+                                    ),
                             )
-                        })
-                        // 4. 正文编辑区或实时 Markdown 预览区
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_h(px(220.))
-                                .max_h(px(340.))
-                                .p_4()
-                                .overflow_hidden()
-                                .child(if state.preview_mode {
-                                    div()
-                                        .id("composer-preview-scroll")
-                                        .size_full()
-                                        .overflow_y_scroll()
-                                        .rounded(px(8.))
-                                        .p_3()
-                                        .bg(palette.background)
-                                        .border_1()
-                                        .border_color(palette.border)
-                                        .child(if body_preview_source.trim().is_empty() {
-                                            div()
-                                                .text_size(px(14.))
-                                                .text_color(palette.text_muted)
-                                                .child("正文为空，切换回编辑模式输入内容")
-                                                .into_any_element()
-                                        } else {
-                                            TextView::markdown(
-                                                "composer-md-preview",
-                                                body_preview_source,
-                                            )
-                                            .w_full()
-                                            .text_size(px(15.))
-                                            .line_height(px(24.))
-                                            .selectable(true)
-                                            .on_link_click({
-                                                let weak = weak_view.clone();
-                                                move |url, _event, _window, cx| {
-                                                    Self::handle_post_link_click(
-                                                        url.as_ref(),
-                                                        &weak,
-                                                        cx,
-                                                    );
-                                                }
-                                            })
-                                            .into_any_element()
-                                        })
-                                        .into_any_element()
-                                } else {
-                                    Textarea::new(&self.composer_body_input).into_any_element()
-                                }),
-                        )
-                        // 5. 底栏：草稿状态 / 409 冲突确认 + 取消 / 提交按钮
-                        .child(
-                            h_flex()
-                                .px_4()
-                                .py_3()
-                                .items_center()
-                                .justify_between()
-                                .gap_3()
-                                .border_t_1()
-                                .border_color(palette.border)
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(12.5))
-                                                .text_color(if state.draft_conflict {
-                                                    palette.error
-                                                } else {
-                                                    palette.text_muted
-                                                })
-                                                .child(
-                                                    state
-                                                        .draft_status
-                                                        .clone()
-                                                        .unwrap_or_else(|| {
-                                                            "输入内容后将自动防抖保存云端草稿".to_string()
-                                                        }),
-                                                ),
-                                        )
-                                        .when(state.draft_conflict, |row| {
-                                            row.child(
-                                                Button::new("composer-force-draft-btn")
-                                                    .ghost()
-                                                    .small()
-                                                    .label("强制覆盖云端草稿")
-                                                    .on_click(cx.listener(|view, _, _, cx| {
-                                                        view.force_save_composer_draft(cx);
-                                                    })),
-                                            )
-                                        }),
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(palette.text_muted)
+                                    .child(header_sub),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .when(is_docked, |row| {
+                                row.child(
+                                    Button::new("composer-dock-height-btn")
+                                        .ghost()
+                                        .small()
+                                        .label(format!("高度:{height_label}"))
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.cycle_composer_dock_height(cx);
+                                        })),
                                 )
                                 .child(
+                                    Button::new("composer-minimize-btn")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::ChevronDown)
+                                        .label("折叠")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.toggle_composer_minimized(cx);
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("composer-toggle-preview-btn")
+                                    .ghost()
+                                    .small()
+                                    .icon(LucideIcon::Eye)
+                                    .label(if state.preview_mode {
+                                        "返回编辑"
+                                    } else {
+                                        "实时预览"
+                                    })
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.toggle_composer_preview(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("composer-close-btn")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Close)
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.close_composer(cx);
+                                    })),
+                            ),
+                    ),
+            )
+            // 2. NewTopic 专属：标题、板块挑选、标签输入
+            .when(is_new_topic, |col| {
+                let quick_cats: Vec<_> = self
+                    .ordered_categories
+                    .iter()
+                    .filter(|oc| !oc.is_child)
+                    .take(10)
+                    .map(|oc| oc.category.clone())
+                    .collect();
+                col.child(
+                    v_flex()
+                        .px_4()
+                        .py_2()
+                        .gap_1p5()
+                        .border_b_1()
+                        .border_color(palette.border.opacity(0.6))
+                        .child(Input::new(&self.composer_title_input))
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .flex_wrap()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(palette.text_muted)
+                                        .child("板块："),
+                                )
+                                .children(quick_cats.into_iter().map(|cat| {
+                                    let cid = cat.id;
+                                    let active = selected_cat == Some(cid);
+                                    let dot_col = resolve_category_color(&cat.color, palette.dark);
                                     h_flex()
+                                        .id(("composer-cat", cid as usize))
+                                        .px_2()
+                                        .py(px(2.))
+                                        .rounded(px(6.))
+                                        .cursor_pointer()
                                         .items_center()
-                                        .gap_2()
+                                        .gap_1()
+                                        .bg(if active {
+                                            palette.accent_soft
+                                        } else {
+                                            palette.background
+                                        })
+                                        .border_1()
+                                        .border_color(if active {
+                                            palette.accent
+                                        } else {
+                                            palette.border
+                                        })
+                                        .text_size(px(12.))
+                                        .text_color(if active {
+                                            palette.accent
+                                        } else {
+                                            palette.text_secondary
+                                        })
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.select_composer_category(cid, cx);
+                                        }))
                                         .child(
-                                            Button::new("composer-cancel-btn")
-                                                .ghost()
-                                                .small()
-                                                .disabled(state.submitting)
-                                                .label("取消")
-                                                .on_click(cx.listener(|view, _, _, cx| {
-                                                    view.close_composer(cx);
-                                                })),
+                                            div().w(px(7.)).h(px(7.)).rounded_full().bg(dot_col),
                                         )
-                                        .child(
-                                            Button::new("composer-submit-btn")
-                                                .primary()
-                                                .small()
-                                                .disabled(state.submitting)
-                                                .icon(if state.submitting {
-                                                    IconName::LoaderCircle
-                                                } else {
-                                                    IconName::Check
-                                                })
-                                                .label(if state.submitting {
-                                                    "正在发送..."
-                                                } else {
-                                                    submit_label
-                                                })
-                                                .on_click(cx.listener(|view, _, window, cx| {
-                                                    view.submit_composer(window, cx);
-                                                })),
-                                        ),
-                                ),
-                        ),
+                                        .child(cat.name)
+                                })),
+                        )
+                        .child(Input::new(&self.composer_tags_input).small()),
                 )
-                .into_any_element(),
-        )
+            })
+            // 3. Markdown 快捷工具栏
+            .when(!state.preview_mode, |col| {
+                const SNIPPETS: [(&str, &str, &str); 8] = [
+                    ("b", "B 粗体", "**粗体文本**"),
+                    ("i", "I 斜体", "*斜体文本*"),
+                    ("c", "</> 代码", "`代码`"),
+                    ("blk", "代码块", "\n```rust\n\n```\n"),
+                    ("q", "引用", "\n> 引用内容\n"),
+                    ("lnk", "链接", "[链接标题](https://)"),
+                    (
+                        "det",
+                        "折叠",
+                        "\n<details><summary>展开详情</summary>\n\n</details>\n",
+                    ),
+                    ("sp", "剧透", "[spoiler]剧透内容[/spoiler]"),
+                ];
+                col.child(
+                    h_flex()
+                        .px_4()
+                        .py_1()
+                        .gap_1()
+                        .flex_wrap()
+                        .bg(palette.background)
+                        .border_b_1()
+                        .border_color(palette.border.opacity(0.6))
+                        .children(SNIPPETS.into_iter().enumerate().map(
+                            |(idx, (_key, label, snippet))| {
+                                Button::new(("composer-fmt", idx))
+                                    .ghost()
+                                    .small()
+                                    .label(label)
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.insert_markdown_snippet(snippet, window, cx);
+                                    }))
+                            },
+                        )),
+                )
+            })
+            // 4. 正文编辑区或实时 Markdown 预览区
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .px_4()
+                    .py_2p5()
+                    .overflow_hidden()
+                    .child(if state.preview_mode {
+                        div()
+                            .id("composer-preview-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .rounded(px(8.))
+                            .p_3()
+                            .bg(palette.background)
+                            .border_1()
+                            .border_color(palette.border)
+                            .child(if body_preview_source.trim().is_empty() {
+                                div()
+                                    .text_size(px(14.))
+                                    .text_color(palette.text_muted)
+                                    .child("正文为空，切换回编辑模式输入内容")
+                                    .into_any_element()
+                            } else {
+                                TextView::markdown("composer-md-preview", body_preview_source)
+                                    .w_full()
+                                    .text_size(px(15.))
+                                    .line_height(px(24.))
+                                    .selectable(true)
+                                    .on_link_click({
+                                        let weak = weak_view.clone();
+                                        move |url, _event, _window, cx| {
+                                            Self::handle_post_link_click(url.as_ref(), &weak, cx);
+                                        }
+                                    })
+                                    .into_any_element()
+                            })
+                            .into_any_element()
+                    } else {
+                        Textarea::new(&self.composer_body_input).into_any_element()
+                    }),
+            )
+            // 5. 底栏：草稿状态 / 409 冲突确认 + 取消 / 提交按钮
+            .child(
+                h_flex()
+                    .px_4()
+                    .py_2()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .border_t_1()
+                    .border_color(palette.border)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(if state.draft_conflict {
+                                        palette.error
+                                    } else {
+                                        palette.text_muted
+                                    })
+                                    .child(
+                                        state
+                                            .draft_status
+                                            .clone()
+                                            .unwrap_or_else(|| {
+                                                "输入内容后将自动防抖保存云端草稿（上方帖子仍可随时滚动与复制）"
+                                                    .to_string()
+                                            }),
+                                    ),
+                            )
+                            .when(state.draft_conflict, |row| {
+                                row.child(
+                                    Button::new("composer-force-draft-btn")
+                                        .ghost()
+                                        .small()
+                                        .label("强制覆盖云端草稿")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.force_save_composer_draft(cx);
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("composer-cancel-btn")
+                                    .ghost()
+                                    .small()
+                                    .disabled(state.submitting)
+                                    .label("放弃并关闭")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.close_composer(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("composer-submit-btn")
+                                    .primary()
+                                    .small()
+                                    .disabled(state.submitting)
+                                    .icon(if state.submitting {
+                                        IconName::LoaderCircle
+                                    } else {
+                                        IconName::Check
+                                    })
+                                    .label(if state.submitting {
+                                        "正在发送..."
+                                    } else {
+                                        submit_label
+                                    })
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.submit_composer(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
 }

@@ -1,8 +1,9 @@
 //! 右栏帖子阅读面板（对齐图 2 通透无框画布 + 发丝线楼层 + 右侧悬浮时间轴 `TopicReadingRail`）。
 
 use gpui_kit::{
-    AnyElement, App, Context, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _,
-    StatefulInteractiveElement as _, Styled, StyledImage as _, WeakEntity,
+    AnyElement, App, Context, InteractiveElement as _, IntoElement, MouseButton, ObjectFit,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled, StyledImage as _,
+    WeakEntity,
     assets::IconName as LucideIcon,
     component::{
         Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
@@ -22,7 +23,7 @@ use linuxdo_richtext::{CodeBlock, extract_internal_topic_id};
 use super::components::{format_compact_count, render_category_icon, render_round_avatar};
 use crate::{
     theme::{ClaudePalette, resolve_category_color},
-    workspace::{ActiveTopicDetail, RenderedPost, SITE_ORIGIN, WorkspaceView},
+    workspace::{ActiveTopicDetail, RenderedPost, SITE_ORIGIN, WorkspaceTabKind, WorkspaceView},
 };
 
 impl WorkspaceView {
@@ -33,7 +34,9 @@ impl WorkspaceView {
 
         let offset_y = f32::from(self.detail_scroll_handle.offset().y);
         let max_offset_y = f32::from(self.detail_scroll_handle.max_offset().y);
-        let body_font_px = 15.5 * (f32::from(self.app_settings.font_scale_percent.clamp(80, 140)) / 100.0);
+        let body_font_px = 15.5
+            * (f32::from(self.app_settings.font_scale_percent.clamp(80, 150)) / 100.0)
+            * (f32::from(self.app_settings.body_font_scale_percent.clamp(80, 150)) / 100.0);
         let scrolled_y = (-offset_y).max(0.0);
         let scroll_ratio = if max_offset_y > 1.0 {
             (scrolled_y / max_offset_y).clamp(0.0, 1.0)
@@ -41,19 +44,18 @@ impl WorkspaceView {
             0.0
         };
 
-        let remaining_count = self
-            .detail
-            .as_ref()
-            .map(|active| {
-                active
-                    .data
-                    .stream_post_ids
-                    .len()
-                    .saturating_sub(active.loaded_post_ids.len())
-            })
-            .unwrap_or(0);
+        let is_topic_tab = matches!(self.active_tab, None | Some(WorkspaceTabKind::Topic(_)));
+        let remaining_count = if is_topic_tab {
+            self.detail
+                .as_ref()
+                .map(|active| active.later_remaining_count())
+                .unwrap_or(0)
+        } else {
+            0
+        };
 
-        if max_offset_y > 1.0
+        if is_topic_tab
+            && max_offset_y > 1.0
             && (self.pending_scroll_post.is_some() || self.pending_scroll_y.is_some())
             && !self.post_scroll_queued
         {
@@ -70,7 +72,8 @@ impl WorkspaceView {
             });
         }
 
-        if max_offset_y > 1.0
+        if is_topic_tab
+            && max_offset_y > 1.0
             && (max_offset_y - scrolled_y) <= 560.0
             && remaining_count > 0
             && !self.detail_loading
@@ -94,268 +97,417 @@ impl WorkspaceView {
             .min_h_0()
             .overflow_hidden()
             .bg(palette.background)
-            .when(self.focus_reading_mode && self.detail.is_some(), |col| {
+            .when(self.focus_reading_mode && self.detail.is_some() && is_topic_tab, |col| {
                 col.child(self.render_focus_reading_bar(&palette, cx))
             })
             .when(!self.focus_reading_mode && !self.open_tabs.is_empty(), |col| {
-                col.child(self.render_topic_tabs_bar(&palette, cx))
+                col.child(self.render_workspace_tabs_bar(&palette, cx))
             })
-            .child(
-                h_flex()
+            .child(match &self.active_tab {
+                Some(WorkspaceTabKind::Profile(target_opt)) => {
+                    self.render_profile_tab_view(target_opt.as_deref(), &palette, cx)
+                }
+                Some(WorkspaceTabKind::Settings) => {
+                    self.render_settings_tab_view(&palette, cx)
+                }
+                None | Some(WorkspaceTabKind::Topic(_)) => v_flex()
                     .flex_1()
                     .w_full()
                     .min_w_0()
                     .min_h_0()
                     .overflow_hidden()
                     .child(
-                        div()
-                            .relative()
+                        h_flex()
                             .flex_1()
+                            .w_full()
                             .min_w_0()
-                            .h_full()
-                            .overflow_hidden()
-                            .child(if self.detail_loading {
-                        v_flex()
-                            .size_full()
-                            .items_center()
-                            .justify_center()
-                            .gap_2()
-                            .text_size(px(14.5))
-                            .text_color(palette.text_muted)
-                            .child(Icon::new(IconName::LoaderCircle))
-                            .child("正在拉取话题正文与楼层...")
-                            .into_any_element()
-                    } else if let Some(active) = &self.detail {
-                        let detail = &active.data;
-                        let total_stream = detail
-                            .stream_post_ids
-                            .len()
-                            .max(active.rendered_posts.len());
-                        let op_username = active
-                            .rendered_posts
-                            .first()
-                            .map(|rp| rp.post.username.clone())
-                            .unwrap_or_default();
-                        let op_label = active
-                            .rendered_posts
-                            .first()
-                            .and_then(|rp| rp.post.name.as_deref())
-                            .filter(|n| !n.trim().is_empty())
-                            .map(|n| n.to_string())
-                            .unwrap_or_else(|| format!("@{op_username}"));
-                        let visible_posts: Vec<&RenderedPost> = active
-                            .rendered_posts
-                            .iter()
-                            .filter(|rp| !self.only_op_filter || rp.post.username == op_username)
-                            .collect();
-                        let loaded_count = active.rendered_posts.len();
-                        let visible_count = visible_posts.len();
-
-                        div()
-                            .relative()
-                            .size_full()
+                            .min_h_0()
                             .overflow_hidden()
                             .child(
                                 div()
-                                    .id("real-topic-detail-scroll")
-                                    .size_full()
-                                    .overflow_y_scroll()
-                                    .track_scroll(&self.detail_scroll_handle)
-                                    .child(
-                                        // 居中限宽 800px，通透统一暖色画布
-                                        div()
-                                            .w_full()
-                                            .flex()
+                                    .relative()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .overflow_hidden()
+                                    .child(if self.detail_loading {
+                                        v_flex()
+                                            .size_full()
+                                            .items_center()
                                             .justify_center()
-                                            .px_6()
-                                            .py_5()
+                                            .gap_2()
+                                            .text_size(px(14.5))
+                                            .text_color(palette.text_muted)
+                                            .child(Icon::new(IconName::LoaderCircle))
+                                            .child("正在拉取话题正文与楼层...")
+                                            .into_any_element()
+                                    } else if let Some(active) = &self.detail {
+                                        let detail = &active.data;
+                                        let total_stream = detail
+                                            .stream_post_ids
+                                            .len()
+                                            .max(active.rendered_posts.len());
+                                        let earlier_remaining = active.earlier_remaining_count();
+                                        let op_username = active
+                                            .rendered_posts
+                                            .iter()
+                                            .find(|rp| rp.post.post_number == 1)
+                                            .map(|rp| rp.post.username.clone())
+                                            .or_else(|| {
+                                                self.topics
+                                                    .iter()
+                                                    .find(|t| t.id == detail.id)
+                                                    .map(|t| t.author_username.clone())
+                                            })
+                                            .or_else(|| {
+                                                active
+                                                    .rendered_posts
+                                                    .first()
+                                                    .map(|rp| rp.post.username.clone())
+                                            })
+                                            .unwrap_or_default();
+                                        let op_label = active
+                                            .rendered_posts
+                                            .iter()
+                                            .find(|rp| rp.post.username == op_username)
+                                            .and_then(|rp| rp.post.name.as_deref())
+                                            .filter(|n| !n.trim().is_empty())
+                                            .map(|n| n.to_string())
+                                            .unwrap_or_else(|| format!("@{op_username}"));
+                                        let visible_posts: Vec<&RenderedPost> = active
+                                            .rendered_posts
+                                            .iter()
+                                            .filter(|rp| {
+                                                !self.only_op_filter || rp.post.username == op_username
+                                            })
+                                            .collect();
+                                        let loaded_count = active.rendered_posts.len();
+                                        let visible_count = visible_posts.len();
+
+                                        div()
+                                            .relative()
+                                            .size_full()
+                                            .overflow_hidden()
                                             .child(
-                                                v_flex()
-                                                    .w_full()
-                                                    .max_w(px(800.))
-                                                    .min_w_0()
-                                                    .child(self.render_topic_header(
-                                                        detail,
-                                                        &palette,
-                                                        cx,
-                                                    ))
-                                                    .when(self.ai_summary_expanded, |col| {
-                                                        col.child(
-                                                            self.render_topic_ai_summary_card(
-                                                                detail.id, &palette, cx,
+                                                div()
+                                                    .id("real-topic-detail-scroll")
+                                                    .size_full()
+                                                    .overflow_y_scroll()
+                                                    .track_scroll(&self.detail_scroll_handle)
+                                                    .child(
+                                                        // 居中限宽 800px，通透统一暖色画布
+                                                        div()
+                                                            .w_full()
+                                                            .flex()
+                                                            .justify_center()
+                                                            .px_6()
+                                                            .py_5()
+                                                            .child(
+                                                                v_flex()
+                                                                    .w_full()
+                                                                    .max_w(px(800.))
+                                                                    .min_w_0()
+                                                                    .child(self.render_topic_header(
+                                                                        detail,
+                                                                        &palette,
+                                                                        cx,
+                                                                    ))
+                                                                    .when(
+                                                                        earlier_remaining > 0,
+                                                                        |col| {
+                                                                            col.child(self.render_earlier_posts_banner(
+                                                                                earlier_remaining,
+                                                                                &palette,
+                                                                                cx,
+                                                                            ))
+                                                                        },
+                                                                    )
+                                                                    .when(
+                                                                        self.ai_summary_expanded,
+                                                                        |col| {
+                                                                            col.child(
+                                                                                self.render_topic_ai_summary_card(
+                                                                                    detail.id,
+                                                                                    &palette,
+                                                                                    cx,
+                                                                                ),
+                                                                            )
+                                                                        },
+                                                                    )
+                                                                    .when(self.only_op_filter, |col| {
+                                                                        col.child(
+                                                                            h_flex()
+                                                                                .w_full()
+                                                                                .mt_3()
+                                                                                .px_3()
+                                                                                .py_2()
+                                                                                .rounded(px(10.))
+                                                                                .bg(palette.accent_soft)
+                                                                                .items_center()
+                                                                                .justify_between()
+                                                                                .gap_2()
+                                                                                .child(
+                                                                                    div()
+                                                                                        .text_size(px(12.5))
+                                                                                        .text_color(palette.accent)
+                                                                                        .child(format!(
+                                                                                            "正在「只看楼主」({op_label}) · 已加载区匹配 {visible_count} / {loaded_count} 楼"
+                                                                                        )),
+                                                                                )
+                                                                                .child(
+                                                                                    Button::new("clear-op-filter-banner-btn")
+                                                                                        .ghost()
+                                                                                        .small()
+                                                                                        .label("显示全部")
+                                                                                        .on_click(cx.listener(|view, _, _, cx| {
+                                                                                            view.toggle_only_op(cx);
+                                                                                        })),
+                                                                                ),
+                                                                        )
+                                                                    })
+                                                                    .children(visible_posts.into_iter().map(
+                                                                        |rp| {
+                                                                            let can_edit_post = rp.post.can_edit
+                                                                                || self
+                                                                                    .current_user
+                                                                                    .as_ref()
+                                                                                    .is_some_and(|u| {
+                                                                                        u.username == rp.post.username
+                                                                                    });
+                                                                            let picker_open = self
+                                                                                .reaction_picker_post_id
+                                                                                == Some(rp.post.id);
+                                                                            let highlighted = self
+                                                                                .highlighted_post_number
+                                                                                == Some(rp.post.post_number);
+                                                                            Self::render_post_item(
+                                                                                detail.id,
+                                                                                rp,
+                                                                                can_edit_post,
+                                                                                picker_open,
+                                                                                highlighted,
+                                                                                body_font_px,
+                                                                                &palette,
+                                                                                weak_view.clone(),
+                                                                            )
+                                                                        },
+                                                                    ))
+                                                                    .child(self.render_detail_footer(
+                                                                        total_stream,
+                                                                        remaining_count,
+                                                                        max_offset_y,
+                                                                        &palette,
+                                                                        cx,
+                                                                    )),
                                                             ),
-                                                        )
-                                                    })
-                                                    .when(self.only_op_filter, |col| {
-                                                        col.child(
-                                                            h_flex()
-                                                                .w_full()
-                                                                .mt_3()
-                                                                .px_3()
-                                                                .py_2()
-                                                                .rounded(px(10.))
-                                                                .bg(palette.accent_soft)
-                                                                .items_center()
-                                                                .justify_between()
-                                                                .gap_2()
-                                                                .child(
-                                                                    div()
-                                                                        .text_size(px(12.5))
-                                                                        .text_color(palette.accent)
-                                                                        .child(format!(
-                                                                            "正在「只看楼主」({op_label}) · 已加载区匹配 {visible_count} / {loaded_count} 楼"
-                                                                        )),
-                                                                )
-                                                                .child(
-                                                                    Button::new("clear-op-filter-banner-btn")
-                                                                        .ghost()
-                                                                        .small()
-                                                                        .label("显示全部")
-                                                                        .on_click(cx.listener(|view, _, _, cx| {
-                                                                            view.toggle_only_op(cx);
-                                                                        })),
-                                                                ),
-                                                        )
-                                                    })
-                                                    .children(visible_posts.into_iter().map(
-                                                        |rp| {
-                                                            let can_edit_post = rp.post.can_edit
-                                                                || self
-                                                                    .current_user
-                                                                    .as_ref()
-                                                                    .is_some_and(|u| {
-                                                                        u.username == rp.post.username
-                                                                    });
-                                                            let picker_open = self
-                                                                .reaction_picker_post_id
-                                                                == Some(rp.post.id);
-                                                            Self::render_post_item(
-                                                                detail.id,
-                                                                rp,
-                                                                can_edit_post,
-                                                                picker_open,
-                                                                body_font_px,
-                                                                &palette,
-                                                                weak_view.clone(),
-                                                            )
-                                                        },
-                                                    ))
-                                                    .child(self.render_detail_footer(
-                                                        total_stream,
-                                                        remaining_count,
-                                                        max_offset_y,
-                                                        &palette,
-                                                        cx,
-                                                    )),
-                                            ),
-                                    ),
+                                                    ),
+                                            )
+                                            .vertical_scrollbar(&self.detail_scroll_handle)
+                                            .into_any_element()
+                                    } else {
+                                        v_flex()
+                                            .size_full()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap_2()
+                                            .text_size(px(14.5))
+                                            .text_color(palette.text_muted)
+                                            .child(Icon::new(IconName::BookOpen).size(px(30.)))
+                                            .child("从左侧话题列表选择一个帖子开始阅读")
+                                            .into_any_element()
+                                    }),
                             )
-                            .vertical_scrollbar(&self.detail_scroll_handle)
-                            .into_any_element()
-                    } else {
-                        v_flex()
-                            .size_full()
-                            .items_center()
-                            .justify_center()
-                            .gap_2()
-                            .text_size(px(14.5))
-                            .text_color(palette.text_muted)
-                            .child(Icon::new(IconName::BookOpen).size(px(30.)))
-                            .child("从左侧话题列表选择一个帖子开始阅读")
-                            .into_any_element()
-                    }),
+                            // 右侧透明悬浮阅读时间轴（无背景条、无左竖边框）
+                            .when(
+                                self.reading_rail_visible && self.detail.is_some() && !self.detail_loading,
+                                |flex| {
+                                    if let Some(active) = &self.detail {
+                                        flex.child(self.render_reading_rail(
+                                            active,
+                                            scroll_ratio,
+                                            &palette,
+                                            cx,
+                                        ))
+                                    } else {
+                                        flex
+                                    }
+                                },
+                            ),
                     )
-                    // 右侧透明悬浮阅读时间轴（无背景条、无左竖边框）
-                    .when(
-                        self.reading_rail_visible && self.detail.is_some() && !self.detail_loading,
-                        |flex| {
-                            if let Some(active) = &self.detail {
-                                flex.child(self.render_reading_rail(
-                                    active,
-                                    scroll_ratio,
-                                    &palette,
-                                    cx,
-                                ))
-                            } else {
-                                flex
-                            }
-                        },
-                    ),
-            )
+                    .when(self.app_settings.docked_composer, |col| {
+                        if let Some(docked) = self.render_docked_composer(&palette, cx) {
+                            col.child(docked)
+                        } else {
+                            col
+                        }
+                    })
+                    .into_any_element(),
+            })
             .into_any_element()
     }
 
-    fn render_topic_tabs_bar(
+    fn render_workspace_tabs_bar(
         &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id("workspace-tabs-bar")
+            .w_full()
+            .h(px(38.))
+            .flex_shrink_0()
+            .px_3()
+            .bg(palette.surface1)
+            .border_b_1()
+            .border_color(palette.border)
+            .overflow_x_scroll()
+            .child(
+                h_flex()
+                    .h_full()
+                    .gap_1p5()
+                    .items_center()
+                    .children(self.open_tabs.iter().map(|tab| {
+                        let kind_switch = tab.kind.clone();
+                        let kind_close = tab.kind.clone();
+                        let dom_key = tab.kind.dom_key();
+                        let active = self.active_tab.as_ref() == Some(&tab.kind);
+                        let type_icon: Icon = match &tab.kind {
+                            WorkspaceTabKind::Topic(_) => {
+                                Icon::new(LucideIcon::FileText).size(px(12.5))
+                            }
+                            WorkspaceTabKind::Profile(_) => {
+                                Icon::new(LucideIcon::User).size(px(12.5))
+                            }
+                            WorkspaceTabKind::Settings => {
+                                Icon::new(IconName::Settings).size(px(12.5))
+                            }
+                        };
+                        h_flex()
+                            .id(SharedString::from(format!("ws-tab-{dom_key}")))
+                            .flex_shrink_0()
+                            .min_w(px(120.))
+                            .max_w(px(210.))
+                            .h(px(28.))
+                            .px_2p5()
+                            .gap_1p5()
+                            .items_center()
+                            .rounded(px(7.))
+                            .cursor_pointer()
+                            .bg(if active {
+                                palette.background
+                            } else {
+                                rgba(0x00000000).into()
+                            })
+                            .border_1()
+                            .border_color(if active {
+                                palette.border_strong
+                            } else {
+                                rgba(0x00000000).into()
+                            })
+                            .hover(|s| s.bg(palette.surface2))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.switch_workspace_tab(kind_switch.clone(), cx);
+                            }))
+                            .child(type_icon.text_color(if active {
+                                palette.accent
+                            } else {
+                                palette.text_muted
+                            }))
+                            .child(
+                                div()
+                                    .flex_auto()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .text_color(if active {
+                                        palette.text_primary
+                                    } else {
+                                        palette.text_secondary
+                                    })
+                                    .when(active, |d| d.font_semibold())
+                                    .child(tab.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("ws-tab-close-{dom_key}")))
+                                    .flex_shrink_0()
+                                    .p(px(2.))
+                                    .rounded(px(4.))
+                                    .text_color(palette.text_muted)
+                                    .hover(|s| s.bg(palette.surface3).text_color(palette.text_primary))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        cx.stop_propagation();
+                                        view.close_workspace_tab(kind_close.clone(), cx);
+                                    }))
+                                    .child(Icon::new(IconName::Close).size(px(11.))),
+                            )
+                    })),
+            )
+    }
+
+    fn render_earlier_posts_banner(
+        &self,
+        earlier_remaining: usize,
         palette: &ClaudePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         h_flex()
             .w_full()
-            .h(px(36.))
-            .flex_shrink_0()
+            .mt_3()
             .px_3()
-            .gap_1p5()
-            .items_center()
+            .py_2()
+            .rounded(px(10.))
             .bg(palette.surface1)
-            .border_b_1()
-            .border_color(palette.border)
-            .overflow_hidden()
-            .children(self.open_tabs.iter().map(|tab| {
-                let tid = tab.topic_id;
-                let active = self.selected_topic_id == Some(tid);
+            .border_1()
+            .border_color(palette.border.opacity(0.75))
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(palette.text_secondary)
+                    .child(format!(
+                        "前方尚有 {earlier_remaining} 条更早楼层未加载（已自动直达上次阅读进度）"
+                    )),
+            )
+            .child(
                 h_flex()
-                    .id(("topic-tab", tid as usize))
-                    .max_w(px(180.))
-                    .h(px(26.))
-                    .px_2p5()
-                    .gap_1p5()
                     .items_center()
-                    .rounded(px(7.))
-                    .cursor_pointer()
-                    .bg(if active {
-                        palette.background
-                    } else {
-                        rgba(0x00000000).into()
-                    })
-                    .border_1()
-                    .border_color(if active {
-                        palette.border_strong
-                    } else {
-                        rgba(0x00000000).into()
-                    })
-                    .hover(|s| s.bg(palette.surface2))
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.switch_topic_tab(tid, cx);
-                    }))
+                    .gap_1p5()
+                    .flex_shrink_0()
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(12.))
-                            .text_color(if active {
-                                palette.text_primary
+                        Button::new("load-earlier-posts-btn")
+                            .ghost()
+                            .small()
+                            .disabled(self.loading_earlier_posts)
+                            .icon(if self.loading_earlier_posts {
+                                IconName::LoaderCircle
                             } else {
-                                palette.text_secondary
+                                IconName::ChevronUp
                             })
-                            .when(active, |d| d.font_semibold())
-                            .child(tab.title.clone()),
+                            .label(if self.loading_earlier_posts {
+                                "加载中..."
+                            } else {
+                                "向上加载前 20 楼"
+                            })
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.load_earlier_posts(cx);
+                            })),
                     )
                     .child(
-                        div()
-                            .id(("topic-tab-close", tid as usize))
-                            .p(px(2.))
-                            .rounded(px(4.))
-                            .text_color(palette.text_muted)
-                            .hover(|s| s.bg(palette.surface3).text_color(palette.text_primary))
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                cx.stop_propagation();
-                                view.close_topic_tab(tid, cx);
-                            }))
-                            .child(Icon::new(IconName::Close).size(px(11.))),
-                    )
-            }))
+                        Button::new("jump-first-post-btn")
+                            .ghost()
+                            .small()
+                            .label("回 #1 楼")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.jump_to_post_number(1, cx);
+                            })),
+                    ),
+            )
     }
 
     fn render_focus_reading_bar(
@@ -972,11 +1124,13 @@ impl WorkspaceView {
             )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_post_item(
         topic_id: u64,
         rendered: &RenderedPost,
         can_edit_post: bool,
         reaction_picker_open: bool,
+        highlighted: bool,
         body_font_px: f32,
         palette: &ClaudePalette,
         weak_view: WeakEntity<Self>,
@@ -1011,6 +1165,14 @@ impl WorkspaceView {
             .gap_3()
             .border_b_1()
             .border_color(palette.border.opacity(0.65))
+            .when(highlighted, |card| {
+                card.my_1()
+                    .px_3p5()
+                    .rounded(px(12.))
+                    .bg(palette.accent_soft.opacity(0.35))
+                    .border_1()
+                    .border_color(palette.accent.opacity(0.55))
+            })
             // 1. 头部：左（38px 圆形头像 + 两行昵称/@username+设备），右（两行右对齐时间 + 浅灰 #楼号）
             .child(
                 h_flex()
@@ -1149,6 +1311,19 @@ impl WorkspaceView {
                             .items_end()
                             .flex_shrink_0()
                             .gap(px(2.))
+                            .when(highlighted, |col| {
+                                col.child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(palette.accent)
+                                        .text_size(px(10.5))
+                                        .font_semibold()
+                                        .text_color(palette.on_accent)
+                                        .child("上次读到这里"),
+                                )
+                            })
                             .child(
                                 div()
                                     .text_size(px(12.5))

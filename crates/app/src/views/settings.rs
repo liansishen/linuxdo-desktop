@@ -1,7 +1,7 @@
 //! 桌面偏好设置中心、存储与媒体缓存统计清理及多账号一键切换面板。
 
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled,
     assets::IconName as LucideIcon,
     component::{
@@ -9,7 +9,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         h_flex, v_flex,
     },
-    div, prelude::FluentBuilder as _, px, rgba,
+    div, prelude::FluentBuilder as _, px,
 };
 use linuxdo_core::settings::FontPreset;
 
@@ -17,15 +17,12 @@ use super::components::render_round_avatar;
 use crate::{theme::ClaudePalette, workspace::WorkspaceView};
 
 impl WorkspaceView {
-    /// 渲染设置中心与多账号管理模态窗口。
-    pub(crate) fn render_settings_overlay(
+    /// 渲染右侧工作区内的设置中心标签视图。
+    pub(crate) fn render_settings_tab_view(
         &self,
         palette: &ClaudePalette,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if !self.settings_open {
-            return None;
-        }
+    ) -> AnyElement {
         let s = &self.app_settings;
         let stats = self.media_stats_cache;
         let mem_mb = (stats.mem_bytes as f64) / (1024.0 * 1024.0);
@@ -38,85 +35,44 @@ impl WorkspaceView {
         ];
         const SCALE_OPTIONS: [u16; 4] = [90, 100, 110, 120];
 
-        Some(
-            div()
-                .id("settings-backdrop")
-                .absolute()
-                .inset_0()
-                .bg(rgba(0x0000006E))
-                .flex()
-                .items_center()
-                .justify_center()
-                .p_6()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|view, _, _, cx| {
-                        view.settings_open = false;
-                        cx.notify();
-                    }),
-                )
-                .child(
-                    v_flex()
-                        .id("settings-card")
-                        .w(px(680.))
-                        .max_w_full()
-                        .max_h(px(640.))
-                        .rounded(px(14.))
-                        .bg(palette.surface1)
-                        .border_1()
-                        .border_color(palette.border_strong)
-                        .overflow_hidden()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        // 头部
-                        .child(
-                            h_flex()
-                                .px_4()
-                                .py_3()
-                                .items_center()
-                                .justify_between()
-                                .border_b_1()
-                                .border_color(palette.border)
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            Icon::new(IconName::Settings)
-                                                .size(px(16.))
-                                                .text_color(palette.accent),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(15.5))
-                                                .font_semibold()
-                                                .text_color(palette.text_primary)
-                                                .child("设置中心与多账号管理"),
-                                        ),
-                                )
-                                .child(
-                                    Button::new("settings-close-btn")
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::Close)
-                                        .on_click(cx.listener(|view, _, _, cx| {
-                                            view.settings_open = false;
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                        // 内容滚动体
-                        .child(
-                            div()
-                                .id("settings-scroll")
-                                .flex_1()
-                                .min_h(px(260.))
-                                .max_h(px(560.))
-                                .overflow_y_scroll()
-                                .p_4()
-                                .child(
-                                    v_flex()
-                                        .w_full()
-                                        .gap_4()
+        div()
+            .id("settings-tab-root")
+            .flex_1()
+            .size_full()
+            .min_h_0()
+            .bg(palette.background)
+            .overflow_y_scroll()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(760.))
+                    .mx_auto()
+                    .p_6()
+                    .gap_4()
+                    .child(
+                        h_flex()
+                            .pb_3()
+                            .border_b_1()
+                            .border_color(palette.border)
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Icon::new(IconName::Settings)
+                                    .size(px(18.))
+                                    .text_color(palette.accent),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(18.))
+                                    .font_bold()
+                                    .text_color(palette.text_primary)
+                                    .child("设置中心与本地管理"),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_4()
                                         // 1. 外观与阅读偏好
                                         .child(
                                             v_flex()
@@ -359,9 +315,7 @@ impl WorkspaceView {
                                                                 .icon(IconName::Plus)
                                                                 .label("登录 / 添加新账号")
                                                                 .on_click(cx.listener(|view, _, _, cx| {
-                                                                    view.settings_open = false;
-                                                                    view.account_panel_open = true;
-                                                                    cx.notify();
+                                                                    view.open_profile_panel(None, cx);
                                                                 })),
                                                         ),
                                                 )
@@ -469,9 +423,7 @@ impl WorkspaceView {
                                                 }),
                                         ),
                                 ),
-                        ),
-                )
-                .into_any_element(),
-        )
+                        )
+                .into_any_element()
     }
 }
