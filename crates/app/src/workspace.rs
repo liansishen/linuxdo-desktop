@@ -14,7 +14,7 @@ use gpui_kit::{
     ListAlignment, ListState, ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
     Styled, Subscription, Window, div, point, px,
     component::{
-        ActiveTheme as _, h_flex, h_resizable,
+        ActiveTheme as _, WindowExt as _, h_flex, h_resizable,
         input::{InputEvent, InputState, TextareaState},
         resizable_panel, v_flex,
     },
@@ -28,7 +28,10 @@ use linuxdo_core::{
     deeplink::register_discourse_protocol,
     local_state::{AccountProfileSlot, LocalAppState, load_local_state, save_local_state},
     paths::webview2_user_data_dir,
-    settings::{AppSettings, FontPreset, load_settings, save_settings},
+    settings::{
+        AppSettings, FontPreset, export_settings_backup_json, import_settings_backup_json,
+        load_settings, save_settings,
+    },
     shell::open_external_url,
 };
 use linuxdo_discourse::{
@@ -211,6 +214,131 @@ pub(crate) struct WorkspaceTab {
     #[allow(dead_code)]
     pub slug: String,
     pub scroll_y: f32,
+}
+
+/// 设置中心左侧导航分类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum SettingsCategory {
+    #[default]
+    Appearance,
+    ListCards,
+    ReadingComposer,
+    Notifications,
+    ContentFilter,
+    NetworkProxy,
+    Shortcuts,
+    DataAbout,
+}
+
+/// 可自定义录键的全局快捷键动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShortcutAction {
+    Search,
+    Refresh,
+    NewTopic,
+    Reply,
+    NextTopic,
+    PrevTopic,
+    CloseTab,
+    OpenSettings,
+}
+
+impl ShortcutAction {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Search => "打开全局命令面板",
+            Self::Refresh => "刷新当前列表或帖子",
+            Self::NewTopic => "发布新话题",
+            Self::Reply => "快捷回复当前话题",
+            Self::NextTopic => "选中下一篇帖子",
+            Self::PrevTopic => "选中上一篇帖子",
+            Self::CloseTab => "关闭当前右侧标签页",
+            Self::OpenSettings => "打开设置中心标签页",
+        }
+    }
+}
+
+fn normalize_shortcut_key_token(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty()
+        || matches!(
+            lower.as_str(),
+            "control" | "ctrl" | "shift" | "alt" | "meta" | "super" | "command" | "win" | "os"
+        )
+    {
+        return None;
+    }
+    let normalized = match lower.as_str() {
+        "comma" | "," => ",".to_string(),
+        "period" | "." => ".".to_string(),
+        "slash" | "/" => "/".to_string(),
+        "space" | " " => "Space".to_string(),
+        "enter" | "return" => "Enter".to_string(),
+        "escape" | "esc" => "Escape".to_string(),
+        "tab" => "Tab".to_string(),
+        _ if lower.len() == 1 => lower.to_ascii_uppercase(),
+        _ => {
+            let mut chars = lower.chars();
+            let first = chars.next()?;
+            format!("{}{}", first.to_ascii_uppercase(), chars.as_str())
+        }
+    };
+    Some(normalized)
+}
+
+pub(crate) fn format_keystroke_combo(ks: &gpui_kit::Keystroke) -> Option<String> {
+    let key_token = normalize_shortcut_key_token(&ks.key)?;
+    let mut parts: Vec<&str> = Vec::new();
+    if ks.modifiers.control || ks.modifiers.platform {
+        parts.push("Ctrl");
+    }
+    if ks.modifiers.alt {
+        parts.push("Alt");
+    }
+    if ks.modifiers.shift {
+        parts.push("Shift");
+    }
+    parts.push(&key_token);
+    Some(parts.join("+"))
+}
+
+pub(crate) fn matches_shortcut_spec(spec: &str, ks: &gpui_kit::Keystroke) -> bool {
+    let Some(actual) = format_keystroke_combo(ks) else {
+        return false;
+    };
+    let mut want_ctrl = false;
+    let mut want_alt = false;
+    let mut want_shift = false;
+    let mut want_key: Option<String> = None;
+
+    for raw_part in spec.split('+') {
+        let token = raw_part.trim();
+        if token.eq_ignore_ascii_case("ctrl") || token.eq_ignore_ascii_case("control") {
+            want_ctrl = true;
+        } else if token.eq_ignore_ascii_case("alt") {
+            want_alt = true;
+        } else if token.eq_ignore_ascii_case("shift") {
+            want_shift = true;
+        } else if let Some(norm) = normalize_shortcut_key_token(token) {
+            want_key = Some(norm);
+        }
+    }
+
+    let Some(key_token) = want_key else {
+        return false;
+    };
+    let mut expected_parts: Vec<&str> = Vec::new();
+    if want_ctrl {
+        expected_parts.push("Ctrl");
+    }
+    if want_alt {
+        expected_parts.push("Alt");
+    }
+    if want_shift {
+        expected_parts.push("Shift");
+    }
+    expected_parts.push(&key_token);
+    actual.eq_ignore_ascii_case(&expected_parts.join("+"))
 }
 
 /// 个人中心 / 用户资料面板页签。
@@ -538,13 +666,26 @@ fn build_ordered_categories(categories: &[SiteCategory]) -> Vec<OrderedCategory>
     ordered
 }
 
-/// 按当前输入关键词就地过滤已加载话题，返回匹配下标列表。
-fn filter_loaded_topics(topics: &[TopicListItem], query: &str) -> Vec<usize> {
+/// 按输入关键词、标题屏蔽词与屏蔽用户名就地过滤已加载话题，返回匹配下标列表。
+fn filter_loaded_topics_with_rules(
+    topics: &[TopicListItem],
+    query: &str,
+    blocked_keywords: &[String],
+    blocked_usernames: &[String],
+) -> Vec<usize> {
     let normalized = query.trim().to_ascii_lowercase();
-    if normalized.is_empty() {
-        return (0..topics.len()).collect();
-    }
     let terms: Vec<&str> = normalized.split_whitespace().collect();
+    let kw_rules: Vec<String> = blocked_keywords
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let user_rules: Vec<String> = blocked_usernames
+        .iter()
+        .map(|s| s.trim().trim_start_matches('@').to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
     topics
         .iter()
         .enumerate()
@@ -561,8 +702,24 @@ fn filter_loaded_topics(topics: &[TopicListItem], query: &str) -> Vec<usize> {
                 .as_deref()
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            let tags_joined = item.tags.join(" ").to_ascii_lowercase();
 
+            if user_rules
+                .iter()
+                .any(|u| author == *u || (!author_name.is_empty() && author_name == *u))
+            {
+                return None;
+            }
+            if kw_rules
+                .iter()
+                .any(|kw| title.contains(kw) || excerpt.contains(kw))
+            {
+                return None;
+            }
+
+            if terms.is_empty() {
+                return Some(idx);
+            }
+            let tags_joined = item.tags.join(" ").to_ascii_lowercase();
             let all_match = terms.iter().all(|term| {
                 title.contains(term)
                     || author.contains(term)
@@ -573,6 +730,11 @@ fn filter_loaded_topics(topics: &[TopicListItem], query: &str) -> Vec<usize> {
             if all_match { Some(idx) } else { None }
         })
         .collect()
+}
+
+#[cfg(test)]
+fn filter_loaded_topics(topics: &[TopicListItem], query: &str) -> Vec<usize> {
+    filter_loaded_topics_with_rules(topics, query, &[], &[])
 }
 
 /// 按 Cookie 名称合并最新抓到的 Cookie（新值覆盖同名旧值，保留其他站内凭据）。
@@ -699,6 +861,17 @@ pub struct WorkspaceView {
     pub(crate) ai_summary_expanded: bool,
     pub(crate) ai_summary_error: Option<String>,
 
+    // 设置中心双栏与录制状态
+    pub(crate) settings_category: SettingsCategory,
+    pub(crate) settings_search_input: Entity<InputState>,
+    pub(crate) settings_custom_font_input: Entity<InputState>,
+    pub(crate) settings_blocked_keyword_input: Entity<InputState>,
+    pub(crate) settings_blocked_user_input: Entity<InputState>,
+    pub(crate) settings_proxy_input: Entity<InputState>,
+    pub(crate) settings_backup_input: Entity<TextareaState>,
+    pub(crate) recording_shortcut: Option<ShortcutAction>,
+    pending_settings_inputs_sync: bool,
+
     _subscriptions: Vec<Subscription>,
 }
 
@@ -749,6 +922,26 @@ impl WorkspaceView {
                 .auto_grow(1, 5)
                 .placeholder("输入聊天内容，点击右侧发送...")
         });
+        let settings_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("跨分类实时搜索设置项（如：字体、代理、快捷键、屏蔽）...")
+        });
+        let settings_custom_font_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入自定义字体名（如 JetBrains Mono，留空用预设）")
+        });
+        let settings_blocked_keyword_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入要屏蔽的话题关键词...")
+        });
+        let settings_blocked_user_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入要屏蔽的用户名（如 spammer）...")
+        });
+        let settings_proxy_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080")
+        });
+        let settings_backup_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(4, 10)
+                .placeholder("导出后的 JSON 配置会填充于此，也可粘贴备份 JSON 进行恢复...")
+        });
 
         let subscriptions = vec![
             cx.subscribe_in(&search_input, window, Self::on_search_input_event),
@@ -768,6 +961,11 @@ impl WorkspaceView {
                 &command_palette_input,
                 window,
                 Self::on_cmd_palette_input_event,
+            ),
+            cx.subscribe_in(
+                &settings_search_input,
+                window,
+                Self::on_settings_search_input_event,
             ),
             cx.observe_keystrokes(Self::on_global_keystroke),
         ];
@@ -880,6 +1078,16 @@ impl WorkspaceView {
             ai_summary_loading: false,
             ai_summary_expanded: false,
             ai_summary_error: None,
+
+            settings_category: SettingsCategory::Appearance,
+            settings_search_input,
+            settings_custom_font_input,
+            settings_blocked_keyword_input,
+            settings_blocked_user_input,
+            settings_proxy_input,
+            settings_backup_input,
+            recording_shortcut: None,
+            pending_settings_inputs_sync: false,
 
             _subscriptions: subscriptions,
         };
@@ -1311,39 +1519,106 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let key = event.keystroke.key.to_ascii_lowercase();
-        if event.keystroke.modifiers.control {
-            match key.as_str() {
-                "k" => {
-                    self.toggle_command_palette(window, cx);
-                    cx.stop_propagation();
-                }
-                "f" => {
-                    self.open_global_search(window, cx);
-                    cx.stop_propagation();
-                }
-                "n" => {
-                    self.open_new_topic_composer(window, cx);
-                    cx.stop_propagation();
-                }
-                "r" => {
-                    if self.selected_topic_id.is_some() {
-                        self.refresh_current_topic(cx);
-                    } else {
-                        self.reload_topics(cx);
-                    }
-                    cx.stop_propagation();
-                }
-                "w" if self.close_active_tab(cx) => {
-                    cx.stop_propagation();
-                }
-                _ => {}
+        if let Some(recording_action) = self.recording_shortcut {
+            if event.keystroke.key.eq_ignore_ascii_case("escape") {
+                self.recording_shortcut = None;
+                self.show_notice("已取消快捷键录制", cx);
+            } else if let Some(combo) = format_keystroke_combo(&event.keystroke) {
+                self.recording_shortcut = None;
+                self.assign_shortcut_combo(recording_action, combo.clone(), cx);
+                self.show_notice(
+                    format!("已更新「{}」快捷键为 {combo}", recording_action.label()),
+                    cx,
+                );
             }
+            cx.stop_propagation();
             return;
         }
 
+        let key = event.keystroke.key.to_ascii_lowercase();
         if key == "escape" && self.handle_escape_shortcut(cx) {
             cx.stop_propagation();
+            return;
+        }
+
+        let has_modifier = event.keystroke.modifiers.control
+            || event.keystroke.modifiers.platform
+            || event.keystroke.modifiers.alt;
+        let focused_in_input = window.focused_input(cx).is_some();
+        if focused_in_input && !has_modifier {
+            return;
+        }
+
+        if matches_shortcut_spec(&self.app_settings.shortcut_search, &event.keystroke) {
+            self.toggle_command_palette(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if matches_shortcut_spec(&self.app_settings.shortcut_open_settings, &event.keystroke) {
+            self.open_settings_panel(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if matches_shortcut_spec(&self.app_settings.shortcut_refresh, &event.keystroke) {
+            if self.selected_topic_id.is_some()
+                && matches!(self.active_tab, Some(WorkspaceTabKind::Topic(_)))
+            {
+                self.refresh_current_topic(cx);
+            } else {
+                self.reload_topics(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if matches_shortcut_spec(&self.app_settings.shortcut_new_topic, &event.keystroke) {
+            self.open_new_topic_composer(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if matches_shortcut_spec(&self.app_settings.shortcut_close_tab, &event.keystroke)
+            && self.close_active_tab(cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
+        if !focused_in_input {
+            if matches_shortcut_spec(&self.app_settings.shortcut_next_topic, &event.keystroke) {
+                self.step_topic_selection(1, cx);
+                cx.stop_propagation();
+            } else if matches_shortcut_spec(&self.app_settings.shortcut_prev_topic, &event.keystroke)
+            {
+                self.step_topic_selection(-1, cx);
+                cx.stop_propagation();
+            } else if matches_shortcut_spec(&self.app_settings.shortcut_reply, &event.keystroke)
+                && self.detail.is_some()
+            {
+                self.open_reply_composer(None, None, window, cx);
+                cx.stop_propagation();
+            }
+        }
+    }
+
+    fn step_topic_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.filtered_indices.is_empty() {
+            return;
+        }
+        let current_pos = self.selected_topic_id.and_then(|tid| {
+            self.filtered_indices
+                .iter()
+                .position(|&idx| self.topics.get(idx).is_some_and(|t| t.id == tid))
+        });
+        let next_pos = match current_pos {
+            Some(pos) => (pos as isize + delta)
+                .clamp(0, self.filtered_indices.len().saturating_sub(1) as isize)
+                as usize,
+            None => 0,
+        };
+        if let Some(&topic_idx) = self.filtered_indices.get(next_pos)
+            && let Some(topic) = self.topics.get(topic_idx)
+        {
+            let tid = topic.id;
+            self.topic_list_state.scroll_to_reveal_item(next_pos);
+            self.select_topic(tid, None, cx);
         }
     }
 
@@ -1750,26 +2025,426 @@ impl WorkspaceView {
 
     pub(crate) fn update_font_preset(&mut self, preset: FontPreset, cx: &mut Context<Self>) {
         self.app_settings.font_preset = preset;
-        apply_appearance_settings(
-            self.dark_mode,
-            self.app_settings.font_preset,
-            self.app_settings.font_scale_percent,
-            cx,
-        );
-        self.persist_settings_async();
-        self.show_notice(format!("已切换字体为：{}", preset.display_name()), cx);
+        self.apply_and_persist_appearance(cx);
+        self.show_notice(format!("已切换预设字体为：{}", preset.display_name()), cx);
     }
 
     pub(crate) fn update_font_scale(&mut self, scale: u16, cx: &mut Context<Self>) {
-        self.app_settings.font_scale_percent = scale.clamp(80, 140);
+        self.app_settings.font_scale_percent = scale.clamp(80, 150);
+        self.apply_and_persist_appearance(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn update_body_font_scale(&mut self, scale: u16, cx: &mut Context<Self>) {
+        self.app_settings.body_font_scale_percent = scale.clamp(80, 150);
+        self.persist_settings_async();
+        cx.notify();
+    }
+
+    fn apply_and_persist_appearance(&self, cx: &mut Context<Self>) {
         apply_appearance_settings(
             self.dark_mode,
             self.app_settings.font_preset,
+            &self.app_settings.custom_font_family,
             self.app_settings.font_scale_percent,
             cx,
         );
         self.persist_settings_async();
+    }
+
+    pub(crate) fn set_settings_category(
+        &mut self,
+        category: SettingsCategory,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_category != category {
+            self.settings_category = category;
+            self.recording_shortcut = None;
+            cx.notify();
+        }
+    }
+
+    fn on_settings_search_input_event(
+        &mut self,
+        _state: &Entity<InputState>,
+        event: &InputEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, InputEvent::Change) {
+            cx.notify();
+        }
+    }
+
+    fn sync_settings_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let custom_font = self.app_settings.custom_font_family.clone();
+        let proxy_url = self.app_settings.proxy_url.clone();
+        self.settings_custom_font_input
+            .update(cx, |s, cx| s.set_value(custom_font, window, cx));
+        self.settings_proxy_input
+            .update(cx, |s, cx| s.set_value(proxy_url, window, cx));
+    }
+
+    pub(crate) fn apply_custom_font_from_input(&mut self, cx: &mut Context<Self>) {
+        let custom = self
+            .settings_custom_font_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        self.app_settings.custom_font_family = custom.clone();
+        self.apply_and_persist_appearance(cx);
+        if custom.is_empty() {
+            self.show_notice("已恢复使用预设字体", cx);
+        } else {
+            self.show_notice(format!("已应用自定义字体：{custom}"), cx);
+        }
+    }
+
+    pub(crate) fn clear_custom_font(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.app_settings.custom_font_family.clear();
+        self.settings_custom_font_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.apply_and_persist_appearance(cx);
+        self.show_notice("已清除自定义字体，恢复预设选择", cx);
+    }
+
+    pub(crate) fn toggle_compact_card_density(&mut self, cx: &mut Context<Self>) {
+        self.app_settings.compact_card_density = !self.app_settings.compact_card_density;
+        self.persist_settings_async();
         cx.notify();
+    }
+
+    pub(crate) fn toggle_show_topic_avatar(&mut self, cx: &mut Context<Self>) {
+        self.app_settings.show_topic_avatar = !self.app_settings.show_topic_avatar;
+        self.persist_settings_async();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_show_topic_category(&mut self, cx: &mut Context<Self>) {
+        self.app_settings.show_topic_category = !self.app_settings.show_topic_category;
+        self.persist_settings_async();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_show_topic_tags(&mut self, cx: &mut Context<Self>) {
+        self.app_settings.show_topic_tags = !self.app_settings.show_topic_tags;
+        self.persist_settings_async();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_auto_jump_last_read(&mut self, cx: &mut Context<Self>) {
+        self.app_settings.auto_jump_last_read = !self.app_settings.auto_jump_last_read;
+        self.persist_settings_async();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_docked_composer(&mut self, cx: &mut Context<Self>) {
+        self.app_settings.docked_composer = !self.app_settings.docked_composer;
+        self.composer_minimized = false;
+        self.persist_settings_async();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_anonymous_share_links(&mut self, cx: &mut Context<Self>) {
+        self.app_settings.anonymous_share_links = !self.app_settings.anonymous_share_links;
+        self.persist_settings_async();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_auto_report_read_timings(&mut self, cx: &mut Context<Self>) {
+        self.app_settings.auto_report_read_timings = !self.app_settings.auto_report_read_timings;
+        self.persist_settings_async();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_auto_load_on_startup(&mut self, cx: &mut Context<Self>) {
+        self.app_settings.auto_load_on_startup = !self.app_settings.auto_load_on_startup;
+        self.persist_settings_async();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_remember_tabs_pref(&mut self, cx: &mut Context<Self>) {
+        self.app_settings.remember_tabs = !self.app_settings.remember_tabs;
+        self.persist_settings_async();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_windows_toast_enabled(&mut self, cx: &mut Context<Self>) {
+        self.app_settings.windows_toast_enabled = !self.app_settings.windows_toast_enabled;
+        self.persist_settings_async();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_windows_toast_notifications(&mut self, cx: &mut Context<Self>) {
+        self.app_settings.windows_toast_for_notifications =
+            !self.app_settings.windows_toast_for_notifications;
+        self.persist_settings_async();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_windows_toast_chat(&mut self, cx: &mut Context<Self>) {
+        self.app_settings.windows_toast_for_chat = !self.app_settings.windows_toast_for_chat;
+        self.persist_settings_async();
+        cx.notify();
+    }
+
+    pub(crate) fn send_test_windows_toast(&mut self, cx: &mut Context<Self>) {
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = spawn_blocking_io(&tokio_rt, || {
+                linuxdo_core::notifications::show_windows_toast(
+                    "Linux.do Desktop 测试通知",
+                    "Windows 原生桌面系统弹窗已成功接入并正常工作。",
+                )
+            })
+            .await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(Ok(())) => view.show_notice("已成功发送 Windows 原生测试弹窗", cx),
+                Ok(Err(err)) | Err(err) => {
+                    view.show_error(format!("触发 Windows 系统弹窗失败: {err:#}"), false, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn add_blocked_keyword(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let kw = self
+            .settings_blocked_keyword_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if kw.is_empty() {
+            return;
+        }
+        if !self
+            .app_settings
+            .blocked_keywords
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(&kw))
+        {
+            self.app_settings.blocked_keywords.push(kw.clone());
+            self.persist_settings_async();
+            self.refresh_topic_filter_view(cx);
+        }
+        self.settings_blocked_keyword_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.show_notice(format!("已添加屏蔽词：{kw}"), cx);
+    }
+
+    pub(crate) fn remove_blocked_keyword(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.app_settings.blocked_keywords.len() {
+            let removed = self.app_settings.blocked_keywords.remove(index);
+            self.persist_settings_async();
+            self.refresh_topic_filter_view(cx);
+            self.show_notice(format!("已移除屏蔽词：{removed}"), cx);
+        }
+    }
+
+    pub(crate) fn add_blocked_username(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let uname = self
+            .settings_blocked_user_input
+            .read(cx)
+            .value()
+            .trim()
+            .trim_start_matches('@')
+            .to_string();
+        if uname.is_empty() {
+            return;
+        }
+        if !self
+            .app_settings
+            .blocked_usernames
+            .iter()
+            .any(|u| u.eq_ignore_ascii_case(&uname))
+        {
+            self.app_settings.blocked_usernames.push(uname.clone());
+            self.persist_settings_async();
+            self.refresh_topic_filter_view(cx);
+        }
+        self.settings_blocked_user_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.show_notice(format!("已屏蔽用户：@{uname}"), cx);
+    }
+
+    pub(crate) fn remove_blocked_username(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.app_settings.blocked_usernames.len() {
+            let removed = self.app_settings.blocked_usernames.remove(index);
+            self.persist_settings_async();
+            self.refresh_topic_filter_view(cx);
+            self.show_notice(format!("已取消屏蔽用户：@{removed}"), cx);
+        }
+    }
+
+    fn refresh_topic_filter_view(&mut self, cx: &mut Context<Self>) {
+        self.recompute_filtered_indices();
+        self.topic_list_state
+            .reset_with_uniform_height(self.filtered_indices.len(), TOPIC_ROW_HEIGHT_HINT);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_proxy_enabled(&mut self, cx: &mut Context<Self>) {
+        self.app_settings.proxy_enabled = !self.app_settings.proxy_enabled;
+        let url_opt = self.app_settings.active_proxy_url().map(str::to_string);
+        match self.client.set_proxy(url_opt.as_deref()) {
+            Ok(()) => {
+                self.persist_settings_async();
+                if self.app_settings.proxy_enabled {
+                    self.show_notice("已开启自定义网络代理", cx);
+                } else {
+                    self.show_notice("已关闭自定义代理，恢复系统直连", cx);
+                }
+            }
+            Err(err) => {
+                self.app_settings.proxy_enabled = false;
+                self.show_error(format!("切换代理配置失败: {err}"), false, cx);
+            }
+        }
+    }
+
+    pub(crate) fn apply_proxy_from_input(&mut self, cx: &mut Context<Self>) {
+        let raw = self
+            .settings_proxy_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if raw.is_empty() {
+            self.app_settings.proxy_url.clear();
+            self.app_settings.proxy_enabled = false;
+            let _ = self.client.set_proxy(None);
+            self.persist_settings_async();
+            self.show_notice("代理地址已清空并切回系统直连", cx);
+            return;
+        }
+        match self.client.set_proxy(Some(&raw)) {
+            Ok(()) => {
+                self.app_settings.proxy_url = raw.clone();
+                self.app_settings.proxy_enabled = true;
+                self.persist_settings_async();
+                self.show_notice(format!("已应用代理并持久化：{raw}"), cx);
+            }
+            Err(err) => {
+                self.show_error(format!("代理地址格式或协议有误: {err}"), false, cx);
+            }
+        }
+    }
+
+    pub(crate) fn begin_shortcut_recording(
+        &mut self,
+        action: ShortcutAction,
+        cx: &mut Context<Self>,
+    ) {
+        self.recording_shortcut = Some(action);
+        self.show_notice(
+            format!("请直接按下「{}」的新按键组合（按 Esc 取消）", action.label()),
+            cx,
+        );
+    }
+
+    fn assign_shortcut_combo(
+        &mut self,
+        action: ShortcutAction,
+        combo: String,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ShortcutAction::Search => self.app_settings.shortcut_search = combo,
+            ShortcutAction::Refresh => self.app_settings.shortcut_refresh = combo,
+            ShortcutAction::NewTopic => self.app_settings.shortcut_new_topic = combo,
+            ShortcutAction::Reply => self.app_settings.shortcut_reply = combo,
+            ShortcutAction::NextTopic => self.app_settings.shortcut_next_topic = combo,
+            ShortcutAction::PrevTopic => self.app_settings.shortcut_prev_topic = combo,
+            ShortcutAction::CloseTab => self.app_settings.shortcut_close_tab = combo,
+            ShortcutAction::OpenSettings => self.app_settings.shortcut_open_settings = combo,
+        }
+        self.persist_settings_async();
+        cx.notify();
+    }
+
+    pub(crate) fn reset_all_shortcuts(&mut self, cx: &mut Context<Self>) {
+        let def = AppSettings::default();
+        self.app_settings.shortcut_search = def.shortcut_search;
+        self.app_settings.shortcut_refresh = def.shortcut_refresh;
+        self.app_settings.shortcut_new_topic = def.shortcut_new_topic;
+        self.app_settings.shortcut_reply = def.shortcut_reply;
+        self.app_settings.shortcut_next_topic = def.shortcut_next_topic;
+        self.app_settings.shortcut_prev_topic = def.shortcut_prev_topic;
+        self.app_settings.shortcut_close_tab = def.shortcut_close_tab;
+        self.app_settings.shortcut_open_settings = def.shortcut_open_settings;
+        self.recording_shortcut = None;
+        self.persist_settings_async();
+        self.show_notice("已恢复全部默认快捷键", cx);
+    }
+
+    pub(crate) fn export_settings_backup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match export_settings_backup_json(&self.app_settings) {
+            Ok(json) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(json.clone()));
+                self.settings_backup_input
+                    .update(cx, |s, cx| s.set_value(json, window, cx));
+                self.show_notice("已导出配置 JSON 备份并复制到剪贴板", cx);
+            }
+            Err(err) => {
+                self.show_error(format!("导出设置备份失败: {err:#}"), false, cx);
+            }
+        }
+    }
+
+    pub(crate) fn import_settings_backup_from_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = self.settings_backup_input.read(cx).value().to_string();
+        if raw.trim().is_empty() {
+            self.show_notice("请先粘贴配置 JSON 内容，或点击「从剪贴板导入」", cx);
+            return;
+        }
+        self.apply_imported_settings_json(&raw, window, cx);
+    }
+
+    pub(crate) fn import_settings_backup_from_clipboard(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = cx.read_from_clipboard() else {
+            self.show_notice("剪贴板中未发现文本内容", cx);
+            return;
+        };
+        let Some(raw) = item.text() else {
+            self.show_notice("剪贴板中未发现有效的文本配置", cx);
+            return;
+        };
+        self.settings_backup_input
+            .update(cx, |s, cx| s.set_value(raw.clone(), window, cx));
+        self.apply_imported_settings_json(&raw, window, cx);
+    }
+
+    fn apply_imported_settings_json(
+        &mut self,
+        raw: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match import_settings_backup_json(raw) {
+            Ok(imported) => {
+                let _ = self.client.set_proxy(imported.active_proxy_url());
+                self.dark_mode = imported.dark_mode;
+                self.reading_rail_visible = imported.show_reading_rail;
+                self.app_settings = imported;
+                self.sync_settings_inputs(window, cx);
+                self.apply_and_persist_appearance(cx);
+                self.refresh_topic_filter_view(cx);
+                self.show_notice("已成功导入并应用配置备份", cx);
+            }
+            Err(err) => {
+                self.show_error(format!("配置 JSON 解析失败，请检查格式: {err:#}"), false, cx);
+            }
+        }
     }
 
     pub(crate) fn toggle_minimize_to_tray_pref(&mut self, cx: &mut Context<Self>) {
@@ -2178,25 +2853,48 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    fn format_share_url(&self, base_url: String) -> String {
+        if self.app_settings.anonymous_share_links {
+            base_url
+        } else if let Some(user) = &self.current_user {
+            format!("{base_url}?u={}", user.username)
+        } else {
+            base_url
+        }
+    }
+
     pub(crate) fn copy_current_topic_url(&mut self, cx: &mut Context<Self>) {
         let Some(active) = &self.detail else {
             return;
         };
-        let url = format!("{SITE_ORIGIN}/t/{}/{}", active.data.slug, active.data.id);
+        let url = self.format_share_url(format!(
+            "{SITE_ORIGIN}/t/{}/{}",
+            active.data.slug, active.data.id
+        ));
         cx.write_to_clipboard(ClipboardItem::new_string(url));
-        self.show_notice("已复制当前帖子链接到剪贴板", cx);
+        let label = if self.app_settings.anonymous_share_links {
+            "已复制当前帖子匿名纯净链接"
+        } else {
+            "已复制当前帖子链接到剪贴板"
+        };
+        self.show_notice(label, cx);
     }
 
     pub(crate) fn copy_post_url(&mut self, post_number: u32, cx: &mut Context<Self>) {
         let Some(active) = &self.detail else {
             return;
         };
-        let url = format!(
+        let url = self.format_share_url(format!(
             "{SITE_ORIGIN}/t/{}/{}/{post_number}",
             active.data.slug, active.data.id
-        );
+        ));
         cx.write_to_clipboard(ClipboardItem::new_string(url));
-        self.show_notice(format!("已复制 #{post_number} 楼链接到剪贴板"), cx);
+        let label = if self.app_settings.anonymous_share_links {
+            format!("已复制 #{post_number} 楼匿名纯净链接")
+        } else {
+            format!("已复制 #{post_number} 楼链接到剪贴板")
+        };
+        self.show_notice(label, cx);
     }
 
     fn set_current_user(&mut self, user: Option<CurrentUser>) {
@@ -3675,9 +4373,11 @@ impl WorkspaceView {
                 view.reading_rail_visible = loaded_settings.show_reading_rail;
                 view.app_settings = loaded_settings.clone();
                 view.local_state = loaded_local_state;
+                view.pending_settings_inputs_sync = true;
                 apply_appearance_settings(
                     loaded_settings.dark_mode,
                     loaded_settings.font_preset,
+                    &loaded_settings.custom_font_family,
                     loaded_settings.font_scale_percent,
                     cx,
                 );
@@ -3895,7 +4595,12 @@ impl WorkspaceView {
     }
 
     fn recompute_filtered_indices(&mut self) {
-        self.filtered_indices = filter_loaded_topics(&self.topics, &self.search_query);
+        self.filtered_indices = filter_loaded_topics_with_rules(
+            &self.topics,
+            &self.search_query,
+            &self.app_settings.blocked_keywords,
+            &self.app_settings.blocked_usernames,
+        );
     }
 
     fn category_tuple(&self) -> Option<(u32, String, Option<String>)> {
@@ -4367,7 +5072,10 @@ impl WorkspaceView {
         let Some((topic_id, opened_at, post_numbers)) = self.topic_opened_at.take() else {
             return;
         };
-        if self.current_user.is_none() || !self.client.has_auth_token() || post_numbers.is_empty()
+        if !self.app_settings.auto_report_read_timings
+            || self.current_user.is_none()
+            || !self.client.has_auth_token()
+            || post_numbers.is_empty()
         {
             return;
         }
@@ -4890,13 +5598,7 @@ impl WorkspaceView {
     pub(crate) fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         self.dark_mode = !self.dark_mode;
         self.app_settings.dark_mode = self.dark_mode;
-        apply_appearance_settings(
-            self.dark_mode,
-            self.app_settings.font_preset,
-            self.app_settings.font_scale_percent,
-            cx,
-        );
-        self.persist_settings_async();
+        self.apply_and_persist_appearance(cx);
         cx.notify();
     }
 
@@ -5018,7 +5720,11 @@ impl WorkspaceView {
 }
 
 impl Render for WorkspaceView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_settings_inputs_sync {
+            self.pending_settings_inputs_sync = false;
+            self.sync_settings_inputs(window, cx);
+        }
         let palette = *cx.global::<ClaudePalette>();
         let text_color = cx.theme().foreground;
         let font_family = cx.theme().font_family.clone();
@@ -5077,7 +5783,10 @@ mod tests {
     use linuxdo_core::credentials::StoredCookie;
     use linuxdo_discourse::{SiteCategory, TopicListItem};
 
-    use super::{build_ordered_categories, filter_loaded_topics, merge_cookies_by_name};
+    use super::{
+        build_ordered_categories, filter_loaded_topics, filter_loaded_topics_with_rules,
+        format_keystroke_combo, matches_shortcut_spec, merge_cookies_by_name,
+    };
 
     fn sample_category(
         id: u32,
@@ -5167,6 +5876,30 @@ mod tests {
         assert_eq!(filter_loaded_topics(&topics, "alice"), vec![1]);
         assert_eq!(filter_loaded_topics(&topics, "昵称_alice"), vec![1]);
         assert!(filter_loaded_topics(&topics, "不存在").is_empty());
+
+        let kw = vec!["Claude".to_string()];
+        assert_eq!(
+            filter_loaded_topics_with_rules(&topics, "", &kw, &[]),
+            vec![0]
+        );
+        let users = vec!["@NEO".to_string()];
+        assert_eq!(
+            filter_loaded_topics_with_rules(&topics, "", &[], &users),
+            vec![1]
+        );
+    }
+
+    #[test]
+    fn formats_and_matches_custom_shortcuts() {
+        let ctrl_k = gpui_kit::Keystroke::parse("ctrl-k").expect("解析 ctrl-k");
+        assert_eq!(format_keystroke_combo(&ctrl_k).as_deref(), Some("Ctrl+K"));
+        assert!(matches_shortcut_spec("Ctrl+K", &ctrl_k));
+        assert!(!matches_shortcut_spec("K", &ctrl_k));
+
+        let plain_r = gpui_kit::Keystroke::parse("r").expect("解析 r");
+        assert_eq!(format_keystroke_combo(&plain_r).as_deref(), Some("R"));
+        assert!(matches_shortcut_spec("r", &plain_r));
+        assert!(!matches_shortcut_spec("Ctrl+R", &plain_r));
     }
 
     #[test]

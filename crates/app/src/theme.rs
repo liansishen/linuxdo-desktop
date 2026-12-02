@@ -167,10 +167,28 @@ pub fn init_ui_fonts(cx: &mut App) {
     });
 }
 
-/// 运行时动态切换主题明暗、字体预设与全局字号缩放百分比。
+/// 根据用户偏好与系统字体检测结果解析最终 UI 主字体名。
+pub fn resolve_ui_font_family(
+    font_preset: FontPreset,
+    custom_font_family: &str,
+    detected_wenkai: &str,
+) -> SharedString {
+    let custom = custom_font_family.trim();
+    if !custom.is_empty() {
+        return custom.to_string().into();
+    }
+    match font_preset {
+        FontPreset::WenkaiScreen => detected_wenkai.to_string().into(),
+        FontPreset::YaHei => "Microsoft YaHei UI".into(),
+        FontPreset::SystemDefault => "Segoe UI".into(),
+    }
+}
+
+/// 运行时动态切换主题明暗、字体预设、自定义字体与全局字号缩放百分比。
 pub fn apply_appearance_settings(
     dark: bool,
     font_preset: FontPreset,
+    custom_font_family: &str,
     scale_percent: u16,
     cx: &mut App,
 ) {
@@ -183,11 +201,7 @@ pub fn apply_appearance_settings(
         .map(|cfg| cfg.mono_font.clone())
         .unwrap_or_else(|| "Cascadia Mono".into());
 
-    let ui_font: SharedString = match font_preset {
-        FontPreset::WenkaiScreen => detected_wenkai.clone(),
-        FontPreset::YaHei => "Microsoft YaHei UI".into(),
-        FontPreset::SystemDefault => "Segoe UI".into(),
-    };
+    let ui_font = resolve_ui_font_family(font_preset, custom_font_family, detected_wenkai.as_ref());
     cx.set_global(UiFontConfig {
         ui_font,
         detected_wenkai,
@@ -195,7 +209,7 @@ pub fn apply_appearance_settings(
     });
 
     apply_claude_theme(dark, cx);
-    let scale = f32::from(scale_percent.clamp(80, 140)) / 100.0;
+    let scale = f32::from(scale_percent.clamp(80, 150)) / 100.0;
     Theme::update(cx, |theme| {
         theme.font_size = px(15.5 * scale);
         theme.mono_font_size = px(14.0 * scale);
@@ -386,6 +400,18 @@ mod tests {
         assert_eq!(
             resolve_fallback_wenkai_font(&["Microsoft YaHei UI".to_string()]),
             None
+        );
+    }
+
+    #[test]
+    fn custom_font_overrides_preset_when_non_empty() {
+        assert_eq!(
+            resolve_ui_font_family(FontPreset::YaHei, "  Inter ", "Wenkai Screen").as_ref(),
+            "Inter"
+        );
+        assert_eq!(
+            resolve_ui_font_family(FontPreset::WenkaiScreen, "   ", "LXGW WenKai Screen").as_ref(),
+            "LXGW WenKai Screen"
         );
     }
 }

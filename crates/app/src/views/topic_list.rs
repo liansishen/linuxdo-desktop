@@ -483,18 +483,23 @@ impl WorkspaceView {
         let creation_badge = format_topic_creation_time(&topic.created_at);
         let reply_hot = !dim_read && (has_unread || replies_count >= 15);
 
+        let compact_density = self.app_settings.compact_card_density;
+        let show_avatar = self.app_settings.show_topic_avatar;
+        let show_category = self.app_settings.show_topic_category;
+        let show_tags = self.app_settings.show_topic_tags;
+
         div()
             .w_full()
             .px_2p5()
-            .pb_2()
+            .when(compact_density, |d| d.pb_1p5())
+            .when(!compact_density, |d| d.pb_2p5())
             .child(
                 v_flex()
                     .id(("compact-topic-card", topic_id as usize))
                     .relative()
                     .w_full()
-                    .gap_2()
-                    .px_3()
-                    .py_2p5()
+                    .when(compact_density, |c| c.gap_2().px_3().py_2p5())
+                    .when(!compact_density, |c| c.gap_2p5().px_3p5().py_3p5())
                     .rounded(px(10.))
                     .cursor_pointer()
                     .bg(if is_selected {
@@ -615,24 +620,26 @@ impl WorkspaceView {
                                 }
                             }),
                     )
-                    // 下层：36px 圆形发帖人头像 + 右侧两小行（昵称+时间 / 板块+标签+三项统计）
+                    // 下层：可选 36px 圆形发帖人头像 + 右侧两小行（昵称+时间 / 板块+标签+三项统计）
                     .child(
                         h_flex()
                             .w_full()
                             .items_center()
                             .gap_2p5()
-                            .child(
-                                div()
-                                    .opacity(if dim_read { 0.62 } else { 1.0 })
-                                    .child(render_round_avatar(
-                                        topic.author_avatar_url.as_deref(),
-                                        author_display_name,
-                                        px(36.),
-                                        &palette,
-                                        None,
-                                        false,
-                                    )),
-                            )
+                            .when(show_avatar, |row| {
+                                row.child(
+                                    div()
+                                        .opacity(if dim_read { 0.62 } else { 1.0 })
+                                        .child(render_round_avatar(
+                                            topic.author_avatar_url.as_deref(),
+                                            author_display_name,
+                                            px(36.),
+                                            &palette,
+                                            None,
+                                            false,
+                                        )),
+                                )
+                            })
                             .child(
                                 v_flex()
                                     .flex_1()
@@ -714,42 +721,47 @@ impl WorkspaceView {
                                                     .items_center()
                                                     .gap_1p5()
                                                     .overflow_hidden()
-                                                    .child(
-                                                        h_flex()
-                                                            .items_center()
-                                                            .gap_1()
-                                                            .flex_shrink_0()
-                                                            .child(
-                                                                div()
-                                                                    .w(px(8.))
-                                                                    .h(px(8.))
-                                                                    .rounded(px(2.))
-                                                                    .bg(if dim_read {
-                                                                        category_color.opacity(0.55)
-                                                                    } else {
-                                                                        category_color
-                                                                    }),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .text_size(px(12.5))
-                                                                    .text_color(if dim_read {
-                                                                        palette.text_muted
-                                                                    } else {
-                                                                        palette.text_secondary
-                                                                    })
-                                                                    .child(category_name),
-                                                            ),
-                                                    )
-                                                    .children(topic.tags.iter().take(4).map(
-                                                        |tag| {
-                                                            div()
+                                                    .when(show_category, |row| {
+                                                        row.child(
+                                                            h_flex()
+                                                                .items_center()
+                                                                .gap_1()
                                                                 .flex_shrink_0()
-                                                                .text_size(px(12.5))
-                                                                .text_color(palette.text_muted)
-                                                                .child(format!("#{tag}"))
-                                                        },
-                                                    )),
+                                                                .child(
+                                                                    div()
+                                                                        .w(px(8.))
+                                                                        .h(px(8.))
+                                                                        .rounded(px(2.))
+                                                                        .bg(if dim_read {
+                                                                            category_color
+                                                                                .opacity(0.55)
+                                                                        } else {
+                                                                            category_color
+                                                                        }),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(12.5))
+                                                                        .text_color(if dim_read {
+                                                                            palette.text_muted
+                                                                        } else {
+                                                                            palette.text_secondary
+                                                                        })
+                                                                        .child(category_name),
+                                                                ),
+                                                        )
+                                                    })
+                                                    .when(show_tags, |row| {
+                                                        row.children(topic.tags.iter().take(4).map(
+                                                            |tag| {
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .text_size(px(12.5))
+                                                                    .text_color(palette.text_muted)
+                                                                    .child(format!("#{tag}"))
+                                                            },
+                                                        ))
+                                                    }),
                                             )
                                             .child(
                                                 h_flex()
