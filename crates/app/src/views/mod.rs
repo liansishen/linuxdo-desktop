@@ -165,6 +165,24 @@ impl WorkspaceView {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.refresh_active_tab(cx);
                                 })),
+                        )
+                        .child(
+                            Button::new("titlebar-theme-btn")
+                                .ghost()
+                                .small()
+                                .icon(if self.dark_mode {
+                                    IconName::Sun
+                                } else {
+                                    IconName::Moon
+                                })
+                                .tooltip(if self.dark_mode {
+                                    "切换为浅色主题"
+                                } else {
+                                    "切换为深色主题"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_theme(cx);
+                                })),
                         ),
                 ),
         )

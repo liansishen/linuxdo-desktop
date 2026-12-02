@@ -87,18 +87,21 @@ impl WorkspaceView {
                         }),
                     ))
                     .child(self.render_rail_action_button(
-                        "rail-notifications-btn",
-                        LucideIcon::Bell,
-                        "通知中心",
-                        self.notifications_panel.open,
-                        if self.unread_notifications_count > 0 {
-                            RailBadge::Count(self.unread_notifications_count)
-                        } else {
-                            RailBadge::None
+                        "rail-downloads-btn",
+                        LucideIcon::Download,
+                        "下载管理",
+                        self.downloads_overlay.open,
+                        {
+                            let n = self.active_downloads_count();
+                            if n > 0 {
+                                RailBadge::Count(n)
+                            } else {
+                                RailBadge::None
+                            }
                         },
                         palette,
                         cx.listener(|view, _, _, cx| {
-                            view.open_notifications_panel(cx);
+                            view.open_downloads_overlay(cx);
                         }),
                     ))
                     .child(self.render_rail_action_button(
@@ -171,11 +174,32 @@ impl WorkspaceView {
                     .h(px(1.))
                     .bg(palette.border),
             )
-            // 底部固定操作区：设置 / 下载管理 / 过 CF 盾 / 亮暗主题 / 个人与登录入口
+            // 底部固定操作区：从上到下依次为 盾 / 通知 / 设置 / 头像（即从下到上：头像 / 设置 / 通知 / 盾）
             .child(
                 v_flex()
                     .px_2()
                     .gap_1()
+                    .child(self.render_rail_cf_button(
+                        is_auto_verifying,
+                        has_cf_alert,
+                        palette,
+                        cx,
+                    ))
+                    .child(self.render_rail_action_button(
+                        "rail-notifications-btn",
+                        LucideIcon::Bell,
+                        "通知中心",
+                        self.notifications_panel.open,
+                        if self.unread_notifications_count > 0 {
+                            RailBadge::Count(self.unread_notifications_count)
+                        } else {
+                            RailBadge::None
+                        },
+                        palette,
+                        cx.listener(|view, _, _, cx| {
+                            view.open_notifications_panel(cx);
+                        }),
+                    ))
                     .child(self.render_rail_action_button(
                         "rail-settings-btn",
                         IconName::Settings,
@@ -185,49 +209,6 @@ impl WorkspaceView {
                         palette,
                         cx.listener(|view, _, _, cx| {
                             view.open_settings_panel(cx);
-                        }),
-                    ))
-                    .child(self.render_rail_action_button(
-                        "rail-downloads-btn",
-                        LucideIcon::Download,
-                        "下载管理",
-                        self.downloads_overlay.open,
-                        {
-                            let n = self.active_downloads_count();
-                            if n > 0 {
-                                RailBadge::Count(n)
-                            } else {
-                                RailBadge::None
-                            }
-                        },
-                        palette,
-                        cx.listener(|view, _, _, cx| {
-                            view.open_downloads_overlay(cx);
-                        }),
-                    ))
-                    .child(self.render_rail_cf_button(
-                        is_auto_verifying,
-                        has_cf_alert,
-                        palette,
-                        cx,
-                    ))
-                    .child(self.render_rail_action_button(
-                        "rail-theme-btn",
-                        if self.dark_mode {
-                            IconName::Sun
-                        } else {
-                            IconName::Moon
-                        },
-                        if self.dark_mode {
-                            "切换暖羊皮"
-                        } else {
-                            "切换暖炭黑"
-                        },
-                        false,
-                        RailBadge::None,
-                        palette,
-                        cx.listener(|view, _, _, cx| {
-                            view.toggle_theme(cx);
                         }),
                     ))
                     .child(self.render_rail_account_button(

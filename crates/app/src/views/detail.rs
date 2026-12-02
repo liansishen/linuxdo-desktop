@@ -1554,10 +1554,44 @@ impl WorkspaceView {
                                                             .child(author_display_name.to_string()),
                                                     )
                                                     .child(
-                                                        div()
-                                                            .text_size(px(12.5))
-                                                            .text_color(palette.text_muted)
-                                                            .child(format!("@{}", post.username)),
+                                                        h_flex()
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .flex_wrap()
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(12.5))
+                                                                    .text_color(palette.text_muted)
+                                                                    .child(format!(
+                                                                        "@{}",
+                                                                        post.username
+                                                                    )),
+                                                            )
+                                                            .when_some(
+                                                                post.ios_device_name.as_ref(),
+                                                                |row, dev| {
+                                                                    row.child(
+                                                                        h_flex()
+                                                                            .items_center()
+                                                                            .gap_1()
+                                                                            .px_1p5()
+                                                                            .py(px(1.))
+                                                                            .rounded(px(4.))
+                                                                            .bg(palette.surface1)
+                                                                            .text_size(px(11.))
+                                                                            .text_color(
+                                                                                palette.text_muted,
+                                                                            )
+                                                                            .child(
+                                                                                Icon::new(
+                                                                                    LucideIcon::Smartphone,
+                                                                                )
+                                                                                .size(px(11.)),
+                                                                            )
+                                                                            .child(dev.clone()),
+                                                                    )
+                                                                },
+                                                            ),
                                                     ),
                                             ),
                                     )
@@ -1587,24 +1621,6 @@ impl WorkspaceView {
                                                 .text_size(px(11.5))
                                                 .text_color(palette.success)
                                                 .child("解决方案"),
-                                        )
-                                    })
-                                    .when_some(post.ios_device_name.as_ref(), |row, dev| {
-                                        row.child(
-                                            h_flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .px_1p5()
-                                                .py(px(1.))
-                                                .rounded(px(4.))
-                                                .bg(palette.surface1)
-                                                .text_size(px(11.5))
-                                                .text_color(palette.text_muted)
-                                                .child(
-                                                    Icon::new(LucideIcon::Smartphone)
-                                                        .size(px(11.5)),
-                                                )
-                                                .child(dev.clone()),
                                         )
                                     }),
                             )
@@ -2252,9 +2268,12 @@ impl WorkspaceView {
                                     ),
                             )
                     })
-                    // 3.5 Boost 微反应气泡列表
+                    // 3.5 Boost 微反应气泡列表（仅显示头像 + 反应文本，悬停 400ms 弹出用户资料卡片）
                     .when(!post.boosts.is_empty(), |post_col| {
                         let weak_del_base = weak_boost_del.clone();
+                        let weak_hover_base = weak_view.clone();
+                        let weak_click_base = weak_view.clone();
+                        let boost_bounds_base = self.boost_chip_bounds.clone();
                         post_col.child(
                             h_flex()
                                 .flex_wrap()
@@ -2262,12 +2281,13 @@ impl WorkspaceView {
                                 .pt_0p5()
                                 .children(post.boosts.iter().enumerate().map(|(b_idx, boost)| {
                                     let boost_id = boost.id;
-                                    let boost_name = boost
+                                    let boost_display = boost
                                         .name
                                         .as_deref()
                                         .map(str::trim)
                                         .filter(|s| !s.is_empty())
-                                        .unwrap_or(&boost.username);
+                                        .unwrap_or(&boost.username)
+                                        .to_string();
                                     let text = {
                                         let plain = strip_html_plain_text(&boost.cooked);
                                         if plain.trim().is_empty() {
@@ -2276,62 +2296,124 @@ impl WorkspaceView {
                                             plain.trim().to_string()
                                         }
                                     };
+                                    let boost_uname_hover = boost.username.clone();
+                                    let boost_uname_click = boost.username.clone();
+                                    let boost_display_hover = boost_display.clone();
+                                    let boost_avatar_hover = boost.avatar_url.clone();
+                                    let bounds_for_paint = boost_bounds_base.clone();
+                                    let bounds_for_hover = boost_bounds_base.clone();
+                                    let weak_hover_chip = weak_hover_base.clone();
+                                    let weak_click_chip = weak_click_base.clone();
                                     let weak_del = weak_del_base.clone();
-                                    h_flex()
-                                        .id(("post-boost-chip", post_id_usize * 100 + b_idx))
-                                        .items_center()
-                                        .gap_1p5()
-                                        .px_2p5()
-                                        .py(px(3.))
-                                        .rounded_full()
-                                        .bg(palette.surface1)
-                                        .border_1()
-                                        .border_color(palette.border.opacity(0.85))
-                                        .child(render_round_avatar(
-                                            boost.avatar_url.as_deref(),
-                                            boost_name,
-                                            px(16.),
-                                            palette,
-                                            None,
-                                            false,
-                                        ))
-                                        .child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .font_semibold()
-                                                .text_color(palette.text_secondary)
-                                                .child(boost_name.to_string()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(12.))
-                                                .text_color(palette.text_primary)
-                                                .child(text),
-                                        )
-                                        .when(boost.can_delete, |chip| {
-                                            chip.child(
-                                                div()
-                                                    .id((
-                                                        "post-boost-del",
-                                                        post_id_usize * 100 + b_idx,
-                                                    ))
-                                                    .pl_1()
-                                                    .cursor_pointer()
-                                                    .tooltip(build_text_tooltip("删除此 Boost"))
-                                                    .text_color(palette.text_muted)
-                                                    .hover(|s| s.text_color(palette.error))
-                                                    .on_click(move |_, _, cx| {
-                                                        let _ = weak_del.update(cx, |view, cx| {
-                                                            view.delete_post_boost(
-                                                                post_id, boost_id, cx,
-                                                            );
-                                                        });
-                                                    })
-                                                    .child(
-                                                        Icon::new(LucideIcon::Trash).size(px(12.)),
-                                                    ),
-                                            )
+
+                                    div()
+                                        .on_children_prepainted(move |bounds, _, _| {
+                                            if let Some(b) = bounds.first().copied() {
+                                                bounds_for_paint.borrow_mut().insert(boost_id, b);
+                                            }
                                         })
+                                        .child(
+                                            h_flex()
+                                                .id((
+                                                    "post-boost-chip",
+                                                    post_id_usize * 100 + b_idx,
+                                                ))
+                                                .items_center()
+                                                .gap_1p5()
+                                                .px_2p5()
+                                                .py(px(3.))
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .bg(palette.surface1)
+                                                .border_1()
+                                                .border_color(palette.border.opacity(0.85))
+                                                .hover(|s| {
+                                                    s.bg(palette.surface2)
+                                                        .border_color(palette.border_strong)
+                                                })
+                                                .on_hover(move |hovered, _, cx| {
+                                                    let anchor_bounds = bounds_for_hover
+                                                        .borrow()
+                                                        .get(&boost_id)
+                                                        .copied()
+                                                        .unwrap_or_default();
+                                                    let uname = boost_uname_hover.clone();
+                                                    let disp = boost_display_hover.clone();
+                                                    let avatar = boost_avatar_hover.clone();
+                                                    let _ = weak_hover_chip.update(cx, |view, cx| {
+                                                        view.on_boost_chip_hover(
+                                                            boost_id,
+                                                            topic_id,
+                                                            uname,
+                                                            disp,
+                                                            avatar,
+                                                            anchor_bounds,
+                                                            *hovered,
+                                                            cx,
+                                                        );
+                                                    });
+                                                })
+                                                .on_click(move |_, _, cx| {
+                                                    let uname = boost_uname_click.clone();
+                                                    let _ = weak_click_chip.update(cx, |view, cx| {
+                                                        view.close_boost_hover_card(cx);
+                                                        view.open_user_card(
+                                                            uname,
+                                                            Some(topic_id),
+                                                            cx,
+                                                        );
+                                                    });
+                                                })
+                                                .child(render_round_avatar(
+                                                    boost.avatar_url.as_deref(),
+                                                    &boost_display,
+                                                    px(16.),
+                                                    palette,
+                                                    None,
+                                                    false,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.))
+                                                        .text_color(palette.text_primary)
+                                                        .child(text),
+                                                )
+                                                .when(boost.can_delete, |chip| {
+                                                    chip.child(
+                                                        div()
+                                                            .id((
+                                                                "post-boost-del",
+                                                                post_id_usize * 100 + b_idx,
+                                                            ))
+                                                            .pl_1()
+                                                            .cursor_pointer()
+                                                            .tooltip(build_text_tooltip(
+                                                                "删除此 Boost",
+                                                            ))
+                                                            .text_color(palette.text_muted)
+                                                            .hover(|s| s.text_color(palette.error))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                |_, _, cx| cx.stop_propagation(),
+                                                            )
+                                                            .on_click(move |_, _, cx| {
+                                                                cx.stop_propagation();
+                                                                let _ = weak_del.update(
+                                                                    cx,
+                                                                    |view, cx| {
+                                                                        view.delete_post_boost(
+                                                                            post_id, boost_id, cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            })
+                                                            .child(
+                                                                Icon::new(LucideIcon::Trash)
+                                                                    .size(px(12.)),
+                                                            ),
+                                                    )
+                                                }),
+                                        )
                                 })),
                         )
                     })

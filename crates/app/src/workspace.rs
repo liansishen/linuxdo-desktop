@@ -743,6 +743,20 @@ pub(crate) struct UserCardOverlayState {
     pub req_gen: u64,
 }
 
+/// Boost 胶囊 400ms 悬停弹出的轻量用户信息卡片状态。
+#[derive(Clone, Debug)]
+pub(crate) struct BoostHoverCardState {
+    pub boost_id: i64,
+    pub topic_id: u64,
+    pub username: String,
+    pub fallback_display_name: String,
+    pub fallback_avatar_url: Option<String>,
+    pub anchor_bounds: Bounds<Pixels>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub card: Option<UserCardInfo>,
+}
+
 /// 书签定时提醒预设选项。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum BookmarkReminderPreset {
@@ -1676,6 +1690,12 @@ pub struct WorkspaceView {
     pub(crate) reaction_popup_hovered: bool,
     reaction_hover_gen: u64,
     pub(crate) reaction_btn_bounds: Rc<RefCell<HashMap<u64, Bounds<Pixels>>>>,
+    pub(crate) boost_hover_card: Option<BoostHoverCardState>,
+    pub(crate) boost_chip_hovered: Option<i64>,
+    pub(crate) boost_popup_hovered: bool,
+    boost_hover_gen: u64,
+    pub(crate) boost_chip_bounds: Rc<RefCell<HashMap<i64, Bounds<Pixels>>>>,
+    pub(crate) user_card_cache: HashMap<String, UserCardInfo>,
     pub(crate) expanded_post_images: HashSet<u64>,
     pub(crate) expanded_post_replies: HashMap<u64, Vec<TopicPost>>,
     pub(crate) loading_post_replies: HashSet<u64>,
@@ -2223,6 +2243,12 @@ impl WorkspaceView {
             reaction_popup_hovered: false,
             reaction_hover_gen: 0,
             reaction_btn_bounds: Rc::new(RefCell::new(HashMap::new())),
+            boost_hover_card: None,
+            boost_chip_hovered: None,
+            boost_popup_hovered: false,
+            boost_hover_gen: 0,
+            boost_chip_bounds: Rc::new(RefCell::new(HashMap::new())),
+            user_card_cache: HashMap::new(),
             expanded_post_images: HashSet::new(),
             expanded_post_replies: HashMap::new(),
             loading_post_replies: HashSet::new(),
@@ -2710,10 +2736,7 @@ impl WorkspaceView {
             self.chat_overlay.open = false;
             self.message_bus.set_chat_channel(None);
         }
-        self.hover_reaction_picker = None;
-        self.reaction_btn_hovered = None;
-        self.reaction_popup_hovered = false;
-        self.reaction_hover_gen = self.reaction_hover_gen.wrapping_add(1);
+        self.clear_hover_overlays();
         self.post_more_menu = None;
         self.post_context_menu = None;
         self.flag_post_dialog = None;
@@ -5846,10 +5869,7 @@ impl WorkspaceView {
             self.record_nav_snapshot();
         }
         self.save_active_tab_scroll_and_cache();
-        self.hover_reaction_picker = None;
-        self.reaction_btn_hovered = None;
-        self.reaction_popup_hovered = false;
-        self.reaction_hover_gen = self.reaction_hover_gen.wrapping_add(1);
+        self.clear_hover_overlays();
         self.post_more_menu = None;
         self.post_context_menu = None;
         self.flag_post_dialog = None;
@@ -5857,6 +5877,7 @@ impl WorkspaceView {
         self.expanded_post_replies.clear();
         self.loading_post_replies.clear();
         self.reaction_btn_bounds.borrow_mut().clear();
+        self.boost_chip_bounds.borrow_mut().clear();
 
         match kind {
             WorkspaceTabKind::Topic(topic_id) => {
@@ -8381,6 +8402,157 @@ impl WorkspaceView {
         }
     }
 
+    pub(crate) fn clear_hover_overlays(&mut self) {
+        self.hover_reaction_picker = None;
+        self.reaction_btn_hovered = None;
+        self.reaction_popup_hovered = false;
+        self.reaction_hover_gen = self.reaction_hover_gen.wrapping_add(1);
+        self.boost_hover_card = None;
+        self.boost_chip_hovered = None;
+        self.boost_popup_hovered = false;
+        self.boost_hover_gen = self.boost_hover_gen.wrapping_add(1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn on_boost_chip_hover(
+        &mut self,
+        boost_id: i64,
+        topic_id: u64,
+        username: String,
+        fallback_display_name: String,
+        fallback_avatar_url: Option<String>,
+        anchor_bounds: Bounds<Pixels>,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.boost_hover_gen = self.boost_hover_gen.wrapping_add(1);
+        let gen_id = self.boost_hover_gen;
+        if hovered {
+            self.boost_chip_hovered = Some(boost_id);
+            if let Some(open) = self.boost_hover_card.as_mut()
+                && open.boost_id == boost_id
+            {
+                open.anchor_bounds = anchor_bounds;
+                return;
+            }
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(400))
+                    .await;
+                let fetch_ctx = this
+                    .update(cx, |view, cx| {
+                        if view.boost_hover_gen != gen_id
+                            || view.boost_chip_hovered != Some(boost_id)
+                            || view.timeline_scrub_drag
+                        {
+                            return None;
+                        }
+                        view.post_more_menu = None;
+                        let key = username.to_ascii_lowercase();
+                        let cached = view.user_card_cache.get(&key).cloned();
+                        let needs_fetch = cached.is_none();
+                        view.boost_hover_card = Some(BoostHoverCardState {
+                            boost_id,
+                            topic_id,
+                            username: username.clone(),
+                            fallback_display_name,
+                            fallback_avatar_url,
+                            anchor_bounds,
+                            loading: needs_fetch,
+                            error: None,
+                            card: cached,
+                        });
+                        cx.notify();
+                        if needs_fetch {
+                            Some((view.client.clone(), view.tokio_rt.clone(), username))
+                        } else {
+                            None
+                        }
+                    })
+                    .ok()
+                    .flatten();
+
+                let Some((client, tokio_rt, target_uname)) = fetch_ctx else {
+                    return;
+                };
+                let res = spawn_tokio(&tokio_rt, async move {
+                    client.fetch_user_card(&target_uname, Some(topic_id)).await
+                })
+                .await
+                .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+                let _ = this.update(cx, |view, cx| {
+                    if let Ok(ref info) = res {
+                        view.user_card_cache
+                            .insert(info.username.to_ascii_lowercase(), info.clone());
+                    }
+                    let Some(hover_state) = view.boost_hover_card.as_mut() else {
+                        return;
+                    };
+                    if hover_state.boost_id != boost_id {
+                        return;
+                    }
+                    hover_state.loading = false;
+                    match res {
+                        Ok(info) => hover_state.card = Some(info),
+                        Err(err) => hover_state.error = Some(err.to_string()),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        } else if self.boost_chip_hovered == Some(boost_id) {
+            self.boost_chip_hovered = None;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.boost_hover_gen == gen_id
+                        && !view.boost_popup_hovered
+                        && view.boost_chip_hovered.is_none()
+                        && view.boost_hover_card.take().is_some()
+                    {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub(crate) fn on_boost_popup_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        self.boost_popup_hovered = hovered;
+        self.boost_hover_gen = self.boost_hover_gen.wrapping_add(1);
+        let gen_id = self.boost_hover_gen;
+        if !hovered && self.boost_chip_hovered.is_none() {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.boost_hover_gen == gen_id
+                        && !view.boost_popup_hovered
+                        && view.boost_chip_hovered.is_none()
+                        && view.boost_hover_card.take().is_some()
+                    {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub(crate) fn close_boost_hover_card(&mut self, cx: &mut Context<Self>) {
+        self.boost_chip_hovered = None;
+        self.boost_popup_hovered = false;
+        self.boost_hover_gen = self.boost_hover_gen.wrapping_add(1);
+        if self.boost_hover_card.take().is_some() {
+            cx.notify();
+        }
+    }
+
     pub(crate) fn toggle_post_images(&mut self, post_id: u64, cx: &mut Context<Self>) {
         if !self.expanded_post_images.insert(post_id) {
             self.expanded_post_images.remove(&post_id);
@@ -8463,9 +8635,7 @@ impl WorkspaceView {
     ) {
         self.tab_context_menu = None;
         self.rail_cat_context_menu = None;
-        self.hover_reaction_picker = None;
-        self.reaction_btn_hovered = None;
-        self.reaction_popup_hovered = false;
+        self.clear_hover_overlays();
         self.post_more_menu = Some((post_id, post_number, position));
         cx.notify();
     }
@@ -8755,9 +8925,7 @@ impl WorkspaceView {
         self.tab_context_menu = None;
         self.rail_cat_context_menu = None;
         self.post_more_menu = None;
-        self.hover_reaction_picker = None;
-        self.reaction_btn_hovered = None;
-        self.reaction_popup_hovered = false;
+        self.clear_hover_overlays();
         let normalized = selected_text
             .trim()
             .chars()
@@ -9086,10 +9254,7 @@ impl WorkspaceView {
         if !self.require_login("点赞与表情回应", cx) {
             return;
         }
-        self.hover_reaction_picker = None;
-        self.reaction_btn_hovered = None;
-        self.reaction_popup_hovered = false;
-        self.reaction_hover_gen = self.reaction_hover_gen.wrapping_add(1);
+        self.clear_hover_overlays();
         let Some(active) = self.detail.as_mut() else {
             return;
         };
@@ -11030,10 +11195,7 @@ impl WorkspaceView {
             self.ai_summary_error = None;
             self.message_bus.set_ai_summary_topic(None);
         }
-        self.hover_reaction_picker = None;
-        self.reaction_btn_hovered = None;
-        self.reaction_popup_hovered = false;
-        self.reaction_hover_gen = self.reaction_hover_gen.wrapping_add(1);
+        self.clear_hover_overlays();
         self.post_more_menu = None;
         self.post_context_menu = None;
         self.flag_post_dialog = None;
@@ -11045,6 +11207,7 @@ impl WorkspaceView {
         self.revealed_spoiler_blocks.clear();
         self.poll_pending_selections.clear();
         self.reaction_btn_bounds.borrow_mut().clear();
+        self.boost_chip_bounds.borrow_mut().clear();
         self.pending_live_posts = None;
         self.live_post_batch_gen = self.live_post_batch_gen.wrapping_add(1);
         self.jump_req_gen = self.jump_req_gen.wrapping_add(1);

@@ -17,14 +17,15 @@ use gpui_kit::{
 use linuxdo_discourse::{DEFAULT_FLAG_REASONS, TopicFeedFilter};
 
 use super::{
-    components::{build_text_tooltip, render_category_mark_or_square},
+    components::{build_text_tooltip, render_category_mark_or_square, render_round_avatar},
     detail::{QUICK_REACTIONS, render_reaction_glyph},
 };
 use crate::{
     crypto_toolbox::CryptoAlgorithmKind,
     theme::{ClaudePalette, resolve_category_color},
     workspace::{
-        OrderedCategory, PostContextMenuState, ToastLevel, WorkspaceTabKind, WorkspaceView,
+        BoostHoverCardState, OrderedCategory, PostContextMenuState, ToastLevel, WorkspaceTabKind,
+        WorkspaceView,
     },
 };
 
@@ -121,6 +122,16 @@ impl WorkspaceView {
             layers.push(self.render_hover_reaction_picker_overlay(
                 post_id,
                 btn_bounds,
+                overlay_w,
+                overlay_h,
+                &palette,
+                cx,
+            ));
+        }
+
+        if let Some(boost_hover) = self.boost_hover_card.as_ref() {
+            layers.push(self.render_boost_hover_card_overlay(
+                boost_hover,
                 overlay_w,
                 overlay_h,
                 &palette,
@@ -999,6 +1010,237 @@ impl WorkspaceView {
             .top(top)
             .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
                 view.on_reaction_popup_hover(*hovered, cx);
+            }));
+        if place_above {
+            base_wrap.pb(px(BRIDGE_H)).child(card).into_any_element()
+        } else {
+            base_wrap.pt(px(BRIDGE_H)).child(card).into_any_element()
+        }
+    }
+
+    /// Boost 胶囊悬停 400ms 后弹出的轻量用户信息卡片浮层（带防断触热区，移入保持显示）。
+    fn render_boost_hover_card_overlay(
+        &self,
+        state: &BoostHoverCardState,
+        overlay_w: f32,
+        overlay_h: f32,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        const TITLE_BAR_OFFSET: f32 = 34.0;
+        const CARD_W: f32 = 304.0;
+        const EST_CARD_H: f32 = 176.0;
+        const BRIDGE_H: f32 = 10.0;
+
+        let anchor_top = f32::from(state.anchor_bounds.origin.y) - TITLE_BAR_OFFSET;
+        let anchor_bottom = f32::from(state.anchor_bounds.bottom()) - TITLE_BAR_OFFSET;
+        let anchor_left = f32::from(state.anchor_bounds.origin.x);
+        let place_above = anchor_top >= (EST_CARD_H + 14.0)
+            && (overlay_h - anchor_bottom) < (EST_CARD_H + 14.0);
+        let max_left = (overlay_w - CARD_W - 12.0).max(12.0);
+        let max_top = (overlay_h - EST_CARD_H - BRIDGE_H - 8.0).max(6.0);
+        let left = px(anchor_left.clamp(12.0, max_left));
+        let top = if place_above {
+            px((anchor_top - EST_CARD_H - BRIDGE_H + 2.0).clamp(6.0, max_top))
+        } else {
+            px((anchor_bottom - 2.0).clamp(6.0, max_top))
+        };
+
+        let card_info = state.card.as_ref();
+        let display_name = card_info
+            .and_then(|c| c.name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| state.fallback_display_name.clone());
+        let avatar_url = card_info
+            .and_then(|c| c.avatar_url.clone())
+            .or_else(|| state.fallback_avatar_url.clone());
+        let uname = state.username.clone();
+        let topic_id = state.topic_id;
+
+        let body = if state.loading && card_info.is_none() {
+            h_flex()
+                .py_2()
+                .items_center()
+                .gap_2()
+                .text_size(px(12.))
+                .text_color(palette.text_muted)
+                .child(Icon::new(IconName::LoaderCircle).size(px(14.)))
+                .child("正在加载用户卡片...")
+                .into_any_element()
+        } else if let Some(info) = card_info {
+            let read_hours = info.time_read / 3600;
+            let read_mins = (info.time_read % 3600) / 60;
+            let read_text = if read_hours > 0 {
+                format!("{read_hours}h")
+            } else {
+                format!("{read_mins}m")
+            };
+            v_flex()
+                .gap_2()
+                .when_some(
+                    info.bio_excerpt
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                    |col, bio| {
+                        col.child(
+                            div()
+                                .px_2()
+                                .py_1p5()
+                                .rounded(px(8.))
+                                .bg(palette.background)
+                                .border_1()
+                                .border_color(palette.border.opacity(0.6))
+                                .text_size(px(12.))
+                                .line_height(px(17.))
+                                .text_color(palette.text_secondary)
+                                .child(bio.to_string()),
+                        )
+                    },
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .flex_wrap()
+                        .text_size(px(11.5))
+                        .text_color(palette.text_muted)
+                        .child(format!("徽章 {}", info.badge_count))
+                        .child("·")
+                        .child(format!("阅读 {read_text}"))
+                        .when_some(info.topic_post_count, |row, cnt| {
+                            row.child("·").child(format!("本帖 {cnt} 层"))
+                        })
+                        .when(info.is_followed, |row| {
+                            row.child("·").child(
+                                div()
+                                    .text_color(palette.accent)
+                                    .font_medium()
+                                    .child("已关注"),
+                            )
+                        }),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .text_size(px(12.))
+                .text_color(palette.text_muted)
+                .child(
+                    state
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "点击打开完整用户资料".to_string()),
+                )
+                .into_any_element()
+        };
+
+        let card = v_flex()
+            .id("boost-hover-card-body")
+            .w(px(CARD_W))
+            .p_3()
+            .gap_2p5()
+            .rounded(px(12.))
+            .bg(palette.surface1)
+            .border_1()
+            .border_color(palette.border_strong)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2p5()
+                            .min_w_0()
+                            .flex_1()
+                            .child(render_round_avatar(
+                                avatar_url.as_deref(),
+                                &display_name,
+                                px(38.),
+                                palette,
+                                Some(palette.accent.opacity(0.45)),
+                                false,
+                            ))
+                            .child(
+                                v_flex()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .gap(px(2.))
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(13.5))
+                                                    .font_semibold()
+                                                    .text_color(palette.text_primary)
+                                                    .child(display_name),
+                                            )
+                                            .when_some(card_info.map(|c| c.trust_level), |row, tl| {
+                                                row.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px_1p5()
+                                                        .py(px(0.5))
+                                                        .rounded_full()
+                                                        .bg(palette.accent_soft)
+                                                        .text_size(px(10.5))
+                                                        .font_semibold()
+                                                        .text_color(palette.accent)
+                                                        .child(format!("TL{tl}")),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(11.5))
+                                            .text_color(palette.text_muted)
+                                            .child(format!("@{}", state.username)),
+                                    )
+                                    .when_some(
+                                        card_info
+                                            .and_then(|c| c.title.as_deref())
+                                            .filter(|s| !s.trim().is_empty()),
+                                        |col, title| {
+                                            col.child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(11.))
+                                                    .text_color(palette.accent)
+                                                    .child(title.to_string()),
+                                            )
+                                        },
+                                    ),
+                            ),
+                    )
+                    .child(
+                        Button::new("boost-hover-open-profile-btn")
+                            .ghost()
+                            .small()
+                            .label("详情")
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.close_boost_hover_card(cx);
+                                view.open_user_card(uname.clone(), Some(topic_id), cx);
+                            })),
+                    ),
+            )
+            .child(body);
+
+        let base_wrap = div()
+            .id("boost-hover-card-host")
+            .occlude()
+            .absolute()
+            .left(left)
+            .top(top)
+            .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
+                view.on_boost_popup_hover(*hovered, cx);
             }));
         if place_above {
             base_wrap.pb(px(BRIDGE_H)).child(card).into_any_element()

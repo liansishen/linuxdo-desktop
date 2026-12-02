@@ -317,6 +317,10 @@ impl WorkspaceView {
         if uname.is_empty() {
             return;
         }
+        let cached = self
+            .user_card_cache
+            .get(&uname.to_ascii_lowercase())
+            .cloned();
         let req_gen = self
             .user_card_overlay
             .as_ref()
@@ -324,9 +328,9 @@ impl WorkspaceView {
 
         self.user_card_overlay = Some(UserCardOverlayState {
             username: uname.clone(),
-            loading: true,
+            loading: cached.is_none(),
             error: None,
-            card: None,
+            card: cached.clone(),
             follow_in_flight: false,
             req_gen,
         });
@@ -342,6 +346,10 @@ impl WorkspaceView {
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
+                if let Ok(ref info) = res {
+                    view.user_card_cache
+                        .insert(info.username.to_ascii_lowercase(), info.clone());
+                }
                 let Some(card_state) = view.user_card_overlay.as_mut() else {
                     return;
                 };
@@ -354,7 +362,9 @@ impl WorkspaceView {
                         card_state.card = Some(info);
                     }
                     Err(err) => {
-                        card_state.error = Some(err.to_string());
+                        if card_state.card.is_none() {
+                            card_state.error = Some(err.to_string());
+                        }
                         if matches!(err, DiscourseError::CfChallenge { .. }) {
                             view.handle_discourse_error(&err, cx);
                         }
