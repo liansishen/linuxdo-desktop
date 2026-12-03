@@ -1,6 +1,6 @@
 //! 真实 Discourse REST API 数据模型与容错反序列化实现。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -639,7 +639,7 @@ pub struct TopicParticipant {
 }
 
 /// 真实话题详情载荷（含楼层流 `stream_post_ids` 与已加载楼层）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TopicDetailData {
     pub id: u64,
     pub title: String,
@@ -678,6 +678,12 @@ pub struct TopicDetailData {
     pub tags: Vec<String>,
     pub stream_post_ids: Vec<u64>,
     pub posts: Vec<TopicPost>,
+    /// 是否为 Discourse 大主题（服务端可省略完整 `stream` 数组，仅返回 `isMegaTopic` 与 `lastId`）。
+    #[serde(default)]
+    pub is_mega_topic: bool,
+    /// 权威楼层流末尾 Post ID（大主题取自 `post_stream.lastId`，常规主题在省略 `lastId` 时回落为 `stream_post_ids.last()`）。
+    #[serde(default)]
+    pub stream_last_id: Option<u64>,
 }
 
 /// 无副作用只读对账用的单楼层轻量快照（来自 `/posts/{post_id}.json` 或话题流附带楼层）。
@@ -700,6 +706,12 @@ pub struct ReadonlyTopicStreamSnapshot {
     pub stream_post_ids: Vec<u64>,
     pub highest_post_number: u32,
     pub posts: Vec<ReadonlyPostSnapshot>,
+    /// 是否为 Discourse 大主题（允许省略完整 `stream` 数组）。
+    #[serde(default)]
+    pub is_mega_topic: bool,
+    /// 权威楼层流末尾 Post ID（大主题取自 `post_stream.lastId`，常规主题回落为 `stream_post_ids.last()`）。
+    #[serde(default)]
+    pub stream_last_id: Option<u64>,
 }
 
 fn default_notification_level() -> u8 {
@@ -920,6 +932,33 @@ pub struct MessageBusEvent {
     /// 发起本次长轮询时的会话/切站世代快照（用于核验事件是否仍属于当前会话）。
     #[serde(default)]
     pub session_epoch: u64,
+}
+
+/// MessageBus 个人通知频道首次从 `-1` 确立基线游标时的内部合成事件频道名。
+pub const MESSAGE_BUS_CURSOR_ESTABLISHED_CHANNEL: &str =
+    "/__linuxdo_desktop/cursor_established";
+
+/// MessageBus 个人通知频道首次从 `-1` 确立基线游标时的内部合成事件载荷。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MessageBusCursorEstablishedPayload {
+    #[serde(default)]
+    pub site_origin: String,
+    #[serde(default)]
+    pub user_id: Option<u64>,
+    #[serde(default)]
+    pub session_epoch: u64,
+    #[serde(default)]
+    pub credential_epoch: u64,
+    /// 本次从 `< 0` 推进到 `>= 0` 的个人频道及其已确立基线游标映射。
+    #[serde(default)]
+    pub cursors: BTreeMap<String, i64>,
+}
+
+/// 解析 `/__linuxdo_desktop/cursor_established` 内部合成事件载荷。
+pub fn parse_message_bus_cursor_established_payload(
+    data: &serde_json::Value,
+) -> Result<MessageBusCursorEstablishedPayload, serde_json::Error> {
+    serde_json::from_value(data.clone())
 }
 
 /// MessageBus `/notification-alert/{uid}` 精准通知推送载荷。
@@ -1272,6 +1311,20 @@ struct RawPostStream {
     stream: Vec<u64>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     posts: Vec<RawPostItem>,
+    #[serde(
+        default,
+        rename = "isMegaTopic",
+        alias = "is_mega_topic",
+        deserialize_with = "deserialize_null_default"
+    )]
+    is_mega_topic: bool,
+    #[serde(
+        default,
+        rename = "lastId",
+        alias = "last_id",
+        deserialize_with = "deserialize_optional_u64"
+    )]
+    last_id: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1363,6 +1416,20 @@ struct RawTopicDetailEnvelope {
     tags: Vec<RawTag>,
     #[serde(default)]
     post_stream: Option<RawPostStream>,
+    #[serde(
+        default,
+        rename = "isMegaTopic",
+        alias = "is_mega_topic",
+        deserialize_with = "deserialize_null_default"
+    )]
+    is_mega_topic: bool,
+    #[serde(
+        default,
+        rename = "lastId",
+        alias = "last_id",
+        deserialize_with = "deserialize_optional_u64"
+    )]
+    last_id: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1575,7 +1642,14 @@ pub fn parse_topic_detail_json(
     let stream = raw.post_stream.unwrap_or(RawPostStream {
         stream: Vec::new(),
         posts: Vec::new(),
+        is_mega_topic: false,
+        last_id: None,
     });
+    let is_mega_topic = stream.is_mega_topic || raw.is_mega_topic;
+    let stream_last_id = stream
+        .last_id
+        .or(raw.last_id)
+        .or_else(|| stream.stream.last().copied());
 
     let mut topic_bookmarked = raw.bookmarked;
     let mut topic_bookmark_id = raw.bookmark_id;
@@ -1680,6 +1754,8 @@ pub fn parse_topic_detail_json(
         tags,
         stream_post_ids: stream.stream,
         posts,
+        is_mega_topic,
+        stream_last_id,
     })
 }
 
@@ -1727,6 +1803,20 @@ pub fn parse_readonly_topic_stream_json(
         stream: Vec<u64>,
         #[serde(default, deserialize_with = "deserialize_null_default")]
         posts: Vec<RawReadonlyPostItem>,
+        #[serde(
+            default,
+            rename = "isMegaTopic",
+            alias = "is_mega_topic",
+            deserialize_with = "deserialize_null_default"
+        )]
+        is_mega_topic: bool,
+        #[serde(
+            default,
+            rename = "lastId",
+            alias = "last_id",
+            deserialize_with = "deserialize_optional_u64"
+        )]
+        last_id: Option<u64>,
     }
 
     #[derive(Debug, Deserialize)]
@@ -1738,13 +1828,34 @@ pub fn parse_readonly_topic_stream_json(
         highest_post_number: u32,
         #[serde(default)]
         post_stream: Option<RawReadonlyPostStream>,
+        #[serde(
+            default,
+            rename = "isMegaTopic",
+            alias = "is_mega_topic",
+            deserialize_with = "deserialize_null_default"
+        )]
+        is_mega_topic: bool,
+        #[serde(
+            default,
+            rename = "lastId",
+            alias = "last_id",
+            deserialize_with = "deserialize_optional_u64"
+        )]
+        last_id: Option<u64>,
     }
 
     let raw: RawReadonlyTopicEnvelope = serde_json::from_str(json)?;
     let ps = raw.post_stream.unwrap_or(RawReadonlyPostStream {
         stream: Vec::new(),
         posts: Vec::new(),
+        is_mega_topic: false,
+        last_id: None,
     });
+    let is_mega_topic = ps.is_mega_topic || raw.is_mega_topic;
+    let stream_last_id = ps
+        .last_id
+        .or(raw.last_id)
+        .or_else(|| ps.stream.last().copied());
     let posts = ps
         .posts
         .into_iter()
@@ -1755,6 +1866,8 @@ pub fn parse_readonly_topic_stream_json(
         stream_post_ids: ps.stream,
         highest_post_number: raw.highest_post_number.max(raw.posts_count),
         posts,
+        is_mega_topic,
+        stream_last_id,
     })
 }
 
@@ -6409,5 +6522,83 @@ mod tests {
 
         assert!(parse_notification_alert_payload(&serde_json::json!({})).is_none());
         assert!(parse_notification_alert_payload(&serde_json::Value::Null).is_none());
+    }
+
+    #[test]
+    fn parses_mega_topic_without_stream_array_preserving_is_mega_topic_and_last_id() {
+        let mega_json = r#"{
+            "id": 9001,
+            "title": "Mega Lounge",
+            "slug": "mega-lounge",
+            "posts_count": 25000,
+            "highest_post_number": 25000,
+            "created_at": "2026-01-01T00:00:00Z",
+            "post_stream": {
+                "isMegaTopic": true,
+                "lastId": 888999,
+                "posts": [
+                    {
+                        "id": 888998,
+                        "username": "alice",
+                        "post_number": 24999,
+                        "cooked": "<p>prev</p>"
+                    },
+                    {
+                        "id": 888999,
+                        "username": "bob",
+                        "post_number": 25000,
+                        "cooked": "<p>tail</p>"
+                    }
+                ]
+            }
+        }"#;
+        let detail = parse_topic_detail_json(mega_json, "https://linux.do").unwrap();
+        assert!(detail.is_mega_topic);
+        assert_eq!(detail.stream_last_id, Some(888999));
+        assert!(detail.stream_post_ids.is_empty());
+        assert_eq!(detail.posts.len(), 2);
+
+        let readonly = parse_readonly_topic_stream_json(mega_json).unwrap();
+        assert!(readonly.is_mega_topic);
+        assert_eq!(readonly.stream_last_id, Some(888999));
+        assert!(readonly.stream_post_ids.is_empty());
+        assert_eq!(readonly.posts.len(), 2);
+
+        // 兼容 snake_case 与字符串数字 last_id，同时验证常规主题未传 lastId 时回落为 stream 尾 ID
+        let snake_json = r#"{
+            "id": 9002,
+            "title": "Snake Mega",
+            "slug": "snake-mega",
+            "posts_count": 12000,
+            "highest_post_number": 12000,
+            "created_at": "2026-01-01T00:00:00Z",
+            "post_stream": {
+                "is_mega_topic": true,
+                "last_id": " 777666 ",
+                "posts": []
+            }
+        }"#;
+        let snake_detail = parse_topic_detail_json(snake_json, "https://linux.do").unwrap();
+        assert!(snake_detail.is_mega_topic);
+        assert_eq!(snake_detail.stream_last_id, Some(777666));
+
+        let normal_json = r#"{
+            "id": 9003,
+            "title": "Normal",
+            "slug": "normal",
+            "posts_count": 3,
+            "highest_post_number": 3,
+            "created_at": "2026-01-01T00:00:00Z",
+            "post_stream": {
+                "stream": [101, 102, 103],
+                "posts": []
+            }
+        }"#;
+        let normal_detail = parse_topic_detail_json(normal_json, "https://linux.do").unwrap();
+        assert!(!normal_detail.is_mega_topic);
+        assert_eq!(normal_detail.stream_last_id, Some(103));
+        let normal_ro = parse_readonly_topic_stream_json(normal_json).unwrap();
+        assert!(!normal_ro.is_mega_topic);
+        assert_eq!(normal_ro.stream_last_id, Some(103));
     }
 }
