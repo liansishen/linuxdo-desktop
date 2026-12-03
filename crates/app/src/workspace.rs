@@ -671,6 +671,7 @@ impl ComposerSubmissionContext {
 struct ParkedSwitchComposerState {
     prev_identity: SessionIdentityKey,
     was_auth_verify_in_flight: bool,
+    parked_cf_challenge_url: Option<String>,
     composer: Option<ComposerState>,
     composer_minimized: bool,
     active_composer_submission_id: Option<u64>,
@@ -680,7 +681,17 @@ struct ParkedSwitchComposerState {
     in_flight_submit_targets: HashMap<InFlightSubmitTargetKey, u64>,
     in_flight_resend_backups: HashMap<u64, UncertainSubmissionState>,
     pending_upload_replacements: Vec<(Option<u64>, String, String)>,
+    in_flight_draft_save_seq: Option<u64>,
+    pending_draft_resave: bool,
+    stashed_mb_events: Vec<MessageBusEvent>,
     settled_notices: Vec<String>,
+}
+
+/// 真关窗或退出前待同步收口的已确认深链关键动作（OAuth 兑换落盘 / 通知核验标读）。
+#[derive(Default)]
+struct PendingShutdownDeeplinkFlush {
+    oauth_redeems: Vec<(ForumSite, String, Option<String>, PersistedSession)>,
+    notif_marks: Vec<(DiscourseClient, u64, Option<u64>, Option<u32>)>,
 }
 
 /// 发出后结果未知的写请求只读核对阶段。
@@ -931,6 +942,23 @@ pub(crate) struct ProfilePanelState {
     pub pm_submitting: bool,
     pub header_req_gen: u64,
     pub tab_req_gen: u64,
+    pub write_epoch: u64,
+}
+
+impl ProfilePanelState {
+    pub(crate) fn reset_transient_write_locks(&mut self) {
+        self.write_epoch = self.write_epoch.wrapping_add(1);
+        self.group_action_in_flight.clear();
+        self.pm_submitting = false;
+    }
+
+    pub(crate) fn reset_for_handoff(&mut self) {
+        let next_epoch = self.write_epoch.wrapping_add(1);
+        *self = Self {
+            write_epoch: next_epoch,
+            ..Self::default()
+        };
+    }
 }
 
 /// Discourse Chat 双栏聊天浮层状态。
@@ -975,6 +1003,27 @@ pub(crate) struct ChatOverlayState {
     pub search_offset: u32,
     pub search_all_channels: bool,
     pub search_req_gen: u64,
+    pub write_epoch: u64,
+}
+
+impl ChatOverlayState {
+    pub(crate) fn reset_transient_write_locks(&mut self) {
+        self.write_epoch = self.write_epoch.wrapping_add(1);
+        self.sending = false;
+        self.thread_sending = false;
+        self.thread_loading = false;
+        self.uploading_count = 0;
+        self.thread_uploading_count = 0;
+        self.channel_membership_in_flight.clear();
+    }
+
+    pub(crate) fn reset_for_handoff(&mut self) {
+        let next_epoch = self.write_epoch.wrapping_add(1);
+        *self = Self {
+            write_epoch: next_epoch,
+            ..Self::default()
+        };
+    }
 }
 
 /// 用户资料小卡片弹窗状态。
@@ -1046,6 +1095,7 @@ pub(crate) struct ActiveTopicDetail {
     pub last_synced_at: Instant,
     pub reported_read_posts: HashSet<u32>,
     pub owner_identity: Option<SessionIdentityKey>,
+    pub pending_realtime_tail_post_number: Option<u32>,
 }
 
 impl ActiveTopicDetail {
@@ -1085,6 +1135,7 @@ impl ActiveTopicDetail {
             last_synced_at: Instant::now(),
             reported_read_posts,
             owner_identity,
+            pending_realtime_tail_post_number: None,
         }
     }
 
@@ -1166,13 +1217,13 @@ impl ActiveTopicDetail {
         deferred_new.sort_by_key(|p| p.post_number);
         let min_new_no = deferred_new.first().map(|p| p.post_number).unwrap_or(0);
         let max_new_no = deferred_new.last().map(|p| p.post_number).unwrap_or(0);
+        let authoritative_tail_loaded = self.later_stream_post_ids_remaining_count() == 0;
         let contiguous_tail = !self.rendered_posts.is_empty()
-            && self.later_remaining_count() == 0
+            && authoritative_tail_loaded
             && !self.has_internal_stream_gap()
             && !self.would_create_stream_gap_with(&deferred_new)
-            && max_loaded_no >= self.data.highest_post_number
             && min_new_no > max_loaded_no
-            && min_new_no <= known_tail_no.saturating_add(1)
+            && min_new_no <= max_loaded_no.saturating_add(1)
             && deferred_new
                 .windows(2)
                 .all(|w| w[1].post_number <= w[0].post_number.saturating_add(1));
@@ -1189,6 +1240,12 @@ impl ActiveTopicDetail {
                 .posts_count
                 .max(self.rendered_posts.len() as u32)
                 .max(max_new_no);
+            if self
+                .pending_realtime_tail_post_number
+                .is_some_and(|pending| max_new_no >= pending)
+            {
+                self.pending_realtime_tail_post_number = None;
+            }
             (revised_or_updated + added_new, added_new > 0)
         } else {
             self.data.highest_post_number = self.data.highest_post_number.max(max_new_no);
@@ -1197,7 +1254,8 @@ impl ActiveTopicDetail {
                 .posts_count
                 .max(self.rendered_posts.len() as u32 + deferred_new.len() as u32)
                 .max(max_new_no);
-            let stream_contiguous = min_new_no > known_tail_no
+            let stream_contiguous = self.pending_realtime_tail_post_number.is_none()
+                && min_new_no > known_tail_no
                 && min_new_no <= known_tail_no.saturating_add(1)
                 && deferred_new
                     .windows(2)
@@ -1208,6 +1266,13 @@ impl ActiveTopicDetail {
                         self.data.stream_post_ids.push(post.id);
                     }
                 }
+            } else {
+                // 出现跳号/流断层时单独记录未同步尾标，避免抬高 highest_post_number 后永久阻塞后续补流
+                self.pending_realtime_tail_post_number = Some(
+                    self.pending_realtime_tail_post_number
+                        .unwrap_or(0)
+                        .max(max_new_no),
+                );
             }
             (revised_or_updated, false)
         }
@@ -1261,12 +1326,28 @@ impl ActiveTopicDetail {
         missing
     }
 
-    pub(crate) fn later_remaining_count(&self) -> usize {
+    fn later_stream_post_ids_remaining_count(&self) -> usize {
         let start = self.last_loaded_stream_index().map(|i| i + 1).unwrap_or(0);
         self.data.stream_post_ids[start..]
             .iter()
             .filter(|id| !self.loaded_post_ids.contains(id))
             .count()
+    }
+
+    pub(crate) fn later_remaining_count(&self) -> usize {
+        let in_stream = self.later_stream_post_ids_remaining_count();
+        if let Some(pending) = self.pending_realtime_tail_post_number {
+            let max_loaded_no = self
+                .rendered_posts
+                .iter()
+                .map(|r| r.post.post_number)
+                .max()
+                .unwrap_or(0);
+            if pending > max_loaded_no {
+                return in_stream.max((pending - max_loaded_no) as usize);
+            }
+        }
+        in_stream
     }
 
     pub(crate) fn has_internal_stream_gap(&self) -> bool {
@@ -1317,8 +1398,19 @@ impl ActiveTopicDetail {
             .any(|id| !combined.contains(id))
     }
 
+    fn reconcile_pending_realtime_tail_with_fresh(&mut self, fresh: &TopicDetailData) {
+        if let Some(pending) = self.pending_realtime_tail_post_number
+            && (fresh.highest_post_number >= pending
+                || fresh.posts.iter().any(|p| p.post_number >= pending)
+                || fresh.stream_post_ids.len() >= pending as usize)
+        {
+            self.pending_realtime_tail_post_number = None;
+        }
+    }
+
     fn replace_loaded_window(&mut self, mut fresh: TopicDetailData, site_origin: &str) {
         merge_topic_detail_metadata(&mut self.data, &fresh);
+        self.reconcile_pending_realtime_tail_with_fresh(&fresh);
         fresh.posts.sort_by_key(|p| p.post_number);
         let mut loaded_post_ids = HashSet::with_capacity(fresh.posts.len());
         let rendered_posts: Vec<RenderedPost> = fresh
@@ -1345,6 +1437,7 @@ impl ActiveTopicDetail {
     /// 合并定向跳楼响应：相邻或重叠时直接合并，若跨越未加载区段则切换至连续目标阅读窗口以保留上下分页能力。
     pub(crate) fn apply_jump_window(&mut self, fresh: TopicDetailData, site_origin: &str) {
         merge_topic_detail_metadata(&mut self.data, &fresh);
+        self.reconcile_pending_realtime_tail_with_fresh(&fresh);
         if self.would_create_stream_gap_with(&fresh.posts) {
             self.replace_loaded_window(fresh, site_origin);
         } else {
@@ -1359,6 +1452,7 @@ impl ActiveTopicDetail {
         site_origin: &str,
     ) -> usize {
         merge_topic_detail_metadata(&mut self.data, fresh);
+        self.reconcile_pending_realtime_tail_with_fresh(fresh);
         self.last_synced_at = Instant::now();
         if self.would_create_stream_gap_with(&fresh.posts) {
             return 0;
@@ -1796,6 +1890,65 @@ pub(crate) fn apply_cloud_draft_save_outcome(
         ));
         false
     }
+}
+
+/// 同一 `(site, uid, draft_key)` 下保存草稿与提交/重发之间的前置双向互斥与忙碌排队判定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DraftSavePrecheckOutcome {
+    Proceed,
+    QueueBusyResave,
+    BlockedByInFlightSubmit,
+    BlockedByRateLimit,
+    Disabled,
+}
+
+pub(crate) fn evaluate_draft_save_precheck(
+    has_in_flight_submit: bool,
+    has_in_flight_save: bool,
+    rate_or_cf_limited: bool,
+    force_save: bool,
+    auto_save_enabled: bool,
+) -> DraftSavePrecheckOutcome {
+    if has_in_flight_submit {
+        return DraftSavePrecheckOutcome::BlockedByInFlightSubmit;
+    }
+    if has_in_flight_save {
+        return if force_save || auto_save_enabled {
+            DraftSavePrecheckOutcome::QueueBusyResave
+        } else {
+            DraftSavePrecheckOutcome::Disabled
+        };
+    }
+    if !force_save && !auto_save_enabled {
+        return DraftSavePrecheckOutcome::Disabled;
+    }
+    if !force_save && rate_or_cf_limited {
+        return DraftSavePrecheckOutcome::BlockedByRateLimit;
+    }
+    DraftSavePrecheckOutcome::Proceed
+}
+
+/// 将已结算提交（含重发与跨实例编辑器）的草稿序号安全广播至同一 `(site, uid, draft_key)` 的在开编辑器实例。
+pub(crate) fn apply_settled_submission_draft_sequence(
+    comp: &mut ComposerState,
+    settled_draft_key: &str,
+    settled_instance_id: Option<u64>,
+    next_seq: u32,
+    same_instance_kept_edits: bool,
+    status_hint: Option<&str>,
+) -> bool {
+    if settled_draft_key.is_empty() || comp.draft_key != settled_draft_key {
+        return false;
+    }
+    comp.draft_sequence = comp.draft_sequence.max(next_seq);
+    comp.draft_conflict = false;
+    if settled_instance_id == Some(comp.instance_id) && same_instance_kept_edits {
+        comp.draft_saved_content_version = None;
+        if let Some(hint) = status_hint {
+            comp.draft_status = Some(hint.to_string());
+        }
+    }
+    true
 }
 
 /// 核验外部深链携带的通知 ID 是否归属当前账号及对应话题/楼层。
@@ -3063,12 +3216,14 @@ pub struct WorkspaceView {
     cred_op_seq: u64,
     auth_session_verify_gen: u64,
     auth_verify_in_flight: bool,
+    startup_credentials_loaded: bool,
     deeplink_recheck_attempts: u32,
     pending_deeplink_recheck_key: Option<(ForumSite, u64, u64)>,
     deeplink_verify_req_key: Option<(ForumSite, u64, u64)>,
     bg_retained_open_gen: u64,
     deeplink_inbox: Arc<DeeplinkInbox>,
     primary_instance_guard: Option<Arc<PrimaryInstanceGuard>>,
+    pending_shutdown_deeplink_flush: Option<PendingShutdownDeeplinkFlush>,
     pub(crate) detail_panel_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(crate) rail_expanded: bool,
     pub(crate) drawer_open: bool,
@@ -3224,9 +3379,13 @@ pub struct WorkspaceView {
     draft_key_op_seq: HashMap<(ForumSite, Option<u64>, String), u64>,
     draft_key_op_counter: u64,
     in_flight_draft_keys: HashMap<(ForumSite, Option<u64>, String), u64>,
+    in_flight_submit_draft_keys: HashMap<(ForumSite, Option<u64>, String), usize>,
     pending_composer_upload_replacements: Vec<(Option<u64>, String, String)>,
     last_saved_draft_fingerprint: Option<String>,
     last_draft_saved_at: Option<Instant>,
+    composer_draft_save_seq: u64,
+    in_flight_composer_draft_save_seq: Option<u64>,
+    pending_draft_resave: bool,
     composer_draft_in_flight: bool,
     site_info_fetched_at: Option<Instant>,
     pending_live_posts: Option<(u64, Vec<u64>, bool)>,
@@ -3580,11 +3739,14 @@ impl WorkspaceView {
             cx.observe_window_bounds(window, Self::on_window_bounds_changed),
             cx.observe_window_appearance(window, Self::on_window_appearance_changed),
             cx.observe_window_activation(window, Self::on_window_activation_changed),
-            cx.on_app_quit(|view, _cx| {
-                if let Some(guard) = &view.primary_instance_guard {
-                    guard.begin_shutdown();
-                }
-                let _ = view.deeplink_inbox.close_and_drain();
+            cx.on_app_quit(|view, cx| {
+                view.shutdown_primary_and_drain_deeplinks(cx);
+                view.flush_reading_timings();
+                let pending_shutdown_flush = view.pending_shutdown_deeplink_flush.take();
+                let proxy_opt = view.app_settings.active_proxy_url().map(str::to_string);
+                let rate_cfg = view.client.rate_limit_config();
+                let cred_mutex = Arc::clone(&view.cred_persist_mutex);
+                let latest_cred_op_by_site = Arc::clone(&view.latest_cred_op_by_site);
                 let site = view.active_site;
                 let mut layout_snapshot = view.local_state.clone();
                 layout_snapshot.layout = view.local_state.layout.normalized();
@@ -3593,6 +3755,92 @@ impl WorkspaceView {
                 let tokio_rt = Arc::clone(&view.tokio_rt);
                 let cookie_flush = view.take_pending_cookie_persistence_snapshot();
                 async move {
+                    if let Some(flush) = pending_shutdown_flush
+                        && (!flush.oauth_redeems.is_empty() || !flush.notif_marks.is_empty())
+                    {
+                        let net_rt = Arc::clone(&tokio_rt);
+                        let net_cred_mutex = Arc::clone(&cred_mutex);
+                        let net_latest_ops = Arc::clone(&latest_cred_op_by_site);
+                        let completed_oauth = spawn_tokio(&net_rt, async move {
+                            tokio::time::timeout(Duration::from_secs(4), async {
+                                let mut saved_oauth_accounts: Vec<(ForumSite, String)> = Vec::new();
+                                for (oauth_site, otp, api_key, base_sess) in flush.oauth_redeems {
+                                    let Ok(staging) = DiscourseClient::new(oauth_site.base_url())
+                                    else {
+                                        continue;
+                                    };
+                                    if let Some(ref p) = proxy_opt {
+                                        let _ = staging.set_proxy(Some(p.as_str()));
+                                    }
+                                    staging.set_rate_limit(rate_cfg);
+                                    staging.apply_session(&base_sess);
+                                    if staging.redeem_otp(&otp).await.is_ok() {
+                                        let user_opt =
+                                            staging.fetch_current_user().await.ok().flatten();
+                                        if let Some(key) = api_key {
+                                            let _ = staging.revoke_user_api_key(&key).await;
+                                        }
+                                        if let Some(user) = user_opt {
+                                            let next_sess =
+                                                staging.export_session(&Some(user.clone()));
+                                            let uname = user.username.clone();
+                                            let _io_lock = net_cred_mutex.lock();
+                                            if let Ok(mut ops) = net_latest_ops.lock() {
+                                                let next_op = ops
+                                                    .get(&oauth_site)
+                                                    .copied()
+                                                    .unwrap_or(0)
+                                                    .wrapping_add(1)
+                                                    .max(1);
+                                                ops.insert(oauth_site, next_op);
+                                            }
+                                            if save_session_for_site(oauth_site, &next_sess)
+                                                .is_ok()
+                                            {
+                                                let _ = save_account_session_for_site(
+                                                    oauth_site, &uname, &next_sess,
+                                                );
+                                                saved_oauth_accounts.push((oauth_site, uname));
+                                            }
+                                        }
+                                    }
+                                }
+                                for (notif_client, nid, topic_id, post_number) in flush.notif_marks {
+                                    if let Ok(data) = notif_client.fetch_notifications(false, 0).await
+                                        && let Some(verified) = verify_notification_item_for_deeplink(
+                                            &data.notifications,
+                                            nid,
+                                            topic_id,
+                                            post_number,
+                                        )
+                                    {
+                                        let ids = plan_verified_notifications_mark_read(
+                                            &data.notifications,
+                                            verified,
+                                        );
+                                        for id in ids {
+                                            if matches!(
+                                                notif_client.mark_notifications_read(Some(id)).await,
+                                                Err(DiscourseError::CfChallenge { .. }
+                                                    | DiscourseError::RateLimited { .. })
+                                            ) {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                saved_oauth_accounts
+                            })
+                            .await
+                            .unwrap_or_default()
+                        })
+                        .await;
+                        if let Ok(accounts) = completed_oauth
+                            && let Some((_, uname)) = accounts.into_iter().rfind(|(s, _)| *s == site)
+                        {
+                            layout_snapshot.active_account = Some(uname);
+                        }
+                    }
                     let _ = spawn_blocking_io(&tokio_rt, move || {
                         if let Some(snap) = cookie_flush {
                             if let Some((sess, slot_uname)) = snap.session_opt {
@@ -3693,12 +3941,14 @@ impl WorkspaceView {
             cred_op_seq: 0,
             auth_session_verify_gen: 0,
             auth_verify_in_flight: false,
+            startup_credentials_loaded: false,
             deeplink_recheck_attempts: 0,
             pending_deeplink_recheck_key: None,
             deeplink_verify_req_key: None,
             bg_retained_open_gen: 0,
             deeplink_inbox,
             primary_instance_guard,
+            pending_shutdown_deeplink_flush: None,
             detail_panel_bounds: Rc::new(Cell::new(None)),
             rail_expanded: norm_layout.rail_expanded,
             drawer_open: false,
@@ -3856,9 +4106,13 @@ impl WorkspaceView {
             draft_key_op_seq: HashMap::new(),
             draft_key_op_counter: 0,
             in_flight_draft_keys: HashMap::new(),
+            in_flight_submit_draft_keys: HashMap::new(),
             pending_composer_upload_replacements: Vec::new(),
             last_saved_draft_fingerprint: None,
             last_draft_saved_at: None,
+            composer_draft_save_seq: 0,
+            in_flight_composer_draft_save_seq: None,
+            pending_draft_resave: false,
             composer_draft_in_flight: false,
             site_info_fetched_at: None,
             pending_live_posts: None,
@@ -5879,7 +6133,7 @@ impl WorkspaceView {
             .or_else(|| self.current_user.as_ref().map(|u| u.username.clone()));
 
         let Some(uname) = fetch_uname else {
-            self.profile_panel = ProfilePanelState::default();
+            self.profile_panel.reset_for_handoff();
             cx.notify();
             return true;
         };
@@ -5991,6 +6245,7 @@ impl WorkspaceView {
             .current_user
             .as_ref()
             .is_some_and(|u| u.username.eq_ignore_ascii_case(&uname));
+        let next_write_epoch = self.profile_panel.write_epoch.wrapping_add(1);
         self.profile_panel = ProfilePanelState {
             target_username: uname.clone(),
             active_tab: ProfileTab::CreatedTopics,
@@ -5998,6 +6253,7 @@ impl WorkspaceView {
             loading_list: true,
             header_req_gen,
             tab_req_gen,
+            write_epoch: next_write_epoch,
             ..ProfilePanelState::default()
         };
         cx.notify();
@@ -6384,6 +6640,7 @@ impl WorkspaceView {
         cx.notify();
 
         let (scope, client) = self.snapshot_ui_write_scope();
+        let op_epoch = self.profile_panel.write_epoch;
         let tokio_rt = self.tokio_rt.clone();
         let win_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
@@ -6395,10 +6652,14 @@ impl WorkspaceView {
 
             let _ = cx.update_window(win_handle, |_, window, cx| {
                 let _ = this.update(cx, |view, cx| {
-                    if !view.ui_write_identity_matches(scope) {
+                    if view.profile_panel.write_epoch == op_epoch {
+                        view.profile_panel.pm_submitting = false;
+                    }
+                    if !view.ui_write_identity_matches(scope)
+                        || view.profile_panel.write_epoch != op_epoch
+                    {
                         return;
                     }
-                    view.profile_panel.pm_submitting = false;
                     match res {
                         Ok(out) => {
                             view.profile_panel.pm_composer_open = false;
@@ -7633,11 +7894,69 @@ impl WorkspaceView {
         }
         self.auth_in_flight = false;
         self.client.set_cf_verifying(false);
+        self.cf_verify_phase = CfVerifyPhase::Idle;
+        self.cf_challenge_url = None;
+        self.pending_manual_cf_after_cancel = None;
         self.oauth_waiting = false;
         self.pending_oauth_session = None;
         self.pending_deeplink_recheck_key = None;
         self.deeplink_verify_req_key = None;
         op_gen
+    }
+
+    fn refresh_same_user_pinned_write_clients(&mut self) {
+        let site = self.active_site;
+        let sgen = self.session_gen;
+        let uid = self.current_user.as_ref().map(|u| u.id);
+        let refreshed_client = self.client.pinned_write_client_for_current_session();
+        for state in self.uncertain_submissions.values_mut() {
+            if state.ctx.site == site
+                && state.ctx.session_gen == sgen
+                && state.ctx.author_user_id == uid
+            {
+                state.ctx.pinned_client = refreshed_client.clone();
+            }
+        }
+    }
+
+    fn resume_interrupted_auth_verification_after_candidate_failure(
+        &mut self,
+        site: ForumSite,
+        cancel_deeplink_reason: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.bootstrap_in_flight || !self.startup_credentials_loaded {
+            if !self.bootstrap_in_flight {
+                self.bootstrap(cx);
+            }
+            return false;
+        }
+        if !self.auth_verify_in_flight {
+            return false;
+        }
+        if self.client.has_auth_token() {
+            if self.current_user.is_some() {
+                self.auth_verify_in_flight = false;
+                self.deeplink_recheck_attempts = 0;
+                self.pending_deeplink_recheck_key = None;
+                self.drain_pending_deeplink_commands_for_site(site, cx);
+            } else {
+                self.auth_session_verify_gen = self.auth_session_verify_gen.wrapping_add(1).max(1);
+                if !self.pending_deeplink_commands.is_empty() {
+                    self.verify_pending_deeplink_session(site, self.auth_session_verify_gen, cx);
+                }
+            }
+            return false;
+        }
+        self.auth_verify_in_flight = false;
+        self.deeplink_recheck_attempts = 0;
+        self.pending_deeplink_recheck_key = None;
+        if let Some(reason) = cancel_deeplink_reason {
+            self.fail_pending_deeplink_commands_on_cancel(reason, cx)
+        } else {
+            self.drain_pending_deeplink_commands_for_site(site, cx);
+            false
+        }
     }
 
     fn reset_composer_and_uncertain_for_auth_handoff(&mut self) {
@@ -7753,15 +8072,23 @@ impl WorkspaceView {
         }
         self.account_switch_gen = self.account_switch_gen.wrapping_add(1);
         let acct_gen = self.account_switch_gen;
+        let parked_cf_challenge_url = self.cf_challenge_url.clone();
         let op_gen = self.preempt_active_auth_operations();
         self.account_switch_in_flight = true;
         self.message_bus.set_paused_for_account_switch(true);
+        self.chat_overlay.reset_transient_write_locks();
+        self.profile_panel.reset_transient_write_locks();
 
         // 切号过渡期无损停放原账号编辑器与未决核对状态（绝不在核验新账号前销毁，失败即完整恢复）
+        self.composer_draft_gen = self.composer_draft_gen.wrapping_add(1);
+        let parked_draft_save_seq = self.in_flight_composer_draft_save_seq.take();
+        let parked_pending_draft_resave = std::mem::take(&mut self.pending_draft_resave);
+        self.composer_draft_in_flight = false;
         if self.parked_switch_state.is_none() {
             self.parked_switch_state = Some(ParkedSwitchComposerState {
                 prev_identity: self.current_identity_key(),
                 was_auth_verify_in_flight: self.auth_verify_in_flight,
+                parked_cf_challenge_url,
                 composer: self.composer.take(),
                 composer_minimized: self.composer_minimized,
                 active_composer_submission_id: self.active_composer_submission_id.take(),
@@ -7773,6 +8100,9 @@ impl WorkspaceView {
                 pending_upload_replacements: std::mem::take(
                     &mut self.pending_composer_upload_replacements,
                 ),
+                in_flight_draft_save_seq: parked_draft_save_seq,
+                pending_draft_resave: parked_pending_draft_resave,
+                stashed_mb_events: Vec::new(),
                 settled_notices: Vec::new(),
             });
             self.composer_minimized = false;
@@ -7897,6 +8227,7 @@ impl WorkspaceView {
                         if view.selected_topic_id.is_some() {
                             view.refresh_current_topic(cx);
                         }
+                        view.fetch_preloaded_config_after(true, Duration::ZERO, cx);
                         view.schedule_post_auth_secondary_fetches(false, cx);
                         view.drain_pending_deeplink_commands_for_site(site, cx);
                         view.show_notice(format!("已切换并激活账号 @{}", user.username), cx);
@@ -7935,9 +8266,14 @@ impl WorkspaceView {
         self.account_switch_in_flight = false;
         let cur_identity = self.current_identity_key();
         let mut was_auth_verify = false;
+        let mut parked_cf_url = None;
+        let mut stashed_mb_events = Vec::new();
         let mut settled_notices = Vec::new();
+        let mut should_resave_after_restore = false;
         if let Some(parked) = self.parked_switch_state.take() {
             was_auth_verify = parked.was_auth_verify_in_flight;
+            parked_cf_url = parked.parked_cf_challenge_url;
+            stashed_mb_events = parked.stashed_mb_events;
             settled_notices = parked.settled_notices;
             if parked.prev_identity == cur_identity {
                 self.composer = parked.composer;
@@ -7949,6 +8285,12 @@ impl WorkspaceView {
                 self.in_flight_submit_targets = parked.in_flight_submit_targets;
                 self.in_flight_resend_backups = parked.in_flight_resend_backups;
                 self.pending_composer_upload_replacements = parked.pending_upload_replacements;
+                self.in_flight_composer_draft_save_seq = parked.in_flight_draft_save_seq;
+                self.composer_draft_in_flight = parked.in_flight_draft_save_seq.is_some();
+                self.pending_draft_resave =
+                    parked.pending_draft_resave && self.composer.is_some();
+                should_resave_after_restore =
+                    self.pending_draft_resave && !self.composer_draft_in_flight;
                 if !self
                     .selected_uncertain_key
                     .as_ref()
@@ -7959,19 +8301,37 @@ impl WorkspaceView {
                 }
             }
         }
+        if matches!(self.cf_verify_phase, CfVerifyPhase::Idle)
+            && self.cf_challenge_url.is_none()
+            && let Some(url) = parked_cf_url
+        {
+            self.cf_challenge_url = Some(url);
+            self.cf_verify_phase = CfVerifyPhase::ManualRequired;
+        }
         self.message_bus.set_paused_for_account_switch(false);
         self.message_bus.set_user_with_epoch(
             self.current_user.as_ref().map(|u| u.id),
             self.active_site.base_url(),
             self.session_gen,
         );
+        for ev in stashed_mb_events {
+            if self.message_bus_event_matches_current(&ev) {
+                self.handle_message_bus_event(ev, cx);
+            }
+        }
         if let Some(last_settled) = settled_notices.pop() {
             self.show_notice(last_settled, cx);
         }
+        if should_resave_after_restore && self.app_settings.composer_auto_save_draft {
+            self.schedule_or_run_pending_draft_resave(cx);
+        }
         if was_auth_verify && self.current_user.is_none() {
-            if self.bootstrap_in_flight || !self.client.has_auth_token() {
-                self.bootstrap(cx);
-            } else {
+            if self.bootstrap_in_flight || !self.startup_credentials_loaded {
+                self.auth_verify_in_flight = true;
+                if !self.bootstrap_in_flight {
+                    self.bootstrap(cx);
+                }
+            } else if self.client.has_auth_token() {
                 self.auth_verify_in_flight = true;
                 self.auth_session_verify_gen = self.auth_session_verify_gen.wrapping_add(1).max(1);
                 if !self.pending_deeplink_commands.is_empty() {
@@ -7981,6 +8341,9 @@ impl WorkspaceView {
                         cx,
                     );
                 }
+            } else {
+                self.auth_verify_in_flight = false;
+                self.drain_pending_deeplink_commands_for_site(self.active_site, cx);
             }
         }
     }
@@ -8039,7 +8402,7 @@ impl WorkspaceView {
                 identity: self.current_identity_key(),
                 committed_detail_gen: self.committed_detail_gen,
             },
-            self.client.pinned_to_current_session(),
+            self.client.pinned_write_client_for_current_session(),
         )
     }
 
@@ -8159,11 +8522,11 @@ impl WorkspaceView {
         self.notifications_panel.total_rows = 0;
         self.notifications_panel.items_identity = None;
 
-        self.chat_overlay.channels = MyChatChannels::default();
-        self.chat_overlay.active_channel_id = None;
-        self.chat_overlay.messages.clear();
+        self.chat_overlay.reset_for_handoff();
+        self.profile_panel.reset_for_handoff();
         self.chat_unread_total = 0;
         self.user_card_cache.clear();
+        self.preloaded_config_fetched_at = None;
         self.last_silent_notif_refresh_at = None;
     }
 
@@ -8220,7 +8583,12 @@ impl WorkspaceView {
 
             if let Some(prev_tab) = self.open_tabs.iter_mut().find(|t| t.kind == prev_kind) {
                 prev_tab.scroll_y = offset_y;
-                prev_tab.last_post_number = inferred_post_no;
+                if self.pending_scroll_post.is_some() && self.pending_scroll_y.is_none() {
+                    prev_tab.pending_target_post = self.pending_scroll_post;
+                    prev_tab.last_post_number = self.pending_scroll_post.or(inferred_post_no);
+                } else {
+                    prev_tab.last_post_number = inferred_post_no;
+                }
             }
             let snapshot = active.clone();
             self.cache_topic_detail(&snapshot);
@@ -8455,10 +8823,18 @@ impl WorkspaceView {
     ) -> bool {
         if self.active_tab.as_ref() == Some(&kind) {
             let seq = self.next_tab_access_seq();
-            if let Some(tab) = self.open_tabs.iter_mut().find(|t| t.kind == kind) {
+            let pending_target = if let Some(tab) = self.open_tabs.iter_mut().find(|t| t.kind == kind) {
                 tab.last_accessed_seq = seq;
-                tab.pending_target_post = None;
                 tab.background_open_gen = 0;
+                tab.pending_target_post
+            } else {
+                None
+            };
+            if let (WorkspaceTabKind::Topic(tid), Some(target_no)) = (kind, pending_target) {
+                let keep_retained = self.open_tabs.iter().any(|t| {
+                    t.kind == WorkspaceTabKind::Topic(tid) && (!t.is_preview || t.pinned)
+                });
+                self.open_topic_for_navigation(tid, Some(target_no), keep_retained, cx);
             }
             return true;
         }
@@ -8484,12 +8860,12 @@ impl WorkspaceView {
                 self.pending_nav_topic_id = None;
                 let (saved_y, saved_post, pending_target) = self
                     .open_tabs
-                    .iter_mut()
+                    .iter()
                     .find(|t| t.kind == WorkspaceTabKind::Topic(topic_id))
                     .map(|t| {
                         let y = Some(t.scroll_y).filter(|&y| y < -1.0);
                         let last = t.last_post_number;
-                        let target = t.pending_target_post.take();
+                        let target = t.pending_target_post;
                         (y, last, target)
                     })
                     .unwrap_or((None, None, None));
@@ -8519,6 +8895,7 @@ impl WorkspaceView {
                         .find(|t| t.kind == WorkspaceTabKind::Topic(topic_id))
                     {
                         tab.last_accessed_seq = seq;
+                        tab.pending_target_post = None;
                         tab.background_open_gen = 0;
                     }
                     self.active_tab = Some(WorkspaceTabKind::Topic(topic_id));
@@ -9079,7 +9456,7 @@ impl WorkspaceView {
                     && !view.account_switch_in_flight
                     && view.current_identity_key() == expected_identity
                 {
-                    view.schedule_preloaded_config_fetch(true, cx);
+                    view.schedule_preloaded_config_fetch(false, cx);
                 }
             });
         })
@@ -9106,7 +9483,7 @@ impl WorkspaceView {
                 self.load_profile_target_data(user.username, cx);
             }
         } else if self.active_tab == Some(WorkspaceTabKind::Profile(None)) {
-            self.profile_panel = ProfilePanelState::default();
+            self.profile_panel.reset_for_handoff();
         }
     }
 
@@ -9249,7 +9626,23 @@ impl WorkspaceView {
     }
 
     fn handle_message_bus_event(&mut self, ev: MessageBusEvent, cx: &mut Context<Self>) {
-        if self.account_switch_in_flight || !self.message_bus_event_matches_current(&ev) {
+        if self.account_switch_in_flight {
+            if (ev.channel.starts_with("/notification-alert/")
+                || ev.channel.starts_with("/notification/"))
+                && let Some(ref mut parked) = self.parked_switch_state
+                && message_bus_event_matches_session(
+                    &ev,
+                    parked.prev_identity.site,
+                    parked.prev_identity.session_gen,
+                    parked.prev_identity.user_id,
+                )
+                && parked.stashed_mb_events.len() < 32
+            {
+                parked.stashed_mb_events.push(ev);
+            }
+            return;
+        }
+        if !self.message_bus_event_matches_current(&ev) {
             return;
         }
         if let Some(uid_str) = ev.channel.strip_prefix("/notification-alert/") {
@@ -9502,6 +9895,7 @@ impl WorkspaceView {
                                 let origin = view.site_origin();
                                 let mut snapshot_to_cache = None;
                                 let mut added_contiguous_new = false;
+                                let mut needs_stream_sync = false;
                                 if let Some(active) = view.detail.as_mut()
                                     && active.data.id == tid
                                 {
@@ -9511,15 +9905,20 @@ impl WorkspaceView {
                                         origin,
                                     );
                                     added_contiguous_new = inserted_tail;
+                                    needs_stream_sync =
+                                        !inserted_tail && active.pending_realtime_tail_post_number.is_some();
                                     snapshot_to_cache = Some(active.clone());
                                 }
                                 if let Some(snapshot) = snapshot_to_cache {
                                     view.cache_topic_detail(&snapshot);
+                                    if needs_stream_sync {
+                                        view.sync_topic_stream_after_realtime_gap(tid, cx);
+                                    }
                                     if added_contiguous_new {
                                         view.show_notice("当前话题刚刚收到新回复", cx);
                                     } else if batch_has_created {
                                         view.show_notice(
-                                            "当前话题有新回复，可滚动至底部或刷新查看",
+                                            "当前话题有新回复，正在后台同步最新楼层目录",
                                             cx,
                                         );
                                     } else {
@@ -9542,8 +9941,190 @@ impl WorkspaceView {
         self.active_composer_submission_id = None;
         self.last_saved_draft_fingerprint = None;
         self.last_draft_saved_at = None;
+        self.in_flight_composer_draft_save_seq = None;
+        self.pending_draft_resave = false;
         self.composer_draft_in_flight = false;
         self.composer_body_slot_height.set(None);
+    }
+
+    fn has_in_flight_submit_for_draft_key(
+        &self,
+        site: ForumSite,
+        uid: Option<u64>,
+        draft_key: &str,
+    ) -> bool {
+        !draft_key.is_empty()
+            && self
+                .in_flight_submit_draft_keys
+                .get(&(site, uid, draft_key.to_string()))
+                .copied()
+                .unwrap_or(0)
+                > 0
+    }
+
+    fn increment_in_flight_submit_draft_key(
+        &mut self,
+        site: ForumSite,
+        uid: Option<u64>,
+        draft_key: &str,
+    ) {
+        if draft_key.is_empty() {
+            return;
+        }
+        let slot = self
+            .in_flight_submit_draft_keys
+            .entry((site, uid, draft_key.to_string()))
+            .or_insert(0);
+        *slot = slot.saturating_add(1);
+    }
+
+    fn decrement_in_flight_submit_draft_key(
+        &mut self,
+        site: ForumSite,
+        uid: Option<u64>,
+        draft_key: &str,
+    ) {
+        if draft_key.is_empty() {
+            return;
+        }
+        let key = (site, uid, draft_key.to_string());
+        if let Some(count) = self.in_flight_submit_draft_keys.get_mut(&key) {
+            if *count <= 1 {
+                self.in_flight_submit_draft_keys.remove(&key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    fn has_in_flight_submit_for_active_composer_draft(&self) -> bool {
+        let Some(comp) = self.composer.as_ref() else {
+            return false;
+        };
+        if comp.draft_key.is_empty() || matches!(comp.mode, ComposerMode::EditPost { .. }) {
+            return false;
+        }
+        let uid = self.current_user.as_ref().map(|u| u.id);
+        self.has_in_flight_submit_for_draft_key(self.active_site, uid, &comp.draft_key)
+    }
+
+    fn has_in_flight_save_for_active_composer_draft(&self) -> bool {
+        if self.composer_draft_in_flight {
+            return true;
+        }
+        let Some(comp) = self.composer.as_ref() else {
+            return false;
+        };
+        if comp.draft_key.is_empty() || matches!(comp.mode, ComposerMode::EditPost { .. }) {
+            return false;
+        }
+        let uid = self.current_user.as_ref().map(|u| u.id);
+        self.in_flight_draft_keys
+            .contains_key(&(self.active_site, uid, comp.draft_key.clone()))
+    }
+
+    fn schedule_or_run_pending_draft_resave(&mut self, cx: &mut Context<Self>) {
+        if !self.app_settings.composer_auto_save_draft
+            || self.account_switch_in_flight
+            || self.client.is_cf_or_rate_limited()
+            || self.has_in_flight_submit_for_active_composer_draft()
+            || self.has_in_flight_save_for_active_composer_draft()
+        {
+            return;
+        }
+        let Some((dkey, djson, _)) = self.build_composer_draft_payload(cx) else {
+            return;
+        };
+        let fp = draft_fingerprint(&dkey, &djson);
+        if self.last_saved_draft_fingerprint.as_deref() == Some(fp.as_str()) {
+            return;
+        }
+        if let Some(last_at) = self.last_draft_saved_at {
+            let elapsed = last_at.elapsed();
+            let min_gap = Duration::from_secs(15);
+            if elapsed < min_gap {
+                let rem = min_gap - elapsed;
+                self.composer_draft_gen = self.composer_draft_gen.wrapping_add(1);
+                let ticket = self.composer_draft_gen;
+                if let Some(c) = self.composer.as_mut() {
+                    c.draft_status = Some(format!(
+                        "草稿冷却节流中（{} 秒后同步）...",
+                        rem.as_secs().max(1)
+                    ));
+                    cx.notify();
+                }
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(rem).await;
+                    let _ = this.update(cx, |view, cx| {
+                        if view.composer_draft_gen == ticket
+                            && !view.account_switch_in_flight
+                            && view.app_settings.composer_auto_save_draft
+                        {
+                            view.save_composer_draft_now(false, cx);
+                        }
+                    });
+                })
+                .detach();
+                return;
+            }
+        }
+        self.save_composer_draft_now(false, cx);
+    }
+
+    fn propagate_settled_draft_sequence_for_scope(
+        &mut self,
+        ctx: &ComposerSubmissionContext,
+        next_seq: u32,
+        same_instance_kept_edits: bool,
+        status_hint: Option<&str>,
+    ) {
+        if ctx.draft_key.is_empty() {
+            return;
+        }
+        let target_identity = SessionIdentityKey {
+            site: ctx.site,
+            session_gen: ctx.session_gen,
+            user_id: ctx.author_user_id,
+        };
+        if self.active_site == ctx.site
+            && !self.account_switch_in_flight
+            && self.current_identity_key() == target_identity
+            && let Some(c) = self.composer.as_mut()
+        {
+            let _ = apply_settled_submission_draft_sequence(
+                c,
+                &ctx.draft_key,
+                ctx.composer_instance_id,
+                next_seq,
+                same_instance_kept_edits,
+                status_hint,
+            );
+        }
+        if let Some(ref mut parked) = self.parked_switch_state
+            && parked.prev_identity == target_identity
+            && let Some(c) = parked.composer.as_mut()
+        {
+            let _ = apply_settled_submission_draft_sequence(
+                c,
+                &ctx.draft_key,
+                ctx.composer_instance_id,
+                next_seq,
+                same_instance_kept_edits,
+                status_hint,
+            );
+        }
+        if let Some(tid) = ctx.draft_key.strip_prefix("topic_").and_then(|s| s.parse::<u64>().ok()) {
+            if self.detail_identity == Some(target_identity)
+                && let Some(active) = self.detail.as_mut().filter(|d| d.data.id == tid)
+            {
+                active.data.draft_sequence = active.data.draft_sequence.max(next_seq);
+            }
+            if let Some(cached) = self.topic_detail_cache.get_mut(&tid)
+                && cached.owner_identity == Some(target_identity)
+            {
+                cached.data.draft_sequence = cached.data.draft_sequence.max(next_seq);
+            }
+        }
     }
 
     fn next_composer_instance_id(&mut self) -> u64 {
@@ -9602,6 +10183,14 @@ impl WorkspaceView {
 
     fn active_uncertain_submission_key(&self) -> Option<UncertainSubmissionKey> {
         let active_uid = self.current_user.as_ref().map(|u| u.id);
+        if let Some(ref selected) = self.selected_uncertain_key
+            && let Some(state) = self.uncertain_submissions.get(selected)
+            && state.ctx.site == self.active_site
+            && state.ctx.session_gen == self.session_gen
+            && state.ctx.author_user_id == active_uid
+        {
+            return Some(selected.clone());
+        }
         if let Some(comp) = &self.composer {
             let comp_key: UncertainSubmissionKey =
                 (self.active_site, active_uid, comp.mode.target_key());
@@ -9612,14 +10201,6 @@ impl WorkspaceView {
             {
                 return Some(comp_key);
             }
-        }
-        if let Some(ref selected) = self.selected_uncertain_key
-            && let Some(state) = self.uncertain_submissions.get(selected)
-            && state.ctx.site == self.active_site
-            && state.ctx.session_gen == self.session_gen
-            && state.ctx.author_user_id == active_uid
-        {
-            return Some(selected.clone());
         }
         if let Some(tid) = self.selected_topic_id
             && let Some((k, _)) = self
@@ -11175,16 +11756,49 @@ impl WorkspaceView {
                 .await;
             let wait_more = this
                 .update(cx, |view, cx| {
-                    if view.composer_draft_gen != ticket || !view.app_settings.composer_auto_save_draft
+                    if view.composer_draft_gen != ticket
+                        || !view.app_settings.composer_auto_save_draft
+                        || view.account_switch_in_flight
                     {
                         return None;
                     }
-                    if view.composer_draft_in_flight || view.client.is_cf_or_rate_limited() {
-                        if let Some(c) = view.composer.as_mut() {
-                            c.draft_status = Some("当前处于限流或过盾期，已暂缓自动草稿".to_string());
-                            cx.notify();
+                    match evaluate_draft_save_precheck(
+                        view.has_in_flight_submit_for_active_composer_draft(),
+                        view.has_in_flight_save_for_active_composer_draft(),
+                        view.client.is_cf_or_rate_limited(),
+                        false,
+                        view.app_settings.composer_auto_save_draft,
+                    ) {
+                        DraftSavePrecheckOutcome::Proceed => {}
+                        DraftSavePrecheckOutcome::QueueBusyResave => {
+                            view.pending_draft_resave = true;
+                            if let Some(c) = view.composer.as_mut() {
+                                c.draft_status = Some(
+                                    "上一版草稿正在保存，本次修改已排队稍后自动同步..."
+                                        .to_string(),
+                                );
+                                cx.notify();
+                            }
+                            return None;
                         }
-                        return None;
+                        DraftSavePrecheckOutcome::BlockedByInFlightSubmit => {
+                            if let Some(c) = view.composer.as_mut() {
+                                c.draft_status = Some(
+                                    "同草稿键有提交或重发正在发送，已暂缓自动草稿".to_string(),
+                                );
+                                cx.notify();
+                            }
+                            return None;
+                        }
+                        DraftSavePrecheckOutcome::BlockedByRateLimit => {
+                            if let Some(c) = view.composer.as_mut() {
+                                c.draft_status =
+                                    Some("当前处于限流或过盾期，已暂缓自动草稿".to_string());
+                                cx.notify();
+                            }
+                            return None;
+                        }
+                        DraftSavePrecheckOutcome::Disabled => return None,
                     }
                     if let Some(last_at) = view.last_draft_saved_at {
                         let elapsed = last_at.elapsed();
@@ -11211,9 +11825,8 @@ impl WorkspaceView {
                 cx.background_executor().timer(rem).await;
                 let _ = this.update(cx, |view, cx| {
                     if view.composer_draft_gen == ticket
+                        && !view.account_switch_in_flight
                         && view.app_settings.composer_auto_save_draft
-                        && !view.composer_draft_in_flight
-                        && !view.client.is_cf_or_rate_limited()
                     {
                         view.save_composer_draft_now(false, cx);
                     }
@@ -11263,20 +11876,62 @@ impl WorkspaceView {
         if self.account_switch_in_flight {
             return;
         }
-        if !force_save
-            && (!self.app_settings.composer_auto_save_draft
-                || self.composer_draft_in_flight
-                || self.client.is_cf_or_rate_limited())
-        {
-            return;
-        }
         let Some((draft_key, data_json, comp_sequence)) = self.build_composer_draft_payload(cx) else {
             return;
         };
+        let expected_site = self.active_site;
+        let expected_switch_gen = self.site_switch_gen;
+        let expected_identity = self.current_identity_key();
+        let expected_uid = expected_identity.user_id;
+        let dkey_tuple = (expected_site, expected_uid, draft_key.clone());
+        let has_in_flight_submit =
+            self.has_in_flight_submit_for_draft_key(expected_site, expected_uid, &draft_key);
+        let has_in_flight_save =
+            self.composer_draft_in_flight || self.in_flight_draft_keys.contains_key(&dkey_tuple);
+        match evaluate_draft_save_precheck(
+            has_in_flight_submit,
+            has_in_flight_save,
+            self.client.is_cf_or_rate_limited(),
+            force_save,
+            self.app_settings.composer_auto_save_draft,
+        ) {
+            DraftSavePrecheckOutcome::Proceed => {}
+            DraftSavePrecheckOutcome::BlockedByInFlightSubmit => {
+                if force_save {
+                    self.show_notice(
+                        "当前同草稿键有提交或重发正在发送中，请等待结果后再保存草稿",
+                        cx,
+                    );
+                } else if let Some(c) = self.composer.as_mut() {
+                    c.draft_status =
+                        Some("同草稿键有提交或重发正在发送，已暂缓自动草稿".to_string());
+                    cx.notify();
+                }
+                return;
+            }
+            DraftSavePrecheckOutcome::QueueBusyResave => {
+                self.pending_draft_resave = true;
+                if let Some(c) = self.composer.as_mut() {
+                    c.draft_status =
+                        Some("上一版草稿正在保存，本次修改已排队稍后自动同步...".to_string());
+                    cx.notify();
+                }
+                return;
+            }
+            DraftSavePrecheckOutcome::BlockedByRateLimit => {
+                if let Some(c) = self.composer.as_mut() {
+                    c.draft_status = Some("当前处于限流或过盾期，已暂缓自动草稿".to_string());
+                    cx.notify();
+                }
+                return;
+            }
+            DraftSavePrecheckOutcome::Disabled => return,
+        }
         let fingerprint = draft_fingerprint(&draft_key, &data_json);
         if !force_save
             && self.last_saved_draft_fingerprint.as_deref() == Some(fingerprint.as_str())
         {
+            self.pending_draft_resave = false;
             return;
         }
         let Some((expected_instance_id, expected_content_version)) = self
@@ -11286,28 +11941,26 @@ impl WorkspaceView {
         else {
             return;
         };
-        let expected_site = self.active_site;
-        let expected_switch_gen = self.site_switch_gen;
-        let expected_identity = self.current_identity_key();
-        let expected_uid = expected_identity.user_id;
         let ledger_seq = self
             .latest_cloud_draft_by_key
-            .get(&(expected_site, expected_uid, draft_key.clone()))
+            .get(&dkey_tuple)
             .map(|e| e.sequence)
             .unwrap_or(0);
         let sequence = comp_sequence.max(ledger_seq);
         let key_op_seq = self.bump_draft_key_op_seq(expected_site, expected_uid, &draft_key);
-        self.in_flight_draft_keys.insert(
-            (expected_site, expected_uid, draft_key.clone()),
-            key_op_seq,
-        );
+        self.in_flight_draft_keys
+            .insert(dkey_tuple, key_op_seq);
+        self.composer_draft_save_seq = self.composer_draft_save_seq.wrapping_add(1).max(1);
+        let save_seq = self.composer_draft_save_seq;
+        self.in_flight_composer_draft_save_seq = Some(save_seq);
+        self.pending_draft_resave = false;
         self.composer_draft_in_flight = true;
         if let Some(comp) = self.composer.as_mut() {
             comp.draft_sequence = sequence;
             comp.draft_status = Some("正在同步草稿到云端...".to_string());
             cx.notify();
         }
-        let client = self.client.pinned_to_current_session();
+        let client = self.client.pinned_write_client_for_current_session();
         let tokio_rt = self.tokio_rt.clone();
         let key_for_req = draft_key.clone();
         cx.spawn(async move |this, cx| {
@@ -11330,7 +11983,14 @@ impl WorkspaceView {
                         .parked_switch_state
                         .as_ref()
                         .is_some_and(|p| p.prev_identity == expected_identity);
-                if !is_parked_match {
+                if is_parked_match {
+                    if let Some(ref mut parked) = view.parked_switch_state
+                        && parked.in_flight_draft_save_seq == Some(save_seq)
+                    {
+                        parked.in_flight_draft_save_seq = None;
+                    }
+                } else if view.in_flight_composer_draft_save_seq == Some(save_seq) {
+                    view.in_flight_composer_draft_save_seq = None;
                     view.composer_draft_in_flight = false;
                 }
                 if view.active_site != expected_site
@@ -11360,6 +12020,9 @@ impl WorkspaceView {
                         }
                         if is_parked_match {
                             if let Some(ref mut parked) = view.parked_switch_state {
+                                if !key_op_still_current {
+                                    parked.pending_draft_resave = false;
+                                }
                                 if let Some(comp) = parked.composer.as_mut() {
                                     let exact = apply_cloud_draft_save_outcome(
                                         comp,
@@ -11414,20 +12077,33 @@ impl WorkspaceView {
                             }
                             cx.notify();
                         }
+                        let need_resave = std::mem::take(&mut view.pending_draft_resave);
+                        if need_resave
+                            && key_op_still_current
+                            && view.app_settings.composer_auto_save_draft
+                            && view.composer.as_ref().is_some_and(|c| {
+                                c.instance_id == expected_instance_id
+                                    && c.draft_key == draft_key
+                                    && !c.submitting
+                            })
+                        {
+                            view.schedule_or_run_pending_draft_resave(cx);
+                        }
                     }
                     Err(DiscourseError::DraftConflict) => {
+                        view.pending_draft_resave = false;
                         if is_parked_match {
-                            if let Some(comp) = view
-                                .parked_switch_state
-                                .as_mut()
-                                .and_then(|p| p.composer.as_mut())
-                                && comp.instance_id == expected_instance_id
-                                && comp.draft_key == draft_key
-                            {
-                                comp.draft_conflict = true;
-                                comp.draft_status = Some(
-                                    "云端存在冲突草稿（HTTP 409），未自动覆盖".to_string(),
-                                );
+                            if let Some(ref mut parked) = view.parked_switch_state {
+                                parked.pending_draft_resave = false;
+                                if let Some(comp) = parked.composer.as_mut()
+                                    && comp.instance_id == expected_instance_id
+                                    && comp.draft_key == draft_key
+                                {
+                                    comp.draft_conflict = true;
+                                    comp.draft_status = Some(
+                                        "云端存在冲突草稿（HTTP 409），未自动覆盖".to_string(),
+                                    );
+                                }
                             }
                             return;
                         }
@@ -11442,13 +12118,33 @@ impl WorkspaceView {
                         }
                     }
                     Err(err) => {
-                        if !is_parked_match
-                            && let Some(comp) = view.composer.as_mut()
+                        if is_parked_match {
+                            if !key_op_still_current
+                                && let Some(ref mut parked) = view.parked_switch_state
+                            {
+                                parked.pending_draft_resave = false;
+                            }
+                            return;
+                        }
+                        if let Some(comp) = view.composer.as_mut()
                             && comp.instance_id == expected_instance_id
                             && comp.draft_key == draft_key
                         {
                             comp.draft_status = Some(format!("草稿保存未完成: {err}"));
                             cx.notify();
+                        }
+                        let need_resave = std::mem::take(&mut view.pending_draft_resave);
+                        if need_resave
+                            && key_op_still_current
+                            && view.app_settings.composer_auto_save_draft
+                            && !view.client.is_cf_or_rate_limited()
+                            && view.composer.as_ref().is_some_and(|c| {
+                                c.instance_id == expected_instance_id
+                                    && c.draft_key == draft_key
+                                    && !c.submitting
+                            })
+                        {
+                            view.schedule_or_run_pending_draft_resave(cx);
                         }
                     }
                 }
@@ -11621,7 +12317,7 @@ impl WorkspaceView {
             submission_id,
             composer_instance_id,
             content_version,
-            pinned_client: self.client.pinned_to_current_session(),
+            pinned_client: self.client.pinned_write_client_for_current_session(),
             site: self.active_site,
             session_gen: self.session_gen,
             author_user_id: self.current_user.as_ref().map(|u| u.id),
@@ -11649,9 +12345,11 @@ impl WorkspaceView {
             ctx.author_user_id,
             ctx.mode.target_key(),
         );
+        self.increment_in_flight_submit_draft_key(ctx.site, ctx.author_user_id, &ctx.draft_key);
         self.in_flight_submit_targets.insert(target_key, submission_id);
         self.active_composer_submission_id = Some(submission_id);
         self.composer_draft_gen = self.composer_draft_gen.wrapping_add(1);
+        self.pending_draft_resave = false;
         self.dispatch_composer_submission(ctx, cx);
         cx.notify();
     }
@@ -11722,6 +12420,11 @@ impl WorkspaceView {
                     ctx.mode.target_key(),
                 );
                 let uncertain_key = ctx.uncertain_key();
+                view.decrement_in_flight_submit_draft_key(
+                    ctx.site,
+                    ctx.author_user_id,
+                    &ctx.draft_key,
+                );
                 if view.in_flight_submit_targets.get(&target_key).copied() == Some(ctx.submission_id)
                 {
                     view.in_flight_submit_targets.remove(&target_key);
@@ -11816,6 +12519,10 @@ impl WorkspaceView {
 
                     match res {
                         Ok(SubmitRes::Created(out)) => {
+                            let next_seq = out
+                                .draft_sequence
+                                .unwrap_or_else(|| ctx.draft_sequence.saturating_add(1));
+                            view.composer_draft_gen = view.composer_draft_gen.wrapping_add(1);
                             if !ctx.draft_key.is_empty() && can_delete_cloud_draft {
                                 let _ = view.bump_draft_key_op_seq(
                                     ctx.site,
@@ -11827,10 +12534,9 @@ impl WorkspaceView {
                                     ctx.author_user_id,
                                     ctx.draft_key.clone(),
                                 ));
-                                let next_seq = out.draft_sequence.unwrap_or(ctx.draft_sequence);
-                                view.delete_draft_for_confirmed_submission(&ctx, next_seq);
                             }
                             if let Some(ref mut parked) = view.parked_switch_state {
+                                parked.pending_draft_resave = false;
                                 if !ctx.draft_key.is_empty() {
                                     parked.last_saved_draft_fingerprint = None;
                                 }
@@ -11840,20 +12546,6 @@ impl WorkspaceView {
                                     parked.active_composer_submission_id = None;
                                 } else if same_parked_comp {
                                     parked.active_composer_submission_id = None;
-                                    if let Some(c) = parked.composer.as_mut()
-                                        && !c.draft_key.is_empty()
-                                        && c.draft_key == ctx.draft_key
-                                    {
-                                        c.draft_sequence = out
-                                            .draft_sequence
-                                            .unwrap_or_else(|| ctx.draft_sequence.saturating_add(1));
-                                        c.draft_saved_content_version = None;
-                                        c.draft_conflict = false;
-                                        c.draft_status = Some(
-                                            "原提交已结算，当前更新内容保留在本地（未自动上传，请按需手动保存或发送）"
-                                                .to_string(),
-                                        );
-                                    }
                                 }
                                 if parked
                                     .uncertain_submissions
@@ -11870,6 +12562,14 @@ impl WorkspaceView {
                                     "原账号内容已发布".to_string()
                                 };
                                 parked.settled_notices.push(msg);
+                            }
+                            if !should_close {
+                                view.propagate_settled_draft_sequence_for_scope(
+                                    &ctx,
+                                    next_seq,
+                                    same_parked_comp,
+                                    Some("原提交已结算，当前更新内容保留在本地（未自动上传，请按需手动保存或发送）"),
+                                );
                             }
                             if let Some(new_post) = out.post
                                 && let Some(tid) = out.topic_id.or(ctx.topic_id)
@@ -11914,6 +12614,8 @@ impl WorkspaceView {
                             }
                         }
                         Err(DiscourseError::Enqueued { pending_count }) => {
+                            let next_seq = ctx.draft_sequence.saturating_add(1);
+                            view.composer_draft_gen = view.composer_draft_gen.wrapping_add(1);
                             if !ctx.draft_key.is_empty() && can_delete_cloud_draft {
                                 let _ = view.bump_draft_key_op_seq(
                                     ctx.site,
@@ -11925,9 +12627,9 @@ impl WorkspaceView {
                                     ctx.author_user_id,
                                     ctx.draft_key.clone(),
                                 ));
-                                view.delete_draft_for_confirmed_submission(&ctx, ctx.draft_sequence);
                             }
                             if let Some(ref mut parked) = view.parked_switch_state {
+                                parked.pending_draft_resave = false;
                                 if !ctx.draft_key.is_empty() {
                                     parked.last_saved_draft_fingerprint = None;
                                 }
@@ -11948,6 +12650,14 @@ impl WorkspaceView {
                                 parked.settled_notices.push(format!(
                                     "原账号提交已送审（待审 {pending_count} 条）"
                                 ));
+                            }
+                            if !should_close {
+                                view.propagate_settled_draft_sequence_for_scope(
+                                    &ctx,
+                                    next_seq,
+                                    same_parked_comp,
+                                    Some("原提交已送审，当前更新内容保留在本地（未自动上传，请按需手动保存或发送）"),
+                                );
                             }
                         }
                         Err(err) => {
@@ -12031,6 +12741,11 @@ impl WorkspaceView {
 
                 match res {
                     Ok(SubmitRes::Created(out)) => {
+                        let next_seq = out
+                            .draft_sequence
+                            .unwrap_or_else(|| ctx.draft_sequence.saturating_add(1));
+                        view.composer_draft_gen = view.composer_draft_gen.wrapping_add(1);
+                        view.pending_draft_resave = false;
                         let mut kept_new_edits = false;
                         if !ctx.draft_key.is_empty() {
                             view.last_saved_draft_fingerprint = None;
@@ -12045,32 +12760,25 @@ impl WorkspaceView {
                                     ctx.author_user_id,
                                     ctx.draft_key.clone(),
                                 ));
-                                let next_seq = out.draft_sequence.unwrap_or(ctx.draft_sequence);
-                                view.delete_draft_for_confirmed_submission(&ctx, next_seq);
                             }
                         }
                         if should_close_composer {
                             view.composer = None;
                             view.composer_minimized = false;
                             view.reset_composer_draft_tracking();
-                        } else if same_composer_instance {
-                            view.active_composer_submission_id = None;
-                            kept_new_edits = true;
-                            if let Some(c) = view.composer.as_mut()
-                                && !c.draft_key.is_empty()
-                                && c.draft_key == ctx.draft_key
-                            {
-                                c.draft_sequence = out
-                                    .draft_sequence
-                                    .unwrap_or_else(|| ctx.draft_sequence.saturating_add(1));
-                                c.draft_saved_content_version = None;
-                                c.draft_conflict = false;
-                                // #11：仅失效旧保存指纹并保留更新内容于本地，绝不盲目自动重存覆盖他端新建草稿
-                                c.draft_status = Some(
-                                    "原提交已结算，当前本地更新内容已保留（未自动上传以防覆盖他端草稿，请按需手动保存或发送）"
-                                        .to_string(),
-                                );
+                        } else {
+                            if same_composer_instance {
+                                view.active_composer_submission_id = None;
+                                kept_new_edits = true;
                             }
+                            view.propagate_settled_draft_sequence_for_scope(
+                                &ctx,
+                                next_seq,
+                                same_composer_instance,
+                                Some(
+                                    "原提交已结算，当前本地更新内容已保留（未自动上传以防覆盖他端草稿，请按需手动保存或发送）",
+                                ),
+                            );
                         }
                         if view
                             .uncertain_submissions
@@ -12230,6 +12938,9 @@ impl WorkspaceView {
                         if !same_site_and_session {
                             return;
                         }
+                        let next_seq = ctx.draft_sequence.saturating_add(1);
+                        view.composer_draft_gen = view.composer_draft_gen.wrapping_add(1);
+                        view.pending_draft_resave = false;
                         if !ctx.draft_key.is_empty() {
                             view.last_saved_draft_fingerprint = None;
                             if can_delete_cloud_draft {
@@ -12243,7 +12954,6 @@ impl WorkspaceView {
                                     ctx.author_user_id,
                                     ctx.draft_key.clone(),
                                 ));
-                                view.delete_draft_for_confirmed_submission(&ctx, ctx.draft_sequence);
                             }
                         }
                         let mut kept_new_edits = false;
@@ -12251,21 +12961,19 @@ impl WorkspaceView {
                             view.composer = None;
                             view.composer_minimized = false;
                             view.reset_composer_draft_tracking();
-                        } else if same_composer_instance {
-                            view.active_composer_submission_id = None;
-                            kept_new_edits = true;
-                            if let Some(c) = view.composer.as_mut()
-                                && !c.draft_key.is_empty()
-                                && c.draft_key == ctx.draft_key
-                            {
-                                c.draft_sequence = c.draft_sequence.max(ctx.draft_sequence.saturating_add(1));
-                                c.draft_saved_content_version = None;
-                                c.draft_conflict = false;
-                                c.draft_status = Some(
-                                    "原提交已送审，当前本地更新内容已保留（未自动上传以防覆盖他端草稿，请按需手动保存或发送）"
-                                        .to_string(),
-                                );
+                        } else {
+                            if same_composer_instance {
+                                view.active_composer_submission_id = None;
+                                kept_new_edits = true;
                             }
+                            view.propagate_settled_draft_sequence_for_scope(
+                                &ctx,
+                                next_seq,
+                                same_composer_instance,
+                                Some(
+                                    "原提交已送审，当前本地更新内容已保留（未自动上传以防覆盖他端草稿，请按需手动保存或发送）",
+                                ),
+                            );
                         }
                         if view
                             .uncertain_submissions
@@ -12678,6 +13386,8 @@ impl WorkspaceView {
         let can_delete_cloud_draft =
             eval_delete && cloud_ledger_allows_delete_draft(&ctx, ledger_entry);
         if !ctx.draft_key.is_empty() {
+            self.composer_draft_gen = self.composer_draft_gen.wrapping_add(1);
+            self.pending_draft_resave = false;
             self.last_saved_draft_fingerprint = None;
             if can_delete_cloud_draft {
                 let _ = self.bump_draft_key_op_seq(
@@ -12699,23 +13409,17 @@ impl WorkspaceView {
             self.composer_minimized = false;
             self.reset_composer_draft_tracking();
         } else {
-            if self.active_composer_submission_id == Some(ctx.submission_id) {
+            let same_instance = self.active_composer_submission_id == Some(ctx.submission_id);
+            if same_instance {
                 self.active_composer_submission_id = None;
                 kept_new_edits = true;
             }
-            if !ctx.draft_key.is_empty()
-                && let Some(c) = self.composer.as_mut()
-                && c.draft_key == ctx.draft_key
-            {
-                c.draft_sequence = c.draft_sequence.max(ctx.draft_sequence.saturating_add(1));
-                c.draft_saved_content_version = None;
-                c.draft_conflict = false;
-                // #11：不自动覆写同键可能存在的跨设备新稿
-                c.draft_status = Some(
-                    "原提交已确认发布，当前本地更新内容已保留（未自动上传以防覆盖他端草稿，请按需手动保存或发送）"
-                        .to_string(),
-                );
-            }
+            self.propagate_settled_draft_sequence_for_scope(
+                &ctx,
+                ctx.draft_sequence.saturating_add(1),
+                same_instance,
+                Some("原提交已确认发布，当前本地更新内容已保留（未自动上传以防覆盖他端草稿，请按需手动保存或发送）"),
+            );
         }
         self.clear_toast(cx);
         match state.phase {
@@ -12843,12 +13547,19 @@ impl WorkspaceView {
         let mut next_ctx = state.ctx.clone();
         self.composer_submit_seq = self.composer_submit_seq.wrapping_add(1).max(1);
         next_ctx.submission_id = self.composer_submit_seq;
-        next_ctx.pinned_client = self.client.pinned_to_current_session();
+        next_ctx.pinned_client = self.client.pinned_write_client_for_current_session();
 
+        self.increment_in_flight_submit_draft_key(
+            next_ctx.site,
+            next_ctx.author_user_id,
+            &next_ctx.draft_key,
+        );
         self.in_flight_submit_targets
             .insert(target_key, next_ctx.submission_id);
         self.in_flight_resend_backups
             .insert(next_ctx.submission_id, state);
+        self.composer_draft_gen = self.composer_draft_gen.wrapping_add(1);
+        self.pending_draft_resave = false;
         if exact_unchanged_composer && let Some(c) = self.composer.as_mut() {
             c.submitting = true;
             self.active_composer_submission_id = Some(next_ctx.submission_id);
@@ -14989,7 +15700,7 @@ impl WorkspaceView {
 
         let expected_switch_gen = self.site_switch_gen;
         let expected_identity = self.current_identity_key();
-        let client = self.client.pinned_to_current_session();
+        let client = self.client.pinned_write_client_for_current_session();
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let res = spawn_tokio(&tokio_rt, async move {
@@ -15034,7 +15745,7 @@ impl WorkspaceView {
         if newly_read > 0 {
             self.unread_notifications_count =
                 self.unread_notifications_count.saturating_sub(newly_read);
-            let client = self.client.pinned_to_current_session();
+            let client = self.client.pinned_write_client_for_current_session();
             let nid = item.id;
             self.tokio_rt.spawn(async move {
                 if was_unread
@@ -15226,13 +15937,79 @@ impl WorkspaceView {
         window.activate_window();
     }
 
-    fn shutdown_primary_and_drain_deeplinks(&mut self, cx: &mut Context<Self>) {
+    fn shutdown_primary_and_drain_deeplinks(&mut self, _cx: &mut Context<Self>) {
         if let Some(guard) = &self.primary_instance_guard {
             guard.begin_shutdown();
         }
         let buffered = self.deeplink_inbox.close_and_drain();
+        let mut flush = self
+            .pending_shutdown_deeplink_flush
+            .take()
+            .unwrap_or_default();
+
+        if let Some(pending_otp) = self.pending_oauth_otp.take() {
+            flush.oauth_redeems.push((
+                self.active_site,
+                pending_otp,
+                self.pending_oauth_api_key.take(),
+                self.client.export_session(&None),
+            ));
+        }
+
+        let mut queued_cmds: Vec<DeepLinkCommand> =
+            self.pending_deeplink_commands.drain(..).collect();
         for uri in buffered {
-            self.handle_deeplink_uri(uri, cx);
+            if let Ok(cmd) = parse_deeplink_command(&uri) {
+                queued_cmds.push(cmd);
+            }
+        }
+
+        for cmd in queued_cmds {
+            match cmd {
+                DeepLinkCommand::AuthCallback { raw_uri } => {
+                    if let Some(session) = self.pending_oauth_session.take() {
+                        self.oauth_waiting = false;
+                        if let Ok(payload) = session.parse_callback(&raw_uri)
+                            && let Some(otp) = payload.one_time_password
+                        {
+                            flush.oauth_redeems.push((
+                                self.active_site,
+                                otp,
+                                Some(payload.api_key),
+                                self.client.export_session(&None),
+                            ));
+                        }
+                    }
+                }
+                DeepLinkCommand::OpenNotification {
+                    site,
+                    topic_id,
+                    post_number,
+                    notification_id: Some(nid),
+                    account_user_id,
+                } if site == self.active_site
+                    && !self.account_switch_in_flight
+                    && verify_deeplink_account_access(
+                        account_user_id,
+                        self.current_user.as_ref(),
+                        false,
+                    )
+                    .is_ok() =>
+                {
+                    flush.notif_marks.push((
+                        self.client.pinned_write_client_for_current_session(),
+                        nid,
+                        topic_id,
+                        post_number,
+                    ));
+                }
+                DeepLinkCommand::OpenNotification { .. }
+                | DeepLinkCommand::OpenNotificationsPanel { .. } => {}
+            }
+        }
+
+        if !flush.oauth_redeems.is_empty() || !flush.notif_marks.is_empty() {
+            self.pending_shutdown_deeplink_flush = Some(flush);
         }
     }
 
@@ -15300,6 +16077,7 @@ impl WorkspaceView {
                         && self.auth_verify_in_flight
                         && !self.account_switch_in_flight
                         && !self.auth_in_flight
+                        && self.pending_deeplink_recheck_key.is_none()
                         && !matches!(
                             self.cf_verify_phase,
                             CfVerifyPhase::AutoVerifying | CfVerifyPhase::ManualRequired
@@ -15495,6 +16273,10 @@ impl WorkspaceView {
             return;
         }
         if self.pending_deeplink_commands.is_empty() {
+            return;
+        }
+        let expected_recheck_key = (site, self.auth_op_gen, auth_verify_gen);
+        if self.pending_deeplink_recheck_key == Some(expected_recheck_key) {
             return;
         }
         if self.client.is_cf_or_rate_limited() {
@@ -15732,37 +16514,30 @@ impl WorkspaceView {
                             data.created_by_username = merged.created_by_username;
                             data.created_by_name = merged.created_by_name;
                         }
-                        let bg_detail = ActiveTopicDetail::from_data_with_identity(
-                            data,
-                            view.site_origin(),
-                            Some(expected_identity),
-                        );
-                        view.cache_topic_detail(&bg_detail);
+                        if view.detail_identity == Some(expected_identity)
+                            && let Some(active) = view.detail.as_mut().filter(|d| d.data.id == topic_id)
+                        {
+                            merge_topic_detail_metadata(&mut active.data, &data);
+                            active.reconcile_pending_realtime_tail_with_fresh(&data);
+                            let snapshot = active.clone();
+                            view.cache_topic_detail(&snapshot);
+                        } else {
+                            let bg_detail = ActiveTopicDetail::from_data_with_identity(
+                                data.clone(),
+                                view.site_origin(),
+                                Some(expected_identity),
+                            );
+                            view.cache_topic_detail(&bg_detail);
+                        }
                         if let Some(tab) = view.open_tabs.iter_mut().find(|t| t.kind == target_kind)
                         {
-                            tab.title = bg_detail.data.title.clone();
-                            tab.slug = bg_detail.data.slug.clone();
+                            tab.title = data.title;
+                            tab.slug = data.slug;
                             tab.is_preview = false;
                             tab.background_open_gen = 0;
                         }
-                        if view.active_tab.as_ref() == Some(&target_kind) {
-                            let target_no = view
-                                .open_tabs
-                                .iter_mut()
-                                .find(|t| t.kind == target_kind)
-                                .and_then(|t| t.pending_target_post.take());
-                            view.open_topic_for_navigation_internal(
-                                topic_id,
-                                TopicNavigationOptions {
-                                    explicit_post: target_no,
-                                    open_as_retained: true,
-                                    ..TopicNavigationOptions::default()
-                                },
-                                cx,
-                            );
-                        } else {
-                            cx.notify();
-                        }
+                        // 后台加载只更新自身标签与缓存，绝不跨过后续用户/深链操作抢占前台导航
+                        cx.notify();
                     }
                     Err(err) => {
                         if let Some(tab) = view.open_tabs.iter_mut().find(|t| t.kind == target_kind)
@@ -15882,7 +16657,7 @@ impl WorkspaceView {
         let expected_site = self.active_site;
         let expected_switch_gen = self.site_switch_gen;
         let expected_identity = self.current_identity_key();
-        let client = self.client.pinned_to_current_session();
+        let client = self.client.pinned_write_client_for_current_session();
 
         if self.notifications_panel.items_identity == Some(expected_identity)
             && let Some(verified) = verify_notification_item_for_deeplink(
@@ -16052,6 +16827,7 @@ impl WorkspaceView {
         let dropped_deeplinks = prev_pending_len.saturating_sub(self.pending_deeplink_commands.len());
         self.bootstrap_in_flight = true;
         self.auth_verify_in_flight = true;
+        self.startup_credentials_loaded = false;
         self.deeplink_recheck_attempts = 0;
         let _ = self.preempt_active_auth_operations();
         self.pending_notif_fallback_gen = self.pending_notif_fallback_gen.wrapping_add(1);
@@ -16086,6 +16862,11 @@ impl WorkspaceView {
         self.uncertain_submissions.clear();
         self.selected_uncertain_key = None;
         self.in_flight_draft_keys.retain(|(s, _, _), _| *s != prev_site);
+        self.in_flight_submit_draft_keys
+            .retain(|(s, _, _), _| *s != prev_site);
+        self.in_flight_composer_draft_save_seq = None;
+        self.pending_draft_resave = false;
+        self.composer_draft_in_flight = false;
         self.pending_composer_upload_replacements.clear();
         self.tabs_reset_gen = self.tabs_reset_gen.wrapping_add(1);
         self.topics_req_gen = self.topics_req_gen.wrapping_add(1);
@@ -16108,7 +16889,7 @@ impl WorkspaceView {
         self.chat_unread_total = 0;
         self.notifications_panel.open = false;
         self.notifications_panel.items.clear();
-        self.chat_overlay = ChatOverlayState::default();
+        self.chat_overlay.reset_for_handoff();
         self.composer = None;
         self.composer_minimized = false;
         self.active_composer_submission_id = None;
@@ -16152,7 +16933,7 @@ impl WorkspaceView {
         self.site_info_fetched_at = None;
         self.preloaded_config_fetched_at = None;
         self.user_card_cache.clear();
-        self.profile_panel = ProfilePanelState::default();
+        self.profile_panel.reset_for_handoff();
         self.clear_ecosystem_session_state();
         self.cf_challenge_url = None;
         self.cf_verify_phase = CfVerifyPhase::Idle;
@@ -16207,6 +16988,7 @@ impl WorkspaceView {
     fn bootstrap(&mut self, cx: &mut Context<Self>) {
         self.bootstrap_in_flight = true;
         self.auth_verify_in_flight = true;
+        self.startup_credentials_loaded = false;
         self.deeplink_recheck_attempts = 0;
         let op_gen = self.preempt_active_auth_operations();
         let auth_verify_gen = self.auth_session_verify_gen;
@@ -16548,7 +17330,9 @@ impl WorkspaceView {
         let mut session_ready_for_deeplinks = false;
         let mut pending_recheck_delay: Option<u64> = None;
         let mut cf_challenge_handled_in_auth = false;
+        let mut preloaded_cfg_scope: Option<(ForumSite, Option<u64>, u64)> = None;
         if can_commit_auth {
+            self.startup_credentials_loaded = true;
             if let Some(sess) = staged_session {
                 let mut sess_with_user = sess;
                 if let Ok(Some(ref u)) = user_res {
@@ -16652,6 +17436,17 @@ impl WorkspaceView {
                     }
                 }
             }
+            preloaded_cfg_scope = Some((
+                boot_site,
+                self.current_user.as_ref().map(|u| u.id),
+                self.session_gen,
+            ));
+        }
+
+        if let Some((cfg_site, cfg_uid, cfg_sgen)) = preloaded_cfg_scope
+            && let Some(cfg) = preloaded_cfg
+        {
+            self.apply_preloaded_config_to_workspace(cfg, cfg_site, cfg_uid, cfg_sgen);
         }
 
         if self.topics_req_gen != req_gen {
@@ -16670,9 +17465,11 @@ impl WorkspaceView {
         }
         self.topics_loading = false;
 
-        if let Some(cfg) = preloaded_cfg {
-            self.apply_preloaded_config_to_workspace(cfg);
-        } else if self.current_user.is_some() && !topics_blocked {
+        if preloaded_cfg_scope.is_some()
+            && self.preloaded_config_fetched_at.is_none()
+            && self.current_user.is_some()
+            && !topics_blocked
+        {
             self.schedule_preloaded_config_fetch(false, cx);
         }
 
@@ -17170,7 +17967,20 @@ impl WorkspaceView {
         }
     }
 
-    fn apply_preloaded_config_to_workspace(&mut self, cfg: PreloadedSiteConfig) {
+    fn apply_preloaded_config_to_workspace(
+        &mut self,
+        cfg: PreloadedSiteConfig,
+        expected_site: ForumSite,
+        expected_user_id: Option<u64>,
+        expected_session_gen: u64,
+    ) {
+        if self.active_site != expected_site
+            || self.account_switch_in_flight
+            || self.current_user.as_ref().map(|u| u.id) != expected_user_id
+            || self.session_gen != expected_session_gen
+        {
+            return;
+        }
         self.site_post_limits = cfg.limits;
         self.user_premium_min_post_length = cfg.user_premium_min_post_length;
         self.preloaded_config_fetched_at = Some(Instant::now());
@@ -17195,14 +18005,24 @@ impl WorkspaceView {
         self.message_bus.configure_with_context(
             cfg.long_polling_base_url,
             cfg.shared_session_key,
-            self.active_site.base_url(),
-            self.current_user.as_ref().map(|u| u.id),
-            self.session_gen,
+            expected_site.base_url(),
+            expected_user_id,
+            expected_session_gen,
         );
     }
 
     /// 错峰延迟 2.5 秒拉取首页 `data-preloaded` 配置，同步字数限制与 MessageBus 参数。
     fn schedule_preloaded_config_fetch(&mut self, force: bool, cx: &mut Context<Self>) {
+        self.fetch_preloaded_config_after(force, Duration::from_millis(2500), cx);
+    }
+
+    /// 在指定延迟后拉取首页 `data-preloaded` 配置（同站切号成功后传 `Duration::ZERO` 立即刷新 `shared_session_key`）。
+    fn fetch_preloaded_config_after(
+        &mut self,
+        force: bool,
+        delay: Duration,
+        cx: &mut Context<Self>,
+    ) {
         if !force
             && self
                 .preloaded_config_fetched_at
@@ -17216,9 +18036,9 @@ impl WorkspaceView {
         let tokio_rt = self.tokio_rt.clone();
         let client = self.client.pinned_to_current_session();
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(2500))
-                .await;
+            if !delay.is_zero() {
+                cx.background_executor().timer(delay).await;
+            }
             let should_skip = this
                 .update(cx, |view, _| {
                     view.active_site != expected_site
@@ -17250,7 +18070,12 @@ impl WorkspaceView {
                     {
                         return;
                     }
-                    view.apply_preloaded_config_to_workspace(cfg);
+                    view.apply_preloaded_config_to_workspace(
+                        cfg,
+                        expected_site,
+                        expected_identity.user_id,
+                        expected_identity.session_gen,
+                    );
                     cx.notify();
                 });
             }
@@ -17260,6 +18085,20 @@ impl WorkspaceView {
 
     /// 切回已缓存话题标签页时静默增量同步尾楼新回复（严守同站点/同账号与导航代次，不重置当前滚动位置）。
     fn sync_active_topic_new_posts(&mut self, topic_id: u64, cx: &mut Context<Self>) {
+        self.sync_active_topic_stream_inner(topic_id, false, cx);
+    }
+
+    /// 实时推送发生跳号断层或触底缺少后续 stream ID 时，按当前已载尾端受控拉取权威流列表并补平尾楼。
+    fn sync_topic_stream_after_realtime_gap(&mut self, topic_id: u64, cx: &mut Context<Self>) {
+        self.sync_active_topic_stream_inner(topic_id, true, cx);
+    }
+
+    fn sync_active_topic_stream_inner(
+        &mut self,
+        topic_id: u64,
+        force_for_realtime_gap: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.auth_in_flight
             || self.detail_loading
             || self.cf_challenge_url.is_some()
@@ -17275,20 +18114,34 @@ impl WorkspaceView {
         let Some(active) = self.detail.as_ref().filter(|d| d.data.id == topic_id) else {
             return;
         };
+        let has_realtime_gap = active.pending_realtime_tail_post_number.is_some();
         let list_has_more = self
             .topics
             .iter()
             .find(|t| t.id == topic_id)
             .is_some_and(|t| t.posts_count > active.data.posts_count);
         let elapsed = active.last_synced_at.elapsed();
-        let should_sync =
-            (list_has_more && elapsed >= Duration::from_secs(5)) || elapsed >= Duration::from_secs(120);
+        let should_sync = if force_for_realtime_gap || has_realtime_gap {
+            elapsed >= Duration::from_millis(800) || has_realtime_gap
+        } else {
+            (list_has_more && elapsed >= Duration::from_secs(5)) || elapsed >= Duration::from_secs(120)
+        };
         if !should_sync {
             return;
         }
 
         self.topic_sync_in_flight.insert(topic_id);
-        let near_post = active.data.highest_post_number.max(1);
+        let max_loaded_no = active
+            .rendered_posts
+            .iter()
+            .map(|r| r.post.post_number)
+            .max()
+            .unwrap_or(0);
+        let near_post = if force_for_realtime_gap || has_realtime_gap {
+            max_loaded_no.saturating_add(1).max(1)
+        } else {
+            active.data.highest_post_number.max(1)
+        };
         let expected_site = self.active_site;
         let expected_switch_gen = self.site_switch_gen;
         let expected_identity = self.current_identity_key();
@@ -17323,13 +18176,19 @@ impl WorkspaceView {
                 let fresh_posts_count = fresh.posts_count;
 
                 let mut added_count = 0usize;
+                let mut reconciled_stream = false;
                 let origin = view.site_origin();
 
                 if view.committed_detail_gen == expected_detail_gen
                     && view.detail_identity == Some(expected_identity)
                     && let Some(active) = view.detail.as_mut().filter(|d| d.data.id == topic_id)
                 {
+                    let had_pending = active.pending_realtime_tail_post_number.is_some();
+                    let prev_stream_len = active.data.stream_post_ids.len();
                     added_count = active.apply_background_tail_sync(&fresh, origin);
+                    reconciled_stream = had_pending
+                        && (active.pending_realtime_tail_post_number.is_none()
+                            || active.data.stream_post_ids.len() > prev_stream_len);
                     let snapshot = active.clone();
                     view.cache_topic_detail(&snapshot);
                 } else if let Some(cached) = view
@@ -17347,12 +18206,15 @@ impl WorkspaceView {
                     topic.reply_count = fresh_posts_count.saturating_sub(1);
                 }
 
-                if added_count > 0
-                    && view.committed_detail_gen == expected_detail_gen
+                if view.committed_detail_gen == expected_detail_gen
                     && view.selected_topic_id == Some(topic_id)
                 {
-                    view.show_notice(format!("已自动同步 {added_count} 条新回复"), cx);
-                    cx.notify();
+                    if added_count > 0 {
+                        view.show_notice(format!("已自动同步 {added_count} 条新回复"), cx);
+                        cx.notify();
+                    } else if reconciled_stream {
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -17993,7 +18855,9 @@ impl WorkspaceView {
             return;
         }
         if let Some(tab) = self.open_tabs.iter_mut().find(|t| t.kind == target_kind) {
-            tab.pending_target_post = None;
+            if explicit_target.is_some() {
+                tab.pending_target_post = explicit_target;
+            }
             tab.background_open_gen = 0;
         }
 
@@ -18272,7 +19136,6 @@ impl WorkspaceView {
                         }
                     }
                     Err(err) => {
-                        let _ = pending_hnav;
                         view.detail_loading = false;
                         if matches!(err, DiscourseError::CfChallenge { .. }) {
                             view.pending_cf_retry_topic = Some(PendingTopicNavigationRetry {
@@ -18288,7 +19151,7 @@ impl WorkspaceView {
                                     force_refresh: opts.force_refresh,
                                     allow_detail_resume_fallback: opts.allow_detail_resume_fallback,
                                     allow_last_read_divider: opts.allow_last_read_divider,
-                                    history_nav: None,
+                                    history_nav: pending_hnav,
                                 },
                             });
                         }
@@ -18414,6 +19277,9 @@ impl WorkspaceView {
         let topic_id = detail.data.id;
         let next_ids = detail.next_missing_post_ids(POSTS_LOAD_BATCH);
         if next_ids.is_empty() {
+            if detail.pending_realtime_tail_post_number.is_some() {
+                self.sync_topic_stream_after_realtime_gap(topic_id, cx);
+            }
             return;
         }
 
@@ -18502,7 +19368,7 @@ impl WorkspaceView {
         if batches.is_empty() {
             return;
         }
-        let client = self.client.pinned_to_current_session();
+        let client = self.client.pinned_write_client_for_current_session();
         self.tokio_rt.spawn(async move {
             for (idx, timings) in batches.into_iter().enumerate() {
                 if idx > 0 {
@@ -18940,9 +19806,13 @@ impl WorkspaceView {
                         {
                             return;
                         }
+                        let prev_uid = view.current_user.as_ref().map(|u| u.id);
+                        let same_logged_in_user = prev_uid == Some(user.id);
                         view.pending_oauth_otp = None;
                         view.pending_oauth_api_key = None;
                         view.cf_challenge_url = None;
+                        view.cf_verify_phase = CfVerifyPhase::Idle;
+                        view.startup_credentials_loaded = true;
 
                         view.client.apply_session(&staged_session);
                         let auth_ver = view.client.auth_cookie_version();
@@ -18956,23 +19826,35 @@ impl WorkspaceView {
                         );
 
                         info!("系统浏览器 OAuth 登录成功: @{}", user.username);
-                        view.reset_composer_and_uncertain_for_auth_handoff();
+                        if !same_logged_in_user {
+                            view.reset_composer_and_uncertain_for_auth_handoff();
+                        } else {
+                            view.refresh_same_user_pinned_write_clients();
+                        }
                         view.auth_verify_in_flight = false;
                         view.deeplink_recheck_attempts = 0;
-                        view.commit_session_identity_change(Some(user.clone()), true);
+                        view.commit_session_identity_change(Some(user.clone()), !same_logged_in_user);
                         view.sync_self_profile_tab_after_auth(cx);
                         view.local_state.active_account = Some(user.username.clone());
                         view.persist_current_account_slot();
                         view.refresh_all(cx);
                         view.drain_pending_deeplink_commands_for_site(site, cx);
-                        if let Some(retry) = view.pending_cf_retry_topic.take()
-                            && view.should_resume_pending_cf_retry(&retry)
-                        {
-                            view.open_topic_for_navigation_internal(
-                                retry.topic_id,
-                                retry.options,
-                                cx,
-                            );
+                        if let Some(retry) = view.pending_cf_retry_topic.as_ref() {
+                            if view.should_resume_pending_cf_retry(retry) {
+                                if let Some(retry) = view.pending_cf_retry_topic.take() {
+                                    view.open_topic_for_navigation_internal(
+                                        retry.topic_id,
+                                        retry.options,
+                                        cx,
+                                    );
+                                }
+                            } else if retry.site != view.active_site
+                                || retry.identity != view.current_identity_key()
+                                || retry.nav_gen != view.nav_req_gen
+                                || retry.tabs_reset_gen != view.tabs_reset_gen
+                            {
+                                view.pending_cf_retry_topic = None;
+                            }
                         }
                         view.schedule_post_auth_secondary_fetches(true, cx);
                         view.show_notice(
@@ -18998,6 +19880,9 @@ impl WorkspaceView {
                         view.pending_oauth_otp = None;
                         view.pending_oauth_api_key = None;
                         view.clear_loading_toast();
+                        let _ = view.resume_interrupted_auth_verification_after_candidate_failure(
+                            site, None, cx,
+                        );
                         view.show_error(
                             "授权口令兑换后未获取到有效用户会话，已保留原有登录状态，请重新授权",
                             false,
@@ -19017,6 +19902,7 @@ impl WorkspaceView {
                         }
                         view.pending_oauth_otp = None;
                         view.pending_oauth_api_key = None;
+                        view.cf_verify_phase = CfVerifyPhase::ManualRequired;
                         view.cf_challenge_url = Some(url);
                         view.clear_loading_toast();
                         view.show_error(
@@ -19042,6 +19928,9 @@ impl WorkspaceView {
                         view.pending_oauth_otp = None;
                         view.pending_oauth_api_key = None;
                         view.clear_loading_toast();
+                        let _ = view.resume_interrupted_auth_verification_after_candidate_failure(
+                            site, None, cx,
+                        );
                         view.show_error(
                             format!("授权后校验登录用户失败，已保留原有会话: {msg}"),
                             false,
@@ -19059,6 +19948,7 @@ impl WorkspaceView {
                         {
                             return;
                         }
+                        view.cf_verify_phase = CfVerifyPhase::ManualRequired;
                         view.cf_challenge_url = Some(url);
                         view.clear_loading_toast();
                         view.show_error(
@@ -19086,6 +19976,9 @@ impl WorkspaceView {
                             view.pending_oauth_api_key = None;
                         }
                         view.clear_loading_toast();
+                        let _ = view.resume_interrupted_auth_verification_after_candidate_failure(
+                            site, None, cx,
+                        );
                         view.show_error(format!("授权口令兑换失败: {msg}"), false, cx);
                     });
                 }
@@ -19494,11 +20387,9 @@ impl WorkspaceView {
                     cx,
                 );
             } else {
-                if self.auth_verify_in_flight && !self.client.has_auth_token() {
-                    self.auth_verify_in_flight = false;
-                    self.deeplink_recheck_attempts = 0;
-                    self.drain_pending_deeplink_commands_for_site(self.active_site, cx);
-                }
+                let _ = self.resume_interrupted_auth_verification_after_candidate_failure(
+                    site, None, cx,
+                );
                 self.show_notice("未检测到有效已登录账号，已保留原有登录状态", cx);
             }
             cx.notify();
@@ -19532,11 +20423,14 @@ impl WorkspaceView {
         let list_was_empty = self.topics.is_empty();
         let next_user_id = verified_user.as_ref().map(|u| u.id);
         let user_changed = next_user_id != prev_user_id && next_user_id.is_some();
-        if verified_user.is_some()
-            && (matches!(mode, AuthMode::Login)
-                || prev_user_id.is_some_and(|p| next_user_id != Some(p)))
-        {
-            self.reset_composer_and_uncertain_for_auth_handoff();
+        let same_logged_in_user = prev_user_id.is_some_and(|p| next_user_id == Some(p));
+        if verified_user.is_some() {
+            self.startup_credentials_loaded = true;
+            if !same_logged_in_user {
+                self.reset_composer_and_uncertain_for_auth_handoff();
+            } else {
+                self.refresh_same_user_pinned_write_clients();
+            }
         }
         let retry_topics = std::mem::take(&mut self.pending_cf_retry_topics);
         let retry_topic = self.pending_cf_retry_topic.take();
@@ -19548,7 +20442,7 @@ impl WorkspaceView {
             info!("WebView2 会话生效，当前用户: @{}", user.username);
             self.commit_session_identity_change(
                 Some(user.clone()),
-                user_changed || matches!(mode, AuthMode::Login),
+                !same_logged_in_user,
             );
             self.local_state.active_account = Some(user.username.clone());
             self.sync_self_profile_tab_after_auth(cx);
@@ -19565,11 +20459,19 @@ impl WorkspaceView {
         }
 
         if self.auth_verify_in_flight {
-            if verified_user.is_some() || !self.client.has_auth_token() {
+            if verified_user.is_some() {
                 self.auth_verify_in_flight = false;
                 self.deeplink_recheck_attempts = 0;
                 self.drain_pending_deeplink_commands_for_site(self.active_site, cx);
-            } else if !self.pending_deeplink_commands.is_empty() && self.client.has_auth_token() {
+            } else if self.bootstrap_in_flight || !self.startup_credentials_loaded {
+                if !self.bootstrap_in_flight {
+                    self.bootstrap(cx);
+                }
+            } else if !self.client.has_auth_token() {
+                self.auth_verify_in_flight = false;
+                self.deeplink_recheck_attempts = 0;
+                self.drain_pending_deeplink_commands_for_site(self.active_site, cx);
+            } else if !self.pending_deeplink_commands.is_empty() {
                 self.verify_pending_deeplink_session(
                     self.active_site,
                     self.auth_session_verify_gen,
@@ -19582,11 +20484,18 @@ impl WorkspaceView {
             self.refresh_all(cx);
         }
         let mut continued_retry_topic = false;
-        if let Some(retry) = retry_topic
-            && self.should_resume_pending_cf_retry(&retry)
-        {
-            continued_retry_topic = true;
-            self.open_topic_for_navigation_internal(retry.topic_id, retry.options, cx);
+        if let Some(retry) = retry_topic {
+            if self.should_resume_pending_cf_retry(&retry) {
+                continued_retry_topic = true;
+                self.open_topic_for_navigation_internal(retry.topic_id, retry.options, cx);
+            } else if retry.site == self.active_site
+                && retry.identity == self.current_identity_key()
+                && retry.nav_gen == self.nav_req_gen
+                && retry.tabs_reset_gen == self.tabs_reset_gen
+            {
+                // 仅被通知面板/待处理深链暂缓时保留有效 CF 重试，待当前拦截解除或同身份恢复后不丢失
+                self.pending_cf_retry_topic = Some(retry);
+            }
         }
         if !is_cf_mode {
             let need_topic_refresh = !continued_retry_topic
@@ -19801,26 +20710,33 @@ impl WorkspaceView {
                             view.pending_cf_retry_topic = None;
                         }
                         if msg.contains("取消") || msg.contains("用户关闭") {
-                            let showed_deeplink_err = if view.auth_verify_in_flight {
-                                view.auth_verify_in_flight = false;
-                                if mode.is_cf_challenge() {
+                            let showed_deeplink_err = if mode.is_cf_challenge() {
+                                if view.auth_verify_in_flight {
+                                    view.auth_verify_in_flight = false;
                                     view.fail_pending_deeplink_commands_on_cancel(
                                         "已取消 Cloudflare 安全校验，未能打开待处理深链通知",
                                         cx,
                                     )
                                 } else {
-                                    view.fail_pending_deeplink_commands_on_cancel(
-                                        "已取消登录授权，未能打开待处理深链通知",
-                                        cx,
-                                    )
+                                    false
                                 }
                             } else {
-                                false
+                                view.resume_interrupted_auth_verification_after_candidate_failure(
+                                    site,
+                                    Some("已取消登录授权，未能打开待处理深链通知"),
+                                    cx,
+                                )
                             };
                             if !showed_deeplink_err {
                                 view.show_notice("已取消 WebView2 弹窗操作", cx);
                             }
                         } else {
+                            if !mode.is_cf_challenge() {
+                                let _ = view
+                                    .resume_interrupted_auth_verification_after_candidate_failure(
+                                        site, None, cx,
+                                    );
+                            }
                             view.clear_loading_toast();
                             view.show_error(format!("WebView2 操作未完成: {msg}"), false, cx);
                         }
@@ -19846,6 +20762,8 @@ impl WorkspaceView {
             self.latest_cloud_draft_by_key
                 .retain(|(s, u, _), _| !(*s == site && *u == Some(uid)));
             self.in_flight_draft_keys
+                .retain(|(s, u, _), _| !(*s == site && *u == Some(uid)));
+            self.in_flight_submit_draft_keys
                 .retain(|(s, u, _), _| !(*s == site && *u == Some(uid)));
         }
         self.auth_verify_in_flight = false;
@@ -22783,5 +23701,313 @@ mod tests {
             super::SubmissionTargetKey::EditPost { post_id: 9001 },
         );
         assert_ne!(k1, k2);
+    }
+
+    #[test]
+    fn draft_save_precheck_and_settled_sequence_propagation_work() {
+        use super::{
+            ComposerMode, ComposerState, DraftSavePrecheckOutcome,
+            apply_settled_submission_draft_sequence, evaluate_draft_save_precheck,
+        };
+
+        // 1. 双向互斥：同一 draft_key 有提交或重发在飞时禁止自动或手动保存
+        assert_eq!(
+            evaluate_draft_save_precheck(true, false, false, false, true),
+            DraftSavePrecheckOutcome::BlockedByInFlightSubmit
+        );
+        assert_eq!(
+            evaluate_draft_save_precheck(true, true, false, true, true),
+            DraftSavePrecheckOutcome::BlockedByInFlightSubmit
+        );
+
+        // 2. 忙碌排队：已有保存请求在飞时进入 QueueBusyResave，不丢弃后续编辑
+        assert_eq!(
+            evaluate_draft_save_precheck(false, true, false, false, true),
+            DraftSavePrecheckOutcome::QueueBusyResave
+        );
+        assert_eq!(
+            evaluate_draft_save_precheck(false, true, false, true, false),
+            DraftSavePrecheckOutcome::QueueBusyResave
+        );
+
+        // 3. 关闭自动保存时仅强保存放行
+        assert_eq!(
+            evaluate_draft_save_precheck(false, false, false, false, false),
+            DraftSavePrecheckOutcome::Disabled
+        );
+        assert_eq!(
+            evaluate_draft_save_precheck(false, false, false, true, false),
+            DraftSavePrecheckOutcome::Proceed
+        );
+
+        // 4. 重发/发布结算序号广播：即使另一实例编辑器重新打开同一 draft_key 也须同步推进 seq
+        let mut other_inst_comp = ComposerState {
+            instance_id: 99,
+            content_version: 2,
+            draft_saved_content_version: Some(2),
+            mode: ComposerMode::Reply {
+                topic_id: 777,
+                topic_title: "t".into(),
+                reply_to_post_number: None,
+                reply_to_username: None,
+            },
+            preview_mode: false,
+            submitting: false,
+            draft_key: "topic_777".into(),
+            draft_sequence: 3,
+            draft_conflict: true,
+            draft_status: Some("old".into()),
+            selected_category_id: None,
+            uploading_count: 0,
+            emoji_picker_open: false,
+            autocomplete: None,
+            autocomplete_req_gen: 0,
+        };
+        assert!(apply_settled_submission_draft_sequence(
+            &mut other_inst_comp,
+            "topic_777",
+            Some(12),
+            8,
+            false,
+            Some("new hint"),
+        ));
+        assert_eq!(other_inst_comp.draft_sequence, 8);
+        assert!(!other_inst_comp.draft_conflict);
+        assert_eq!(other_inst_comp.draft_saved_content_version, Some(2));
+        assert_eq!(other_inst_comp.draft_status.as_deref(), Some("old"));
+
+        // 同实例保留后续编辑时同步推进 seq、失效旧保存版本并更新状态提示
+        assert!(apply_settled_submission_draft_sequence(
+            &mut other_inst_comp,
+            "topic_777",
+            Some(99),
+            10,
+            true,
+            Some("settled hint"),
+        ));
+        assert_eq!(other_inst_comp.draft_sequence, 10);
+        assert_eq!(other_inst_comp.draft_saved_content_version, None);
+        assert_eq!(
+            other_inst_comp.draft_status.as_deref(),
+            Some("settled hint")
+        );
+    }
+
+    #[test]
+    fn realtime_gap_tracks_pending_tail_and_recovers_on_sync() {
+        use linuxdo_discourse::{TopicDetailData, TopicPost};
+
+        let mk_post = |no: u32, cooked: &str| TopicPost {
+            id: 3000 + u64::from(no),
+            post_number: no,
+            post_type: 1,
+            user_id: Some(42),
+            username: "u".into(),
+            name: None,
+            avatar_url: None,
+            cooked: cooked.into(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            like_count: 0,
+            liked: false,
+            bookmarked: false,
+            bookmark_id: None,
+            reactions: vec![],
+            current_user_reaction: None,
+            can_edit: false,
+            version: 1,
+            raw: None,
+            reply_count: 0,
+            reply_to_post_number: None,
+            reply_to_user: None,
+            moderator: false,
+            admin: false,
+            accepted_answer: false,
+            read: false,
+            ios_device_name: None,
+            can_boost: false,
+            boosts: vec![],
+            polls: vec![],
+            polls_votes: std::collections::HashMap::new(),
+        };
+
+        let base = TopicDetailData {
+            id: 88,
+            title: "t".into(),
+            slug: "t".into(),
+            category_id: 1,
+            posts_count: 3,
+            last_read_post_number: None,
+            highest_post_number: 3,
+            views: 0,
+            like_count: 0,
+            participant_count: 1,
+            participants: vec![],
+            created_by_user_id: None,
+            created_by_username: None,
+            created_by_name: None,
+            notification_level: 1,
+            bookmarked: false,
+            bookmark_id: None,
+            draft_sequence: 0,
+            created_at: String::new(),
+            last_posted_at: String::new(),
+            closed: false,
+            archived: false,
+            has_accepted_answer: false,
+            tags: vec![],
+            stream_post_ids: vec![3001, 3002, 3003],
+            posts: vec![mk_post(1, "p1"), mk_post(2, "p2"), mk_post(3, "p3")],
+        };
+
+        let mut active = super::ActiveTopicDetail::from_data(base, "https://linux.do");
+        assert!(active.is_stream_fully_loaded());
+
+        // 1. 收到跳号 #5：不插入正文，但记录实时未同步尾标，绝不误报已全载
+        let (applied, inserted) =
+            active.apply_realtime_posts_batch(vec![mk_post(5, "p5")], true, "https://linux.do");
+        assert_eq!(applied, 0);
+        assert!(!inserted);
+        assert_eq!(active.pending_realtime_tail_post_number, Some(5));
+        assert_eq!(active.later_remaining_count(), 2);
+        assert!(!active.is_stream_fully_loaded());
+
+        // 2. 随后连续楼层 #4 抵达时，不被先前升高的 highest_post_number 卡死，正常接续插入
+        let (applied4, inserted4) =
+            active.apply_realtime_posts_batch(vec![mk_post(4, "p4")], true, "https://linux.do");
+        assert_eq!(applied4, 1);
+        assert!(inserted4);
+        assert_eq!(active.later_remaining_count(), 1);
+        assert_eq!(active.pending_realtime_tail_post_number, Some(5));
+
+        // 3. 后台受控流同步拉回完整 stream_post_ids 与尾楼后，自动补齐 #5 并清零未同步标记
+        let fresh = TopicDetailData {
+            id: 88,
+            title: "t".into(),
+            slug: "t".into(),
+            category_id: 1,
+            posts_count: 5,
+            last_read_post_number: None,
+            highest_post_number: 5,
+            views: 0,
+            like_count: 0,
+            participant_count: 1,
+            participants: vec![],
+            created_by_user_id: None,
+            created_by_username: None,
+            created_by_name: None,
+            notification_level: 1,
+            bookmarked: false,
+            bookmark_id: None,
+            draft_sequence: 0,
+            created_at: String::new(),
+            last_posted_at: String::new(),
+            closed: false,
+            archived: false,
+            has_accepted_answer: false,
+            tags: vec![],
+            stream_post_ids: vec![3001, 3002, 3003, 3004, 3005],
+            posts: vec![mk_post(4, "p4"), mk_post(5, "p5")],
+        };
+        let synced = active.apply_background_tail_sync(&fresh, "https://linux.do");
+        assert_eq!(synced, 1);
+        assert_eq!(active.pending_realtime_tail_post_number, None);
+        assert_eq!(active.later_remaining_count(), 0);
+        assert!(active.is_stream_fully_loaded());
+    }
+
+    #[test]
+    fn chat_and_profile_transient_write_locks_reset_cleanly_on_handoff() {
+        use super::{ChatOverlayState, ProfilePanelState};
+
+        let mut chat = ChatOverlayState {
+            sending: true,
+            thread_sending: true,
+            thread_loading: true,
+            uploading_count: 2,
+            thread_uploading_count: 1,
+            channel_membership_in_flight: [42].into_iter().collect(),
+            ..Default::default()
+        };
+        let ep0 = chat.write_epoch;
+        chat.reset_transient_write_locks();
+        assert_eq!(chat.write_epoch, ep0 + 1);
+        assert!(!chat.sending);
+        assert!(!chat.thread_sending);
+        assert!(!chat.thread_loading);
+        assert_eq!(chat.uploading_count, 0);
+        assert_eq!(chat.thread_uploading_count, 0);
+        assert!(chat.channel_membership_in_flight.is_empty());
+
+        chat.reset_for_handoff();
+        assert_eq!(chat.write_epoch, ep0 + 2);
+
+        let mut prof = ProfilePanelState {
+            pm_submitting: true,
+            group_action_in_flight: [7].into_iter().collect(),
+            ..Default::default()
+        };
+        let pep0 = prof.write_epoch;
+        prof.reset_transient_write_locks();
+        assert_eq!(prof.write_epoch, pep0 + 1);
+        assert!(!prof.pm_submitting);
+        assert!(prof.group_action_in_flight.is_empty());
+
+        prof.reset_for_handoff();
+        assert_eq!(prof.write_epoch, pep0 + 2);
+    }
+
+    #[test]
+    fn pinned_write_client_epoch_follows_session_switches() {
+        use linuxdo_core::ForumSite;
+        use linuxdo_discourse::DiscourseClient;
+
+        let client = DiscourseClient::new(ForumSite::LinuxDo.base_url()).expect("client init");
+        let ep0 = client.active_session_epoch();
+        let pinned = client.pinned_write_client_for_current_session();
+        assert_eq!(pinned.active_session_epoch(), ep0);
+
+        let ep1 = client.bump_session_epoch();
+        assert!(ep1 > ep0);
+        assert_eq!(client.active_session_epoch(), ep1);
+
+        client.switch_site_origin(ForumSite::IdcFlare.base_url());
+        assert!(client.active_session_epoch() > ep1);
+    }
+
+    #[test]
+    fn pending_cf_retry_preserves_history_nav_intent() {
+        use linuxdo_core::ForumSite;
+
+        use super::{
+            HistoryNavDirection, HistoryNavIntent, NavSnapshot, PendingTopicNavigationRetry,
+            SessionIdentityKey, TopicNavigationOptions, WorkspaceTabKind,
+        };
+
+        let intent = HistoryNavIntent {
+            direction: HistoryNavDirection::Back,
+            target: NavSnapshot {
+                tab: WorkspaceTabKind::Topic(55),
+                post_number: Some(12),
+            },
+        };
+        let retry = PendingTopicNavigationRetry {
+            site: ForumSite::LinuxDo,
+            identity: SessionIdentityKey {
+                site: ForumSite::LinuxDo,
+                session_gen: 3,
+                user_id: Some(9),
+            },
+            nav_gen: 7,
+            tabs_reset_gen: 1,
+            topic_id: 55,
+            options: TopicNavigationOptions {
+                explicit_post: Some(18),
+                open_as_retained: true,
+                history_nav: Some(intent.clone()),
+                ..TopicNavigationOptions::default()
+            },
+        };
+        assert_eq!(retry.options.history_nav, Some(intent));
     }
 }

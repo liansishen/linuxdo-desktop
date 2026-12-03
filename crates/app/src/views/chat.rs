@@ -347,7 +347,7 @@ impl WorkspaceView {
         if self.account_switch_in_flight || self.current_user.is_none() || !self.client.has_auth_token() {
             return;
         }
-        let client = self.client.pinned_to_current_session();
+        let client = self.client.pinned_write_client_for_current_session();
         self.tokio_rt.spawn(async move {
             let _ = client.mark_chat_channel_read(channel_id, message_id).await;
         });
@@ -391,6 +391,7 @@ impl WorkspaceView {
         cx.notify();
 
         let (scope, client) = self.snapshot_ui_write_scope();
+        let op_epoch = self.chat_overlay.write_epoch;
         let tokio_rt = self.tokio_rt.clone();
         let sent_text = text.clone();
         let win_handle = window.window_handle();
@@ -409,10 +410,14 @@ impl WorkspaceView {
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
-                if !view.ui_write_identity_matches(scope) {
+                if view.chat_overlay.write_epoch == op_epoch {
+                    view.chat_overlay.sending = false;
+                }
+                if !view.ui_write_identity_matches(scope)
+                    || view.chat_overlay.write_epoch != op_epoch
+                {
                     return;
                 }
-                view.chat_overlay.sending = false;
                 match send_res {
                     Ok((_sent_id, maybe_latest)) => {
                         view.chat_overlay.reply_to = None;
@@ -759,6 +764,7 @@ impl WorkspaceView {
         cx.notify();
 
         let (scope, client) = self.snapshot_ui_write_scope();
+        let op_epoch = self.chat_overlay.write_epoch;
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let res = spawn_tokio(&tokio_rt, async move {
@@ -768,12 +774,16 @@ impl WorkspaceView {
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
-                if !view.ui_write_identity_matches(scope) {
+                if view.chat_overlay.write_epoch == op_epoch {
+                    view.chat_overlay
+                        .channel_membership_in_flight
+                        .remove(&channel_id);
+                }
+                if !view.ui_write_identity_matches(scope)
+                    || view.chat_overlay.write_epoch != op_epoch
+                {
                     return;
                 }
-                view.chat_overlay
-                    .channel_membership_in_flight
-                    .remove(&channel_id);
                 match res {
                     Ok(()) => {
                         if let Some(ch) = view
@@ -815,6 +825,7 @@ impl WorkspaceView {
         cx.notify();
 
         let (scope, client) = self.snapshot_ui_write_scope();
+        let op_epoch = self.chat_overlay.write_epoch;
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let res = spawn_tokio(&tokio_rt, async move {
@@ -824,12 +835,16 @@ impl WorkspaceView {
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
-                if !view.ui_write_identity_matches(scope) {
+                if view.chat_overlay.write_epoch == op_epoch {
+                    view.chat_overlay
+                        .channel_membership_in_flight
+                        .remove(&channel_id);
+                }
+                if !view.ui_write_identity_matches(scope)
+                    || view.chat_overlay.write_epoch != op_epoch
+                {
                     return;
                 }
-                view.chat_overlay
-                    .channel_membership_in_flight
-                    .remove(&channel_id);
                 match res {
                     Ok(()) => {
                         view.chat_overlay
@@ -879,6 +894,13 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.account_switch_in_flight {
+            return;
+        }
+        let existing_tid = root_msg.thread_id;
+        if existing_tid.is_none() && !self.require_login("创建聊天话题串", cx) {
+            return;
+        }
         let Some(channel_id) = self.chat_overlay.active_channel_id else {
             return;
         };
@@ -896,9 +918,9 @@ impl WorkspaceView {
         let focus = self.chat_thread_input.read(cx).focus_handle(cx);
         focus.focus(window, cx);
 
-        let existing_tid = root_msg.thread_id;
         let root_msg_id = root_msg.id;
-        let client = self.client.clone();
+        let (scope, client) = self.snapshot_ui_write_scope();
+        let op_epoch = self.chat_overlay.write_epoch;
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let res: Result<(u64, Vec<ChatMessageItem>), DiscourseError> =
@@ -916,10 +938,17 @@ impl WorkspaceView {
                 .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
-                if view.chat_overlay.thread_req_gen != req_gen {
+                if view.chat_overlay.write_epoch == op_epoch
+                    && view.chat_overlay.thread_req_gen == req_gen
+                {
+                    view.chat_overlay.thread_loading = false;
+                }
+                if !view.ui_write_identity_matches(scope)
+                    || view.chat_overlay.write_epoch != op_epoch
+                    || view.chat_overlay.thread_req_gen != req_gen
+                {
                     return;
                 }
-                view.chat_overlay.thread_loading = false;
                 match res {
                     Ok((tid, mut msgs)) => {
                         msgs.sort_by_key(|m| m.id);
@@ -989,6 +1018,7 @@ impl WorkspaceView {
         cx.notify();
 
         let (scope, client) = self.snapshot_ui_write_scope();
+        let op_epoch = self.chat_overlay.write_epoch;
         let tokio_rt = self.tokio_rt.clone();
         let win_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
@@ -1009,10 +1039,14 @@ impl WorkspaceView {
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
-                if !view.ui_write_identity_matches(scope) {
+                if view.chat_overlay.write_epoch == op_epoch {
+                    view.chat_overlay.thread_sending = false;
+                }
+                if !view.ui_write_identity_matches(scope)
+                    || view.chat_overlay.write_epoch != op_epoch
+                {
                     return;
                 }
-                view.chat_overlay.thread_sending = false;
                 match res {
                     Ok((_sent_id, maybe_latest)) => {
                         view.chat_overlay.thread_pending_uploads.clear();
@@ -1136,6 +1170,8 @@ impl WorkspaceView {
         if paths.is_empty() || !self.require_login("上传聊天附件", cx) {
             return;
         }
+        let (scope, _) = self.snapshot_ui_write_scope();
+        let op_epoch = self.chat_overlay.write_epoch;
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let loaded = spawn_blocking_io(&tokio_rt, move || {
@@ -1155,14 +1191,21 @@ impl WorkspaceView {
             })
             .await;
 
-            let _ = this.update(cx, |view, cx| match loaded {
-                Ok(Ok(files)) => {
-                    for (name, bytes) in files {
-                        view.upload_chat_bytes(is_thread, name, None, bytes, cx);
-                    }
+            let _ = this.update(cx, |view, cx| {
+                if !view.ui_write_identity_matches(scope)
+                    || view.chat_overlay.write_epoch != op_epoch
+                {
+                    return;
                 }
-                Ok(Err(msg)) => view.show_error(msg, false, cx),
-                Err(err) => view.show_error(format!("读取文件失败: {err}"), false, cx),
+                match loaded {
+                    Ok(Ok(files)) => {
+                        for (name, bytes) in files {
+                            view.upload_chat_bytes(is_thread, name, None, bytes, cx);
+                        }
+                    }
+                    Ok(Err(msg)) => view.show_error(msg, false, cx),
+                    Err(err) => view.show_error(format!("读取文件失败: {err}"), false, cx),
+                }
             });
         })
         .detach();
@@ -1204,7 +1247,8 @@ impl WorkspaceView {
         }
         cx.notify();
 
-        let client = self.client.clone();
+        let (scope, client) = self.snapshot_ui_write_scope();
+        let op_epoch = self.chat_overlay.write_epoch;
         let tokio_rt = self.tokio_rt.clone();
         let clean_name = filename.replace(['<', '>', '\n', '\r'], "_");
         cx.spawn(async move |this, cx| {
@@ -1215,12 +1259,19 @@ impl WorkspaceView {
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
-                if is_thread {
-                    view.chat_overlay.thread_uploading_count =
-                        view.chat_overlay.thread_uploading_count.saturating_sub(1);
-                } else {
-                    view.chat_overlay.uploading_count =
-                        view.chat_overlay.uploading_count.saturating_sub(1);
+                if view.chat_overlay.write_epoch == op_epoch {
+                    if is_thread {
+                        view.chat_overlay.thread_uploading_count =
+                            view.chat_overlay.thread_uploading_count.saturating_sub(1);
+                    } else {
+                        view.chat_overlay.uploading_count =
+                            view.chat_overlay.uploading_count.saturating_sub(1);
+                    }
+                }
+                if !view.ui_write_identity_matches(scope)
+                    || view.chat_overlay.write_epoch != op_epoch
+                {
+                    return;
                 }
                 match res {
                     Ok(uploaded) => {

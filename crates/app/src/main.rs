@@ -17,9 +17,9 @@ use gpui_kit::{
 };
 use linuxdo_core::{
     deeplink::{
-        DeepLinkForwardOutcome, is_supported_deeplink, register_hkcu_protocol,
-        try_acquire_primary_with_listener, try_acquire_primary_with_listener_retry,
-        try_forward_deeplink_outcome,
+        DeepLinkForwardOutcome, PrimaryInstanceGuard, is_supported_deeplink,
+        register_hkcu_protocol, try_acquire_primary_with_ui_gate,
+        try_acquire_primary_with_ui_gate_retry, try_forward_deeplink_outcome,
     },
     local_state::{WindowLayoutState, WindowStateMode, load_local_state_for_site},
     notifications::init_process_app_user_model_id,
@@ -199,11 +199,11 @@ fn main() {
         &cli_deeplinks,
         || {
             let inbox = Arc::clone(&listener_inbox);
-            try_acquire_primary_with_listener(move |uri| inbox.push(uri))
+            try_acquire_primary_with_ui_gate(move |uri| inbox.push(uri))
         },
         || {
             let inbox = Arc::clone(&listener_inbox);
-            try_acquire_primary_with_listener_retry(Duration::from_millis(1200), move |uri| {
+            try_acquire_primary_with_ui_gate_retry(Duration::from_millis(1200), move |uri| {
                 inbox.push(uri)
             })
         },
@@ -215,8 +215,9 @@ fn main() {
         } => (primary.map(Arc::new), pending_deeplinks),
         InstanceStartupDecision::ExitForwarded => return,
     };
-    let main_guard_keepalive = primary_guard.clone();
-    let view_primary_guard = primary_guard;
+    let primary_guard_holder: Arc<std::sync::Mutex<Option<Arc<PrimaryInstanceGuard>>>> =
+        Arc::new(std::sync::Mutex::new(primary_guard));
+    let run_guard_holder = Arc::clone(&primary_guard_holder);
 
     // 主实例启动时主动注册 discourse:// 与 linuxdo-desktop:// 协议，确保冷启动与桌面 Toast 跳转可用。
     if let Ok(exe_path) = std::env::current_exe()
@@ -283,12 +284,16 @@ fn main() {
             options.window_min_size = Some(size(px(960.), px(640.)));
 
             let initial_rx = rx_slot.borrow_mut().take();
-            let guard_for_view = view_primary_guard.clone();
+            let current_guard = run_guard_holder
+                .lock()
+                .ok()
+                .and_then(|slot| slot.as_ref().cloned());
+            let guard_for_view = current_guard.clone();
             let inbox_for_view = Arc::clone(&deeplink_inbox);
             let cache_for_view = media_cache.clone();
             let settings_for_view = initial_settings.clone();
             let state_for_view = initial_local_state.clone();
-            if let Err(err) = gpui_kit::open_window(options, cx, move |window, cx| {
+            match gpui_kit::open_window(options, cx, move |window, cx| {
                 cx.new(|cx| {
                     WorkspaceView::new(
                         tokio_rt.clone(),
@@ -304,15 +309,28 @@ fn main() {
                     )
                 })
             }) {
-                tracing::error!("打开主窗口失败: {err:#}");
-                if let Some(guard) = &view_primary_guard {
-                    guard.begin_shutdown();
+                Ok(_window_handle) => {
+                    // 主窗口与消费泵均已成功挂载，正式开放 UI 就绪闸门接收新深链
+                    if let Some(guard) = &current_guard {
+                        guard.mark_ui_ready();
+                    }
                 }
-                let _ = deeplink_inbox.close_and_drain();
-                cx.quit();
+                Err(err) => {
+                    tracing::error!("打开主窗口失败: {err:#}");
+                    if let Some(guard) = current_guard {
+                        guard.begin_shutdown();
+                    }
+                    let _ = deeplink_inbox.close_and_drain();
+                    if let Ok(mut slot) = run_guard_holder.lock() {
+                        *slot = None;
+                    }
+                    cx.quit();
+                }
             }
         });
-    drop(main_guard_keepalive);
+    if let Ok(mut slot) = primary_guard_holder.lock() {
+        *slot = None;
+    }
 }
 
 #[cfg(test)]
@@ -445,5 +463,21 @@ mod tests {
             }
             InstanceStartupDecision::ExitForwarded => panic!("expected degraded startup"),
         }
+
+        // 4. 收到 ExplicitRejected（含 UI 就绪闸门超时拒绝）时既不重发也不误抢主实例锁
+        let mut rejected_retries = 0usize;
+        let decision4 = acquire_or_forward_deeplinks(
+            &uris[..1],
+            || Ok::<Option<&'static str>, String>(None),
+            || {
+                rejected_retries += 1;
+                Ok(Some("must_not_take_over"))
+            },
+            |_| DeepLinkForwardOutcome::ExplicitRejected {
+                reason: "server_not_ready".into(),
+            },
+        );
+        assert_eq!(rejected_retries, 0);
+        assert!(matches!(decision4, InstanceStartupDecision::ExitForwarded));
     }
 }

@@ -195,7 +195,8 @@ impl WorkspaceView {
         self.profile_panel.group_action_in_flight.insert(group_id);
         cx.notify();
 
-        let client = self.client.clone();
+        let (scope, client) = self.snapshot_ui_write_scope();
+        let op_epoch = self.profile_panel.write_epoch;
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let res: Result<(), DiscourseError> = spawn_tokio(&tokio_rt, async move {
@@ -209,7 +210,14 @@ impl WorkspaceView {
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
-                view.profile_panel.group_action_in_flight.remove(&group_id);
+                if view.profile_panel.write_epoch == op_epoch {
+                    view.profile_panel.group_action_in_flight.remove(&group_id);
+                }
+                if !view.ui_write_identity_matches(scope)
+                    || view.profile_panel.write_epoch != op_epoch
+                {
+                    return;
+                }
                 match res {
                     Ok(()) => {
                         if let Some(grp) = view
@@ -266,7 +274,8 @@ impl WorkspaceView {
         self.profile_panel.badges[pos].is_favorite = !prev_fav;
         cx.notify();
 
-        let client = self.client.clone();
+        let (scope, client) = self.snapshot_ui_write_scope();
+        let op_epoch = self.profile_panel.write_epoch;
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let res = spawn_tokio(&tokio_rt, async move {
@@ -275,28 +284,35 @@ impl WorkspaceView {
             .await
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
-            let _ = this.update(cx, |view, cx| match res {
-                Ok(()) => {
-                    view.show_notice(
-                        if !prev_fav {
-                            "已将徽章设为资料卡片展示星标"
-                        } else {
-                            "已取消徽章星标展示"
-                        },
-                        cx,
-                    );
+            let _ = this.update(cx, |view, cx| {
+                if !view.ui_write_identity_matches(scope)
+                    || view.profile_panel.write_epoch != op_epoch
+                {
+                    return;
                 }
-                Err(err) => {
-                    if let Some(b) = view
-                        .profile_panel
-                        .badges
-                        .iter_mut()
-                        .find(|b| b.user_badge_id == user_badge_id)
-                    {
-                        b.is_favorite = prev_fav;
+                match res {
+                    Ok(()) => {
+                        view.show_notice(
+                            if !prev_fav {
+                                "已将徽章设为资料卡片展示星标"
+                            } else {
+                                "已取消徽章星标展示"
+                            },
+                            cx,
+                        );
                     }
-                    view.handle_discourse_error(&err, cx);
-                    cx.notify();
+                    Err(err) => {
+                        if let Some(b) = view
+                            .profile_panel
+                            .badges
+                            .iter_mut()
+                            .find(|b| b.user_badge_id == user_badge_id)
+                        {
+                            b.is_favorite = prev_fav;
+                        }
+                        view.handle_discourse_error(&err, cx);
+                        cx.notify();
+                    }
                 }
             });
         })
