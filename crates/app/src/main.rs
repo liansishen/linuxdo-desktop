@@ -128,12 +128,12 @@ where
                     }
                     DeepLinkForwardOutcome::OutcomeUncertain { request_id, reason } => {
                         tracing::warn!(
-                            "深链转发结果未知（request_id={request_id}，{reason}），避免重复盲发或重抢锁起新实例，退出副进程"
+                            "深链转发结果未知（request_id={request_id}，{reason}），已跳过当前条目且绝不重发或抢锁，继续处理后续深链"
                         );
-                        return InstanceStartupDecision::ExitForwarded;
                     }
-                    DeepLinkForwardOutcome::Unreachable { reason } => {
-                        tracing::info!("主实例不可达（{reason}），尝试重抢单实例锁接管深链");
+                    DeepLinkForwardOutcome::Unreachable { reason }
+                    | DeepLinkForwardOutcome::ShuttingDown { reason, .. } => {
+                        tracing::info!("主实例不可达或正在关窗停机（{reason}），尝试重抢单实例锁接管剩余深链");
                         match try_acquire_retry() {
                             Ok(Some(primary)) => {
                                 return InstanceStartupDecision::Primary {
@@ -142,7 +142,7 @@ where
                                 };
                             }
                             Ok(None) => {
-                                // 若恰好另一实例完成接管，只对当前条再补一次安全投递检查；仍不盲目二次抢锁。
+                                // 若恰好另一实例完成接管，只对当前条再补一次安全投递检查；仍不阻塞其余未尝试后缀。
                                 match try_forward(uri) {
                                     DeepLinkForwardOutcome::Enqueued { .. } => {}
                                     DeepLinkForwardOutcome::OutcomeUncertain {
@@ -150,18 +150,17 @@ where
                                         reason,
                                     } => {
                                         tracing::warn!(
-                                            "接管竞争后深链转发结果未知（request_id={request_id}，{reason}），退出副进程"
+                                            "接管竞争后深链转发结果未知（request_id={request_id}，{reason}），跳过当前条目并继续处理后续深链"
                                         );
-                                        return InstanceStartupDecision::ExitForwarded;
                                     }
                                     DeepLinkForwardOutcome::ExplicitRejected { reason } => {
                                         tracing::warn!("接管竞争后主实例拒绝深链请求（{reason}）");
                                     }
-                                    DeepLinkForwardOutcome::Unreachable { reason } => {
+                                    DeepLinkForwardOutcome::Unreachable { reason }
+                                    | DeepLinkForwardOutcome::ShuttingDown { reason, .. } => {
                                         tracing::warn!(
-                                            "接管竞争后主实例仍不可达（{reason}），停止重抢锁并退出副进程"
+                                            "接管竞争后主实例仍不可达或停机（{reason}），停止重抢当前条目并继续检查剩余深链"
                                         );
-                                        return InstanceStartupDecision::ExitForwarded;
                                     }
                                 }
                             }
@@ -197,7 +196,7 @@ fn main() {
 
     let (deeplink_tx, deeplink_rx) = mpsc::unbounded::<String>();
     let listener_tx = deeplink_tx.clone();
-    let (_primary_guard, pending_deeplinks) = match acquire_or_forward_deeplinks(
+    let (primary_guard, pending_deeplinks) = match acquire_or_forward_deeplinks(
         &cli_deeplinks,
         || {
             let tx = listener_tx.clone();
@@ -214,9 +213,11 @@ fn main() {
         InstanceStartupDecision::Primary {
             primary,
             pending_deeplinks,
-        } => (primary, pending_deeplinks),
+        } => (primary.map(Arc::new), pending_deeplinks),
         InstanceStartupDecision::ExitForwarded => return,
     };
+    let main_guard_keepalive = primary_guard.clone();
+    let view_primary_guard = primary_guard;
 
     // 主实例启动时主动注册 discourse:// 与 linuxdo-desktop:// 协议，确保冷启动与桌面 Toast 跳转可用。
     if let Ok(exe_path) = std::env::current_exe()
@@ -283,6 +284,7 @@ fn main() {
             options.window_min_size = Some(size(px(960.), px(640.)));
 
             let initial_rx = rx_slot.borrow_mut().take();
+            let guard_for_view = view_primary_guard.clone();
             let cache_for_view = media_cache.clone();
             let settings_for_view = initial_settings.clone();
             let state_for_view = initial_local_state.clone();
@@ -295,6 +297,7 @@ fn main() {
                         settings_for_view,
                         state_for_view,
                         initial_rx,
+                        guard_for_view,
                         window,
                         cx,
                     )
@@ -303,6 +306,7 @@ fn main() {
                 tracing::error!("打开主窗口失败: {err:#}");
             }
         });
+    drop(main_guard_keepalive);
 }
 
 #[cfg(test)]
@@ -316,9 +320,10 @@ mod tests {
         let uris = vec![
             "linuxdo-desktop://open?site=linuxdo&topic_id=10".to_string(),
             "linuxdo-desktop://open?site=linuxdo&topic_id=20".to_string(),
+            "linuxdo-desktop://open?site=linuxdo&topic_id=30".to_string(),
         ];
 
-        // 1. 第一条已入队、第二条 Unreachable（主实例刚退出）：仅重抢锁接管第二条
+        // 1. 第一条已入队、第二条 Unreachable（主实例刚退出）：仅重抢锁接管未完成后缀 [20, 30]
         let mut forward_calls = 0usize;
         let mut retry_calls = 0usize;
         let decision = acquire_or_forward_deeplinks(
@@ -350,27 +355,72 @@ mod tests {
                 pending_deeplinks,
             } => {
                 assert_eq!(primary, Some("taken_over"));
-                assert_eq!(pending_deeplinks, vec![uris[1].clone()]);
+                assert_eq!(pending_deeplinks, vec![uris[1].clone(), uris[2].clone()]);
             }
             InstanceStartupDecision::ExitForwarded => panic!("expected takeover"),
         }
 
-        // 2. OutcomeUncertain：严禁重发或重新抢锁接管
+        // 2. 第一条 OutcomeUncertain：严禁重发或为第一条抢锁，必须继续尝试后续后缀（第二条 Enqueued、第三条 ShuttingDown 接管仅剩 [30]）
+        let mut seen_uris = Vec::new();
         let mut uncertain_retries = 0usize;
         let decision2 = acquire_or_forward_deeplinks(
-            &uris[..1],
+            &uris,
             || Ok::<Option<&'static str>, String>(None),
             || {
                 uncertain_retries += 1;
+                Ok(Some("takeover_after_shutting_down"))
+            },
+            |uri| {
+                seen_uris.push(uri.to_string());
+                if seen_uris.len() == 1 {
+                    DeepLinkForwardOutcome::OutcomeUncertain {
+                        request_id: "req-unc".into(),
+                        reason: "timeout after write".into(),
+                    }
+                } else if seen_uris.len() == 2 {
+                    DeepLinkForwardOutcome::Enqueued {
+                        instance_id: "old".into(),
+                        pid: Some(1),
+                        request_id: "r2".into(),
+                    }
+                } else {
+                    DeepLinkForwardOutcome::ShuttingDown {
+                        instance_id: "old".into(),
+                        request_id: "r3".into(),
+                        reason: "main window closing".into(),
+                    }
+                }
+            },
+        );
+        assert_eq!(seen_uris, uris);
+        assert_eq!(uncertain_retries, 1);
+        match decision2 {
+            InstanceStartupDecision::Primary {
+                primary,
+                pending_deeplinks,
+            } => {
+                assert_eq!(primary, Some("takeover_after_shutting_down"));
+                assert_eq!(pending_deeplinks, vec![uris[2].clone()]);
+            }
+            InstanceStartupDecision::ExitForwarded => panic!("expected suffix takeover"),
+        }
+
+        // 2b. 单条 OutcomeUncertain：既不重发也不重抢锁，正常退出副进程
+        let mut single_uncertain_retries = 0usize;
+        let decision2b = acquire_or_forward_deeplinks(
+            &uris[..1],
+            || Ok::<Option<&'static str>, String>(None),
+            || {
+                single_uncertain_retries += 1;
                 Ok(Some("must_not_take_over"))
             },
             |_| DeepLinkForwardOutcome::OutcomeUncertain {
-                request_id: "req-unc".into(),
+                request_id: "req-single".into(),
                 reason: "timeout after write".into(),
             },
         );
-        assert_eq!(uncertain_retries, 0);
-        assert!(matches!(decision2, InstanceStartupDecision::ExitForwarded));
+        assert_eq!(single_uncertain_retries, 0);
+        assert!(matches!(decision2b, InstanceStartupDecision::ExitForwarded));
 
         // 3. 监听绑定失败时：已释放锁且保留 CLI 深链降级继续启动，不冒充可转发主实例
         let decision3 = acquire_or_forward_deeplinks(

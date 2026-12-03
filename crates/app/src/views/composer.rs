@@ -349,6 +349,8 @@ impl WorkspaceView {
         let is_new_topic = matches!(state.mode, ComposerMode::NewTopic);
         let uploading_count = state.uploading_count;
         let has_pending_uncertain = self.has_pending_uncertain_for_composer().is_some();
+        let has_in_flight_submit = self.has_in_flight_submit_for_composer();
+        let account_switching = self.account_switch_in_flight;
         let emoji_picker_open = state.emoji_picker_open;
         let selected_cat = state.selected_category_id;
         let auto_draft_enabled = self.app_settings.composer_auto_save_draft;
@@ -1060,6 +1062,7 @@ impl WorkspaceView {
                                     Button::new("composer-force-draft-btn")
                                         .ghost()
                                         .small()
+                                        .disabled(account_switching)
                                         .label("强制覆盖云端草稿")
                                         .tooltip("忽略版本冲突并强行用本地内容覆盖云端草稿")
                                         .on_click(cx.listener(|view, _, _, cx| {
@@ -1077,7 +1080,7 @@ impl WorkspaceView {
                                 Button::new("composer-cancel-btn")
                                     .ghost()
                                     .small()
-                                    .disabled(state.submitting)
+                                    .disabled(state.submitting || account_switching)
                                     .label("放弃并关闭")
                                     .tooltip("关闭编辑器（Ctrl+W）")
                                     .on_click(cx.listener(|view, _, window, cx| {
@@ -1092,15 +1095,21 @@ impl WorkspaceView {
                                     .disabled(
                                         state.submitting
                                             || uploading_count > 0
-                                            || has_pending_uncertain,
+                                            || has_pending_uncertain
+                                            || has_in_flight_submit
+                                            || account_switching,
                                     )
-                                    .icon(if state.submitting {
+                                    .icon(if state.submitting || has_in_flight_submit {
                                         IconName::LoaderCircle
                                     } else {
                                         IconName::Check
                                     })
-                                    .label(if state.submitting {
+                                    .label(if account_switching {
+                                        "切换账号中...".to_string()
+                                    } else if state.submitting {
                                         "正在发送...".to_string()
+                                    } else if has_in_flight_submit {
+                                        "重发进行中...".to_string()
                                     } else if uploading_count > 0 {
                                         format!("上传中({uploading_count})...")
                                     } else if has_pending_uncertain {
@@ -1108,7 +1117,11 @@ impl WorkspaceView {
                                     } else {
                                         format!("{submit_label} (Ctrl+Enter)")
                                     })
-                                    .tooltip(if has_pending_uncertain {
+                                    .tooltip(if account_switching {
+                                        "正在切换账号，请稍候完成后再发送"
+                                    } else if has_in_flight_submit {
+                                        "当前目标已有旧快照重发请求正在发送中，请等待其完成"
+                                    } else if has_pending_uncertain {
                                         "存在同目标的未知结果提交，请先在底部操作条只读核对、重新发送或放弃提示"
                                     } else {
                                         "提交发布（Ctrl+Enter）"
