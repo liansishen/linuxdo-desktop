@@ -110,6 +110,17 @@ impl SharedCookieStore {
         &self.seq_counter
     }
 
+    #[cfg(test)]
+    pub(crate) fn seq_watermarks(&self) -> (u64, usize, u64) {
+        let next_seq = self.seq_counter.load(Ordering::SeqCst);
+        let (baseline_seq, key_count) = self
+            .state
+            .read()
+            .map(|g| (g.baseline_seq, g.key_seqs.len()))
+            .unwrap_or((0, 0));
+        (next_seq, key_count, baseline_seq)
+    }
+
     /// 分配单调递增因果序号（从 1 开始）。
     pub(crate) fn allocate_seq(&self) -> u64 {
         self.seq_counter.fetch_add(1, Ordering::SeqCst)
@@ -1082,6 +1093,40 @@ mod tests {
             main.export_all()
                 .iter()
                 .any(|c| c.name == "_t" && c.value == "tok_fresh_session")
+        );
+    }
+
+    #[test]
+    fn from_snapshot_starts_with_zero_watermarks_even_after_high_main_seq() {
+        let main = SharedCookieStore::new();
+        let url: Uri = "https://linux.do/latest.json".parse().unwrap();
+
+        for idx in 1..=25_u32 {
+            let h = HeaderValue::from_str(&format!("_t=tok_{idx}; Path=/; HttpOnly; Secure"))
+                .unwrap();
+            main.set_cookies_with_seq(&mut [h].iter(), &url);
+        }
+        let (main_next, main_keys, _) = main.seq_watermarks();
+        assert!(main_next > 25);
+        assert_eq!(main_keys, 1);
+
+        let isolated = SharedCookieStore::from_snapshot(main.export_all(), false);
+        assert_eq!(isolated.seq_watermarks(), (1, 0, 0));
+
+        let rotated = HeaderValue::from_static("_t=tok_isolated_new; Path=/; HttpOnly; Secure");
+        let seq = isolated.set_cookies_with_seq(&mut [rotated].iter(), &url);
+        assert_eq!(seq, 1);
+        assert!(
+            isolated
+                .export_all()
+                .iter()
+                .any(|c| c.name == "_t" && c.value == "tok_isolated_new")
+        );
+        // 主存储仍保持 tok_25，未被隔离快照修改
+        assert!(
+            main.export_all()
+                .iter()
+                .any(|c| c.name == "_t" && c.value == "tok_25")
         );
     }
 }
