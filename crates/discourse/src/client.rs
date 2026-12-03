@@ -1,6 +1,7 @@
 //! 真实 Discourse REST API HTTP 客户端实现。
 
 use std::{
+    borrow::Cow,
     sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
@@ -100,6 +101,8 @@ struct PinnedSiteState {
     csrf_token: RwLock<Option<String>>,
     csrf_last_failed_at: Mutex<Option<Instant>>,
     media_cdn: RwLock<MediaCdnConfig>,
+    user_agent: String,
+    accept_language: String,
 }
 
 struct ClientInner {
@@ -117,6 +120,8 @@ struct ClientInner {
     csrf_last_failed_at: Mutex<Option<Instant>>,
     media_cdn: RwLock<MediaCdnConfig>,
     scheduler: Arc<RequestScheduler>,
+    /// 串行化会话/站点切换（`apply_session`/`switch_site_origin`/`clear_session`）与快照冻结/无切号回写，避免并发撕裂与跨号污染。
+    session_mutation_lock: Mutex<u64>,
 }
 
 enum RequestPayload {
@@ -491,6 +496,7 @@ impl DiscourseClient {
                 csrf_last_failed_at: Mutex::new(None),
                 media_cdn: RwLock::new(MediaCdnConfig::default()),
                 scheduler: RequestScheduler::new(RateLimitConfig::default()),
+                session_mutation_lock: Mutex::new(0),
             }),
             pinned_site: None,
         })
@@ -590,7 +596,7 @@ impl DiscourseClient {
             .unwrap_or_else(|_| self.base_url())
     }
 
-    async fn send_builder_with_cookie_scope(
+    pub(crate) async fn send_builder_with_cookie_scope(
         &self,
         builder: wreq::RequestBuilder,
     ) -> Result<wreq::Response, wreq::Error> {
@@ -753,6 +759,9 @@ impl DiscourseClient {
 
     /// 热更新与 WebView2 系统区域对齐的 `Accept-Language` 头。
     pub fn set_accept_language(&self, lang: &str) {
+        if self.pinned_site.is_some() {
+            return;
+        }
         let trimmed = lang.trim();
         if !trimmed.is_empty()
             && let Ok(mut guard) = self.inner.accept_language.write()
@@ -762,11 +771,25 @@ impl DiscourseClient {
     }
 
     fn accept_language(&self) -> String {
+        if let Some(ref pinned) = self.pinned_site {
+            return pinned.accept_language.clone();
+        }
         self.inner
             .accept_language
             .read()
             .map(|s| s.clone())
             .unwrap_or_else(|_| DEFAULT_ACCEPT_LANGUAGE.to_string())
+    }
+
+    fn user_agent(&self) -> String {
+        if let Some(ref pinned) = self.pinned_site {
+            return pinned.user_agent.clone();
+        }
+        self.inner
+            .user_agent
+            .read()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| DEFAULT_USER_AGENT.to_string())
     }
 
     pub fn base_url(&self) -> String {
@@ -785,30 +808,115 @@ impl DiscourseClient {
         self.base_url()
     }
 
-    /// 返回固定到当前站点 origin 与站点凭据快照的独立客户端（共用同一 HTTP 连接池与调度器，切站不漂移）。
-    pub fn pinned_to_current_site(&self) -> Self {
+    fn build_pinned_snapshot(&self, record_cookie_mutations: bool) -> (Self, Option<u64>) {
+        if let Some(ref pinned) = self.pinned_site {
+            let pinned_store = Arc::new(SharedCookieStore::from_snapshot(
+                pinned.cookie_store.export_all(),
+                record_cookie_mutations,
+            ));
+            let csrf_snapshot = pinned.csrf_token.read().ok().and_then(|c| c.clone());
+            let media_snapshot = pinned
+                .media_cdn
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            return (
+                Self {
+                    inner: Arc::clone(&self.inner),
+                    pinned_site: Some(Arc::new(PinnedSiteState {
+                        origin: pinned.origin.clone(),
+                        cookie_store: pinned_store,
+                        csrf_token: RwLock::new(csrf_snapshot),
+                        csrf_last_failed_at: Mutex::new(None),
+                        media_cdn: RwLock::new(media_snapshot),
+                        user_agent: pinned.user_agent.clone(),
+                        accept_language: pinned.accept_language.clone(),
+                    })),
+                },
+                None,
+            );
+        }
+
+        let gen_guard = self.inner.session_mutation_lock.lock().ok();
+        let start_gen = gen_guard.as_ref().map(|g| **g);
         let origin = self.current_origin();
-        let pinned_store = Arc::new(SharedCookieStore::new());
-        pinned_store.replace_all(self.cookie_store().export_all());
-        let csrf_snapshot = self
+        let pinned_store = Arc::new(SharedCookieStore::from_snapshot(
+            self.inner.cookie_store.export_all(),
+            record_cookie_mutations,
+        ));
+        let csrf_snapshot = self.inner.csrf_token.read().ok().and_then(|c| c.clone());
+        let media_snapshot = self
+            .inner
+            .media_cdn
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let ua_snapshot = self.user_agent();
+        let lang_snapshot = self.accept_language();
+        drop(gen_guard);
+
+        (
+            Self {
+                inner: Arc::clone(&self.inner),
+                pinned_site: Some(Arc::new(PinnedSiteState {
+                    origin,
+                    cookie_store: pinned_store,
+                    csrf_token: RwLock::new(csrf_snapshot),
+                    csrf_last_failed_at: Mutex::new(None),
+                    media_cdn: RwLock::new(media_snapshot),
+                    user_agent: ua_snapshot,
+                    accept_language: lang_snapshot,
+                })),
+            },
+            start_gen,
+        )
+    }
+
+    /// 冻结并克隆当前账号会话快照（独立 `SharedCookieStore`、`origin`、CSRF 缓存、CDN 与浏览器指纹头）。
+    ///
+    /// 此后原共享客户端切换站点、`apply_session` 换号或 `clear_session` 清空，均不会篡改本快照发出的 `Host`、`Origin` 与 `Cookie`。
+    pub fn pinned_to_current_session(&self) -> Self {
+        self.build_pinned_snapshot(false).0
+    }
+
+    /// `pinned_to_current_session` 的语义别名：返回不可被并发切号/切站篡改的隔离快照客户端。
+    pub fn pinned_snapshot(&self) -> Self {
+        self.pinned_to_current_session()
+    }
+
+    /// 返回固定到当前站点 origin 与账号会话凭据快照的独立客户端（共用同一 HTTP 连接池与调度器，切站/切号均不漂移）。
+    pub fn pinned_to_current_site(&self) -> Self {
+        self.pinned_to_current_session()
+    }
+
+    /// 在同步入口处为写操作冻结隔离会话快照；若请求期间主客户端未发生切站/切号/清空，退出作用域时回放 `Set-Cookie` 续期与 CSRF 缓存。
+    fn begin_pinned_write_session(&self) -> PinnedWriteScope<'_> {
+        if self.pinned_site.is_some() {
+            return PinnedWriteScope {
+                source: self,
+                client: Cow::Borrowed(self),
+                start_gen: None,
+                initial_csrf: None,
+                initial_failed_at: None,
+            };
+        }
+        let (pinned, start_gen) = self.build_pinned_snapshot(true);
+        let initial_csrf = pinned
             .csrf_token_lock()
             .read()
             .ok()
             .and_then(|c| c.clone());
-        let media_snapshot = self
-            .media_cdn_lock()
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-        Self {
-            inner: Arc::clone(&self.inner),
-            pinned_site: Some(Arc::new(PinnedSiteState {
-                origin,
-                cookie_store: pinned_store,
-                csrf_token: RwLock::new(csrf_snapshot),
-                csrf_last_failed_at: Mutex::new(None),
-                media_cdn: RwLock::new(media_snapshot),
-            })),
+        let initial_failed_at = pinned
+            .csrf_last_failed_lock()
+            .lock()
+            .ok()
+            .and_then(|g| *g);
+        PinnedWriteScope {
+            source: self,
+            client: Cow::Owned(pinned),
+            start_gen,
+            initial_csrf,
+            initial_failed_at,
         }
     }
 
@@ -822,12 +930,15 @@ impl DiscourseClient {
         if normalized.is_empty() {
             return;
         }
-        if let Ok(mut guard) = self.inner.base_url.write() {
-            *guard = normalized;
-        }
-        self.clear_session();
-        if let Ok(mut cdn) = self.inner.media_cdn.write() {
-            *cdn = MediaCdnConfig::default();
+        if let Ok(mut gen_guard) = self.inner.session_mutation_lock.lock() {
+            *gen_guard = gen_guard.wrapping_add(1);
+            if let Ok(mut guard) = self.inner.base_url.write() {
+                *guard = normalized;
+            }
+            self.clear_session_fields();
+            if let Ok(mut cdn) = self.inner.media_cdn.write() {
+                *cdn = MediaCdnConfig::default();
+            }
         }
         self.inner.scheduler.reset_rate_limit_state();
     }
@@ -872,36 +983,59 @@ impl DiscourseClient {
     ///
     /// 若会谈与当前站点同源则保留内存中已有生态子站 Cookie，避免主站过盾或刷新会话时误抹 LDC/CDK 授权。
     pub fn apply_session(&self, session: &PersistedSession) {
-        let cur_base = self.base_url();
-        let sess_base = session.site_origin.trim().trim_end_matches('/');
-        let same_origin =
-            !sess_base.is_empty() && sess_base.eq_ignore_ascii_case(cur_base.trim_end_matches('/'));
-        if same_origin {
-            self.cookie_store()
-                .replace_main_preserving_eco(session.cookies.clone());
+        if self.pinned_site.is_some() {
+            warn!("固定会话快照客户端禁止调用 apply_session 篡改凭据");
+            return;
+        }
+        let ua_snapshot_for_profile = if !session.user_agent.trim().is_empty() {
+            Some(session.user_agent.clone())
         } else {
-            self.cookie_store()
-                .replace_all(session.cookies.clone());
-        }
-        if let Some(ref lang) = session.accept_language {
-            self.set_accept_language(lang);
-        }
-        if !session.user_agent.trim().is_empty() {
-            let ua_changed = self
-                .inner
-                .user_agent
-                .read()
-                .map(|prev| prev.as_str() != session.user_agent.as_str())
-                .unwrap_or(true);
-            if let Ok(mut ua) = self.inner.user_agent.write() {
-                *ua = session.user_agent.clone();
+            None
+        };
+        let mut ua_changed = false;
+        if let Ok(mut gen_guard) = self.inner.session_mutation_lock.lock() {
+            *gen_guard = gen_guard.wrapping_add(1);
+            let cur_base = self.base_url();
+            let sess_base = session.site_origin.trim().trim_end_matches('/');
+            let same_origin = !sess_base.is_empty()
+                && sess_base.eq_ignore_ascii_case(cur_base.trim_end_matches('/'));
+            if same_origin {
+                self.inner
+                    .cookie_store
+                    .replace_main_preserving_eco(session.cookies.clone());
+            } else {
+                self.inner.cookie_store.replace_all(session.cookies.clone());
             }
-            let ua_major = parse_ua_major(&session.user_agent, "Edg/")
-                .or_else(|| parse_ua_major(&session.user_agent, "Chrome/"));
-            let sec_ch_ua = build_client_hints(&session.user_agent)
+            if let Some(ref lang) = session.accept_language {
+                let trimmed = lang.trim();
+                if !trimmed.is_empty()
+                    && let Ok(mut guard) = self.inner.accept_language.write()
+                {
+                    *guard = trimmed.to_string();
+                }
+            }
+            if let Some(ref next_ua) = ua_snapshot_for_profile {
+                ua_changed = self
+                    .inner
+                    .user_agent
+                    .read()
+                    .map(|prev| prev.as_str() != next_ua.as_str())
+                    .unwrap_or(true);
+                if let Ok(mut ua) = self.inner.user_agent.write() {
+                    *ua = next_ua.clone();
+                }
+            }
+            if let Ok(mut csrf) = self.inner.csrf_token.write() {
+                *csrf = session.csrf_token.clone();
+            }
+        }
+        if let Some(ref next_ua) = ua_snapshot_for_profile {
+            let ua_major = parse_ua_major(next_ua, "Edg/")
+                .or_else(|| parse_ua_major(next_ua, "Chrome/"));
+            let sec_ch_ua = build_client_hints(next_ua)
                 .map(|h| h.sec_ch_ua)
                 .unwrap_or_default();
-            let target_profile = resolve_browser_emulation(&session.user_agent);
+            let target_profile = resolve_browser_emulation(next_ua);
             let current_profile = self
                 .inner
                 .active_profile
@@ -957,31 +1091,17 @@ impl DiscourseClient {
                 );
             }
         }
-        if let Ok(mut csrf) = self.csrf_token_lock().write() {
-            *csrf = session.csrf_token.clone();
-        }
     }
 
     /// 导出用于持久化的紧凑会话快照。
     pub fn export_session(&self, current_user: &Option<CurrentUser>) -> PersistedSession {
-        let user_agent = self
-            .inner
-            .user_agent
-            .read()
-            .map(|ua| ua.clone())
-            .unwrap_or_else(|_| DEFAULT_USER_AGENT.to_string());
+        let user_agent = self.user_agent();
         let csrf_token = self
             .csrf_token_lock()
             .read()
             .ok()
             .and_then(|c| c.clone());
-        let accept_language = self
-            .inner
-            .accept_language
-            .read()
-            .ok()
-            .map(|s| s.clone())
-            .filter(|s| !s.is_empty());
+        let accept_language = Some(self.accept_language()).filter(|s| !s.is_empty());
         PersistedSession {
             site_origin: self.base_url(),
             username: current_user.as_ref().map(|u| u.username.clone()),
@@ -992,14 +1112,25 @@ impl DiscourseClient {
         }
     }
 
-    /// 清空本地内存登录态与 CSRF。
-    pub fn clear_session(&self) {
+    fn clear_session_fields(&self) {
         self.cookie_store().clear();
         if let Ok(mut csrf) = self.csrf_token_lock().write() {
             *csrf = None;
         }
         if let Ok(mut failed) = self.csrf_last_failed_lock().lock() {
             *failed = None;
+        }
+    }
+
+    /// 清空本地内存登录态与 CSRF。
+    pub fn clear_session(&self) {
+        if self.pinned_site.is_some() {
+            self.clear_session_fields();
+            return;
+        }
+        if let Ok(mut gen_guard) = self.inner.session_mutation_lock.lock() {
+            *gen_guard = gen_guard.wrapping_add(1);
+            self.clear_session_fields();
         }
     }
 
@@ -1117,12 +1248,7 @@ impl DiscourseClient {
             .check_direct_admission_for_scope(&RateLimitScope::Main, RequestPriority::Normal)?;
 
         let url = format!("{}/session/otp/{trimmed}", self.base_url());
-        let ua = self
-            .inner
-            .user_agent
-            .read()
-            .map(|s| s.clone())
-            .unwrap_or_else(|_| DEFAULT_USER_AGENT.to_string());
+        let ua = self.user_agent();
 
         let accept_lang = self.accept_language();
         self.inner
@@ -1429,10 +1555,15 @@ impl DiscourseClient {
         topic_time_ms: u64,
         post_timings: &[(u32, u64)],
     ) -> Result<(), DiscourseError> {
-        if !self.has_auth_token() || post_timings.is_empty() {
+        if post_timings.is_empty() {
             return Ok(());
         }
-        self.ensure_csrf_for_write().await?;
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        if !client.has_auth_token() {
+            return Ok(());
+        }
+        client.ensure_csrf_for_write().await?;
 
         let mut form: Vec<(String, String)> = Vec::with_capacity(post_timings.len() + 2);
         form.push(("topic_id".to_string(), topic_id.to_string()));
@@ -1445,8 +1576,8 @@ impl DiscourseClient {
         extra.insert("X-SILENCE-LOGGER", HeaderValue::from_static("true"));
         extra.insert("Discourse-Background", HeaderValue::from_static("true"));
 
-        let url = format!("{}/topics/timings", self.base_url());
-        let _ = self
+        let url = format!("{}/topics/timings", client.base_url());
+        let _ = client
             .send_text_with_priority(
                 Method::POST,
                 &url,
@@ -1467,7 +1598,9 @@ impl DiscourseClient {
         reply_to_post_number: Option<u32>,
         draft_key: Option<&str>,
     ) -> Result<CreatePostOutcome, DiscourseError> {
-        self.ensure_csrf_for_write().await?;
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
         let mut form = vec![
             ("topic_id".to_string(), topic_id.to_string()),
             ("raw".to_string(), raw.to_string()),
@@ -1478,8 +1611,8 @@ impl DiscourseClient {
         if let Some(dk) = draft_key.filter(|s| !s.trim().is_empty()) {
             form.push(("draft_key".to_string(), dk.to_string()));
         }
-        let url = format!("{}/posts.json", self.base_url());
-        let (status, text) = self
+        let url = format!("{}/posts.json", client.base_url());
+        let (status, text) = client
             .send_text_with_priority_and_timeout(
                 Method::POST,
                 &url,
@@ -1490,7 +1623,7 @@ impl DiscourseClient {
                 Some(WRITE_REQUEST_TIMEOUT),
             )
             .await?;
-        parse_create_post_outcome_checked(status, &text, &self.base_url())
+        parse_create_post_outcome_checked(status, &text, &client.base_url())
     }
 
     /// 发布新话题（使用 75s 超时且不自动跟随重定向）。
@@ -1502,7 +1635,9 @@ impl DiscourseClient {
         tags: &[String],
         draft_key: Option<&str>,
     ) -> Result<CreatePostOutcome, DiscourseError> {
-        self.ensure_csrf_for_write().await?;
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
         let mut form = vec![
             ("title".to_string(), title.to_string()),
             ("raw".to_string(), raw.to_string()),
@@ -1518,8 +1653,8 @@ impl DiscourseClient {
         if let Some(dk) = draft_key.filter(|s| !s.trim().is_empty()) {
             form.push(("draft_key".to_string(), dk.to_string()));
         }
-        let url = format!("{}/posts.json", self.base_url());
-        let (status, text) = self
+        let url = format!("{}/posts.json", client.base_url());
+        let (status, text) = client
             .send_text_with_priority_and_timeout(
                 Method::POST,
                 &url,
@@ -1530,7 +1665,7 @@ impl DiscourseClient {
                 Some(WRITE_REQUEST_TIMEOUT),
             )
             .await?;
-        parse_create_post_outcome_checked(status, &text, &self.base_url())
+        parse_create_post_outcome_checked(status, &text, &client.base_url())
     }
 
     /// 拉取单个帖子完整数据（包含 `raw` 源码与最新互动态）。
@@ -1579,13 +1714,15 @@ impl DiscourseClient {
         raw: &str,
         edit_reason: Option<&str>,
     ) -> Result<TopicPost, DiscourseError> {
-        self.ensure_csrf_for_write().await?;
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
         let mut form = vec![("post[raw]".to_string(), raw.to_string())];
         if let Some(reason) = edit_reason.map(str::trim).filter(|s| !s.is_empty()) {
             form.push(("post[edit_reason]".to_string(), reason.to_string()));
         }
-        let url = format!("{}/posts/{post_id}.json", self.base_url());
-        let (status, text) = self
+        let url = format!("{}/posts/{post_id}.json", client.base_url());
+        let (status, text) = client
             .send_text_with_priority_and_timeout(
                 Method::PUT,
                 &url,
@@ -1596,19 +1733,21 @@ impl DiscourseClient {
                 Some(WRITE_REQUEST_TIMEOUT),
             )
             .await?;
-        parse_single_post_json(&text, &self.base_url())
+        parse_single_post_json(&text, &client.base_url())
             .map_err(|e| classify_write_parse_error(status, &text, e.to_string()))
     }
 
     /// 点赞楼层（`post_action_type_id = 2`）。
     pub async fn like_post(&self, post_id: u64) -> Result<(), DiscourseError> {
-        self.ensure_csrf_for_write().await?;
-        let url = format!("{}/post_actions", self.base_url());
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
+        let url = format!("{}/post_actions", client.base_url());
         let form = vec![
             ("id".to_string(), post_id.to_string()),
             ("post_action_type_id".to_string(), "2".to_string()),
         ];
-        let _ = self
+        let _ = client
             .send_text_allow_statuses(Method::POST, &url, None, Some(form), &[])
             .await?;
         Ok(())
@@ -1616,12 +1755,14 @@ impl DiscourseClient {
 
     /// 取消楼层点赞。
     pub async fn unlike_post(&self, post_id: u64) -> Result<(), DiscourseError> {
-        self.ensure_csrf_for_write().await?;
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
         let url = format!(
             "{}/post_actions/{post_id}?post_action_type_id=2",
-            self.base_url()
+            client.base_url()
         );
-        let _ = self
+        let _ = client
             .send_text_allow_statuses(Method::DELETE, &url, None, None, &[])
             .await?;
         Ok(())
@@ -1634,8 +1775,10 @@ impl DiscourseClient {
         post_action_type_id: u32,
         message: Option<&str>,
     ) -> Result<(), DiscourseError> {
-        self.ensure_csrf_for_write().await?;
-        let url = format!("{}/post_actions.json", self.base_url());
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
+        let url = format!("{}/post_actions.json", client.base_url());
         let mut form = vec![
             ("id".to_string(), post_id.to_string()),
             (
@@ -1646,7 +1789,7 @@ impl DiscourseClient {
         if let Some(msg) = message.map(str::trim).filter(|s| !s.is_empty()) {
             form.push(("message".to_string(), msg.to_string()));
         }
-        let _ = self
+        let _ = client
             .send_text_allow_statuses(Method::POST, &url, None, Some(form), &[])
             .await?;
         Ok(())
@@ -1658,17 +1801,19 @@ impl DiscourseClient {
         post_id: u64,
         reaction: &str,
     ) -> Result<ReactionToggleResult, DiscourseError> {
-        self.ensure_csrf_for_write().await?;
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
         let mut url = Url::parse(&format!(
             "{}/discourse-reactions/posts/{post_id}/custom-reactions",
-            self.base_url()
+            client.base_url()
         ))
         .map_err(|e| DiscourseError::Parse(e.to_string()))?;
         url.path_segments_mut()
             .map_err(|_| DiscourseError::Parse("构造表情回应路径失败".to_string()))?
             .push(reaction.trim())
             .push("toggle.json");
-        let (status, text) = self
+        let (status, text) = client
             .send_text_allow_statuses(Method::PUT, url.as_str(), None, None, &[])
             .await?;
         parse_reaction_toggle_json(&text)
@@ -1682,7 +1827,9 @@ impl DiscourseClient {
         bookmarkable_id: u64,
         name: Option<&str>,
     ) -> Result<u64, DiscourseError> {
-        self.ensure_csrf_for_write().await?;
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
         let mut form = vec![
             ("bookmarkable_id".to_string(), bookmarkable_id.to_string()),
             (
@@ -1693,8 +1840,8 @@ impl DiscourseClient {
         if let Some(note) = name.map(str::trim).filter(|s| !s.is_empty()) {
             form.push(("name".to_string(), note.to_string()));
         }
-        let url = format!("{}/bookmarks.json", self.base_url());
-        let (status, text) = self
+        let url = format!("{}/bookmarks.json", client.base_url());
+        let (status, text) = client
             .send_text_allow_statuses(Method::POST, &url, None, Some(form), &[])
             .await?;
         let val: serde_json::Value = serde_json::from_str(&text)
@@ -1726,9 +1873,11 @@ impl DiscourseClient {
 
     /// 删除指定书签。
     pub async fn delete_bookmark(&self, bookmark_id: u64) -> Result<(), DiscourseError> {
-        self.ensure_csrf_for_write().await?;
-        let url = format!("{}/bookmarks/{bookmark_id}.json", self.base_url());
-        let _ = self
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
+        let url = format!("{}/bookmarks/{bookmark_id}.json", client.base_url());
+        let _ = client
             .send_text_allow_statuses(Method::DELETE, &url, None, None, &[404])
             .await?;
         Ok(())
@@ -1742,7 +1891,9 @@ impl DiscourseClient {
         name: Option<&str>,
         reminder_at: Option<&str>,
     ) -> Result<u64, DiscourseError> {
-        self.ensure_csrf_for_write().await?;
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
         let mut form = vec![
             ("bookmarkable_id".to_string(), bookmarkable_id.to_string()),
             (
@@ -1756,8 +1907,8 @@ impl DiscourseClient {
         if let Some(rem) = reminder_at.map(str::trim).filter(|s| !s.is_empty()) {
             form.push(("reminder_at".to_string(), rem.to_string()));
         }
-        let url = format!("{}/bookmarks.json", self.base_url());
-        let (status, text) = self
+        let url = format!("{}/bookmarks.json", client.base_url());
+        let (status, text) = client
             .send_text_allow_statuses(Method::POST, &url, None, Some(form), &[])
             .await?;
         let val: serde_json::Value = serde_json::from_str(&text)
@@ -1777,7 +1928,9 @@ impl DiscourseClient {
         reminder_at: Option<&str>,
         clear_reminder: bool,
     ) -> Result<(), DiscourseError> {
-        self.ensure_csrf_for_write().await?;
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
         let mut body = serde_json::Map::new();
         if let Some(note) = name {
             body.insert(
@@ -1793,9 +1946,9 @@ impl DiscourseClient {
                 serde_json::Value::String(rem.to_string()),
             );
         }
-        let url = format!("{}/bookmarks/{bookmark_id}.json", self.base_url());
-        let http = self.http_no_redirect();
-        let (_status, _text) = self
+        let url = format!("{}/bookmarks/{bookmark_id}.json", client.base_url());
+        let http = client.http_no_redirect();
+        let (_status, _text) = client
             .send_request_with_client(
                 &http,
                 Method::PUT,
@@ -1839,10 +1992,12 @@ impl DiscourseClient {
         topic_id: u64,
         level: u8,
     ) -> Result<(), DiscourseError> {
-        self.ensure_csrf_for_write().await?;
-        let url = format!("{}/t/{topic_id}/notifications", self.base_url());
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
+        let url = format!("{}/t/{topic_id}/notifications", client.base_url());
         let form = vec![("notification_level".to_string(), level.min(3).to_string())];
-        let _ = self
+        let _ = client
             .send_text_allow_statuses(Method::POST, &url, None, Some(form), &[])
             .await?;
         Ok(())
@@ -1901,10 +2056,12 @@ impl DiscourseClient {
 
     /// 标记单条通知为已读（若 `id == None` 则标记全部为已读）。
     pub async fn mark_notifications_read(&self, id: Option<u64>) -> Result<(), DiscourseError> {
-        self.ensure_csrf_for_write().await?;
-        let url = format!("{}/notifications/mark-read", self.base_url());
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
+        let url = format!("{}/notifications/mark-read", client.base_url());
         let form = id.map(|nid| vec![("id".to_string(), nid.to_string())]);
-        let _ = self
+        let _ = client
             .send_text_allow_statuses(Method::PUT, &url, None, form, &[])
             .await?;
         Ok(())
@@ -1918,7 +2075,9 @@ impl DiscourseClient {
         sequence: u32,
         force_save: bool,
     ) -> Result<u32, DiscourseError> {
-        self.ensure_csrf_for_write().await?;
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
         let mut form = vec![
             ("draft_key".to_string(), draft_key.to_string()),
             ("data".to_string(), data_json.to_string()),
@@ -1927,8 +2086,8 @@ impl DiscourseClient {
         if force_save {
             form.push(("force_save".to_string(), "true".to_string()));
         }
-        let url = format!("{}/drafts.json", self.base_url());
-        let (status, text) = self
+        let url = format!("{}/drafts.json", client.base_url());
+        let (status, text) = client
             .send_text_with_priority(
                 Method::POST,
                 &url,
@@ -1952,15 +2111,17 @@ impl DiscourseClient {
 
     /// 删除服务端草稿（若草稿已被清理则返回 `Ok(())`）。
     pub async fn delete_draft(&self, draft_key: &str, sequence: u32) -> Result<(), DiscourseError> {
-        self.ensure_csrf_for_write().await?;
-        let mut url = Url::parse(&format!("{}/drafts", self.base_url()))
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
+        let mut url = Url::parse(&format!("{}/drafts", client.base_url()))
             .map_err(|e| DiscourseError::Parse(e.to_string()))?;
         url.path_segments_mut()
             .map_err(|_| DiscourseError::Parse("构造草稿路径失败".to_string()))?
             .push(&format!("{draft_key}.json"));
         url.query_pairs_mut()
             .append_pair("sequence", &sequence.to_string());
-        let _ = self
+        let _ = client
             .send_text_allow_statuses(Method::DELETE, url.as_str(), None, None, &[404])
             .await?;
         Ok(())
@@ -2082,13 +2243,15 @@ impl DiscourseClient {
 
     /// 关注指定用户（`PUT /follow/{username}`）。
     pub async fn follow_user(&self, username: &str) -> Result<(), DiscourseError> {
-        self.ensure_csrf_for_write().await?;
-        let mut url = Url::parse(&format!("{}/follow", self.base_url()))
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
+        let mut url = Url::parse(&format!("{}/follow", client.base_url()))
             .map_err(|e| DiscourseError::Parse(e.to_string()))?;
         url.path_segments_mut()
             .map_err(|_| DiscourseError::Parse("构造关注路径失败".to_string()))?
             .push(username.trim());
-        let _ = self
+        let _ = client
             .send_text_allow_statuses(Method::PUT, url.as_str(), None, None, &[])
             .await?;
         Ok(())
@@ -2096,13 +2259,15 @@ impl DiscourseClient {
 
     /// 取消关注指定用户（`DELETE /follow/{username}`）。
     pub async fn unfollow_user(&self, username: &str) -> Result<(), DiscourseError> {
-        self.ensure_csrf_for_write().await?;
-        let mut url = Url::parse(&format!("{}/follow", self.base_url()))
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
+        let mut url = Url::parse(&format!("{}/follow", client.base_url()))
             .map_err(|e| DiscourseError::Parse(e.to_string()))?;
         url.path_segments_mut()
             .map_err(|_| DiscourseError::Parse("构造取消关注路径失败".to_string()))?
             .push(username.trim());
-        let _ = self
+        let _ = client
             .send_text_allow_statuses(Method::DELETE, url.as_str(), None, None, &[])
             .await?;
         Ok(())
@@ -2152,12 +2317,14 @@ impl DiscourseClient {
 
     /// 切换个人名片徽章星标展示状态（`PUT /user_badges/{user_badge_id}/toggle_favorite`）。
     pub async fn toggle_favorite_user_badge(&self, user_badge_id: u64) -> Result<(), DiscourseError> {
-        self.ensure_csrf_for_write().await?;
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
         let url = format!(
             "{}/user_badges/{user_badge_id}/toggle_favorite",
-            self.base_url()
+            client.base_url()
         );
-        let _ = self
+        let _ = client
             .send_text_allow_statuses(Method::PUT, &url, None, None, &[])
             .await?;
         Ok(())
@@ -2191,9 +2358,11 @@ impl DiscourseClient {
 
     /// 加入公开群组（`PUT /groups/{group_id}/join.json`）。
     pub async fn join_group(&self, group_id: u64) -> Result<(), DiscourseError> {
-        self.ensure_csrf_for_write().await?;
-        let url = format!("{}/groups/{group_id}/join.json", self.base_url());
-        let _ = self
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
+        let url = format!("{}/groups/{group_id}/join.json", client.base_url());
+        let _ = client
             .send_text_allow_statuses(Method::PUT, &url, None, None, &[])
             .await?;
         Ok(())
@@ -2201,9 +2370,11 @@ impl DiscourseClient {
 
     /// 退出群组（`DELETE /groups/{group_id}/leave.json`）。
     pub async fn leave_group(&self, group_id: u64) -> Result<(), DiscourseError> {
-        self.ensure_csrf_for_write().await?;
-        let url = format!("{}/groups/{group_id}/leave.json", self.base_url());
-        let _ = self
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
+        let url = format!("{}/groups/{group_id}/leave.json", client.base_url());
+        let _ = client
             .send_text_allow_statuses(Method::DELETE, &url, None, None, &[])
             .await?;
         Ok(())
@@ -2313,7 +2484,9 @@ impl DiscourseClient {
         raw: &str,
         recipients: &[String],
     ) -> Result<CreatePostOutcome, DiscourseError> {
-        self.ensure_csrf_for_write().await?;
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
         let target_recipients = recipients
             .iter()
             .map(|r| r.trim().trim_start_matches('@'))
@@ -2326,8 +2499,8 @@ impl DiscourseClient {
             ("archetype".to_string(), "private_message".to_string()),
             ("target_recipients".to_string(), target_recipients),
         ];
-        let url = format!("{}/posts.json", self.base_url());
-        let (status, text) = self
+        let url = format!("{}/posts.json", client.base_url());
+        let (status, text) = client
             .send_text_with_priority_and_timeout(
                 Method::POST,
                 &url,
@@ -2338,7 +2511,7 @@ impl DiscourseClient {
                 Some(WRITE_REQUEST_TIMEOUT),
             )
             .await?;
-        parse_create_post_outcome_checked(status, &text, &self.base_url())
+        parse_create_post_outcome_checked(status, &text, &client.base_url())
     }
 
     /// 拉取当前用户的 Discourse Chat 频道列表及未读统计（`/chat/api/me/channels`）。
@@ -2405,8 +2578,10 @@ impl DiscourseClient {
         thread_id: Option<u64>,
         upload_ids: &[u64],
     ) -> Result<Option<u64>, DiscourseError> {
-        self.ensure_csrf_for_write().await?;
-        let url = format!("{}/chat/{channel_id}", self.base_url());
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
+        let url = format!("{}/chat/{channel_id}", client.base_url());
         let mut body = serde_json::Map::new();
         body.insert(
             "message".to_string(),
@@ -2435,8 +2610,8 @@ impl DiscourseClient {
                 ),
             );
         }
-        let http = self.http_no_redirect();
-        let (status, text) = self
+        let http = client.http_no_redirect();
+        let (status, text) = client
             .send_request_with_client(
                 &http,
                 Method::POST,
@@ -2468,14 +2643,16 @@ impl DiscourseClient {
         emoji: &str,
         add: bool,
     ) -> Result<(), DiscourseError> {
-        self.ensure_csrf_for_write().await?;
-        let url = format!("{}/chat/{channel_id}/react/{message_id}", self.base_url());
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
+        let url = format!("{}/chat/{channel_id}/react/{message_id}", client.base_url());
         let body = serde_json::json!({
             "emoji": emoji,
             "react_action": if add { "add" } else { "remove" },
         });
-        let http = self.http_no_redirect();
-        let (_status, _text) = self
+        let http = client.http_no_redirect();
+        let (_status, _text) = client
             .send_request_with_client(
                 &http,
                 Method::PUT,
@@ -2496,17 +2673,19 @@ impl DiscourseClient {
         channel_id: u64,
         message_id: Option<u64>,
     ) -> Result<(), DiscourseError> {
-        self.ensure_csrf_for_write().await?;
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
         let mut url = Url::parse(&format!(
             "{}/chat/api/channels/{channel_id}/read",
-            self.base_url()
+            client.base_url()
         ))
         .map_err(|e| DiscourseError::Parse(e.to_string()))?;
         if let Some(mid) = message_id {
             url.query_pairs_mut()
                 .append_pair("message_id", &mid.to_string());
         }
-        let (_status, _text) = self
+        let (_status, _text) = client
             .send_text_allow_statuses(Method::PUT, url.as_str(), None, None, &[])
             .await?;
         Ok(())
@@ -2539,12 +2718,14 @@ impl DiscourseClient {
 
     /// 加入并关注公开 Chat 频道（`POST /chat/api/channels/{id}/memberships/me`）。
     pub async fn join_chat_channel(&self, channel_id: u64) -> Result<(), DiscourseError> {
-        self.ensure_csrf_for_write().await?;
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
         let url = format!(
             "{}/chat/api/channels/{channel_id}/memberships/me",
-            self.base_url()
+            client.base_url()
         );
-        let _ = self
+        let _ = client
             .send_text_allow_statuses(Method::POST, &url, None, None, &[])
             .await?;
         Ok(())
@@ -2552,12 +2733,14 @@ impl DiscourseClient {
 
     /// 退出或取消关注 Chat 频道（`DELETE /chat/api/channels/{id}/memberships/me/follows`）。
     pub async fn leave_chat_channel(&self, channel_id: u64) -> Result<(), DiscourseError> {
-        self.ensure_csrf_for_write().await?;
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
         let url = format!(
             "{}/chat/api/channels/{channel_id}/memberships/me/follows",
-            self.base_url()
+            client.base_url()
         );
-        let _ = self
+        let _ = client
             .send_text_allow_statuses(Method::DELETE, &url, None, None, &[])
             .await?;
         Ok(())
@@ -2597,13 +2780,15 @@ impl DiscourseClient {
         channel_id: u64,
         original_message_id: u64,
     ) -> Result<u64, DiscourseError> {
-        self.ensure_csrf_for_write().await?;
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
         let url = format!(
             "{}/chat/api/channels/{channel_id}/threads",
-            self.base_url()
+            client.base_url()
         );
-        let http = self.http_no_redirect();
-        let (status, text) = self
+        let http = client.http_no_redirect();
+        let (status, text) = client
             .send_request_with_client(
                 &http,
                 Method::POST,
@@ -2712,7 +2897,9 @@ impl DiscourseClient {
         post_id: u64,
         raw: &str,
     ) -> Result<PostBoost, DiscourseError> {
-        self.ensure_csrf_for_write().await?;
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err(DiscourseError::HttpStatus {
@@ -2722,24 +2909,26 @@ impl DiscourseClient {
         }
         let url = format!(
             "{}/discourse-boosts/posts/{post_id}/boosts.json",
-            self.base_url()
+            client.base_url()
         );
         let form = vec![("raw".to_string(), trimmed.to_string())];
-        let (status, text) = self
+        let (status, text) = client
             .send_text_allow_statuses(Method::POST, &url, None, Some(form), &[])
             .await?;
-        parse_post_boost_json(&text, &self.base_url())
+        parse_post_boost_json(&text, &client.base_url())
             .map_err(|e| classify_write_parse_error(status, &text, e.to_string()))
     }
 
     /// 删除指定 Boost（`DELETE /discourse-boosts/boosts/{boost_id}.json`）。
     pub async fn delete_post_boost(&self, boost_id: i64) -> Result<(), DiscourseError> {
-        self.ensure_csrf_for_write().await?;
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
         let url = format!(
             "{}/discourse-boosts/boosts/{boost_id}.json",
-            self.base_url()
+            client.base_url()
         );
-        let _ = self
+        let _ = client
             .send_text_allow_statuses(Method::DELETE, &url, None, None, &[])
             .await?;
         Ok(())
@@ -2752,8 +2941,10 @@ impl DiscourseClient {
         poll_name: &str,
         options: &[String],
     ) -> Result<(PostPoll, Vec<String>), DiscourseError> {
-        self.ensure_csrf_for_write().await?;
-        let url = format!("{}/polls/vote", self.base_url());
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
+        let url = format!("{}/polls/vote", client.base_url());
         let mut form = vec![
             ("post_id".to_string(), post_id.to_string()),
             ("poll_name".to_string(), poll_name.trim().to_string()),
@@ -2761,7 +2952,7 @@ impl DiscourseClient {
         for opt in options {
             form.push(("options[]".to_string(), opt.clone()));
         }
-        let (status, text) = self
+        let (status, text) = client
             .send_text_allow_statuses(Method::PUT, &url, None, Some(form), &[])
             .await?;
         parse_poll_vote_response_json(&text, options)
@@ -2774,13 +2965,15 @@ impl DiscourseClient {
         post_id: u64,
         poll_name: &str,
     ) -> Result<PostPoll, DiscourseError> {
-        self.ensure_csrf_for_write().await?;
-        let url = format!("{}/polls/vote", self.base_url());
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
+        let url = format!("{}/polls/vote", client.base_url());
         let form = vec![
             ("post_id".to_string(), post_id.to_string()),
             ("poll_name".to_string(), poll_name.trim().to_string()),
         ];
-        let (status, text) = self
+        let (status, text) = client
             .send_text_allow_statuses(Method::DELETE, &url, None, Some(form), &[])
             .await?;
         parse_poll_only_response_json(&text)
@@ -2842,7 +3035,9 @@ impl DiscourseClient {
         content_type: &str,
         bytes: Vec<u8>,
     ) -> Result<UploadResult, DiscourseError> {
-        self.ensure_csrf_for_write().await?;
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
         let clean_name = if filename.trim().is_empty() {
             "attachment.bin"
         } else {
@@ -2851,11 +3046,11 @@ impl DiscourseClient {
         let upload_client_id = uuid::Uuid::new_v4().simple().to_string();
         let url = format!(
             "{}/uploads.json?client_id={upload_client_id}",
-            self.base_url()
+            client.base_url()
         );
 
-        let http = self.http_no_redirect();
-        let standard_res = self
+        let http = client.http_no_redirect();
+        let standard_res = client
             .send_request_with_client(
                 &http,
                 Method::POST,
@@ -2878,14 +3073,14 @@ impl DiscourseClient {
             .await;
 
         match standard_res {
-            Ok((status, text)) => parse_upload_result_json(&text, clean_name, &self.base_url())
+            Ok((status, text)) => parse_upload_result_json(&text, clean_name, &client.base_url())
                 .map_err(|e| classify_write_parse_error(status, &text, e.to_string())),
             Err(err @ DiscourseError::HttpStatus { status: 404 | 422, .. }) => {
                 debug!(
                     filename = %clean_name,
                     "常规 /uploads.json 返回 404/422，尝试 S3 直传回退"
                 );
-                match self
+                match client
                     .upload_s3_presigned_or_multipart(clean_name, content_type, &bytes)
                     .await
                 {
@@ -3212,12 +3407,7 @@ impl DiscourseClient {
             .scheduler
             .check_direct_admission_for_scope(&req_scope, RequestPriority::Low)?;
 
-        let ua = self
-            .inner
-            .user_agent
-            .read()
-            .map(|s| s.clone())
-            .unwrap_or_else(|_| DEFAULT_USER_AGENT.to_string());
+        let ua = self.user_agent();
 
         let accept_lang = self.accept_language();
         let same_origin = is_exact_main_host(target_url, &self.base_url());
@@ -3618,12 +3808,7 @@ impl DiscourseClient {
         permit: Option<&SchedulerPermit>,
         request_timeout: Option<Duration>,
     ) -> Result<(u16, String), DiscourseError> {
-        let ua = self
-            .inner
-            .user_agent
-            .read()
-            .map(|s| s.clone())
-            .unwrap_or_else(|_| DEFAULT_USER_AGENT.to_string());
+        let ua = self.user_agent();
         let accept_lang = self.accept_language();
 
         let is_html_doc = extra_headers
@@ -4050,13 +4235,7 @@ impl DiscourseClient {
     }
 
     pub(crate) fn current_ua_and_lang_for_tier3(&self) -> (String, String) {
-        let ua = self
-            .inner
-            .user_agent
-            .read()
-            .map(|s| s.clone())
-            .unwrap_or_else(|_| DEFAULT_USER_AGENT.to_string());
-        (ua, self.accept_language())
+        (self.user_agent(), self.accept_language())
     }
 
     pub(crate) fn apply_browser_identity_headers_for_tier3(
@@ -4356,6 +4535,58 @@ impl DiscourseClient {
             text,
             permit,
         )
+    }
+}
+
+struct PinnedWriteScope<'a> {
+    source: &'a DiscourseClient,
+    client: Cow<'a, DiscourseClient>,
+    start_gen: Option<u64>,
+    initial_csrf: Option<String>,
+    initial_failed_at: Option<Instant>,
+}
+
+impl<'a> PinnedWriteScope<'a> {
+    fn client(&self) -> &DiscourseClient {
+        self.client.as_ref()
+    }
+}
+
+impl Drop for PinnedWriteScope<'_> {
+    fn drop(&mut self) {
+        let Some(expected_gen) = self.start_gen else {
+            return;
+        };
+        let Ok(gen_guard) = self.source.inner.session_mutation_lock.lock() else {
+            return;
+        };
+        if *gen_guard != expected_gen {
+            return;
+        }
+        let pinned = self.client.as_ref();
+        pinned
+            .cookie_store()
+            .replay_recorded_mutations_into(&self.source.inner.cookie_store);
+        let final_csrf = pinned
+            .csrf_token_lock()
+            .read()
+            .ok()
+            .and_then(|c| c.clone());
+        if final_csrf != self.initial_csrf
+            && let Ok(mut guard) = self.source.inner.csrf_token.write()
+        {
+            *guard = final_csrf;
+        }
+        let final_failed_at = pinned
+            .csrf_last_failed_lock()
+            .lock()
+            .ok()
+            .and_then(|g| *g);
+        if final_failed_at != self.initial_failed_at
+            && let Ok(mut guard) = self.source.inner.csrf_last_failed_at.lock()
+        {
+            *guard = final_failed_at;
+        }
     }
 }
 
@@ -6254,6 +6485,480 @@ mod tests {
 
             srv_a.abort();
             srv_b.abort();
+        });
+    }
+
+    #[test]
+    fn mock_http_verifies_pinned_session_isolation_across_same_site_switch_clear_and_concurrent_writes()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Debug, Clone)]
+        struct CapturedHttpRequest {
+            req_line: String,
+            headers_lower: String,
+            body: String,
+        }
+
+        async fn spawn_capture_server() -> (
+            u16,
+            Arc<Mutex<Vec<CapturedHttpRequest>>>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let captured_c = Arc::clone(&captured);
+            let post_hits = Arc::new(AtomicUsize::new(0));
+
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let cap = Arc::clone(&captured_c);
+                    let posts_c = Arc::clone(&post_hits);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let mut expected_total: Option<usize> = None;
+                        loop {
+                            let n = stream.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if expected_total.is_none()
+                                && let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]);
+                                let content_len = hdr_str
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (k, v) = line.split_once(':')?;
+                                        k.trim()
+                                            .eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                expected_total = Some(hdr_end + 4 + content_len);
+                            }
+                            if let Some(total) = expected_total
+                                && buf.len() >= total
+                            {
+                                break;
+                            }
+                        }
+                        let raw_req = String::from_utf8_lossy(&buf).to_string();
+                        let (hdr_part, body_part) =
+                            raw_req.split_once("\r\n\r\n").unwrap_or((&raw_req, ""));
+                        let req_line = hdr_part.lines().next().unwrap_or("").to_string();
+                        if let Ok(mut g) = cap.lock() {
+                            g.push(CapturedHttpRequest {
+                                req_line: req_line.clone(),
+                                headers_lower: hdr_part.to_ascii_lowercase(),
+                                body: body_part.to_string(),
+                            });
+                        }
+
+                        let (status, extra_headers, body) =
+                            if req_line.starts_with("GET /session/csrf") {
+                                (
+                                    200,
+                                    vec![("Content-Type", "application/json")],
+                                    r#"{"csrf":"csrf-a-fresh"}"#.to_string(),
+                                )
+                            } else if req_line.starts_with("PUT /notifications/mark-read") {
+                                if body_part.contains("id=99") {
+                                    (
+                                        200,
+                                        vec![(
+                                            "Set-Cookie",
+                                            "_t=tok_a_renewed; Path=/; HttpOnly",
+                                        )],
+                                        "{}".to_string(),
+                                    )
+                                } else {
+                                    (200, vec![("Content-Type", "application/json")], "{}".to_string())
+                                }
+                            } else if req_line.starts_with("POST /posts.json") {
+                                let idx = posts_c.fetch_add(1, Ordering::SeqCst);
+                                if body_part.contains("trigger_bad_csrf") && idx == 0 {
+                                    (403, vec![("Content-Type", "text/plain")], "BAD CSRF".to_string())
+                                } else {
+                                    (
+                                        200,
+                                        vec![("Set-Cookie", "_t=tok_a_rotated; Path=/; HttpOnly")],
+                                        r#"{"post":{"id":501,"topic_id":100,"post_number":3,"username":"alice","created_at":"2026-12-03T10:00:00Z"}}"#.to_string(),
+                                    )
+                                }
+                            } else if req_line.starts_with("GET /posts/11.json") {
+                                (
+                                    200,
+                                    vec![("Content-Type", "application/json")],
+                                    r#"{"id":11,"topic_id":100,"post_number":2,"user_id":42,"username":"alice","raw":"ok","created_at":"2026-12-03T09:00:00Z"}"#.to_string(),
+                                )
+                            } else {
+                                (200, vec![("Content-Type", "application/json")], "{}".to_string())
+                            };
+
+                        let mut raw = format!(
+                            "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n",
+                            body.len()
+                        );
+                        for (k, v) in extra_headers {
+                            raw.push_str(&format!("{k}: {v}\r\n"));
+                        }
+                        raw.push_str("\r\n");
+                        raw.push_str(&body);
+                        let _ = stream.write_all(raw.as_bytes()).await;
+                    });
+                }
+            });
+
+            (port, captured, handle)
+        }
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            // Part 1: 显式冻结快照在同站换号、跨站切换与 clear_session 后仍严格保持原站点、原 Cookie、原 CSRF 与原 UA
+            let (port_a, reqs_a, srv_a) = spawn_capture_server().await;
+            let (port_b, reqs_b, srv_b) = spawn_capture_server().await;
+            let site_a = format!("http://127.0.0.1:{port_a}");
+            let site_b = format!("http://localhost:{port_b}");
+
+            let client = DiscourseClient::new(&site_a).unwrap();
+            client.apply_session(&PersistedSession {
+                site_origin: site_a.clone(),
+                username: Some("alice".to_string()),
+                user_agent: DEFAULT_USER_AGENT.to_string(),
+                csrf_token: Some("csrf-a".to_string()),
+                accept_language: Some("zh-CN".to_string()),
+                cookies: vec![StoredCookie {
+                    name: "_t".to_string(),
+                    value: "tok_a".to_string(),
+                    domain: "127.0.0.1".to_string(),
+                    path: "/".to_string(),
+                    secure: false,
+                    http_only: true,
+                    expires_at_unix: None,
+                }],
+            });
+
+            let snap_a = client.pinned_to_current_session();
+            let snap_a_alias = client.pinned_snapshot();
+            assert_eq!(snap_a.current_origin(), site_a);
+            assert_eq!(snap_a_alias.current_origin(), site_a);
+
+            // 同站切号为 bob（新 Cookie + 新 CSRF + 新 UA）
+            let ua_b = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
+            client.apply_session(&PersistedSession {
+                site_origin: site_a.clone(),
+                username: Some("bob".to_string()),
+                user_agent: ua_b.to_string(),
+                csrf_token: Some("csrf-b".to_string()),
+                accept_language: Some("en-US".to_string()),
+                cookies: vec![StoredCookie {
+                    name: "_t".to_string(),
+                    value: "tok_b".to_string(),
+                    domain: "127.0.0.1".to_string(),
+                    path: "/".to_string(),
+                    secure: false,
+                    http_only: true,
+                    expires_at_unix: None,
+                }],
+            });
+
+            // 跨站切到 site_b，再清空主客户端
+            client.switch_site_origin(&site_b);
+            client.apply_session(&PersistedSession {
+                site_origin: site_b.clone(),
+                username: Some("carol".to_string()),
+                user_agent: ua_b.to_string(),
+                csrf_token: Some("csrf-c".to_string()),
+                accept_language: Some("en-US".to_string()),
+                cookies: vec![StoredCookie {
+                    name: "_t".to_string(),
+                    value: "tok_c".to_string(),
+                    domain: "localhost".to_string(),
+                    path: "/".to_string(),
+                    secure: false,
+                    http_only: true,
+                    expires_at_unix: None,
+                }],
+            });
+            let before_clear_auth_ver = client.auth_cookie_version();
+            client.clear_session();
+
+            // 误在快照上调用 apply_session / switch_site_origin / set_accept_language 不得篡改自身或主客户端
+            snap_a.apply_session(&PersistedSession {
+                site_origin: site_b.clone(),
+                username: Some("evil".to_string()),
+                user_agent: ua_b.to_string(),
+                csrf_token: Some("csrf-evil".to_string()),
+                accept_language: Some("fr-FR".to_string()),
+                cookies: vec![],
+            });
+            snap_a.switch_site_origin(&site_b);
+            snap_a.set_accept_language("fr-FR");
+
+            // 通过 snap_a 发写请求（包含 403 BAD CSRF 自动重刷新并重放）与标读，均只打往 site_a 且带 tok_a
+            let post_res = snap_a
+                .create_reply(100, "trigger_bad_csrf", None, None)
+                .await
+                .unwrap();
+            assert!(!post_res.enqueued);
+            assert_eq!(post_res.post.as_ref().map(|p| p.id), Some(501));
+            snap_a_alias.mark_notifications_read(None).await.unwrap();
+            let _ = snap_a.fetch_post_raw_readonly(11).await.unwrap();
+
+            assert!(reqs_b.lock().unwrap().is_empty());
+            let captured_a = reqs_a.lock().unwrap().clone();
+            // 1) POST /posts.json (403 BAD CSRF with csrf-a)
+            // 2) GET /session/csrf (fresh csrf-a-fresh)
+            // 3) POST /posts.json (replay with csrf-a-fresh -> Set-Cookie tok_a_rotated)
+            // 4) PUT /notifications/mark-read via snap_a_alias (csrf-a, tok_a)
+            // 5) GET /posts/11.json via snap_a (tok_a_rotated)
+            assert_eq!(captured_a.len(), 5);
+            assert!(captured_a[0].body.contains("trigger_bad_csrf"));
+            assert!(captured_a[3].body.is_empty());
+            for (idx, req) in captured_a.iter().enumerate() {
+                assert!(
+                    req.headers_lower.contains(&format!("host: 127.0.0.1:{port_a}")),
+                    "req #{idx} Host 应固定在 site_a: {}",
+                    req.headers_lower
+                );
+                assert!(
+                    req.headers_lower.contains("chrome/131.0.0.0"),
+                    "req #{idx} UA 不得被切号篡改: {}",
+                    req.headers_lower
+                );
+                assert!(
+                    req.headers_lower.contains("accept-language: zh-cn"),
+                    "req #{idx} Accept-Language 不得被切号篡改"
+                );
+                assert!(
+                    !req.headers_lower.contains("tok_b") && !req.headers_lower.contains("tok_c"),
+                    "req #{idx} 绝不可携带新账号 Cookie: {}",
+                    req.headers_lower
+                );
+                assert!(
+                    !req.headers_lower.contains("csrf-b")
+                        && !req.headers_lower.contains("csrf-c")
+                        && !req.headers_lower.contains("csrf-evil"),
+                    "req #{idx} 绝不可携带新账号 CSRF"
+                );
+            }
+            assert!(captured_a[0].headers_lower.contains("cookie: _t=tok_a"));
+            assert!(captured_a[0].headers_lower.contains("x-csrf-token: csrf-a"));
+            assert!(captured_a[0].headers_lower.contains(&format!("origin: {site_a}")));
+            assert!(captured_a[3].req_line.starts_with("PUT /notifications/mark-read"));
+            assert!(captured_a[3].headers_lower.contains("cookie: _t=tok_a"));
+            assert!(captured_a[3].headers_lower.contains(&format!("origin: {site_a}")));
+
+            // 原客户端处于 clear_session 状态，绝不被 snap_a 收到 Set-Cookie 回写污染
+            assert!(!client.has_auth_token());
+            assert_eq!(client.auth_cookie_version(), before_clear_auth_ver);
+
+            srv_a.abort();
+            srv_b.abort();
+
+            // Part 2: 未预先 pin 的共享 client 直接调用 mark_notifications_read(None) 时，
+            // 在异步 CSRF 预检期间并发 apply_session 换号甚至切站，仍严守旧账号 Cookie/Origin，且不污染新账号
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port_race = listener.local_addr().unwrap().port();
+            let site_race = format!("http://127.0.0.1:{port_race}");
+            let site_other = "http://localhost:59999".to_string();
+
+            let (csrf_seen_tx, csrf_seen_rx) = tokio::sync::oneshot::channel::<()>();
+            let (csrf_go_tx, csrf_go_rx) = tokio::sync::oneshot::channel::<()>();
+            let csrf_seen_tx = Arc::new(Mutex::new(Some(csrf_seen_tx)));
+            let csrf_go_rx = Arc::new(tokio::sync::Mutex::new(Some(csrf_go_rx)));
+            let race_reqs = Arc::new(Mutex::new(Vec::<CapturedHttpRequest>::new()));
+            let race_reqs_c = Arc::clone(&race_reqs);
+
+            let race_srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let cap = Arc::clone(&race_reqs_c);
+                    let seen_tx = Arc::clone(&csrf_seen_tx);
+                    let go_rx = Arc::clone(&csrf_go_rx);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let raw_req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let (hdr_part, body_part) =
+                            raw_req.split_once("\r\n\r\n").unwrap_or((&raw_req, ""));
+                        let req_line = hdr_part.lines().next().unwrap_or("").to_string();
+                        if let Ok(mut g) = cap.lock() {
+                            g.push(CapturedHttpRequest {
+                                req_line: req_line.clone(),
+                                headers_lower: hdr_part.to_ascii_lowercase(),
+                                body: body_part.to_string(),
+                            });
+                        }
+                        if req_line.starts_with("GET /session/csrf") {
+                            if let Ok(mut g) = seen_tx.lock()
+                                && let Some(tx) = g.take()
+                            {
+                                let _ = tx.send(());
+                            }
+                            if let Some(rx) = go_rx.lock().await.take() {
+                                let _ = rx.await;
+                            }
+                            let body = r#"{"csrf":"csrf-a-race"}"#;
+                            let raw = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: _t=tok_a_stale_rot; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(raw.as_bytes()).await;
+                        } else {
+                            let raw = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nSet-Cookie: _t=tok_a_renewed; Path=/\r\nConnection: close\r\n\r\n{}";
+                            let _ = stream.write_all(raw.as_bytes()).await;
+                        }
+                    });
+                }
+            });
+
+            let shared_client = DiscourseClient::new(&site_race).unwrap();
+            shared_client.apply_session(&PersistedSession {
+                site_origin: site_race.clone(),
+                username: Some("alice".to_string()),
+                user_agent: DEFAULT_USER_AGENT.to_string(),
+                csrf_token: None,
+                accept_language: None,
+                cookies: vec![StoredCookie {
+                    name: "_t".to_string(),
+                    value: "tok_a".to_string(),
+                    domain: "127.0.0.1".to_string(),
+                    path: "/".to_string(),
+                    secure: false,
+                    http_only: true,
+                    expires_at_unix: None,
+                }],
+            });
+
+            let c_bg = shared_client.clone();
+            let mark_task = tokio::spawn(async move { c_bg.mark_notifications_read(None).await });
+
+            tokio::time::timeout(Duration::from_secs(5), csrf_seen_rx)
+                .await
+                .expect("应已触发 CSRF 预检")
+                .unwrap();
+
+            // 预检挂起期间抢先同站换号再切站
+            shared_client.apply_session(&PersistedSession {
+                site_origin: site_race.clone(),
+                username: Some("bob".to_string()),
+                user_agent: DEFAULT_USER_AGENT.to_string(),
+                csrf_token: Some("csrf-b".to_string()),
+                accept_language: None,
+                cookies: vec![StoredCookie {
+                    name: "_t".to_string(),
+                    value: "tok_b".to_string(),
+                    domain: "127.0.0.1".to_string(),
+                    path: "/".to_string(),
+                    secure: false,
+                    http_only: true,
+                    expires_at_unix: None,
+                }],
+            });
+            shared_client.switch_site_origin(&site_other);
+            shared_client.apply_session(&PersistedSession {
+                site_origin: site_other.clone(),
+                username: Some("bob".to_string()),
+                user_agent: DEFAULT_USER_AGENT.to_string(),
+                csrf_token: Some("csrf-other".to_string()),
+                accept_language: None,
+                cookies: vec![StoredCookie {
+                    name: "_t".to_string(),
+                    value: "tok_other".to_string(),
+                    domain: "localhost".to_string(),
+                    path: "/".to_string(),
+                    secure: false,
+                    http_only: true,
+                    expires_at_unix: None,
+                }],
+            });
+
+            let _ = csrf_go_tx.send(());
+            mark_task.await.unwrap().unwrap();
+
+            let captured_race = race_reqs.lock().unwrap().clone();
+            assert_eq!(captured_race.len(), 2);
+            assert!(captured_race[0].req_line.starts_with("GET /session/csrf"));
+            assert!(captured_race[0].headers_lower.contains("cookie: _t=tok_a"));
+            assert!(captured_race[1].req_line.starts_with("PUT /notifications/mark-read"));
+            assert!(
+                captured_race[1].headers_lower.contains("cookie: _t=tok_a_stale_rot"),
+                "标读请求绝不能发出新账号 tok_b/tok_other: {}",
+                captured_race[1].headers_lower
+            );
+            assert!(!captured_race[1].headers_lower.contains("tok_b"));
+            assert!(!captured_race[1].headers_lower.contains("tok_other"));
+            assert!(captured_race[1].headers_lower.contains(&format!("origin: {site_race}")));
+            assert!(captured_race[1].headers_lower.contains("x-csrf-token: csrf-a-race"));
+
+            // 新站点/新账号状态完全未被旧任务 CSRF/Set-Cookie 覆盖
+            assert_eq!(shared_client.current_origin(), site_other);
+            assert_eq!(
+                shared_client.export_session(&None).csrf_token.as_deref(),
+                Some("csrf-other")
+            );
+            assert!(
+                shared_client
+                    .cookie_store()
+                    .export_all()
+                    .iter()
+                    .any(|c| c.name == "_t" && c.value == "tok_other")
+            );
+            assert!(
+                !shared_client
+                    .cookie_store()
+                    .export_all()
+                    .iter()
+                    .any(|c| c.value.contains("tok_a"))
+            );
+
+            // Part 3: 未切号时，主客户端正常写操作仍同步保留新 CSRF 与 Set-Cookie 续期
+            let renew_client = DiscourseClient::new(&site_race).unwrap();
+            renew_client.apply_session(&PersistedSession {
+                site_origin: site_race.clone(),
+                username: Some("alice".to_string()),
+                user_agent: DEFAULT_USER_AGENT.to_string(),
+                csrf_token: None,
+                accept_language: None,
+                cookies: vec![StoredCookie {
+                    name: "_t".to_string(),
+                    value: "tok_a".to_string(),
+                    domain: "127.0.0.1".to_string(),
+                    path: "/".to_string(),
+                    secure: false,
+                    http_only: true,
+                    expires_at_unix: None,
+                }],
+            });
+            let ver_before = renew_client.auth_cookie_version();
+            renew_client.mark_notifications_read(Some(99)).await.unwrap();
+            assert!(renew_client.auth_cookie_version() > ver_before);
+            assert_eq!(
+                renew_client.export_session(&None).csrf_token.as_deref(),
+                Some("csrf-a-race")
+            );
+            assert!(
+                renew_client
+                    .cookie_store()
+                    .export_all()
+                    .iter()
+                    .any(|c| c.name == "_t" && c.value == "tok_a_renewed")
+            );
+
+            race_srv.abort();
         });
     }
 }

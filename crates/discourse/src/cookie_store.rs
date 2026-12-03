@@ -1,7 +1,7 @@
 //! 线程安全的 `wreq::cookie::CookieStore` 实现，支持与持久化会话双向同步及 RFC 6265 同源匹配。
 
 use std::sync::{
-    RwLock,
+    Mutex, RwLock,
     atomic::{AtomicU64, Ordering},
 };
 
@@ -18,17 +18,67 @@ use wreq::{
 
 use crate::client::parse_http_date_utc;
 
+#[derive(Debug, Clone)]
+pub(crate) enum RecordedCookieMutation {
+    Set(StoredCookie),
+    Remove {
+        name: String,
+        domain: String,
+        path: String,
+    },
+}
+
 /// 共享 Cookie 存储器：承载登录态（`_t`）、过盾凭据（`cf_clearance`）与服务端轮换 Cookie。
 #[derive(Debug, Default)]
 pub struct SharedCookieStore {
     cookies: RwLock<Vec<StoredCookie>>,
     auth_version: AtomicU64,
     eco_version: AtomicU64,
+    recorded_mutations: Option<Mutex<Vec<RecordedCookieMutation>>>,
 }
 
 impl SharedCookieStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 从已有 Cookie 列表创建独立快照存储器（可选记录运行期 `Set-Cookie` 变更，供无切号时回放）。
+    pub(crate) fn from_snapshot(cookies: Vec<StoredCookie>, record_mutations: bool) -> Self {
+        Self {
+            cookies: RwLock::new(cookies),
+            auth_version: AtomicU64::new(0),
+            eco_version: AtomicU64::new(0),
+            recorded_mutations: record_mutations.then(|| Mutex::new(Vec::new())),
+        }
+    }
+
+    /// 将快照期间收到的 `Set-Cookie` 变更增量重放到目标 `SharedCookieStore`。
+    pub(crate) fn replay_recorded_mutations_into(&self, target: &SharedCookieStore) {
+        let Some(ref lock) = self.recorded_mutations else {
+            return;
+        };
+        let mutations = match lock.lock() {
+            Ok(mut guard) => std::mem::take(&mut *guard),
+            Err(_) => return,
+        };
+        if mutations.is_empty() {
+            return;
+        }
+        let mut auth_changed = false;
+        let mut eco_changed = false;
+        if let Ok(mut guard) = target.cookies.write() {
+            for m in &mutations {
+                let (_, a, e) = apply_cookie_mutation(&mut guard, m);
+                auth_changed |= a;
+                eco_changed |= e;
+            }
+        }
+        if auth_changed {
+            target.auth_version.fetch_add(1, Ordering::Relaxed);
+        }
+        if eco_changed {
+            target.eco_version.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub fn auth_version(&self) -> u64 {
@@ -215,6 +265,7 @@ impl SharedCookieStore {
         };
         let mut auth_changed = false;
         let mut eco_changed = false;
+        let mut recorded = Vec::new();
         {
             let Ok(mut guard) = self.cookies.write() else {
                 return;
@@ -224,37 +275,26 @@ impl SharedCookieStore {
                 let Ok(raw) = header_val.to_str() else {
                     continue;
                 };
-                match parse_set_cookie_line_at(raw, host, now_unix) {
-                    ParsedSetCookie::Set(cookie) => {
-                        let eco_hit = is_eco_cookie(&cookie);
-                        if upsert_cookie_inner(&mut guard, cookie.clone()) {
-                            if is_essential_cookie_name(&cookie.name) {
-                                auth_changed = true;
-                            }
-                            if eco_hit {
-                                eco_changed = true;
-                            }
-                        }
-                    }
+                let mutation = match parse_set_cookie_line_at(raw, host, now_unix) {
+                    ParsedSetCookie::Set(cookie) => RecordedCookieMutation::Set(cookie),
                     ParsedSetCookie::Remove { name, domain, path } => {
-                        let before = guard.len();
-                        guard.retain(|c| {
-                            !(c.name == name
-                                && domains_overlap(&c.domain, &domain)
-                                && c.path == path)
-                        });
-                        if guard.len() != before {
-                            if is_essential_cookie_name(&name) {
-                                auth_changed = true;
-                            }
-                            if eco_slot_key_for_cookie(&name, &domain).is_some() {
-                                eco_changed = true;
-                            }
-                        }
+                        RecordedCookieMutation::Remove { name, domain, path }
                     }
-                    ParsedSetCookie::Ignore => {}
+                    ParsedSetCookie::Ignore => continue,
+                };
+                let (changed, a, e) = apply_cookie_mutation(&mut guard, &mutation);
+                auth_changed |= a;
+                eco_changed |= e;
+                if changed && self.recorded_mutations.is_some() {
+                    recorded.push(mutation);
                 }
             }
+        }
+        if !recorded.is_empty()
+            && let Some(ref rec_lock) = self.recorded_mutations
+            && let Ok(mut rec_guard) = rec_lock.lock()
+        {
+            rec_guard.extend(recorded);
         }
         if auth_changed {
             self.auth_version.fetch_add(1, Ordering::Relaxed);
@@ -464,6 +504,30 @@ fn parse_set_cookie_line_at(raw: &str, request_host: &str, now_unix: i64) -> Par
         http_only,
         expires_at_unix,
     })
+}
+
+fn apply_cookie_mutation(
+    target: &mut Vec<StoredCookie>,
+    mutation: &RecordedCookieMutation,
+) -> (bool, bool, bool) {
+    match mutation {
+        RecordedCookieMutation::Set(cookie) => {
+            let eco_hit = is_eco_cookie(cookie);
+            let essential = is_essential_cookie_name(&cookie.name);
+            let changed = upsert_cookie_inner(target, cookie.clone());
+            (changed, changed && essential, changed && eco_hit)
+        }
+        RecordedCookieMutation::Remove { name, domain, path } => {
+            let before = target.len();
+            target.retain(|c| {
+                !(c.name == *name && domains_overlap(&c.domain, domain) && c.path == *path)
+            });
+            let changed = target.len() != before;
+            let essential = is_essential_cookie_name(name);
+            let eco_hit = eco_slot_key_for_cookie(name, domain).is_some();
+            (changed, changed && essential, changed && eco_hit)
+        }
+    }
 }
 
 fn upsert_cookie_inner(target: &mut Vec<StoredCookie>, cookie: StoredCookie) -> bool {

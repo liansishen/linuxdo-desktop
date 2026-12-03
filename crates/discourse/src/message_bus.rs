@@ -223,7 +223,10 @@ struct MessageBusRuntimeConfig {
 struct MessageBusLoopContext {
     site_origin: String,
     user_id: Option<u64>,
-    session_epoch: u64,
+    /// 工作区经 `SetUserWithEpoch` / `SwitchSiteContext` 传入的外部会话世代（默认 0，严格原样保存并透传，绝不私自修改）。
+    external_session_epoch: u64,
+    /// 后台轮询循环内部单调自增代次：仅用于判定轮询期间是否收到过站点/用户控制指令以拦截在途过期回包。
+    internal_poll_gen: u64,
     site_epoch: u64,
     user_epoch: u64,
     explicit_origin_managed: bool,
@@ -235,7 +238,8 @@ impl MessageBusLoopContext {
         Self {
             site_origin: normalize_site_origin(initial_origin),
             user_id: None,
-            session_epoch: 0,
+            external_session_epoch: 0,
+            internal_poll_gen: 0,
             site_epoch: 0,
             user_epoch: 0,
             explicit_origin_managed: false,
@@ -247,14 +251,15 @@ impl MessageBusLoopContext {
         MessageBusContextSnapshot {
             site_origin: self.site_origin.clone(),
             user_id: self.user_id,
-            session_epoch: self.session_epoch,
+            session_epoch: self.external_session_epoch,
         }
     }
 
     fn matches_exact(&self, other: &Self) -> bool {
         self.site_origin == other.site_origin
             && self.user_id == other.user_id
-            && self.session_epoch == other.session_epoch
+            && self.external_session_epoch == other.external_session_epoch
+            && self.internal_poll_gen == other.internal_poll_gen
             && self.site_epoch == other.site_epoch
             && self.user_epoch == other.user_epoch
     }
@@ -542,7 +547,7 @@ impl MessageBusLoopState {
             self.context.site_origin = normalized;
             self.context.site_epoch = self.context.site_epoch.wrapping_add(1);
             self.context.user_epoch = self.context.user_epoch.wrapping_add(1);
-            self.context.session_epoch = self.context.session_epoch.wrapping_add(1);
+            self.context.internal_poll_gen = self.context.internal_poll_gen.wrapping_add(1);
             self.reset_transport_state();
         }
     }
@@ -565,7 +570,7 @@ impl MessageBusLoopState {
                 self.context.user_id = None;
                 self.context.site_epoch = self.context.site_epoch.wrapping_add(1);
                 self.context.user_epoch = self.context.user_epoch.wrapping_add(1);
-                self.context.session_epoch = self.context.session_epoch.wrapping_add(1);
+                self.context.internal_poll_gen = self.context.internal_poll_gen.wrapping_add(1);
                 self.context.explicit_origin_managed = false;
                 self.context.pending_origin_sync = true;
             }
@@ -600,11 +605,8 @@ impl MessageBusLoopState {
                 self.context.user_id = None;
                 self.context.site_epoch = self.context.site_epoch.wrapping_add(1);
                 self.context.user_epoch = self.context.user_epoch.wrapping_add(1);
-                self.context.session_epoch = if session_epoch != self.context.session_epoch {
-                    session_epoch
-                } else {
-                    self.context.session_epoch.wrapping_add(1)
-                };
+                self.context.internal_poll_gen = self.context.internal_poll_gen.wrapping_add(1);
+                self.context.external_session_epoch = session_epoch;
             }
             MessageBusCommand::SetUserWithEpoch {
                 user_id,
@@ -623,14 +625,15 @@ impl MessageBusLoopState {
                     self.context.explicit_origin_managed = true;
                     self.context.pending_origin_sync = false;
                 }
+                self.context.internal_poll_gen = self.context.internal_poll_gen.wrapping_add(1);
                 if origin_changed
                     || user_id != self.context.user_id
-                    || session_epoch != self.context.session_epoch
+                    || session_epoch != self.context.external_session_epoch
                 {
                     self.context.user_id = user_id;
                     self.context.user_epoch = self.context.user_epoch.wrapping_add(1);
-                    self.context.session_epoch = session_epoch;
                 }
+                self.context.external_session_epoch = session_epoch;
                 apply_command_with_delay_and_config(
                     MessageBusCommand::SetUserWithEpoch {
                         user_id,
@@ -646,10 +649,10 @@ impl MessageBusLoopState {
             }
             MessageBusCommand::SetUser(user_id) => {
                 self.sync_origin_if_needed(client_origin);
+                self.context.internal_poll_gen = self.context.internal_poll_gen.wrapping_add(1);
                 if user_id != self.context.user_id {
                     self.context.user_id = user_id;
                     self.context.user_epoch = self.context.user_epoch.wrapping_add(1);
-                    self.context.session_epoch = self.context.session_epoch.wrapping_add(1);
                 }
                 apply_command_with_delay_and_config(
                     MessageBusCommand::SetUser(user_id),
@@ -686,8 +689,10 @@ impl MessageBusLoopState {
                 current_origin = %self.context.site_origin,
                 poll_user_id = ?poll_ctx.user_id,
                 current_user_id = ?self.context.user_id,
-                poll_session_epoch = poll_ctx.session_epoch,
-                current_session_epoch = self.context.session_epoch,
+                poll_external_session_epoch = poll_ctx.external_session_epoch,
+                current_external_session_epoch = self.context.external_session_epoch,
+                poll_internal_poll_gen = poll_ctx.internal_poll_gen,
+                current_internal_poll_gen = self.context.internal_poll_gen,
                 poll_site_epoch = poll_ctx.site_epoch,
                 current_site_epoch = self.context.site_epoch,
                 poll_user_epoch = poll_ctx.user_epoch,
@@ -1313,9 +1318,10 @@ mod tests {
             let poll_ctx_site_a = state.context.clone();
             assert_eq!(poll_ctx_site_a.site_origin, "https://linux.do");
             assert_eq!(poll_ctx_site_a.user_id, Some(42));
-            assert_eq!(poll_ctx_site_a.session_epoch, 1);
+            assert_eq!(poll_ctx_site_a.external_session_epoch, 1);
+            assert_eq!(poll_ctx_site_a.internal_poll_gen, 1);
 
-            // 2. 即使未先显式调用 SwitchSiteContext，直接切站但同 UID=42 也必须清空旧游标并推进 site_epoch/user_epoch
+            // 2. 即使未先显式调用 SwitchSiteContext，直接切站但同 UID=42 也必须清空旧游标并推进 site_epoch/user_epoch/internal_poll_gen
             state.dispatch_command(
                 MessageBusCommand::SetUserWithEpoch {
                     user_id: Some(42),
@@ -1325,7 +1331,8 @@ mod tests {
                 Some("https://linux.do"),
             );
             assert_eq!(state.context.site_origin, "https://idcflare.com");
-            assert_eq!(state.context.session_epoch, 2);
+            assert_eq!(state.context.external_session_epoch, 2);
+            assert_eq!(state.context.internal_poll_gen, 2);
             assert_eq!(state.context.site_epoch, 1);
             assert_eq!(state.context.user_epoch, 2);
             assert_eq!(state.channels.get("/notification/42"), Some(&-1));
@@ -1354,7 +1361,7 @@ mod tests {
             assert!(stale_401.is_none());
             assert!(state.channels.contains_key("/notification/42"));
 
-            // 4. SwitchSiteContext 原子重置并切回站点 A 时（ABA 场景），旧 poll_ctx_site_a 仍因 epoch 不同被拦截
+            // 4. SwitchSiteContext 原子重置并切回站点 A 时（ABA 场景），external_session_epoch 原样保存，旧 poll_ctx_site_a 仍因 internal_poll_gen 不同被拦截
             state.dispatch_command(
                 MessageBusCommand::SwitchSiteContext {
                     site_origin: "https://linux.do".to_string(),
@@ -1363,6 +1370,8 @@ mod tests {
                 Some("https://linux.do"),
             );
             assert_eq!(state.context.site_epoch, 2);
+            assert_eq!(state.context.external_session_epoch, 1);
+            assert_eq!(state.context.internal_poll_gen, 3);
             assert_eq!(state.context.user_id, None);
             let stale_aba = state.process_poll_outcome_if_current(
                 Ok(vec![MessageBusEvent {
@@ -1375,6 +1384,210 @@ mod tests {
                 &event_tx,
             );
             assert!(stale_aba.is_none());
+        });
+    }
+
+    #[test]
+    fn cold_start_zero_epoch_preserved_and_same_epoch_switches_drop_inflight_polls() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let mut state = MessageBusLoopState::new(
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+                "https://linux.do",
+            );
+            assert_eq!(state.context.external_session_epoch, 0);
+            assert_eq!(state.context.internal_poll_gen, 0);
+
+            // 1. 冷启动显式传递 session_epoch = 0：external_session_epoch 绝不可自增为 1，而 internal_poll_gen 单调递增
+            state.dispatch_command(
+                MessageBusCommand::SwitchSiteContext {
+                    site_origin: "https://linux.do".to_string(),
+                    session_epoch: 0,
+                },
+                Some("https://linux.do"),
+            );
+            assert_eq!(state.context.external_session_epoch, 0);
+            assert_eq!(state.context.internal_poll_gen, 1);
+
+            state.dispatch_command(MessageBusCommand::SetTopic(Some(300)), Some("https://linux.do"));
+            let cold_poll_ctx = state.context.clone();
+            let (event_tx, mut event_rx) = futures_mpsc::unbounded();
+            let delay = state.process_poll_outcome_if_current(
+                Ok(vec![MessageBusEvent {
+                    channel: "/topic/300".to_string(),
+                    message_id: 5,
+                    data: serde_json::json!({"type": "created", "id": 9001}),
+                    ..Default::default()
+                }]),
+                &cold_poll_ctx,
+                &event_tx,
+            );
+            assert!(delay.is_some());
+            let ev = event_rx.try_recv().unwrap();
+            assert_eq!(ev.session_epoch, 0);
+            assert_eq!(ev.user_id, None);
+            assert_eq!(ev.site_origin, "https://linux.do");
+
+            // 2. 匿名分支 SetUser / ResetForSiteSwitch 均不得私自篡改 external_session_epoch
+            state.dispatch_command(MessageBusCommand::SetUser(None), Some("https://linux.do"));
+            assert_eq!(state.context.external_session_epoch, 0);
+            assert_eq!(state.context.internal_poll_gen, 2);
+
+            state.dispatch_command(MessageBusCommand::SetUser(Some(77)), Some("https://linux.do"));
+            assert_eq!(state.context.external_session_epoch, 0);
+            assert_eq!(state.context.internal_poll_gen, 3);
+
+            state.dispatch_command(MessageBusCommand::ResetForSiteSwitch, Some("https://linux.do"));
+            assert_eq!(state.context.external_session_epoch, 0);
+            assert_eq!(state.context.internal_poll_gen, 4);
+
+            // 3. 切号失败/同代次相邻切换时（external_session_epoch 均为 5），internal_poll_gen 仍准确拦截旧在途包
+            state.dispatch_command(
+                MessageBusCommand::SetUserWithEpoch {
+                    user_id: Some(10),
+                    site_origin: "https://linux.do".to_string(),
+                    session_epoch: 5,
+                },
+                Some("https://linux.do"),
+            );
+            let inflight_same_epoch_ctx = state.context.clone();
+            assert_eq!(inflight_same_epoch_ctx.external_session_epoch, 5);
+            assert_eq!(inflight_same_epoch_ctx.internal_poll_gen, 5);
+
+            // 外部重试同一代次与用户/站点控制指令（例如切号失败恢复回原账号并重绑同一 session_epoch=5）
+            state.dispatch_command(
+                MessageBusCommand::SetUserWithEpoch {
+                    user_id: Some(10),
+                    site_origin: "https://linux.do".to_string(),
+                    session_epoch: 5,
+                },
+                Some("https://linux.do"),
+            );
+            assert_eq!(state.context.external_session_epoch, 5);
+            assert_eq!(state.context.internal_poll_gen, 6);
+
+            let dropped = state.process_poll_outcome_if_current(
+                Ok(vec![MessageBusEvent {
+                    channel: "/notification/10".to_string(),
+                    message_id: 1,
+                    data: serde_json::json!({"unread_notifications": 7}),
+                    ..Default::default()
+                }]),
+                &inflight_same_epoch_ctx,
+                &event_tx,
+            );
+            assert!(dropped.is_none());
+            assert!(event_rx.try_recv().is_err());
+
+            let latest_ctx = state.context.clone();
+            let accepted = state.process_poll_outcome_if_current(
+                Ok(vec![MessageBusEvent {
+                    channel: "/notification/10".to_string(),
+                    message_id: 2,
+                    data: serde_json::json!({"unread_notifications": 2}),
+                    ..Default::default()
+                }]),
+                &latest_ctx,
+                &event_tx,
+            );
+            assert!(accepted.is_some());
+            let ok_ev = event_rx.try_recv().unwrap();
+            assert_eq!(ok_ev.session_epoch, 5);
+            assert_eq!(ok_ev.data["unread_notifications"], 2);
+        });
+    }
+
+    #[test]
+    fn spawn_message_bus_cold_start_anonymous_topic_keeps_zero_epoch_and_drops_same_epoch_stale_poll()
+    {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use futures::StreamExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let poll_hits = Arc::new(AtomicUsize::new(0));
+            let poll_hits_c = Arc::clone(&poll_hits);
+            let (second_inflight_tx, second_inflight_rx) = tokio::sync::oneshot::channel::<()>();
+            let second_inflight_tx = Arc::new(std::sync::Mutex::new(Some(second_inflight_tx)));
+
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let idx = poll_hits_c.fetch_add(1, Ordering::SeqCst);
+                    let tx2 = Arc::clone(&second_inflight_tx);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf).await;
+                        let body = match idx {
+                            0 => {
+                                r#"[{"channel":"/topic/1001","message_id":10,"data":{"type":"created","id":5001}}]"#
+                            }
+                            1 => {
+                                if let Ok(mut guard) = tx2.lock()
+                                    && let Some(tx) = guard.take()
+                                {
+                                    let _ = tx.send(());
+                                }
+                                tokio::time::sleep(Duration::from_millis(120)).await;
+                                r#"[{"channel":"/topic/1001","message_id":11,"data":{"type":"created","id":9999}}]"#
+                            }
+                            _ => {
+                                r#"[{"channel":"/notification/42","message_id":12,"data":{"unread_notifications":1}}]"#
+                            }
+                        };
+                        let raw = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(raw.as_bytes()).await;
+                    });
+                }
+            });
+
+            let base = format!("http://127.0.0.1:{port}");
+            let client = DiscourseClient::new(&base).unwrap();
+            let (handle, mut event_rx) = spawn_message_bus(&rt, client);
+
+            // 1. 冷启动外部代次为 0，订阅匿名话题 1001
+            handle.switch_site_context(&base, 0);
+            handle.set_topic(Some(1001));
+
+            let ev_cold = tokio::time::timeout(Duration::from_secs(5), event_rx.next())
+                .await
+                .expect("应收到冷启动匿名话题事件")
+                .unwrap();
+            assert_eq!(ev_cold.channel, "/topic/1001");
+            assert_eq!(ev_cold.session_epoch, 0);
+            assert_eq!(ev_cold.user_id, None);
+            assert_eq!(ev_cold.site_origin, base);
+
+            // 2. 在第二轮轮询在途期间下发同代次(session_epoch=0)的 SetUserWithEpoch，确保在途过期回包(id=9999)被 internal_poll_gen 丢弃
+            tokio::time::timeout(Duration::from_secs(5), second_inflight_rx)
+                .await
+                .expect("第二轮轮询应启动")
+                .unwrap();
+            handle.set_user_with_epoch(Some(42), &base, 0);
+
+            let ev_next = tokio::time::timeout(Duration::from_secs(5), event_rx.next())
+                .await
+                .expect("应收到新上下文通知事件")
+                .unwrap();
+            assert_eq!(ev_next.channel, "/notification/42");
+            assert_eq!(ev_next.session_epoch, 0);
+            assert_eq!(ev_next.user_id, Some(42));
+            assert_eq!(ev_next.data["unread_notifications"], 1);
+
+            handle.stop();
+            server.abort();
         });
     }
 
