@@ -23,7 +23,7 @@ const NOT_FOUND_DISABLE_COOLDOWN: Duration = Duration::from_secs(1800);
 /// 控制后台 MessageBus 订阅集合的指令。
 #[derive(Debug, Clone)]
 pub enum MessageBusCommand {
-    /// 切换当前登录用户频道（`Some(user_id)` 订阅 `/notification/{user_id}`，`None` 退订）。
+    /// 切换当前登录用户频道（`Some(user_id)` 成对订阅 `/notification/{user_id}` 与 `/notification-alert/{user_id}`，`None` 成对退订）。
     SetUser(Option<u64>),
     /// 切换当前阅读话题频道（`Some(topic_id)` 订阅 `/topic/{topic_id}`，`None` 退订）。
     SetTopic(Option<u64>),
@@ -186,7 +186,17 @@ fn apply_command_internal(
 ) -> bool {
     match cmd {
         MessageBusCommand::SetUser(user_id) => {
-            replace_prefixed_channel(channels, "/notification/", user_id.map(|uid| format!("/notification/{uid}")))
+            let notif_changed = replace_prefixed_channel(
+                channels,
+                "/notification/",
+                user_id.map(|uid| format!("/notification/{uid}")),
+            );
+            let alert_changed = replace_prefixed_channel(
+                channels,
+                "/notification-alert/",
+                user_id.map(|uid| format!("/notification-alert/{uid}")),
+            );
+            notif_changed || alert_changed
         }
         MessageBusCommand::SetTopic(topic_id) => {
             replace_prefixed_channel(channels, "/topic/", topic_id.map(|tid| format!("/topic/{tid}")))
@@ -517,7 +527,9 @@ async fn run_loop(
             }
             Err(DiscourseError::Unauthorized) => {
                 debug!("MessageBus 收到 401，已移除通知频道订阅");
-                channels.retain(|ch, _| !ch.starts_with("/notification/"));
+                channels.retain(|ch, _| {
+                    !ch.starts_with("/notification/") && !ch.starts_with("/notification-alert/")
+                });
                 fail_count = 0;
                 consecutive_404 = 0;
                 DEFAULT_POLL_INTERVAL
@@ -608,7 +620,41 @@ mod tests {
             &mut stopped,
         );
         assert_eq!(channels.get("/notification/42"), Some(&-1));
+        assert_eq!(channels.get("/notification-alert/42"), Some(&-1));
         assert_eq!(channels.get("/topic/1001"), Some(&-1));
+
+        // 切换用户时两类前缀频道必须同步替换且互不冲突
+        let changed = apply_command(
+            MessageBusCommand::SetUser(Some(84)),
+            &mut channels,
+            &mut paused,
+            &mut stopped,
+        );
+        assert!(changed);
+        assert!(!channels.contains_key("/notification/42"));
+        assert!(!channels.contains_key("/notification-alert/42"));
+        assert_eq!(channels.get("/notification/84"), Some(&-1));
+        assert_eq!(channels.get("/notification-alert/84"), Some(&-1));
+
+        // 仅缺失单个前缀时，重复设置同一用户仍需独立补齐并报告变更
+        channels.remove("/notification-alert/84");
+        let repaired = apply_command(
+            MessageBusCommand::SetUser(Some(84)),
+            &mut channels,
+            &mut paused,
+            &mut stopped,
+        );
+        assert!(repaired);
+        assert_eq!(channels.get("/notification/84"), Some(&-1));
+        assert_eq!(channels.get("/notification-alert/84"), Some(&-1));
+
+        // 两个前缀均已一致时再次 SetUser 为幂等无变更
+        assert!(!apply_command(
+            MessageBusCommand::SetUser(Some(84)),
+            &mut channels,
+            &mut paused,
+            &mut stopped,
+        ));
 
         apply_command(
             MessageBusCommand::SetTopic(Some(2002)),
@@ -625,7 +671,8 @@ mod tests {
             &mut paused,
             &mut stopped,
         );
-        assert!(!channels.contains_key("/notification/42"));
+        assert!(!channels.contains_key("/notification/84"));
+        assert!(!channels.contains_key("/notification-alert/84"));
 
         apply_command(
             MessageBusCommand::SetChatChannel(Some(77)),
@@ -661,7 +708,10 @@ mod tests {
 
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
-            let mut channels = HashMap::from([("/notification/42".to_string(), -1_i64)]);
+            let mut channels = HashMap::from([
+                ("/notification/42".to_string(), -1_i64),
+                ("/notification-alert/42".to_string(), -1_i64),
+            ]);
             let mut paused = false;
             let mut stopped = false;
             let long_backoff = tokio::time::Instant::now() + Duration::from_secs(600);
@@ -825,5 +875,74 @@ mod tests {
         assert!(!status_advanced);
         assert_eq!(channels.get("/notification/42"), Some(&0));
         assert_eq!(channels.get("/topic/100"), Some(&77));
+    }
+
+    #[test]
+    fn reset_for_site_switch_clears_paired_notification_channels_and_state() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let mut channels = HashMap::new();
+            let mut paused = false;
+            let mut stopped = false;
+            let mut wait_until = Some(tokio::time::Instant::now() + Duration::from_secs(30));
+            let mut runtime_config = MessageBusRuntimeConfig {
+                long_polling_base_url: Some("https://poll.linux.do".to_string()),
+                shared_session_key: Some("sess-key".to_string()),
+            };
+            let mut client_id = "0123456789abcdef0123456789abcdef".to_string();
+            let mut seq = 9_u64;
+            let mut fail_count = 3_u32;
+            let mut consecutive_404 = 1_u32;
+
+            dispatch_loop_command(
+                MessageBusCommand::SetUser(Some(77)),
+                &mut channels,
+                &mut paused,
+                &mut stopped,
+                &mut wait_until,
+                &mut runtime_config,
+                &mut client_id,
+                &mut seq,
+                &mut fail_count,
+                &mut consecutive_404,
+            );
+            dispatch_loop_command(
+                MessageBusCommand::SetTopic(Some(500)),
+                &mut channels,
+                &mut paused,
+                &mut stopped,
+                &mut wait_until,
+                &mut runtime_config,
+                &mut client_id,
+                &mut seq,
+                &mut fail_count,
+                &mut consecutive_404,
+            );
+            assert_eq!(channels.get("/notification/77"), Some(&-1));
+            assert_eq!(channels.get("/notification-alert/77"), Some(&-1));
+            assert_eq!(channels.get("/topic/500"), Some(&-1));
+
+            paused = true;
+            dispatch_loop_command(
+                MessageBusCommand::ResetForSiteSwitch,
+                &mut channels,
+                &mut paused,
+                &mut stopped,
+                &mut wait_until,
+                &mut runtime_config,
+                &mut client_id,
+                &mut seq,
+                &mut fail_count,
+                &mut consecutive_404,
+            );
+            assert!(channels.is_empty());
+            assert!(!paused);
+            assert_eq!(wait_until, None);
+            assert_eq!(runtime_config, MessageBusRuntimeConfig::default());
+            assert_eq!(seq, 0);
+            assert_eq!(fail_count, 0);
+            assert_eq!(consecutive_404, 0);
+            assert_ne!(client_id, "0123456789abcdef0123456789abcdef");
+        });
     }
 }
