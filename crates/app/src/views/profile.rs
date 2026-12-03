@@ -1474,7 +1474,7 @@ impl WorkspaceView {
                                         ),
                                 )
                             })
-                            .when(self.pending_oauth_otp.is_some(), |c| {
+                            .when(self.has_pending_oauth_otp(), |c| {
                                 c.child(
                                     v_flex()
                                         .p_3()

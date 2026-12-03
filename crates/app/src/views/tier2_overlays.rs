@@ -192,7 +192,9 @@ impl WorkspaceView {
         if self.profile_panel.group_action_in_flight.contains(&group_id) {
             return;
         }
+        let op_id = self.profile_panel.next_write_op_id();
         self.profile_panel.group_action_in_flight.insert(group_id);
+        self.profile_panel.group_op_ids.insert(group_id, op_id);
         cx.notify();
 
         let (scope, client) = self.snapshot_ui_write_scope();
@@ -210,11 +212,50 @@ impl WorkspaceView {
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
-                if view.profile_panel.write_epoch == op_epoch {
+                let is_parked = view.account_switch_in_flight
+                    && view.active_site == scope.site
+                    && view.profile_panel.group_op_ids.get(&group_id).copied() == Some(op_id)
+                    && view.parked_switch_state.as_ref().is_some_and(|p| {
+                        p.prev_identity == scope.identity
+                            && p.parked_profile_writes.as_ref().is_some_and(|pw| {
+                                pw.group_action_in_flight.contains(&group_id)
+                            })
+                    });
+                if is_parked {
+                    view.profile_panel.group_op_ids.remove(&group_id);
+                    if let Some(ref mut parked) = view.parked_switch_state
+                        && let Some(ref mut pw) = parked.parked_profile_writes
+                    {
+                        pw.group_action_in_flight.remove(&group_id);
+                        match res {
+                            Ok(()) => {
+                                pw.settled_group_results.push((group_id, !currently_member));
+                                parked.settled_notices.push(
+                                    if currently_member {
+                                        "已退出该群组".to_string()
+                                    } else {
+                                        "已加入该群组".to_string()
+                                    },
+                                );
+                            }
+                            Err(err) => {
+                                parked.settled_notices.push(format!("群组操作失败: {err}"));
+                            }
+                        }
+                    }
+                    return;
+                }
+                let matches_op =
+                    view.profile_panel.group_op_ids.get(&group_id).copied() == Some(op_id);
+                if matches_op {
+                    view.profile_panel.group_op_ids.remove(&group_id);
+                }
+                if view.profile_panel.write_epoch == op_epoch && matches_op {
                     view.profile_panel.group_action_in_flight.remove(&group_id);
                 }
                 if !view.ui_write_identity_matches(scope)
                     || view.profile_panel.write_epoch != op_epoch
+                    || !matches_op
                 {
                     return;
                 }
@@ -271,6 +312,7 @@ impl WorkspaceView {
             return;
         }
         let prev_fav = self.profile_panel.badges[pos].is_favorite;
+        let _op_id = self.profile_panel.next_write_op_id();
         self.profile_panel.badges[pos].is_favorite = !prev_fav;
         cx.notify();
 
@@ -285,6 +327,23 @@ impl WorkspaceView {
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
+                let is_parked = view.account_switch_in_flight
+                    && view.active_site == scope.site
+                    && view
+                        .parked_switch_state
+                        .as_ref()
+                        .is_some_and(|p| p.prev_identity == scope.identity);
+                if is_parked {
+                    if let Err(err) = res
+                        && let Some(ref mut parked) = view.parked_switch_state
+                    {
+                        if let Some(ref mut pw) = parked.parked_profile_writes {
+                            pw.settled_badge_toggles.push((user_badge_id, prev_fav));
+                        }
+                        parked.settled_notices.push(format!("徽章操作失败: {err}"));
+                    }
+                    return;
+                }
                 if !view.ui_write_identity_matches(scope)
                     || view.profile_panel.write_epoch != op_epoch
                 {
@@ -337,10 +396,8 @@ impl WorkspaceView {
             .user_card_cache
             .get(&uname.to_ascii_lowercase())
             .cloned();
-        let req_gen = self
-            .user_card_overlay
-            .as_ref()
-            .map_or(1, |s| s.req_gen.wrapping_add(1));
+        self.user_card_req_seq = self.user_card_req_seq.wrapping_add(1).max(1);
+        let req_gen = self.user_card_req_seq;
 
         self.user_card_overlay = Some(UserCardOverlayState {
             username: uname.clone(),
@@ -352,7 +409,7 @@ impl WorkspaceView {
         });
         cx.notify();
 
-        let client = self.client.clone();
+        let (scope, client) = self.snapshot_ui_read_scope();
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let res = spawn_tokio(&tokio_rt, async move {
@@ -362,6 +419,9 @@ impl WorkspaceView {
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
+                if !view.ui_read_identity_matches(scope) {
+                    return;
+                }
                 if let Ok(ref info) = res {
                     view.user_card_cache
                         .insert(info.username.to_ascii_lowercase(), info.clone());
@@ -1325,10 +1385,8 @@ impl WorkspaceView {
         current_version: u32,
         cx: &mut Context<Self>,
     ) {
-        let req_gen = self
-            .post_revision_dialog
-            .as_ref()
-            .map_or(1, |s| s.req_gen.wrapping_add(1));
+        self.post_revision_req_seq = self.post_revision_req_seq.wrapping_add(1).max(1);
+        let req_gen = self.post_revision_req_seq;
         self.post_revision_dialog = Some(PostRevisionDialogState {
             post_id,
             post_number,
@@ -1349,16 +1407,17 @@ impl WorkspaceView {
         revision: Option<u32>,
         cx: &mut Context<Self>,
     ) {
+        self.post_revision_req_seq = self.post_revision_req_seq.wrapping_add(1).max(1);
+        let req_gen = self.post_revision_req_seq;
         let Some(state) = self.post_revision_dialog.as_mut() else {
             return;
         };
-        state.req_gen = state.req_gen.wrapping_add(1);
-        let req_gen = state.req_gen;
+        state.req_gen = req_gen;
         state.loading = true;
         state.error = None;
         cx.notify();
 
-        let client = self.client.clone();
+        let (scope, client) = self.snapshot_ui_read_scope();
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let res = spawn_tokio(&tokio_rt, async move {
@@ -1368,6 +1427,9 @@ impl WorkspaceView {
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
+                if !view.ui_read_identity_matches(scope) {
+                    return;
+                }
                 let Some(dialog) = view.post_revision_dialog.as_mut() else {
                     return;
                 };

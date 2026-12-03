@@ -238,6 +238,7 @@ fn main() {
             .build()
             .expect("初始化 Tokio 后台网络运行时失败"),
     );
+    let outer_tokio_rt = Arc::clone(&tokio_rt);
 
     for uri in pending_deeplinks {
         let _ = deeplink_inbox.push(uri);
@@ -253,6 +254,9 @@ fn main() {
         media_cache.clone(),
     ));
     let rx_slot = RefCell::new(Some(deeplink_wake_rx));
+    let shutdown_handoff: crate::workspace::ShutdownHandoffHandle =
+        Arc::new(std::sync::Mutex::new(None));
+    let handoff_for_view = Arc::clone(&shutdown_handoff);
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
@@ -293,6 +297,7 @@ fn main() {
             let cache_for_view = media_cache.clone();
             let settings_for_view = initial_settings.clone();
             let state_for_view = initial_local_state.clone();
+            let shutdown_handoff_for_view = Arc::clone(&handoff_for_view);
             match gpui_kit::open_window(options, cx, move |window, cx| {
                 cx.new(|cx| {
                     WorkspaceView::new(
@@ -304,6 +309,7 @@ fn main() {
                         inbox_for_view,
                         initial_rx,
                         guard_for_view,
+                        shutdown_handoff_for_view,
                         window,
                         cx,
                     )
@@ -328,6 +334,7 @@ fn main() {
                 }
             }
         });
+    crate::workspace::execute_shutdown_handoff(&outer_tokio_rt, &shutdown_handoff);
     if let Ok(mut slot) = primary_guard_holder.lock() {
         *slot = None;
     }

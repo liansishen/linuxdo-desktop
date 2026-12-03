@@ -32,7 +32,7 @@ impl WorkspaceView {
         let has_cf_alert = matches!(self.cf_verify_phase, CfVerifyPhase::ManualRequired)
             || self.cf_challenge_url.is_some();
         let has_pending_auth_attention =
-            self.oauth_waiting || self.pending_oauth_otp.is_some();
+            self.oauth_waiting || self.has_pending_oauth_otp();
 
         v_flex()
             .w(width)

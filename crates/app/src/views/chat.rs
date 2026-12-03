@@ -20,15 +20,30 @@ use gpui_kit::{
 };
 use linuxdo_core::time::format_relative_cn;
 use linuxdo_discourse::{
-    ChatChannelItem, ChatMessageItem, ChatReactionItem, DiscourseError, MyChatChannels,
+    ChatChannelItem, ChatMessageItem, ChatReactionItem, DiscourseClient, DiscourseError,
+    MyChatChannels,
 };
 use linuxdo_richtext::PostImage;
 
 use super::components::{build_text_tooltip, render_round_avatar};
 use crate::{
     theme::{ClaudePalette, resolve_category_color},
-    workspace::{WorkspaceView, guess_mime_and_image_flag, spawn_blocking_io, spawn_tokio},
+    workspace::{
+        UiWriteScopeSnapshot, WorkspaceView, guess_mime_and_image_flag, spawn_blocking_io,
+        spawn_tokio,
+    },
 };
+
+#[derive(Clone)]
+struct ChatUploadContext {
+    scope: UiWriteScopeSnapshot,
+    client: DiscourseClient,
+    channel_id: Option<u64>,
+    thread_id: Option<u64>,
+    is_thread: bool,
+    write_epoch: u64,
+    target_gen: u64,
+}
 
 const CHAT_QUICK_EMOJIS: [(&str, &str); 3] = [("heart", "❤️"), ("+1", "👍"), ("laughing", "😄")];
 
@@ -138,7 +153,7 @@ impl WorkspaceView {
             self.chat_unread_total = 0;
             return;
         }
-        let client = self.client.clone();
+        let (scope, client) = self.snapshot_ui_read_scope();
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let res = spawn_tokio(&tokio_rt, async move { client.fetch_my_chat_channels().await })
@@ -147,6 +162,9 @@ impl WorkspaceView {
 
             if let Ok(channels) = res {
                 let _ = this.update(cx, |view, cx| {
+                    if !view.ui_read_identity_matches(scope) {
+                        return;
+                    }
                     view.chat_unread_total = channels.total_unread();
                     if view.chat_overlay.open {
                         view.chat_overlay.channels = channels;
@@ -163,11 +181,13 @@ impl WorkspaceView {
         if self.current_user.is_none() {
             return;
         }
+        self.chat_overlay.channels_req_gen = self.chat_overlay.channels_req_gen.wrapping_add(1).max(1);
+        let channels_req_gen = self.chat_overlay.channels_req_gen;
         self.chat_overlay.loading_channels = true;
         self.chat_overlay.channels_error = None;
         cx.notify();
 
-        let client = self.client.clone();
+        let (scope, client) = self.snapshot_ui_read_scope();
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let res = spawn_tokio(&tokio_rt, async move { client.fetch_my_chat_channels().await })
@@ -175,6 +195,11 @@ impl WorkspaceView {
                 .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
+                if !view.ui_read_identity_matches(scope)
+                    || view.chat_overlay.channels_req_gen != channels_req_gen
+                {
+                    return;
+                }
                 view.chat_overlay.loading_channels = false;
                 match res {
                     Ok(channels) => {
@@ -227,8 +252,10 @@ impl WorkspaceView {
 
     /// 切换并拉取指定 Chat 频道的消息流，同时订阅实时推送和上报已读。
     pub(crate) fn select_chat_channel(&mut self, channel_id: u64, cx: &mut Context<Self>) {
-        self.chat_overlay.req_gen = self.chat_overlay.req_gen.wrapping_add(1);
+        self.chat_overlay.req_gen = self.chat_overlay.req_gen.wrapping_add(1).max(1);
         let req_gen = self.chat_overlay.req_gen;
+        self.chat_overlay.target_gen = self.chat_overlay.target_gen.wrapping_add(1).max(1);
+        let target_gen = self.chat_overlay.target_gen;
 
         self.chat_overlay.active_channel_id = Some(channel_id);
         self.chat_overlay.browsing_channels = false;
@@ -249,7 +276,7 @@ impl WorkspaceView {
         }
         cx.notify();
 
-        let client = self.client.clone();
+        let (scope, client) = self.snapshot_ui_read_scope();
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let res = spawn_tokio(&tokio_rt, async move {
@@ -259,7 +286,11 @@ impl WorkspaceView {
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
-                if view.chat_overlay.req_gen != req_gen {
+                if !view.ui_read_identity_matches(scope)
+                    || view.chat_overlay.req_gen != req_gen
+                    || view.chat_overlay.target_gen != target_gen
+                    || view.chat_overlay.active_channel_id != Some(channel_id)
+                {
                     return;
                 }
                 view.chat_overlay.loading_messages = false;
@@ -309,10 +340,11 @@ impl WorkspaceView {
         };
 
         let req_gen = self.chat_overlay.req_gen;
+        let target_gen = self.chat_overlay.target_gen;
         self.chat_overlay.loading_more = true;
         cx.notify();
 
-        let client = self.client.clone();
+        let (scope, client) = self.snapshot_ui_read_scope();
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let res = spawn_tokio(&tokio_rt, async move {
@@ -324,7 +356,11 @@ impl WorkspaceView {
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
-                if view.chat_overlay.req_gen != req_gen {
+                if !view.ui_read_identity_matches(scope)
+                    || view.chat_overlay.req_gen != req_gen
+                    || view.chat_overlay.target_gen != target_gen
+                    || view.chat_overlay.active_channel_id != Some(channel_id)
+                {
                     return;
                 }
                 view.chat_overlay.loading_more = false;
@@ -387,7 +423,10 @@ impl WorkspaceView {
         }
         let reply_id = self.chat_overlay.reply_to.as_ref().map(|r| r.0);
 
+        let op_id = self.chat_overlay.next_write_op_id();
         self.chat_overlay.sending = true;
+        self.chat_overlay.sending_op_id = Some(op_id);
+        self.chat_overlay.sending_channel_id = Some(channel_id);
         cx.notify();
 
         let (scope, client) = self.snapshot_ui_write_scope();
@@ -410,12 +449,44 @@ impl WorkspaceView {
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
-                if view.chat_overlay.write_epoch == op_epoch {
-                    view.chat_overlay.sending = false;
+                let is_parked = view.account_switch_in_flight
+                    && view.active_site == scope.site
+                    && view.parked_switch_state.as_ref().is_some_and(|p| {
+                        p.prev_identity == scope.identity
+                            && p.parked_chat_writes
+                                .as_ref()
+                                .is_some_and(|cw| cw.sending_op_id == Some(op_id))
+                    });
+                if is_parked {
+                    if let Some(ref mut parked) = view.parked_switch_state
+                        && let Some(ref mut cw) = parked.parked_chat_writes
+                    {
+                        cw.sending = false;
+                        cw.sending_op_id = None;
+                        cw.sending_channel_id = None;
+                        match send_res {
+                            Ok((sent_id, maybe_latest)) => {
+                                if let Some(msgs) = maybe_latest {
+                                    cw.settled_channel_success =
+                                        Some((channel_id, msgs, sent_id));
+                                }
+                                parked.settled_notices.push("聊天消息已发送".to_string());
+                            }
+                            Err(err) => {
+                                cw.settled_errors.push(format!("发送聊天消息失败: {err}"));
+                            }
+                        }
+                    }
+                    return;
                 }
-                if !view.ui_write_identity_matches(scope)
-                    || view.chat_overlay.write_epoch != op_epoch
-                {
+                let matches_op = view.chat_overlay.write_epoch == op_epoch
+                    && view.chat_overlay.sending_op_id == Some(op_id);
+                if matches_op {
+                    view.chat_overlay.sending = false;
+                    view.chat_overlay.sending_op_id = None;
+                    view.chat_overlay.sending_channel_id = None;
+                }
+                if !view.ui_write_identity_matches(scope) || !matches_op {
                     return;
                 }
                 match send_res {
@@ -626,9 +697,10 @@ impl WorkspaceView {
             }
             "reaction" => {
                 // 其他人表情回应变动时异步刷新最近一页状态以保持精准计数
-                let client = self.client.clone();
+                let (scope, client) = self.snapshot_ui_read_scope();
                 let tokio_rt = self.tokio_rt.clone();
                 let req_gen = self.chat_overlay.req_gen;
+                let target_gen = self.chat_overlay.target_gen;
                 cx.spawn(async move |this, cx| {
                     if let Ok(Ok(page)) = spawn_tokio(&tokio_rt, async move {
                         client.fetch_chat_messages(channel_id, None, 25).await
@@ -636,7 +708,9 @@ impl WorkspaceView {
                     .await
                     {
                         let _ = this.update(cx, |view, cx| {
-                            if view.chat_overlay.req_gen == req_gen
+                            if view.ui_read_identity_matches(scope)
+                                && view.chat_overlay.req_gen == req_gen
+                                && view.chat_overlay.target_gen == target_gen
                                 && view.chat_overlay.active_channel_id == Some(channel_id)
                             {
                                 merge_chat_messages(&mut view.chat_overlay.messages, page.messages);
@@ -715,12 +789,14 @@ impl WorkspaceView {
         if self.current_user.is_none() {
             return;
         }
+        self.chat_overlay.browse_req_gen = self.chat_overlay.browse_req_gen.wrapping_add(1).max(1);
+        let browse_req_gen = self.chat_overlay.browse_req_gen;
         self.chat_overlay.browse_loading = true;
         self.chat_overlay.browse_error = None;
         let query = self.chat_overlay.browse_filter_query.trim().to_string();
         cx.notify();
 
-        let client = self.client.clone();
+        let (scope, client) = self.snapshot_ui_read_scope();
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let res = spawn_tokio(&tokio_rt, async move {
@@ -731,6 +807,11 @@ impl WorkspaceView {
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
+                if !view.ui_read_identity_matches(scope)
+                    || view.chat_overlay.browse_req_gen != browse_req_gen
+                {
+                    return;
+                }
                 view.chat_overlay.browse_loading = false;
                 match res {
                     Ok(items) => view.chat_overlay.browse_channels = items,
@@ -758,9 +839,13 @@ impl WorkspaceView {
         {
             return;
         }
+        let op_id = self.chat_overlay.next_write_op_id();
         self.chat_overlay
             .channel_membership_in_flight
             .insert(channel_id);
+        self.chat_overlay
+            .channel_membership_op_ids
+            .insert(channel_id, op_id);
         cx.notify();
 
         let (scope, client) = self.snapshot_ui_write_scope();
@@ -774,14 +859,50 @@ impl WorkspaceView {
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
-                if view.chat_overlay.write_epoch == op_epoch {
+                let is_parked = view.account_switch_in_flight
+                    && view.active_site == scope.site
+                    && view.chat_overlay.channel_membership_op_ids.get(&channel_id).copied()
+                        == Some(op_id)
+                    && view.parked_switch_state.as_ref().is_some_and(|p| {
+                        p.prev_identity == scope.identity
+                            && p.parked_chat_writes
+                                .as_ref()
+                                .is_some_and(|cw| cw.channel_membership_in_flight.contains(&channel_id))
+                    });
+                if is_parked {
+                    view.chat_overlay.channel_membership_op_ids.remove(&channel_id);
+                    if let Some(ref mut parked) = view.parked_switch_state
+                        && let Some(ref mut cw) = parked.parked_chat_writes
+                    {
+                        cw.channel_membership_in_flight.remove(&channel_id);
+                        match res {
+                            Ok(()) => {
+                                cw.settled_joined_channels.push(channel_id);
+                                parked
+                                    .settled_notices
+                                    .push("已加入该公共聊天频道".to_string());
+                            }
+                            Err(err) => {
+                                cw.settled_errors.push(format!("加入频道失败: {err}"));
+                            }
+                        }
+                    }
+                    return;
+                }
+                let matches_op = view.chat_overlay.write_epoch == op_epoch
+                    && view
+                        .chat_overlay
+                        .channel_membership_op_ids
+                        .get(&channel_id)
+                        .copied()
+                        == Some(op_id);
+                if matches_op {
+                    view.chat_overlay.channel_membership_op_ids.remove(&channel_id);
                     view.chat_overlay
                         .channel_membership_in_flight
                         .remove(&channel_id);
                 }
-                if !view.ui_write_identity_matches(scope)
-                    || view.chat_overlay.write_epoch != op_epoch
-                {
+                if !view.ui_write_identity_matches(scope) || !matches_op {
                     return;
                 }
                 match res {
@@ -819,9 +940,13 @@ impl WorkspaceView {
         {
             return;
         }
+        let op_id = self.chat_overlay.next_write_op_id();
         self.chat_overlay
             .channel_membership_in_flight
             .insert(channel_id);
+        self.chat_overlay
+            .channel_membership_op_ids
+            .insert(channel_id, op_id);
         cx.notify();
 
         let (scope, client) = self.snapshot_ui_write_scope();
@@ -835,14 +960,48 @@ impl WorkspaceView {
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
-                if view.chat_overlay.write_epoch == op_epoch {
+                let is_parked = view.account_switch_in_flight
+                    && view.active_site == scope.site
+                    && view.chat_overlay.channel_membership_op_ids.get(&channel_id).copied()
+                        == Some(op_id)
+                    && view.parked_switch_state.as_ref().is_some_and(|p| {
+                        p.prev_identity == scope.identity
+                            && p.parked_chat_writes
+                                .as_ref()
+                                .is_some_and(|cw| cw.channel_membership_in_flight.contains(&channel_id))
+                    });
+                if is_parked {
+                    view.chat_overlay.channel_membership_op_ids.remove(&channel_id);
+                    if let Some(ref mut parked) = view.parked_switch_state
+                        && let Some(ref mut cw) = parked.parked_chat_writes
+                    {
+                        cw.channel_membership_in_flight.remove(&channel_id);
+                        match res {
+                            Ok(()) => {
+                                cw.settled_left_channels.push(channel_id);
+                                parked.settled_notices.push("已退出该聊天频道".to_string());
+                            }
+                            Err(err) => {
+                                cw.settled_errors.push(format!("退出频道失败: {err}"));
+                            }
+                        }
+                    }
+                    return;
+                }
+                let matches_op = view.chat_overlay.write_epoch == op_epoch
+                    && view
+                        .chat_overlay
+                        .channel_membership_op_ids
+                        .get(&channel_id)
+                        .copied()
+                        == Some(op_id);
+                if matches_op {
+                    view.chat_overlay.channel_membership_op_ids.remove(&channel_id);
                     view.chat_overlay
                         .channel_membership_in_flight
                         .remove(&channel_id);
                 }
-                if !view.ui_write_identity_matches(scope)
-                    || view.chat_overlay.write_epoch != op_epoch
-                {
+                if !view.ui_write_identity_matches(scope) || !matches_op {
                     return;
                 }
                 match res {
@@ -904,8 +1063,10 @@ impl WorkspaceView {
         let Some(channel_id) = self.chat_overlay.active_channel_id else {
             return;
         };
-        let req_gen = self.chat_overlay.thread_req_gen.wrapping_add(1);
+        let req_gen = self.chat_overlay.thread_req_gen.wrapping_add(1).max(1);
         self.chat_overlay.thread_req_gen = req_gen;
+        self.chat_overlay.target_gen = self.chat_overlay.target_gen.wrapping_add(1).max(1);
+        let target_gen = self.chat_overlay.target_gen;
         self.chat_overlay.search_open = false;
         self.chat_overlay.active_thread_id = root_msg.thread_id;
         self.chat_overlay.active_thread_root = Some(root_msg.clone());
@@ -946,6 +1107,8 @@ impl WorkspaceView {
                 if !view.ui_write_identity_matches(scope)
                     || view.chat_overlay.write_epoch != op_epoch
                     || view.chat_overlay.thread_req_gen != req_gen
+                    || view.chat_overlay.target_gen != target_gen
+                    || view.chat_overlay.active_channel_id != Some(channel_id)
                 {
                     return;
                 }
@@ -977,6 +1140,7 @@ impl WorkspaceView {
     }
 
     pub(crate) fn close_chat_thread(&mut self, cx: &mut Context<Self>) {
+        self.chat_overlay.target_gen = self.chat_overlay.target_gen.wrapping_add(1).max(1);
         self.chat_overlay.active_thread_id = None;
         self.chat_overlay.active_thread_root = None;
         self.chat_overlay.thread_messages.clear();
@@ -1014,7 +1178,10 @@ impl WorkspaceView {
             return;
         }
 
+        let op_id = self.chat_overlay.next_write_op_id();
         self.chat_overlay.thread_sending = true;
+        self.chat_overlay.thread_sending_op_id = Some(op_id);
+        self.chat_overlay.thread_sending_id = Some(thread_id);
         cx.notify();
 
         let (scope, client) = self.snapshot_ui_write_scope();
@@ -1039,12 +1206,44 @@ impl WorkspaceView {
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
-                if view.chat_overlay.write_epoch == op_epoch {
-                    view.chat_overlay.thread_sending = false;
+                let is_parked = view.account_switch_in_flight
+                    && view.active_site == scope.site
+                    && view.parked_switch_state.as_ref().is_some_and(|p| {
+                        p.prev_identity == scope.identity
+                            && p.parked_chat_writes
+                                .as_ref()
+                                .is_some_and(|cw| cw.thread_sending_op_id == Some(op_id))
+                    });
+                if is_parked {
+                    if let Some(ref mut parked) = view.parked_switch_state
+                        && let Some(ref mut cw) = parked.parked_chat_writes
+                    {
+                        cw.thread_sending = false;
+                        cw.thread_sending_op_id = None;
+                        cw.thread_sending_id = None;
+                        match res {
+                            Ok((sent_id, maybe_latest)) => {
+                                if let Some(msgs) = maybe_latest {
+                                    cw.settled_thread_success =
+                                        Some((thread_id, msgs, sent_id));
+                                }
+                                parked.settled_notices.push("聊天话题回复已发送".to_string());
+                            }
+                            Err(err) => {
+                                cw.settled_errors.push(format!("发送串回复失败: {err}"));
+                            }
+                        }
+                    }
+                    return;
                 }
-                if !view.ui_write_identity_matches(scope)
-                    || view.chat_overlay.write_epoch != op_epoch
-                {
+                let matches_op = view.chat_overlay.write_epoch == op_epoch
+                    && view.chat_overlay.thread_sending_op_id == Some(op_id);
+                if matches_op {
+                    view.chat_overlay.thread_sending = false;
+                    view.chat_overlay.thread_sending_op_id = None;
+                    view.chat_overlay.thread_sending_id = None;
+                }
+                if !view.ui_write_identity_matches(scope) || !matches_op {
                     return;
                 }
                 match res {
@@ -1078,6 +1277,36 @@ impl WorkspaceView {
         .detach();
     }
 
+    fn capture_chat_upload_ctx(&self, is_thread: bool) -> Option<ChatUploadContext> {
+        if !self.chat_overlay.open || self.account_switch_in_flight {
+            return None;
+        }
+        let channel_id = self.chat_overlay.active_channel_id?;
+        let thread_id = if is_thread {
+            Some(self.chat_overlay.active_thread_id?)
+        } else {
+            None
+        };
+        let (scope, client) = self.snapshot_ui_write_scope();
+        Some(ChatUploadContext {
+            scope,
+            client,
+            channel_id: Some(channel_id),
+            thread_id,
+            is_thread,
+            write_epoch: self.chat_overlay.write_epoch,
+            target_gen: self.chat_overlay.target_gen,
+        })
+    }
+
+    fn chat_upload_ctx_matches_live(&self, ctx: &ChatUploadContext) -> bool {
+        self.ui_write_identity_matches(ctx.scope)
+            && self.chat_overlay.write_epoch == ctx.write_epoch
+            && self.chat_overlay.target_gen == ctx.target_gen
+            && self.chat_overlay.active_channel_id == ctx.channel_id
+            && (!ctx.is_thread || self.chat_overlay.active_thread_id == ctx.thread_id)
+    }
+
     pub(crate) fn pick_and_upload_chat_images(
         &mut self,
         is_thread: bool,
@@ -1087,6 +1316,9 @@ impl WorkspaceView {
         if !self.require_login("在聊天室上传图片或文件", cx) {
             return;
         }
+        let Some(upload_ctx) = self.capture_chat_upload_ctx(is_thread) else {
+            return;
+        };
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1100,7 +1332,7 @@ impl WorkspaceView {
             {
                 let _ = cx.update_window(win_handle, |_, _window, cx| {
                     let _ = this.update(cx, |view, cx| {
-                        view.upload_chat_paths(is_thread, paths, cx);
+                        view.upload_chat_paths_with_ctx(upload_ctx, paths, cx);
                     });
                 });
             }
@@ -1139,11 +1371,20 @@ impl WorkspaceView {
         if !has_image && pasted_paths.is_empty() {
             return false;
         }
+        let Some(upload_ctx) = self.capture_chat_upload_ctx(is_thread) else {
+            return false;
+        };
         for (filename, mime, bytes) in pasted_images {
-            self.upload_chat_bytes(is_thread, filename, Some(mime), bytes, cx);
+            self.upload_chat_bytes_with_ctx(
+                upload_ctx.clone(),
+                filename,
+                Some(mime),
+                bytes,
+                cx,
+            );
         }
         if !pasted_paths.is_empty() {
-            self.upload_chat_paths(is_thread, pasted_paths, cx);
+            self.upload_chat_paths_with_ctx(upload_ctx, pasted_paths, cx);
         }
         true
     }
@@ -1157,21 +1398,25 @@ impl WorkspaceView {
         if !self.chat_overlay.open || paths.0.is_empty() {
             return;
         }
+        let Some(upload_ctx) = self.capture_chat_upload_ctx(is_thread) else {
+            return;
+        };
         let collected: Vec<std::path::PathBuf> = paths.0.iter().cloned().collect();
-        self.upload_chat_paths(is_thread, collected, cx);
+        self.upload_chat_paths_with_ctx(upload_ctx, collected, cx);
     }
 
-    fn upload_chat_paths(
+    fn upload_chat_paths_with_ctx(
         &mut self,
-        is_thread: bool,
+        upload_ctx: ChatUploadContext,
         paths: Vec<std::path::PathBuf>,
         cx: &mut Context<Self>,
     ) {
-        if paths.is_empty() || !self.require_login("上传聊天附件", cx) {
+        if paths.is_empty()
+            || !self.require_login("上传聊天附件", cx)
+            || !self.chat_upload_ctx_matches_live(&upload_ctx)
+        {
             return;
         }
-        let (scope, _) = self.snapshot_ui_write_scope();
-        let op_epoch = self.chat_overlay.write_epoch;
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let loaded = spawn_blocking_io(&tokio_rt, move || {
@@ -1192,15 +1437,19 @@ impl WorkspaceView {
             .await;
 
             let _ = this.update(cx, |view, cx| {
-                if !view.ui_write_identity_matches(scope)
-                    || view.chat_overlay.write_epoch != op_epoch
-                {
+                if !view.chat_upload_ctx_matches_live(&upload_ctx) {
                     return;
                 }
                 match loaded {
                     Ok(Ok(files)) => {
                         for (name, bytes) in files {
-                            view.upload_chat_bytes(is_thread, name, None, bytes, cx);
+                            view.upload_chat_bytes_with_ctx(
+                                upload_ctx.clone(),
+                                name,
+                                None,
+                                bytes,
+                                cx,
+                            );
                         }
                     }
                     Ok(Err(msg)) => view.show_error(msg, false, cx),
@@ -1211,15 +1460,17 @@ impl WorkspaceView {
         .detach();
     }
 
-    fn upload_chat_bytes(
+    fn upload_chat_bytes_with_ctx(
         &mut self,
-        is_thread: bool,
+        upload_ctx: ChatUploadContext,
         filename: String,
         explicit_mime: Option<String>,
         bytes: Vec<u8>,
         cx: &mut Context<Self>,
     ) {
-        if !self.require_login("上传聊天附件", cx) {
+        if !self.require_login("上传聊天附件", cx)
+            || !self.chat_upload_ctx_matches_live(&upload_ctx)
+        {
             return;
         }
         let (mime, is_image) = guess_mime_and_image_flag(&filename, explicit_mime.as_deref());
@@ -1238,17 +1489,18 @@ impl WorkspaceView {
             return;
         }
 
-        if is_thread {
+        let op_id = self.chat_overlay.next_write_op_id();
+        if upload_ctx.is_thread {
+            self.chat_overlay.active_thread_upload_ops.insert(op_id);
             self.chat_overlay.thread_uploading_count =
-                self.chat_overlay.thread_uploading_count.saturating_add(1);
+                self.chat_overlay.active_thread_upload_ops.len();
         } else {
-            self.chat_overlay.uploading_count =
-                self.chat_overlay.uploading_count.saturating_add(1);
+            self.chat_overlay.active_upload_ops.insert(op_id);
+            self.chat_overlay.uploading_count = self.chat_overlay.active_upload_ops.len();
         }
         cx.notify();
 
-        let (scope, client) = self.snapshot_ui_write_scope();
-        let op_epoch = self.chat_overlay.write_epoch;
+        let client = upload_ctx.client.clone();
         let tokio_rt = self.tokio_rt.clone();
         let clean_name = filename.replace(['<', '>', '\n', '\r'], "_");
         cx.spawn(async move |this, cx| {
@@ -1259,18 +1511,67 @@ impl WorkspaceView {
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
-                if view.chat_overlay.write_epoch == op_epoch {
-                    if is_thread {
+                let is_parked = view.account_switch_in_flight
+                    && view.active_site == upload_ctx.scope.site
+                    && view.parked_switch_state.as_ref().is_some_and(|p| {
+                        p.prev_identity == upload_ctx.scope.identity
+                            && p.parked_chat_writes.as_ref().is_some_and(|cw| {
+                                if upload_ctx.is_thread {
+                                    cw.active_thread_upload_ops.contains(&op_id)
+                                } else {
+                                    cw.active_upload_ops.contains(&op_id)
+                                }
+                            })
+                    });
+                if is_parked {
+                    if let Some(ref mut parked) = view.parked_switch_state
+                        && let Some(ref mut cw) = parked.parked_chat_writes
+                    {
+                        if upload_ctx.is_thread {
+                            cw.active_thread_upload_ops.remove(&op_id);
+                        } else {
+                            cw.active_upload_ops.remove(&op_id);
+                        }
+                        match res {
+                            Ok(uploaded) => {
+                                if let Some(uid) = uploaded.id.filter(|&id| id > 0).map(|id| id as u64)
+                                {
+                                    let url_opt = (!uploaded.url.trim().is_empty())
+                                        .then_some(uploaded.url);
+                                    cw.settled_uploads.push(crate::workspace::ParkedChatUploadResult {
+                                        is_thread: upload_ctx.is_thread,
+                                        op_id,
+                                        channel_id: upload_ctx.channel_id,
+                                        thread_id: upload_ctx.thread_id,
+                                        upload_id: uid,
+                                        original_filename: uploaded.original_filename,
+                                        short_url: url_opt,
+                                    });
+                                    parked
+                                        .settled_notices
+                                        .push("聊天附件已上传成功".to_string());
+                                }
+                            }
+                            Err(err) => {
+                                cw.settled_errors.push(format!("聊天附件上传失败: {err}"));
+                            }
+                        }
+                    }
+                    return;
+                }
+                let mut op_was_live = false;
+                if view.chat_overlay.write_epoch == upload_ctx.write_epoch {
+                    if upload_ctx.is_thread {
+                        op_was_live = view.chat_overlay.active_thread_upload_ops.remove(&op_id);
                         view.chat_overlay.thread_uploading_count =
-                            view.chat_overlay.thread_uploading_count.saturating_sub(1);
+                            view.chat_overlay.active_thread_upload_ops.len();
                     } else {
+                        op_was_live = view.chat_overlay.active_upload_ops.remove(&op_id);
                         view.chat_overlay.uploading_count =
-                            view.chat_overlay.uploading_count.saturating_sub(1);
+                            view.chat_overlay.active_upload_ops.len();
                     }
                 }
-                if !view.ui_write_identity_matches(scope)
-                    || view.chat_overlay.write_epoch != op_epoch
-                {
+                if !op_was_live || !view.chat_upload_ctx_matches_live(&upload_ctx) {
                     return;
                 }
                 match res {
@@ -1278,7 +1579,7 @@ impl WorkspaceView {
                         if let Some(uid) = uploaded.id.filter(|&id| id > 0).map(|id| id as u64) {
                             let url_opt = (!uploaded.url.trim().is_empty()).then_some(uploaded.url);
                             let entry = (uid, uploaded.original_filename, url_opt);
-                            if is_thread {
+                            if upload_ctx.is_thread {
                                 view.chat_overlay.thread_pending_uploads.push(entry);
                             } else {
                                 view.chat_overlay.pending_uploads.push(entry);
@@ -1355,7 +1656,7 @@ impl WorkspaceView {
         } else {
             self.chat_overlay.active_channel_id
         };
-        self.chat_overlay.search_req_gen = self.chat_overlay.search_req_gen.wrapping_add(1);
+        self.chat_overlay.search_req_gen = self.chat_overlay.search_req_gen.wrapping_add(1).max(1);
         let req_gen = self.chat_overlay.search_req_gen;
         self.chat_overlay.search_loading = true;
         self.chat_overlay.search_error = None;
@@ -1365,7 +1666,7 @@ impl WorkspaceView {
         }
         cx.notify();
 
-        let client = self.client.clone();
+        let (scope, client) = self.snapshot_ui_read_scope();
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let res = spawn_tokio(&tokio_rt, async move {
@@ -1375,7 +1676,9 @@ impl WorkspaceView {
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
-                if view.chat_overlay.search_req_gen != req_gen {
+                if !view.ui_read_identity_matches(scope)
+                    || view.chat_overlay.search_req_gen != req_gen
+                {
                     return;
                 }
                 view.chat_overlay.search_loading = false;
