@@ -2,7 +2,10 @@
 
 use std::{
     borrow::Cow,
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -62,8 +65,13 @@ const BROWSER_ACCEPT_ENCODING: &str = "gzip, deflate, br, zstd";
 const CSRF_FAILURE_COOLDOWN: Duration = Duration::from_secs(15);
 const WRITE_REQUEST_TIMEOUT: Duration = Duration::from_secs(75);
 
+struct CookieScopeContext {
+    store: Arc<SharedCookieStore>,
+    last_header_seq: Arc<AtomicU64>,
+}
+
 tokio::task_local! {
-    static COOKIE_STORE_OVERRIDE: Arc<SharedCookieStore>;
+    static COOKIE_STORE_OVERRIDE: CookieScopeContext;
 }
 
 struct RoutingCookieStore {
@@ -72,20 +80,37 @@ struct RoutingCookieStore {
 
 impl wreq::cookie::CookieStore for RoutingCookieStore {
     fn set_cookies(&self, cookie_headers: &mut dyn Iterator<Item = &HeaderValue>, uri: &Uri) {
-        if let Ok(overridden) = COOKIE_STORE_OVERRIDE.try_with(Arc::clone) {
-            overridden.set_cookies(cookie_headers, uri);
+        if let Ok((store, last_seq)) = COOKIE_STORE_OVERRIDE
+            .try_with(|ctx| (Arc::clone(&ctx.store), Arc::clone(&ctx.last_header_seq)))
+        {
+            let max_seq = store.set_cookies_with_seq(cookie_headers, uri);
+            if max_seq > 0 {
+                last_seq.store(max_seq, Ordering::SeqCst);
+            }
         } else {
             self.default_store.set_cookies(cookie_headers, uri);
         }
     }
 
     fn cookies(&self, uri: &Uri, version: wreq::Version) -> wreq::cookie::Cookies {
-        if let Ok(overridden) = COOKIE_STORE_OVERRIDE.try_with(Arc::clone) {
-            overridden.cookies(uri, version)
+        if let Ok(store) = COOKIE_STORE_OVERRIDE.try_with(|ctx| Arc::clone(&ctx.store)) {
+            store.cookies(uri, version)
         } else {
             self.default_store.cookies(uri, version)
         }
     }
+}
+
+#[derive(Debug, Clone, Default)]
+struct CsrfTokenState {
+    token: Option<String>,
+    seq: u64,
+}
+
+#[derive(Debug, Clone)]
+struct WriteSyncContext {
+    expected_gen: u64,
+    expected_origin: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -98,11 +123,12 @@ struct MediaCdnConfig {
 struct PinnedSiteState {
     origin: String,
     cookie_store: Arc<SharedCookieStore>,
-    csrf_token: RwLock<Option<String>>,
+    csrf_token: RwLock<CsrfTokenState>,
     csrf_last_failed_at: Mutex<Option<Instant>>,
     media_cdn: RwLock<MediaCdnConfig>,
     user_agent: String,
     accept_language: String,
+    write_sync: Option<WriteSyncContext>,
 }
 
 struct ClientInner {
@@ -116,11 +142,11 @@ struct ClientInner {
     accept_language: RwLock<String>,
     active_profile: RwLock<Profile>,
     proxy_url: RwLock<Option<String>>,
-    csrf_token: RwLock<Option<String>>,
+    csrf_token: RwLock<CsrfTokenState>,
     csrf_last_failed_at: Mutex<Option<Instant>>,
     media_cdn: RwLock<MediaCdnConfig>,
     scheduler: Arc<RequestScheduler>,
-    /// 串行化会话/站点切换（`apply_session`/`switch_site_origin`/`clear_session`）与快照冻结/无切号回写，避免并发撕裂与跨号污染。
+    /// 串行化会话/站点切换（`apply_session`/`switch_site_origin`/`clear_session`）与快照冻结/即时回写校验，避免并发撕裂与跨号污染。
     session_mutation_lock: Mutex<u64>,
 }
 
@@ -492,7 +518,7 @@ impl DiscourseClient {
                 accept_language: RwLock::new(DEFAULT_ACCEPT_LANGUAGE.to_string()),
                 active_profile: RwLock::new(initial_profile),
                 proxy_url: RwLock::new(None),
-                csrf_token: RwLock::new(None),
+                csrf_token: RwLock::new(CsrfTokenState::default()),
                 csrf_last_failed_at: Mutex::new(None),
                 media_cdn: RwLock::new(MediaCdnConfig::default()),
                 scheduler: RequestScheduler::new(RateLimitConfig::default()),
@@ -567,11 +593,158 @@ impl DiscourseClient {
             .unwrap_or(&self.inner.cookie_store)
     }
 
-    fn csrf_token_lock(&self) -> &RwLock<Option<String>> {
+    fn csrf_token_lock(&self) -> &RwLock<CsrfTokenState> {
         self.pinned_site
             .as_ref()
             .map(|p| &p.csrf_token)
             .unwrap_or(&self.inner.csrf_token)
+    }
+
+    fn read_csrf_token(&self) -> Option<String> {
+        self.csrf_token_lock()
+            .read()
+            .ok()
+            .and_then(|g| g.token.clone())
+    }
+
+    fn clear_local_csrf_token_preserving_seq(&self) {
+        if let Ok(mut guard) = self.csrf_token_lock().write() {
+            guard.token = None;
+        }
+    }
+
+    fn write_sync_context(&self) -> Option<&WriteSyncContext> {
+        self.pinned_site
+            .as_ref()
+            .and_then(|p| p.write_sync.as_ref())
+    }
+
+    fn capture_direct_sync_context(&self) -> Option<WriteSyncContext> {
+        if self.pinned_site.is_some() {
+            return None;
+        }
+        let expected_gen = self.inner.session_mutation_lock.lock().ok().map(|g| *g)?;
+        Some(WriteSyncContext {
+            expected_gen,
+            expected_origin: self.current_origin(),
+        })
+    }
+
+    fn sync_write_scope_headers_to_main(&self) {
+        let Some(sync_ctx) = self.write_sync_context() else {
+            return;
+        };
+        let mutations = self.cookie_store().take_recorded_mutations();
+        if mutations.is_empty() {
+            return;
+        }
+        let Ok(gen_guard) = self.inner.session_mutation_lock.lock() else {
+            return;
+        };
+        if *gen_guard != sync_ctx.expected_gen
+            || self.scheduler_main_base_url() != sync_ctx.expected_origin
+        {
+            return;
+        }
+        self.inner
+            .cookie_store
+            .apply_sequenced_mutations_if_newer(&mutations);
+    }
+
+    fn commit_main_csrf_under_lock(
+        &self,
+        token: &str,
+        response_seq: u64,
+        sync_ctx: &WriteSyncContext,
+    ) {
+        let Ok(gen_guard) = self.inner.session_mutation_lock.lock() else {
+            return;
+        };
+        if *gen_guard != sync_ctx.expected_gen
+            || self.scheduler_main_base_url() != sync_ctx.expected_origin
+        {
+            return;
+        }
+        if self
+            .inner
+            .cookie_store
+            .latest_mutation_seq_for_cookie_name("_forum_session")
+            > response_seq
+        {
+            return;
+        }
+        if let Ok(mut guard) = self.inner.csrf_token.write()
+            && response_seq > guard.seq
+        {
+            guard.token = Some(token.to_string());
+            guard.seq = response_seq;
+            if let Ok(mut failed) = self.inner.csrf_last_failed_at.lock() {
+                *failed = None;
+            }
+        }
+    }
+
+    fn commit_csrf_if_newer(
+        &self,
+        token: &str,
+        response_seq: u64,
+        direct_sync_ctx: Option<&WriteSyncContext>,
+    ) {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(ref pinned) = self.pinned_site {
+            if let Ok(mut guard) = pinned.csrf_token.write()
+                && response_seq > guard.seq
+            {
+                guard.token = Some(trimmed.to_string());
+                guard.seq = response_seq;
+                if let Ok(mut failed) = pinned.csrf_last_failed_at.lock() {
+                    *failed = None;
+                }
+            }
+            if let Some(ref sync_ctx) = pinned.write_sync {
+                self.commit_main_csrf_under_lock(trimmed, response_seq, sync_ctx);
+            }
+            return;
+        }
+        if let Some(sync_ctx) = direct_sync_ctx {
+            self.commit_main_csrf_under_lock(trimmed, response_seq, sync_ctx);
+        } else if let Some(sync_ctx) = self.capture_direct_sync_context() {
+            self.commit_main_csrf_under_lock(trimmed, response_seq, &sync_ctx);
+        }
+    }
+
+    fn commit_csrf_failure_to_main(
+        &self,
+        failed_at: Instant,
+        main_csrf_seq_before: u64,
+        direct_sync_ctx: Option<&WriteSyncContext>,
+    ) {
+        let Some(sync_ctx) = self.write_sync_context().or(direct_sync_ctx) else {
+            return;
+        };
+        let Ok(gen_guard) = self.inner.session_mutation_lock.lock() else {
+            return;
+        };
+        if *gen_guard != sync_ctx.expected_gen
+            || self.scheduler_main_base_url() != sync_ctx.expected_origin
+        {
+            return;
+        }
+        let main_csrf_seq_now = self
+            .inner
+            .csrf_token
+            .read()
+            .map(|g| g.seq)
+            .unwrap_or(0);
+        if main_csrf_seq_now > main_csrf_seq_before {
+            return;
+        }
+        if let Ok(mut failed) = self.inner.csrf_last_failed_at.lock() {
+            *failed = Some(failed_at);
+        }
     }
 
     fn csrf_last_failed_lock(&self) -> &Mutex<Option<Instant>> {
@@ -600,13 +773,21 @@ impl DiscourseClient {
         &self,
         builder: wreq::RequestBuilder,
     ) -> Result<wreq::Response, wreq::Error> {
-        if let Some(ref pinned) = self.pinned_site {
-            COOKIE_STORE_OVERRIDE
-                .scope(Arc::clone(&pinned.cookie_store), builder.send())
-                .await
-        } else {
-            builder.send().await
-        }
+        let header_seq = Arc::new(AtomicU64::new(0));
+        self.send_builder_with_cookie_scope_and_seq(builder, header_seq)
+            .await
+    }
+
+    async fn send_builder_with_cookie_scope_and_seq(
+        &self,
+        builder: wreq::RequestBuilder,
+        last_header_seq: Arc<AtomicU64>,
+    ) -> Result<wreq::Response, wreq::Error> {
+        let ctx = CookieScopeContext {
+            store: Arc::clone(self.cookie_store()),
+            last_header_seq,
+        };
+        COOKIE_STORE_OVERRIDE.scope(ctx, builder.send()).await
     }
 
     /// 计算给定请求 URL 对应的限流作用域（同当前主站归 `Main`，跨主机按规范化 host 分桶）。
@@ -650,23 +831,46 @@ impl DiscourseClient {
 
     /// 将首页预加载提取出的 CDN 与最新 CSRF 配置同步到客户端内部状态。
     pub fn apply_preloaded_config(&self, cfg: &PreloadedSiteConfig) {
-        self.set_media_cdn(
-            cfg.cdn_url.clone(),
-            cfg.s3_cdn_url.clone(),
-            cfg.s3_base_url.clone(),
-        );
+        let seq = self.cookie_store().allocate_seq();
+        self.apply_preloaded_config_with_context(cfg, seq, None);
+    }
+
+    fn apply_preloaded_config_with_context(
+        &self,
+        cfg: &PreloadedSiteConfig,
+        response_seq: u64,
+        direct_sync_ctx: Option<&WriteSyncContext>,
+    ) {
+        let allow_main_cdn = if self.pinned_site.is_none() {
+            if let Some(sync_ctx) = direct_sync_ctx {
+                self.inner
+                    .session_mutation_lock
+                    .lock()
+                    .map(|g| {
+                        *g == sync_ctx.expected_gen
+                            && self.scheduler_main_base_url() == sync_ctx.expected_origin
+                    })
+                    .unwrap_or(false)
+            } else {
+                true
+            }
+        } else {
+            true
+        };
+        if allow_main_cdn {
+            self.set_media_cdn(
+                cfg.cdn_url.clone(),
+                cfg.s3_cdn_url.clone(),
+                cfg.s3_base_url.clone(),
+            );
+        }
         if let Some(csrf) = cfg
             .csrf_token
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if let Ok(mut guard) = self.csrf_token_lock().write() {
-                *guard = Some(csrf.to_string());
-            }
-            if let Ok(mut failed) = self.csrf_last_failed_lock().lock() {
-                *failed = None;
-            }
+            self.commit_csrf_if_newer(csrf, response_seq, direct_sync_ctx);
         }
     }
 
@@ -808,43 +1012,57 @@ impl DiscourseClient {
         self.base_url()
     }
 
-    fn build_pinned_snapshot(&self, record_cookie_mutations: bool) -> (Self, Option<u64>) {
+    fn build_pinned_snapshot(&self, for_write_scope: bool) -> Self {
         if let Some(ref pinned) = self.pinned_site {
             let pinned_store = Arc::new(SharedCookieStore::from_snapshot(
                 pinned.cookie_store.export_all(),
-                record_cookie_mutations,
+                false,
             ));
-            let csrf_snapshot = pinned.csrf_token.read().ok().and_then(|c| c.clone());
+            let csrf_snapshot = pinned
+                .csrf_token
+                .read()
+                .map(|c| c.clone())
+                .unwrap_or_default();
             let media_snapshot = pinned
                 .media_cdn
                 .read()
                 .map(|g| g.clone())
                 .unwrap_or_default();
-            return (
-                Self {
-                    inner: Arc::clone(&self.inner),
-                    pinned_site: Some(Arc::new(PinnedSiteState {
-                        origin: pinned.origin.clone(),
-                        cookie_store: pinned_store,
-                        csrf_token: RwLock::new(csrf_snapshot),
-                        csrf_last_failed_at: Mutex::new(None),
-                        media_cdn: RwLock::new(media_snapshot),
-                        user_agent: pinned.user_agent.clone(),
-                        accept_language: pinned.accept_language.clone(),
-                    })),
-                },
-                None,
-            );
+            return Self {
+                inner: Arc::clone(&self.inner),
+                pinned_site: Some(Arc::new(PinnedSiteState {
+                    origin: pinned.origin.clone(),
+                    cookie_store: pinned_store,
+                    csrf_token: RwLock::new(csrf_snapshot),
+                    csrf_last_failed_at: Mutex::new(None),
+                    media_cdn: RwLock::new(media_snapshot),
+                    user_agent: pinned.user_agent.clone(),
+                    accept_language: pinned.accept_language.clone(),
+                    write_sync: None,
+                })),
+            };
         }
 
         let gen_guard = self.inner.session_mutation_lock.lock().ok();
-        let start_gen = gen_guard.as_ref().map(|g| **g);
+        let start_gen = gen_guard.as_ref().map(|g| **g).unwrap_or(0);
         let origin = self.current_origin();
-        let pinned_store = Arc::new(SharedCookieStore::from_snapshot(
-            self.inner.cookie_store.export_all(),
-            record_cookie_mutations,
-        ));
-        let csrf_snapshot = self.inner.csrf_token.read().ok().and_then(|c| c.clone());
+        let pinned_store = if for_write_scope {
+            Arc::new(SharedCookieStore::from_write_scope_snapshot(
+                self.inner.cookie_store.export_all(),
+                Arc::clone(self.inner.cookie_store.seq_counter()),
+            ))
+        } else {
+            Arc::new(SharedCookieStore::from_snapshot(
+                self.inner.cookie_store.export_all(),
+                false,
+            ))
+        };
+        let csrf_snapshot = self
+            .inner
+            .csrf_token
+            .read()
+            .map(|c| c.clone())
+            .unwrap_or_default();
         let media_snapshot = self
             .inner
             .media_cdn
@@ -855,28 +1073,29 @@ impl DiscourseClient {
         let lang_snapshot = self.accept_language();
         drop(gen_guard);
 
-        (
-            Self {
-                inner: Arc::clone(&self.inner),
-                pinned_site: Some(Arc::new(PinnedSiteState {
-                    origin,
-                    cookie_store: pinned_store,
-                    csrf_token: RwLock::new(csrf_snapshot),
-                    csrf_last_failed_at: Mutex::new(None),
-                    media_cdn: RwLock::new(media_snapshot),
-                    user_agent: ua_snapshot,
-                    accept_language: lang_snapshot,
-                })),
-            },
-            start_gen,
-        )
+        Self {
+            inner: Arc::clone(&self.inner),
+            pinned_site: Some(Arc::new(PinnedSiteState {
+                origin: origin.clone(),
+                cookie_store: pinned_store,
+                csrf_token: RwLock::new(csrf_snapshot),
+                csrf_last_failed_at: Mutex::new(None),
+                media_cdn: RwLock::new(media_snapshot),
+                user_agent: ua_snapshot,
+                accept_language: lang_snapshot,
+                write_sync: for_write_scope.then_some(WriteSyncContext {
+                    expected_gen: start_gen,
+                    expected_origin: origin,
+                }),
+            })),
+        }
     }
 
     /// 冻结并克隆当前账号会话快照（独立 `SharedCookieStore`、`origin`、CSRF 缓存、CDN 与浏览器指纹头）。
     ///
     /// 此后原共享客户端切换站点、`apply_session` 换号或 `clear_session` 清空，均不会篡改本快照发出的 `Host`、`Origin` 与 `Cookie`。
     pub fn pinned_to_current_session(&self) -> Self {
-        self.build_pinned_snapshot(false).0
+        self.build_pinned_snapshot(false)
     }
 
     /// `pinned_to_current_session` 的语义别名：返回不可被并发切号/切站篡改的隔离快照客户端。
@@ -889,34 +1108,15 @@ impl DiscourseClient {
         self.pinned_to_current_session()
     }
 
-    /// 在同步入口处为写操作冻结隔离会话快照；若请求期间主客户端未发生切站/切号/清空，退出作用域时回放 `Set-Cookie` 续期与 CSRF 缓存。
+    /// 在同步入口处为写操作冻结隔离会话快照；收到响应头时若主会话代次未变且序号更新，立即同步提交 Cookie 与 CSRF。
     fn begin_pinned_write_session(&self) -> PinnedWriteScope<'_> {
         if self.pinned_site.is_some() {
             return PinnedWriteScope {
-                source: self,
                 client: Cow::Borrowed(self),
-                start_gen: None,
-                initial_csrf: None,
-                initial_failed_at: None,
             };
         }
-        let (pinned, start_gen) = self.build_pinned_snapshot(true);
-        let initial_csrf = pinned
-            .csrf_token_lock()
-            .read()
-            .ok()
-            .and_then(|c| c.clone());
-        let initial_failed_at = pinned
-            .csrf_last_failed_lock()
-            .lock()
-            .ok()
-            .and_then(|g| *g);
         PinnedWriteScope {
-            source: self,
-            client: Cow::Owned(pinned),
-            start_gen,
-            initial_csrf,
-            initial_failed_at,
+            client: Cow::Owned(self.build_pinned_snapshot(true)),
         }
     }
 
@@ -1025,8 +1225,15 @@ impl DiscourseClient {
                     *ua = next_ua.clone();
                 }
             }
+            let csrf_seq = self.inner.cookie_store.allocate_seq();
             if let Ok(mut csrf) = self.inner.csrf_token.write() {
-                *csrf = session.csrf_token.clone();
+                *csrf = CsrfTokenState {
+                    token: session.csrf_token.clone(),
+                    seq: csrf_seq,
+                };
+            }
+            if let Ok(mut failed) = self.inner.csrf_last_failed_at.lock() {
+                *failed = None;
             }
         }
         if let Some(ref next_ua) = ua_snapshot_for_profile {
@@ -1096,11 +1303,7 @@ impl DiscourseClient {
     /// 导出用于持久化的紧凑会话快照。
     pub fn export_session(&self, current_user: &Option<CurrentUser>) -> PersistedSession {
         let user_agent = self.user_agent();
-        let csrf_token = self
-            .csrf_token_lock()
-            .read()
-            .ok()
-            .and_then(|c| c.clone());
+        let csrf_token = self.read_csrf_token();
         let accept_language = Some(self.accept_language()).filter(|s| !s.is_empty());
         PersistedSession {
             site_origin: self.base_url(),
@@ -1114,8 +1317,9 @@ impl DiscourseClient {
 
     fn clear_session_fields(&self) {
         self.cookie_store().clear();
+        let seq = self.cookie_store().allocate_seq();
         if let Ok(mut csrf) = self.csrf_token_lock().write() {
-            *csrf = None;
+            *csrf = CsrfTokenState { token: None, seq };
         }
         if let Ok(mut failed) = self.csrf_last_failed_lock().lock() {
             *failed = None;
@@ -1173,14 +1377,30 @@ impl DiscourseClient {
         self.inner
             .scheduler
             .record_direct_request_for_scope(&csrf_scope);
+        let direct_sync_ctx = self.capture_direct_sync_context();
+        let main_csrf_seq_before = self
+            .inner
+            .csrf_token
+            .read()
+            .map(|g| g.seq)
+            .unwrap_or(0);
         let url = format!("{}/session/csrf", self.base_url());
         let http = self.http();
         let res = self
-            .send_request_once_with_client(&http, Method::GET, &url, None, None, &[], None, None)
+            .send_request_once_with_client_and_seq(
+                &http,
+                Method::GET,
+                &url,
+                None,
+                None,
+                &[],
+                None,
+                None,
+            )
             .await;
 
-        let (_status, text) = match res {
-            Ok(pair) => pair,
+        let (_status, text, response_seq) = match res {
+            Ok(triple) => triple,
             Err(err) => {
                 if matches!(
                     err,
@@ -1190,9 +1410,16 @@ impl DiscourseClient {
                             status: 403 | 429 | 503,
                             ..
                         }
-                ) && let Ok(mut guard) = self.csrf_last_failed_lock().lock()
-                {
-                    *guard = Some(Instant::now());
+                ) {
+                    let failed_at = Instant::now();
+                    if let Ok(mut guard) = self.csrf_last_failed_lock().lock() {
+                        *guard = Some(failed_at);
+                    }
+                    self.commit_csrf_failure_to_main(
+                        failed_at,
+                        main_csrf_seq_before,
+                        direct_sync_ctx.as_ref(),
+                    );
                 }
                 // 拉取 CSRF 属于写前预检请求：即使收到 5xx 或读体中断，也不属于写操作发出后结果未知。
                 return Err(match err {
@@ -1226,12 +1453,7 @@ impl DiscourseClient {
         if parsed.csrf.trim().is_empty() {
             return Err(DiscourseError::Parse("服务端返回的 CSRF token 为空".to_string()));
         }
-        if let Ok(mut guard) = self.csrf_token_lock().write() {
-            *guard = Some(parsed.csrf.clone());
-        }
-        if let Ok(mut guard) = self.csrf_last_failed_lock().lock() {
-            *guard = None;
-        }
+        self.commit_csrf_if_newer(&parsed.csrf, response_seq, direct_sync_ctx.as_ref());
         Ok(parsed.csrf)
     }
 
@@ -2834,6 +3056,7 @@ impl DiscourseClient {
 
     /// 拉取首页 HTML 并提取 `data-preloaded` 站点限制与 MessageBus 配置。
     pub async fn fetch_preloaded_site_config(&self) -> Result<PreloadedSiteConfig, DiscourseError> {
+        let direct_sync_ctx = self.capture_direct_sync_context();
         let url = format!("{}/", self.base_url());
         let mut extra = HeaderMap::new();
         extra.insert(
@@ -2842,23 +3065,25 @@ impl DiscourseClient {
                 "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             ),
         );
-        let (_status, html) = self
-            .send_text_with_priority(
+        let (_status, html, response_seq) = self
+            .send_text_with_priority_and_response_seq(
                 Method::GET,
                 &url,
                 Some(extra),
                 None,
                 &[],
                 Some(RequestPriority::Low),
+                None,
             )
             .await?;
         let cfg = parse_preloaded_site_config_html(&html).map_err(DiscourseError::Parse)?;
-        self.apply_preloaded_config(&cfg);
+        self.apply_preloaded_config_with_context(&cfg, response_seq, direct_sync_ctx.as_ref());
         Ok(cfg)
     }
 
     /// 一次首页 HTML 请求提取首屏所需的用户、板块、话题与 CDN/CSRF 配置，避免冷启动多路并发。
     pub async fn fetch_preloaded_home_snapshot(&self) -> Result<PreloadedHomeSnapshot, DiscourseError> {
+        let direct_sync_ctx = self.capture_direct_sync_context();
         let url = format!("{}/", self.base_url());
         let mut extra = HeaderMap::new();
         extra.insert(
@@ -2868,19 +3093,24 @@ impl DiscourseClient {
             ),
         );
         extra.insert("Sec-Fetch-Site", HeaderValue::from_static("none"));
-        let (_status, html) = self
-            .send_text_with_priority(
+        let (_status, html, response_seq) = self
+            .send_text_with_priority_and_response_seq(
                 Method::GET,
                 &url,
                 Some(extra),
                 None,
                 &[],
                 Some(RequestPriority::Normal),
+                None,
             )
             .await?;
         let snap =
             parse_preloaded_home_html(&html, &self.base_url()).map_err(DiscourseError::Parse)?;
-        self.apply_preloaded_config(&snap.config);
+        self.apply_preloaded_config_with_context(
+            &snap.config,
+            response_seq,
+            direct_sync_ctx.as_ref(),
+        );
         info!(
             cdn_url = ?snap.config.cdn_url,
             has_user = snap.current_user.is_some(),
@@ -3574,10 +3804,10 @@ impl DiscourseClient {
 
     async fn ensure_csrf_for_write(&self) -> Result<(), DiscourseError> {
         let missing = self
-            .csrf_token_lock()
-            .read()
-            .map(|c| c.as_deref().unwrap_or("").is_empty())
-            .unwrap_or(true);
+            .read_csrf_token()
+            .as_deref()
+            .unwrap_or("")
+            .is_empty();
         if missing
             && let Err(err) = self.refresh_csrf_token().await
         {
@@ -3670,12 +3900,37 @@ impl DiscourseClient {
         priority: Option<RequestPriority>,
         request_timeout: Option<Duration>,
     ) -> Result<(u16, String), DiscourseError> {
+        let (status, text, _seq) = self
+            .send_text_with_priority_and_response_seq(
+                method,
+                url,
+                extra_headers,
+                form,
+                allowed_non_2xx,
+                priority,
+                request_timeout,
+            )
+            .await?;
+        Ok((status, text))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_text_with_priority_and_response_seq(
+        &self,
+        method: Method,
+        url: &str,
+        extra_headers: Option<HeaderMap>,
+        form: Option<Vec<(String, String)>>,
+        allowed_non_2xx: &[u16],
+        priority: Option<RequestPriority>,
+        request_timeout: Option<Duration>,
+    ) -> Result<(u16, String, u64), DiscourseError> {
         let http = if is_write_method(&method) {
             self.http_no_redirect()
         } else {
             self.http()
         };
-        self.send_request_with_client(
+        self.send_request_with_client_and_seq(
             &http,
             method,
             url,
@@ -3700,6 +3955,33 @@ impl DiscourseClient {
         priority: Option<RequestPriority>,
         request_timeout: Option<Duration>,
     ) -> Result<(u16, String), DiscourseError> {
+        let (status, text, _seq) = self
+            .send_request_with_client_and_seq(
+                http_client,
+                method,
+                url,
+                extra_headers,
+                payload,
+                allowed_non_2xx,
+                priority,
+                request_timeout,
+            )
+            .await?;
+        Ok((status, text))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_request_with_client_and_seq(
+        &self,
+        http_client: &Client,
+        method: Method,
+        url: &str,
+        extra_headers: Option<HeaderMap>,
+        payload: Option<RequestPayload>,
+        allowed_non_2xx: &[u16],
+        priority: Option<RequestPriority>,
+        request_timeout: Option<Duration>,
+    ) -> Result<(u16, String, u64), DiscourseError> {
         let req_scope = self.scope_for_url(url);
         let permit = match priority {
             Some(p) => Some(
@@ -3724,7 +4006,7 @@ impl DiscourseClient {
             };
 
         let first_res = self
-            .send_request_once_with_client(
+            .send_request_once_with_client_and_seq(
                 http_client,
                 method.clone(),
                 url,
@@ -3754,9 +4036,7 @@ impl DiscourseClient {
             && !self.inner.scheduler.is_cf_verifying()
             && let Some(replay_payload) = retry_payload.take()
         {
-            if let Ok(mut guard) = self.csrf_token_lock().write() {
-                *guard = None;
-            }
+            self.clear_local_csrf_token_preserving_seq();
             if let Ok(mut guard) = self.csrf_last_failed_lock().lock() {
                 *guard = None;
             }
@@ -3769,7 +4049,7 @@ impl DiscourseClient {
                         "写请求命中 403 BAD CSRF，已刷新 CSRF Token 并自动重放一次"
                     );
                     return self
-                        .send_request_once_with_client(
+                        .send_request_once_with_client_and_seq(
                             http_client,
                             method,
                             url,
@@ -3796,6 +4076,7 @@ impl DiscourseClient {
         first_res
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     async fn send_request_once_with_client(
         &self,
@@ -3808,6 +4089,33 @@ impl DiscourseClient {
         permit: Option<&SchedulerPermit>,
         request_timeout: Option<Duration>,
     ) -> Result<(u16, String), DiscourseError> {
+        let (status, text, _seq) = self
+            .send_request_once_with_client_and_seq(
+                http_client,
+                method,
+                url,
+                extra_headers,
+                payload,
+                allowed_non_2xx,
+                permit,
+                request_timeout,
+            )
+            .await?;
+        Ok((status, text))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_request_once_with_client_and_seq(
+        &self,
+        http_client: &Client,
+        method: Method,
+        url: &str,
+        extra_headers: Option<&HeaderMap>,
+        payload: Option<RequestPayload>,
+        allowed_non_2xx: &[u16],
+        permit: Option<&SchedulerPermit>,
+        request_timeout: Option<Duration>,
+    ) -> Result<(u16, String, u64), DiscourseError> {
         let ua = self.user_agent();
         let accept_lang = self.accept_language();
 
@@ -3897,9 +4205,8 @@ impl DiscourseClient {
                 builder = builder.header(ORIGIN, origin_val);
             }
             if !extra_headers.is_some_and(|h| h.contains_key("x-csrf-token"))
-                && let Ok(guard) = self.csrf_token_lock().read()
-                && let Some(csrf) = guard.as_deref().filter(|s| !s.is_empty())
-                && let Ok(csrf_val) = HeaderValue::from_str(csrf)
+                && let Some(csrf) = self.read_csrf_token().filter(|s| !s.is_empty())
+                && let Ok(csrf_val) = HeaderValue::from_str(&csrf)
             {
                 builder = builder.header("X-CSRF-Token", csrf_val);
             }
@@ -3941,10 +4248,15 @@ impl DiscourseClient {
             builder = builder.timeout(timeout);
         }
 
+        let header_seq = Arc::new(AtomicU64::new(0));
         let safe_req_url = sanitize_url_for_log(url);
-        let resp = match self.send_builder_with_cookie_scope(builder).await {
+        let resp = match self
+            .send_builder_with_cookie_scope_and_seq(builder, Arc::clone(&header_seq))
+            .await
+        {
             Ok(resp) => resp,
             Err(err) => {
+                let _ = self.cookie_store().take_recorded_mutations();
                 let mapped = map_wreq_send_error(err);
                 error!(
                     method = %method,
@@ -3956,6 +4268,14 @@ impl DiscourseClient {
                 return Err(mapped);
             }
         };
+
+        // 在刚收到响应头（读取响应正文前）立即分配/锚定因果序号，并按主会话代次同步提交写作用域的 Set-Cookie，
+        // 避免延迟至 Drop 时被迟到响应逆序覆盖。
+        let mut response_seq = header_seq.load(Ordering::SeqCst);
+        if response_seq == 0 {
+            response_seq = self.cookie_store().allocate_seq();
+        }
+        self.sync_write_scope_headers_to_main();
 
         let final_url = resp.uri().to_string();
         let safe_url = sanitize_url_for_log(&final_url);
@@ -4014,7 +4334,7 @@ impl DiscourseClient {
                 status,
                 "Discourse 请求完成"
             );
-            return Ok((status, text));
+            return Ok((status, text, response_seq));
         }
 
         if status == 401 {
@@ -4539,54 +4859,12 @@ impl DiscourseClient {
 }
 
 struct PinnedWriteScope<'a> {
-    source: &'a DiscourseClient,
     client: Cow<'a, DiscourseClient>,
-    start_gen: Option<u64>,
-    initial_csrf: Option<String>,
-    initial_failed_at: Option<Instant>,
 }
 
 impl<'a> PinnedWriteScope<'a> {
     fn client(&self) -> &DiscourseClient {
         self.client.as_ref()
-    }
-}
-
-impl Drop for PinnedWriteScope<'_> {
-    fn drop(&mut self) {
-        let Some(expected_gen) = self.start_gen else {
-            return;
-        };
-        let Ok(gen_guard) = self.source.inner.session_mutation_lock.lock() else {
-            return;
-        };
-        if *gen_guard != expected_gen {
-            return;
-        }
-        let pinned = self.client.as_ref();
-        pinned
-            .cookie_store()
-            .replay_recorded_mutations_into(&self.source.inner.cookie_store);
-        let final_csrf = pinned
-            .csrf_token_lock()
-            .read()
-            .ok()
-            .and_then(|c| c.clone());
-        if final_csrf != self.initial_csrf
-            && let Ok(mut guard) = self.source.inner.csrf_token.write()
-        {
-            *guard = final_csrf;
-        }
-        let final_failed_at = pinned
-            .csrf_last_failed_lock()
-            .lock()
-            .ok()
-            .and_then(|g| *g);
-        if final_failed_at != self.initial_failed_at
-            && let Ok(mut guard) = self.source.inner.csrf_last_failed_at.lock()
-        {
-            *guard = final_failed_at;
-        }
     }
 }
 
@@ -6959,6 +7237,301 @@ mod tests {
             );
 
             race_srv.abort();
+        });
+    }
+
+    #[test]
+    fn mock_http_prevents_write_scope_reverse_overwrite_of_cookie_and_csrf() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+
+            let (w1_hdr_tx, w1_hdr_rx) = tokio::sync::oneshot::channel::<()>();
+            let (w1_body_tx, w1_body_rx) = tokio::sync::oneshot::channel::<()>();
+            let w1_hdr_tx = Arc::new(Mutex::new(Some(w1_hdr_tx)));
+            let w1_body_rx = Arc::new(tokio::sync::Mutex::new(Some(w1_body_rx)));
+
+            let (c1_hdr_tx, c1_hdr_rx) = tokio::sync::oneshot::channel::<()>();
+            let (c1_body_tx, c1_body_rx) = tokio::sync::oneshot::channel::<()>();
+            let c1_hdr_tx = Arc::new(Mutex::new(Some(c1_hdr_tx)));
+            let c1_body_rx = Arc::new(tokio::sync::Mutex::new(Some(c1_body_rx)));
+
+            let (h1_hdr_tx, h1_hdr_rx) = tokio::sync::oneshot::channel::<()>();
+            let (h1_body_tx, h1_body_rx) = tokio::sync::oneshot::channel::<()>();
+            let h1_hdr_tx = Arc::new(Mutex::new(Some(h1_hdr_tx)));
+            let h1_body_rx = Arc::new(tokio::sync::Mutex::new(Some(h1_body_rx)));
+
+            let csrf_hits = Arc::new(AtomicUsize::new(0));
+
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let w1_hdr_tx = Arc::clone(&w1_hdr_tx);
+                    let w1_body_rx = Arc::clone(&w1_body_rx);
+                    let c1_hdr_tx = Arc::clone(&c1_hdr_tx);
+                    let c1_body_rx = Arc::clone(&c1_body_rx);
+                    let h1_hdr_tx = Arc::clone(&h1_hdr_tx);
+                    let h1_body_rx = Arc::clone(&h1_body_rx);
+                    let csrf_hits = Arc::clone(&csrf_hits);
+
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let mut expected_total: Option<usize> = None;
+                        loop {
+                            let n = stream.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if expected_total.is_none()
+                                && let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]);
+                                let content_len = hdr_str
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (k, v) = line.split_once(':')?;
+                                        k.trim()
+                                            .eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                expected_total = Some(hdr_end + 4 + content_len);
+                            }
+                            if let Some(total) = expected_total
+                                && buf.len() >= total
+                            {
+                                break;
+                            }
+                        }
+                        let raw_req = String::from_utf8_lossy(&buf).to_string();
+                        let (hdr_part, body_part) =
+                            raw_req.split_once("\r\n\r\n").unwrap_or((&raw_req, ""));
+                        let req_line = hdr_part.lines().next().unwrap_or("");
+
+                        if req_line.starts_with("PUT /notifications/mark-read") {
+                            if body_part.contains("id=101") {
+                                // W1: 先下发较老响应头与 Set-Cookie，正文挂起等待 W2 先完成后才送达
+                                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: _t=tok_w1_older; Path=/; HttpOnly\r\nSet-Cookie: _forum_session=sess_w1_older; Path=/\r\nContent-Length: 2\r\nConnection: close\r\n\r\n";
+                                let _ = stream.write_all(hdr.as_bytes()).await;
+                                let _ = stream.flush().await;
+                                if let Ok(mut g) = w1_hdr_tx.lock()
+                                    && let Some(tx) = g.take()
+                                {
+                                    let _ = tx.send(());
+                                }
+                                if let Some(rx) = w1_body_rx.lock().await.take() {
+                                    let _ = rx.await;
+                                }
+                                let _ = stream.write_all(b"{}").await;
+                            } else {
+                                // W2: 后收到请求头并立即下发更新的 Set-Cookie 与完整响应
+                                let raw = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: _t=tok_w2_newer; Path=/; HttpOnly\r\nSet-Cookie: _forum_session=sess_w2_newer; Path=/\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                                let _ = stream.write_all(raw.as_bytes()).await;
+                            }
+                        } else if req_line.starts_with("GET /session/csrf") {
+                            let idx = csrf_hits.fetch_add(1, Ordering::SeqCst);
+                            match idx {
+                                0 => {
+                                    // CSRF-1: 先收响应头并暂挂正文
+                                    let body = r#"{"csrf":"csrf-1-older"}"#;
+                                    let hdr = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: _forum_session=sess_c1_older; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        body.len()
+                                    );
+                                    let _ = stream.write_all(hdr.as_bytes()).await;
+                                    let _ = stream.flush().await;
+                                    if let Ok(mut g) = c1_hdr_tx.lock()
+                                        && let Some(tx) = g.take()
+                                    {
+                                        let _ = tx.send(());
+                                    }
+                                    if let Some(rx) = c1_body_rx.lock().await.take() {
+                                        let _ = rx.await;
+                                    }
+                                    let _ = stream.write_all(body.as_bytes()).await;
+                                }
+                                1 => {
+                                    // CSRF-2: 后收响应头并立刻完成
+                                    let body = r#"{"csrf":"csrf-2-newer"}"#;
+                                    let raw = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: _forum_session=sess_c2_newer; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        body.len(),
+                                        body
+                                    );
+                                    let _ = stream.write_all(raw.as_bytes()).await;
+                                }
+                                _ => {
+                                    // CSRF-3: 比慢首页更新的直接刷新
+                                    let body = r#"{"csrf":"csrf-3-fresh"}"#;
+                                    let raw = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: _forum_session=sess_c3_fresh; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        body.len(),
+                                        body
+                                    );
+                                    let _ = stream.write_all(raw.as_bytes()).await;
+                                }
+                            }
+                        } else if req_line.starts_with("GET / ") {
+                            let body = r#"<html><head><meta name="csrf-token" content="csrf-home-stale"><meta id="data-discourse-setup"></head><body><script id="data-preloaded" type="application/json">{"siteSettings":"{\"min_post_length\":5}"}</script></body></html>"#;
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes()).await;
+                            let _ = stream.flush().await;
+                            if let Ok(mut g) = h1_hdr_tx.lock()
+                                && let Some(tx) = g.take()
+                            {
+                                let _ = tx.send(());
+                            }
+                            if let Some(rx) = h1_body_rx.lock().await.take() {
+                                let _ = rx.await;
+                            }
+                            let _ = stream.write_all(body.as_bytes()).await;
+                        } else {
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                                .await;
+                        }
+                    });
+                }
+            });
+
+            let base = format!("http://127.0.0.1:{port}");
+            let client = DiscourseClient::new(&base).unwrap();
+            client.apply_session(&PersistedSession {
+                site_origin: base.clone(),
+                username: Some("alice".to_string()),
+                user_agent: DEFAULT_USER_AGENT.to_string(),
+                csrf_token: Some("csrf-init".to_string()),
+                accept_language: None,
+                cookies: vec![StoredCookie {
+                    name: "_t".to_string(),
+                    value: "tok_init".to_string(),
+                    domain: "127.0.0.1".to_string(),
+                    path: "/".to_string(),
+                    secure: false,
+                    http_only: true,
+                    expires_at_unix: None,
+                }],
+            });
+
+            // 1. Cookie 逆序防护：W1 先收到响应头但卡在读取正文，W2 后发先至更新主存储后，W1 完成绝不覆写 W2
+            let c_w1 = client.clone();
+            let w1_task = tokio::spawn(async move { c_w1.mark_notifications_read(Some(101)).await });
+            tokio::time::timeout(Duration::from_secs(5), w1_hdr_rx)
+                .await
+                .expect("W1 应先收到响应头")
+                .unwrap();
+
+            // 轮询确认 W1 在未读完正文前就已经将 tok_w1_older 即时提交到主存储（非等到 Drop）
+            let mut w1_committed_early = false;
+            for _ in 0..50 {
+                if client
+                    .cookie_store()
+                    .export_all()
+                    .iter()
+                    .any(|c| c.name == "_t" && c.value == "tok_w1_older")
+                {
+                    w1_committed_early = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(
+                w1_committed_early,
+                "W1 收到响应头后应在读正文前即时提交 Set-Cookie 到主存储"
+            );
+
+            // W2 后收头并先完成更新为 tok_w2_newer
+            client.mark_notifications_read(Some(202)).await.unwrap();
+            let ver_after_w2 = client.auth_cookie_version();
+            assert!(
+                client
+                    .cookie_store()
+                    .export_all()
+                    .iter()
+                    .any(|c| c.name == "_t" && c.value == "tok_w2_newer")
+            );
+
+            // 放行 W1 正文使其结束，不得将 tok_w2_newer 回退为 tok_w1_older，也不得推进 auth_cookie_version
+            let _ = w1_body_tx.send(());
+            w1_task.await.unwrap().unwrap();
+            assert_eq!(client.auth_cookie_version(), ver_after_w2);
+            let cookies_after = client.cookie_store().export_all();
+            assert!(
+                cookies_after
+                    .iter()
+                    .any(|c| c.name == "_t" && c.value == "tok_w2_newer"),
+                "W1 晚结束不得把主存储 Cookie 回退为旧值: {cookies_after:?}"
+            );
+            assert!(
+                cookies_after
+                    .iter()
+                    .any(|c| c.name == "_forum_session" && c.value == "sess_w2_newer")
+            );
+
+            // 2. CSRF 逆序防护：C1 先收到 /session/csrf 响应头（带 sess_c1_older）但正文迟到；
+            // C2 后收头先完成提交 (sess_c2_newer, csrf-2-newer)；C1 晚完成不得盖掉 csrf-2-newer
+            let c_csrf1 = client.clone();
+            let c1_task = tokio::spawn(async move { c_csrf1.refresh_csrf_token().await });
+            tokio::time::timeout(Duration::from_secs(5), c1_hdr_rx)
+                .await
+                .expect("C1 应先收到响应头")
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+
+            let c2_val = client.refresh_csrf_token().await.unwrap();
+            assert_eq!(c2_val, "csrf-2-newer");
+            assert_eq!(
+                client.export_session(&None).csrf_token.as_deref(),
+                Some("csrf-2-newer")
+            );
+
+            let _ = c1_body_tx.send(());
+            let _ = c1_task.await.unwrap().unwrap();
+            assert_eq!(
+                client.export_session(&None).csrf_token.as_deref(),
+                Some("csrf-2-newer"),
+                "慢完成的 C1 不得用老 CSRF 覆盖更新的 csrf-2-newer"
+            );
+            assert!(
+                client
+                    .cookie_store()
+                    .export_all()
+                    .iter()
+                    .any(|c| c.name == "_forum_session" && c.value == "sess_c2_newer")
+            );
+
+            // 3. 慢首页 fetch_preloaded_home_snapshot 先收响应头但正文晚到时，不得覆写之后刷新的 csrf-3-fresh
+            let c_home = client.clone();
+            let h1_task = tokio::spawn(async move { c_home.fetch_preloaded_home_snapshot().await });
+            tokio::time::timeout(Duration::from_secs(5), h1_hdr_rx)
+                .await
+                .expect("首页请求 H1 应先收到响应头")
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+
+            let c3_val = client.refresh_csrf_token().await.unwrap();
+            assert_eq!(c3_val, "csrf-3-fresh");
+            let _ = h1_body_tx.send(());
+            let _ = h1_task.await.unwrap().unwrap();
+            assert_eq!(
+                client.export_session(&None).csrf_token.as_deref(),
+                Some("csrf-3-fresh"),
+                "慢首页 H1 读完正文后不得用老 meta csrf 覆写 csrf-3-fresh"
+            );
+
+            srv.abort();
         });
     }
 }

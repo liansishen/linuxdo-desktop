@@ -1,8 +1,11 @@
 //! 线程安全的 `wreq::cookie::CookieStore` 实现，支持与持久化会话双向同步及 RFC 6265 同源匹配。
 
-use std::sync::{
-    Mutex, RwLock,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use chrono::Utc;
@@ -28,57 +31,155 @@ pub(crate) enum RecordedCookieMutation {
     },
 }
 
-/// 共享 Cookie 存储器：承载登录态（`_t`）、过盾凭据（`cf_clearance`）与服务端轮换 Cookie。
+#[derive(Debug, Clone)]
+pub(crate) struct SequencedCookieMutation {
+    pub(crate) seq: u64,
+    pub(crate) mutation: RecordedCookieMutation,
+}
+
 #[derive(Debug, Default)]
+struct CookieStoreState {
+    cookies: Vec<StoredCookie>,
+    /// 记录每个规范化 Cookie 键最近一次生效变更（含删除）的单调因果序号，防止迟到响应逆序覆写。
+    key_seqs: HashMap<(String, String, String), u64>,
+    /// 全库重置或整体置换时的全局基线序号；任何 `seq <= baseline_seq` 的延迟变更一律拒绝。
+    baseline_seq: u64,
+}
+
+/// 共享 Cookie 存储器：承载登录态（`_t`）、过盾凭据（`cf_clearance`）与服务端轮换 Cookie。
+#[derive(Debug)]
 pub struct SharedCookieStore {
-    cookies: RwLock<Vec<StoredCookie>>,
+    state: RwLock<CookieStoreState>,
     auth_version: AtomicU64,
     eco_version: AtomicU64,
-    recorded_mutations: Option<Mutex<Vec<RecordedCookieMutation>>>,
+    seq_counter: Arc<AtomicU64>,
+    recorded_mutations: Option<Mutex<Vec<SequencedCookieMutation>>>,
+}
+
+impl Default for SharedCookieStore {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SharedCookieStore {
     pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// 从已有 Cookie 列表创建独立快照存储器（可选记录运行期 `Set-Cookie` 变更，供无切号时回放）。
-    pub(crate) fn from_snapshot(cookies: Vec<StoredCookie>, record_mutations: bool) -> Self {
         Self {
-            cookies: RwLock::new(cookies),
+            state: RwLock::new(CookieStoreState::default()),
             auth_version: AtomicU64::new(0),
             eco_version: AtomicU64::new(0),
+            seq_counter: Arc::new(AtomicU64::new(1)),
+            recorded_mutations: None,
+        }
+    }
+
+    /// 从已有 Cookie 列表创建独立隔离快照存储器（不与主存储共享提交序列，绝不回写主存储）。
+    pub(crate) fn from_snapshot(cookies: Vec<StoredCookie>, record_mutations: bool) -> Self {
+        Self {
+            state: RwLock::new(CookieStoreState {
+                cookies,
+                key_seqs: HashMap::new(),
+                baseline_seq: 0,
+            }),
+            auth_version: AtomicU64::new(0),
+            eco_version: AtomicU64::new(0),
+            seq_counter: Arc::new(AtomicU64::new(1)),
             recorded_mutations: record_mutations.then(|| Mutex::new(Vec::new())),
         }
     }
 
-    /// 将快照期间收到的 `Set-Cookie` 变更增量重放到目标 `SharedCookieStore`。
-    pub(crate) fn replay_recorded_mutations_into(&self, target: &SharedCookieStore) {
-        let Some(ref lock) = self.recorded_mutations else {
-            return;
-        };
-        let mutations = match lock.lock() {
-            Ok(mut guard) => std::mem::take(&mut *guard),
-            Err(_) => return,
-        };
-        if mutations.is_empty() {
-            return;
+    /// 为写作用域快照创建 Cookie 存储器：共享主存储单调序列源，用于捕获响应头因果顺序并即时条件提交。
+    pub(crate) fn from_write_scope_snapshot(
+        cookies: Vec<StoredCookie>,
+        seq_counter: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            state: RwLock::new(CookieStoreState {
+                cookies,
+                key_seqs: HashMap::new(),
+                baseline_seq: 0,
+            }),
+            auth_version: AtomicU64::new(0),
+            eco_version: AtomicU64::new(0),
+            seq_counter,
+            recorded_mutations: Some(Mutex::new(Vec::new())),
         }
+    }
+
+    pub(crate) fn seq_counter(&self) -> &Arc<AtomicU64> {
+        &self.seq_counter
+    }
+
+    /// 分配单调递增因果序号（从 1 开始）。
+    pub(crate) fn allocate_seq(&self) -> u64 {
+        self.seq_counter.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// 取出当前作用域期间已捕获并带因果序号的 `Set-Cookie` 变更列表。
+    pub(crate) fn take_recorded_mutations(&self) -> Vec<SequencedCookieMutation> {
+        let Some(ref lock) = self.recorded_mutations else {
+            return Vec::new();
+        };
+        match lock.lock() {
+            Ok(mut guard) => std::mem::take(&mut *guard),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// 仅当某变更的因果序号严格更新于目标键最新序号（且大于整库重置基线）时才应用到本存储，防止逆序覆写。
+    pub(crate) fn apply_sequenced_mutations_if_newer(
+        &self,
+        mutations: &[SequencedCookieMutation],
+    ) -> bool {
+        if mutations.is_empty() {
+            return false;
+        }
+        let mut any_changed = false;
         let mut auth_changed = false;
         let mut eco_changed = false;
-        if let Ok(mut guard) = target.cookies.write() {
-            for m in &mutations {
-                let (_, a, e) = apply_cookie_mutation(&mut guard, m);
+        if let Ok(mut guard) = self.state.write() {
+            for item in mutations {
+                let key = cookie_seq_key(&item.mutation);
+                let floor = guard
+                    .key_seqs
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(guard.baseline_seq);
+                if item.seq <= floor {
+                    continue;
+                }
+                let (changed, a, e) = apply_cookie_mutation(&mut guard.cookies, &item.mutation);
+                guard.key_seqs.insert(key, item.seq);
+                any_changed |= changed;
                 auth_changed |= a;
                 eco_changed |= e;
             }
         }
         if auth_changed {
-            target.auth_version.fetch_add(1, Ordering::Relaxed);
+            self.auth_version.fetch_add(1, Ordering::Relaxed);
         }
         if eco_changed {
-            target.eco_version.fetch_add(1, Ordering::Relaxed);
+            self.eco_version.fetch_add(1, Ordering::Relaxed);
         }
+        any_changed
+    }
+
+    /// 查询指定 Cookie 名称在当前存储中记录到的最新变更/重置水位序号（用于与 CSRF 响应序号配对核验）。
+    pub(crate) fn latest_mutation_seq_for_cookie_name(&self, name: &str) -> u64 {
+        self.state
+            .read()
+            .map(|guard| {
+                let key_max = guard
+                    .key_seqs
+                    .iter()
+                    .filter(|((cookie_name, _, _), _)| cookie_name == name)
+                    .map(|(_, seq)| *seq)
+                    .max()
+                    .unwrap_or(0);
+                key_max.max(guard.baseline_seq)
+            })
+            .unwrap_or(0)
     }
 
     pub fn auth_version(&self) -> u64 {
@@ -91,15 +192,20 @@ impl SharedCookieStore {
 
     /// 整体替换内存中的 Cookie 集合（通常在跨站重置时调用）。
     pub fn replace_all(&self, new_cookies: Vec<StoredCookie>) {
-        if let Ok(mut guard) = self.cookies.write() {
-            *guard = new_cookies;
+        if let Ok(mut guard) = self.state.write() {
+            let seq = self.allocate_seq();
+            guard.cookies = new_cookies;
+            guard.key_seqs.clear();
+            guard.baseline_seq = seq;
         }
     }
 
     /// 同源刷新或过盾后替换主站等 Cookie，同时保留既有生态子站 Cookie（防止误抹 LDC/CDK/Connect 授权）。
     pub fn replace_main_preserving_eco(&self, new_cookies: Vec<StoredCookie>) {
-        if let Ok(mut guard) = self.cookies.write() {
+        if let Ok(mut guard) = self.state.write() {
+            let seq = self.allocate_seq();
             let mut merged: Vec<StoredCookie> = guard
+                .cookies
                 .iter()
                 .filter(|c| is_eco_cookie(c))
                 .cloned()
@@ -107,16 +213,29 @@ impl SharedCookieStore {
             for cookie in new_cookies {
                 upsert_cookie_inner(&mut merged, cookie);
             }
-            *guard = merged;
+            guard.cookies = merged;
+            guard.key_seqs.clear();
+            guard.baseline_seq = seq;
         }
     }
 
     /// 精准清除属于指定生态槽位的 Cookie，并递增生态版本号。
     pub fn remove_eco_cookies_for_slot(&self, slot_key: &str) {
-        let changed = if let Ok(mut guard) = self.cookies.write() {
-            let before = guard.len();
-            guard.retain(|c| eco_slot_key_for_cookie(&c.name, &c.domain) != Some(slot_key));
-            guard.len() != before
+        let changed = if let Ok(mut guard) = self.state.write() {
+            let seq = self.allocate_seq();
+            let mut removed_keys = Vec::new();
+            let before = guard.cookies.len();
+            guard.cookies.retain(|c| {
+                let matched = eco_slot_key_for_cookie(&c.name, &c.domain) == Some(slot_key);
+                if matched {
+                    removed_keys.push(cookie_seq_key_parts(&c.name, &c.domain, &c.path));
+                }
+                !matched
+            });
+            for key in removed_keys {
+                guard.key_seqs.insert(key, seq);
+            }
+            guard.cookies.len() != before
         } else {
             false
         };
@@ -129,9 +248,12 @@ impl SharedCookieStore {
     pub fn upsert_many(&self, incoming: &[StoredCookie]) {
         let mut auth_changed = false;
         let mut eco_changed = false;
-        if let Ok(mut guard) = self.cookies.write() {
+        if let Ok(mut guard) = self.state.write() {
             for cookie in incoming {
-                if upsert_cookie_inner(&mut guard, cookie.clone()) {
+                let seq = self.allocate_seq();
+                let key = cookie_seq_key_parts(&cookie.name, &cookie.domain, &cookie.path);
+                guard.key_seqs.insert(key, seq);
+                if upsert_cookie_inner(&mut guard.cookies, cookie.clone()) {
                     if is_essential_cookie_name(&cookie.name) {
                         auth_changed = true;
                     }
@@ -151,16 +273,19 @@ impl SharedCookieStore {
 
     /// 清空全部内存 Cookie。
     pub fn clear(&self) {
-        if let Ok(mut guard) = self.cookies.write() {
-            guard.clear();
+        if let Ok(mut guard) = self.state.write() {
+            let seq = self.allocate_seq();
+            guard.cookies.clear();
+            guard.key_seqs.clear();
+            guard.baseline_seq = seq;
         }
     }
 
     /// 导出全部当前内存 Cookie 快照。
     pub fn export_all(&self) -> Vec<StoredCookie> {
-        self.cookies
+        self.state
             .read()
-            .map(|g| g.clone())
+            .map(|g| g.cookies.clone())
             .unwrap_or_default()
     }
 
@@ -199,20 +324,21 @@ impl SharedCookieStore {
     }
 
     pub(crate) fn has_auth_token_for_uri_at(&self, uri: &Uri, now_unix: i64) -> bool {
-        self.cookies
+        self.state
             .read()
             .map(|g| {
-                g.iter()
+                g.cookies
+                    .iter()
                     .any(|c| c.name == "_t" && cookie_matches_uri(c, uri, now_unix))
             })
             .unwrap_or(false)
     }
 
     fn has_auth_token_at(&self, now_unix: i64) -> bool {
-        self.cookies
+        self.state
             .read()
             .map(|g| {
-                g.iter().any(|c| {
+                g.cookies.iter().any(|c| {
                     c.name == "_t"
                         && synthetic_uri_for_cookie(c)
                             .is_some_and(|uri| cookie_matches_uri(c, &uri, now_unix))
@@ -232,20 +358,21 @@ impl SharedCookieStore {
     }
 
     pub(crate) fn has_cf_clearance_for_uri_at(&self, uri: &Uri, now_unix: i64) -> bool {
-        self.cookies
+        self.state
             .read()
             .map(|g| {
-                g.iter()
+                g.cookies
+                    .iter()
                     .any(|c| c.name == "cf_clearance" && cookie_matches_uri(c, uri, now_unix))
             })
             .unwrap_or(false)
     }
 
     fn has_cf_clearance_at(&self, now_unix: i64) -> bool {
-        self.cookies
+        self.state
             .read()
             .map(|g| {
-                g.iter().any(|c| {
+                g.cookies.iter().any(|c| {
                     c.name == "cf_clearance"
                         && synthetic_uri_for_cookie(c)
                             .is_some_and(|uri| cookie_matches_uri(c, &uri, now_unix))
@@ -254,21 +381,39 @@ impl SharedCookieStore {
             .unwrap_or(false)
     }
 
+    pub(crate) fn set_cookies_with_seq(
+        &self,
+        cookie_headers: &mut dyn Iterator<Item = &HeaderValue>,
+        uri: &Uri,
+    ) -> u64 {
+        self.set_cookies_at_with_seq(cookie_headers, uri, Utc::now().timestamp())
+    }
+
     pub(crate) fn set_cookies_at(
         &self,
         cookie_headers: &mut dyn Iterator<Item = &HeaderValue>,
         uri: &Uri,
         now_unix: i64,
     ) {
+        let _ = self.set_cookies_at_with_seq(cookie_headers, uri, now_unix);
+    }
+
+    pub(crate) fn set_cookies_at_with_seq(
+        &self,
+        cookie_headers: &mut dyn Iterator<Item = &HeaderValue>,
+        uri: &Uri,
+        now_unix: i64,
+    ) -> u64 {
         let Some(host) = uri.host() else {
-            return;
+            return 0;
         };
         let mut auth_changed = false;
         let mut eco_changed = false;
+        let mut max_seq = 0_u64;
         let mut recorded = Vec::new();
         {
-            let Ok(mut guard) = self.cookies.write() else {
-                return;
+            let Ok(mut guard) = self.state.write() else {
+                return 0;
             };
 
             for header_val in cookie_headers {
@@ -282,11 +427,24 @@ impl SharedCookieStore {
                     }
                     ParsedSetCookie::Ignore => continue,
                 };
-                let (changed, a, e) = apply_cookie_mutation(&mut guard, &mutation);
+                let seq = self.allocate_seq();
+                let key = cookie_seq_key(&mutation);
+                let floor = guard
+                    .key_seqs
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(guard.baseline_seq);
+                if seq <= floor {
+                    continue;
+                }
+                let (_, a, e) = apply_cookie_mutation(&mut guard.cookies, &mutation);
+                guard.key_seqs.insert(key, seq);
                 auth_changed |= a;
                 eco_changed |= e;
-                if changed && self.recorded_mutations.is_some() {
-                    recorded.push(mutation);
+                max_seq = max_seq.max(seq);
+                if self.recorded_mutations.is_some() {
+                    recorded.push(SequencedCookieMutation { seq, mutation });
                 }
             }
         }
@@ -302,16 +460,18 @@ impl SharedCookieStore {
         if eco_changed {
             self.eco_version.fetch_add(1, Ordering::Relaxed);
         }
+        max_seq
     }
 
     pub(crate) fn cookies_at(&self, uri: &Uri, version: Version, now_unix: i64) -> Cookies {
         if uri.host().is_none() {
             return Cookies::Empty;
         }
-        let Ok(guard) = self.cookies.read() else {
+        let Ok(guard) = self.state.read() else {
             return Cookies::Empty;
         };
         let matched: Vec<(&str, &str)> = guard
+            .cookies
             .iter()
             .filter(|c| cookie_matches_uri(c, uri, now_unix))
             .map(|c| (c.name.as_str(), c.value.as_str()))
@@ -504,6 +664,31 @@ fn parse_set_cookie_line_at(raw: &str, request_host: &str, now_unix: i64) -> Par
         http_only,
         expires_at_unix,
     })
+}
+
+fn canonical_cookie_domain(domain: &str) -> String {
+    domain
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+fn cookie_seq_key_parts(name: &str, domain: &str, path: &str) -> (String, String, String) {
+    (
+        name.to_string(),
+        canonical_cookie_domain(domain),
+        path.to_string(),
+    )
+}
+
+fn cookie_seq_key(mutation: &RecordedCookieMutation) -> (String, String, String) {
+    match mutation {
+        RecordedCookieMutation::Set(c) => cookie_seq_key_parts(&c.name, &c.domain, &c.path),
+        RecordedCookieMutation::Remove { name, domain, path } => {
+            cookie_seq_key_parts(name, domain, path)
+        }
+    }
 }
 
 fn apply_cookie_mutation(
@@ -828,5 +1013,75 @@ mod tests {
             .iter()
             .any(|c| c.name == "linux_do_credit_session_id" && c.value == "cred_keep"));
         assert!(all.iter().any(|c| c.name == "_t" && c.value == "new_t"));
+    }
+
+    #[test]
+    fn sequenced_mutations_reject_older_overwrites_deletions_and_pre_reset_updates() {
+        let main = SharedCookieStore::new();
+        let url: Uri = "https://linux.do/latest.json".parse().unwrap();
+        let snap = SharedCookieStore::from_write_scope_snapshot(
+            main.export_all(),
+            Arc::clone(main.seq_counter()),
+        );
+
+        // 写作用域快照先收到旧响应头（seq 较小），主存储随后收到更新响应头（seq 较大）
+        let old_h = HeaderValue::from_static("_t=tok_old; Path=/; HttpOnly; Secure");
+        let old_seq = snap.set_cookies_with_seq(&mut [old_h].iter(), &url);
+        assert!(old_seq > 0);
+        let stale_mutations = snap.take_recorded_mutations();
+
+        let new_h = HeaderValue::from_static("_t=tok_new; Path=/; HttpOnly; Secure");
+        let new_seq = main.set_cookies_with_seq(&mut [new_h].iter(), &url);
+        assert!(new_seq > old_seq);
+        let ver_after_new = main.auth_version();
+
+        // 迟到提交的旧变更不得覆盖新值，也不得推进 auth_version
+        assert!(!main.apply_sequenced_mutations_if_newer(&stale_mutations));
+        assert_eq!(main.auth_version(), ver_after_new);
+        assert!(
+            main.export_all()
+                .iter()
+                .any(|c| c.name == "_t" && c.value == "tok_new")
+        );
+
+        // 即使主存储执行了删除（Max-Age=0），更老序号的 Set-Cookie 也不能复活已删除令牌
+        let old_snap_2 = SharedCookieStore::from_write_scope_snapshot(
+            main.export_all(),
+            Arc::clone(main.seq_counter()),
+        );
+        let stale_set = HeaderValue::from_static("_t=tok_resurrect; Path=/; HttpOnly; Secure");
+        old_snap_2.set_cookies_with_seq(&mut [stale_set].iter(), &url);
+        let resurrect_mutations = old_snap_2.take_recorded_mutations();
+
+        let del_h = HeaderValue::from_static("_t=; Max-Age=0; Path=/");
+        main.set_cookies(&mut [del_h].iter(), &url);
+        assert!(!main.has_auth_token());
+        assert!(!main.apply_sequenced_mutations_if_newer(&resurrect_mutations));
+        assert!(!main.has_auth_token());
+
+        // replace_all / clear 提升全局基线后，此前捕获的变更同样被拒
+        let pre_reset_snap = SharedCookieStore::from_write_scope_snapshot(
+            main.export_all(),
+            Arc::clone(main.seq_counter()),
+        );
+        let pre_reset_h = HeaderValue::from_static("_t=tok_pre_reset; Path=/; HttpOnly; Secure");
+        pre_reset_snap.set_cookies_with_seq(&mut [pre_reset_h].iter(), &url);
+        let pre_reset_mutations = pre_reset_snap.take_recorded_mutations();
+
+        main.replace_all(vec![StoredCookie {
+            name: "_t".to_string(),
+            value: "tok_fresh_session".to_string(),
+            domain: "linux.do".to_string(),
+            path: "/".to_string(),
+            secure: true,
+            http_only: true,
+            expires_at_unix: None,
+        }]);
+        assert!(!main.apply_sequenced_mutations_if_newer(&pre_reset_mutations));
+        assert!(
+            main.export_all()
+                .iter()
+                .any(|c| c.name == "_t" && c.value == "tok_fresh_session")
+        );
     }
 }
