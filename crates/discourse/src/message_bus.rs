@@ -8,6 +8,7 @@ use futures::{
 };
 use tokio::{runtime::Runtime, sync::mpsc as tokio_mpsc};
 use tracing::{debug, warn};
+use url::Url;
 
 use crate::{api_models::MessageBusEvent, client::DiscourseClient, error::DiscourseError};
 
@@ -252,6 +253,9 @@ fn replace_prefixed_channel(
 struct MessageBusRuntimeConfig {
     long_polling_base_url: Option<String>,
     shared_session_key: Option<String>,
+    /// 当已配置跨域 `long_polling_base_url` 且切号/换代次清除了旧 `shared_session_key` 时，
+    /// 在新的合法 `ConfigureWithContext` 到位或清除跨域基址前，暂停订阅/推进个人通知游标。
+    awaiting_shared_session_key: bool,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -320,6 +324,29 @@ fn is_account_notification_channel(channel: &str) -> bool {
     channel.starts_with("/notification/") || channel.starts_with("/notification-alert/")
 }
 
+fn is_cross_origin_long_polling_base(
+    long_polling_base_url: Option<&str>,
+    site_origin: &str,
+) -> bool {
+    let Some(poll_base) = long_polling_base_url
+        .map(str::trim)
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+    else {
+        return false;
+    };
+    let Ok(poll_url) = Url::parse(poll_base) else {
+        return false;
+    };
+    let normalized_site = normalize_site_origin(site_origin);
+    if normalized_site.is_empty() {
+        return true;
+    }
+    let Ok(site_url) = Url::parse(&normalized_site) else {
+        return true;
+    };
+    poll_url.origin() != site_url.origin()
+}
+
 fn existing_notification_user_id(channels: &HashMap<String, i64>) -> Option<u64> {
     channels.keys().find_map(|ch| {
         ch.strip_prefix("/notification/")
@@ -386,6 +413,11 @@ fn apply_command_internal(
                 normalize_non_empty_trimmed(long_polling_base_url, true);
             runtime_config.shared_session_key =
                 normalize_non_empty_trimmed(shared_session_key, false);
+            if runtime_config.long_polling_base_url.is_none()
+                || runtime_config.shared_session_key.is_some()
+            {
+                runtime_config.awaiting_shared_session_key = false;
+            }
             false
         }
         MessageBusCommand::ResetForSiteSwitch
@@ -618,12 +650,44 @@ impl MessageBusLoopState {
         self.consecutive_404 = 0;
     }
 
+    fn should_suspend_account_notifications(&self) -> bool {
+        self.paused_for_account_switch || self.runtime_config.awaiting_shared_session_key
+    }
+
+    fn sync_awaiting_shared_session_key_on_user_change(&mut self, cleared_or_switched: bool) {
+        if self.context.user_id.is_none() {
+            self.runtime_config.awaiting_shared_session_key = false;
+            return;
+        }
+        if cleared_or_switched {
+            let cross_origin = is_cross_origin_long_polling_base(
+                self.runtime_config.long_polling_base_url.as_deref(),
+                &self.context.site_origin,
+            );
+            self.runtime_config.awaiting_shared_session_key =
+                cross_origin && self.runtime_config.shared_session_key.is_none();
+        }
+    }
+
+    fn refresh_awaiting_shared_session_key_after_configure(&mut self, was_awaiting: bool) {
+        let cross_origin = is_cross_origin_long_polling_base(
+            self.runtime_config.long_polling_base_url.as_deref(),
+            &self.context.site_origin,
+        );
+        let awaiting = cross_origin
+            && self.context.user_id.is_some()
+            && self.runtime_config.shared_session_key.is_none();
+        self.runtime_config.awaiting_shared_session_key = awaiting;
+        if was_awaiting && !awaiting && self.fail_count == 0 && self.consecutive_404 == 0 {
+            self.wait_until = None;
+        }
+    }
+
     fn active_poll_channels(&self) -> Vec<(String, i64)> {
+        let suspend_account = self.should_suspend_account_notifications();
         self.channels
             .iter()
-            .filter(|(ch, _)| {
-                !self.paused_for_account_switch || !is_account_notification_channel(ch)
-            })
+            .filter(|(ch, _)| !suspend_account || !is_account_notification_channel(ch))
             .map(|(k, v)| (k.clone(), *v))
             .collect()
     }
@@ -731,21 +795,20 @@ impl MessageBusLoopState {
                     self.context.pending_origin_sync = false;
                 }
                 self.context.internal_poll_gen = self.context.internal_poll_gen.wrapping_add(1);
-                if origin_changed
-                    || user_id.is_none()
+                let user_or_epoch_changed = origin_changed
                     || user_id != self.context.user_id
-                    || session_epoch != self.context.external_session_epoch
-                {
+                    || session_epoch != self.context.external_session_epoch;
+                if user_id.is_none() || user_or_epoch_changed {
                     self.runtime_config.shared_session_key = None;
                 }
-                if origin_changed
-                    || user_id != self.context.user_id
-                    || session_epoch != self.context.external_session_epoch
-                {
+                if user_or_epoch_changed {
                     self.context.user_id = user_id;
                     self.context.user_epoch = self.context.user_epoch.wrapping_add(1);
                 }
                 self.context.external_session_epoch = session_epoch;
+                self.sync_awaiting_shared_session_key_on_user_change(
+                    user_id.is_none() || user_or_epoch_changed,
+                );
                 apply_command_with_delay_and_config(
                     MessageBusCommand::SetUserWithEpoch {
                         user_id,
@@ -762,13 +825,17 @@ impl MessageBusLoopState {
             MessageBusCommand::SetUser(user_id) => {
                 self.sync_origin_if_needed(client_origin);
                 self.context.internal_poll_gen = self.context.internal_poll_gen.wrapping_add(1);
-                if user_id.is_none() || user_id != self.context.user_id {
+                let user_changed = user_id != self.context.user_id;
+                if user_id.is_none() || user_changed {
                     self.runtime_config.shared_session_key = None;
                 }
-                if user_id != self.context.user_id {
+                if user_changed {
                     self.context.user_id = user_id;
                     self.context.user_epoch = self.context.user_epoch.wrapping_add(1);
                 }
+                self.sync_awaiting_shared_session_key_on_user_change(
+                    user_id.is_none() || user_changed,
+                );
                 apply_command_with_delay_and_config(
                     MessageBusCommand::SetUser(user_id),
                     &mut self.channels,
@@ -813,6 +880,7 @@ impl MessageBusLoopState {
                     );
                     return;
                 }
+                let was_awaiting = self.runtime_config.awaiting_shared_session_key;
                 apply_command_with_delay_and_config(
                     MessageBusCommand::ConfigureWithContext {
                         long_polling_base_url,
@@ -827,6 +895,26 @@ impl MessageBusLoopState {
                     &mut self.wait_until,
                     &mut self.runtime_config,
                 );
+                self.refresh_awaiting_shared_session_key_after_configure(was_awaiting);
+            }
+            MessageBusCommand::Configure {
+                long_polling_base_url,
+                shared_session_key,
+            } => {
+                self.sync_origin_if_needed(client_origin);
+                let was_awaiting = self.runtime_config.awaiting_shared_session_key;
+                apply_command_with_delay_and_config(
+                    MessageBusCommand::Configure {
+                        long_polling_base_url,
+                        shared_session_key,
+                    },
+                    &mut self.channels,
+                    &mut self.paused_by_cf,
+                    &mut self.stopped,
+                    &mut self.wait_until,
+                    &mut self.runtime_config,
+                );
+                self.refresh_awaiting_shared_session_key_after_configure(was_awaiting);
             }
             other => {
                 self.sync_origin_if_needed(client_origin);
@@ -873,12 +961,13 @@ impl MessageBusLoopState {
             Ok(events) => {
                 self.fail_count = 0;
                 self.consecutive_404 = 0;
+                let suspend_account = self.should_suspend_account_notifications();
                 let (forwarded, status_advanced) = apply_message_bus_events_with_context_filtered(
                     &mut self.channels,
                     events,
                     &poll_snapshot,
                     &current_snapshot,
-                    self.paused_for_account_switch,
+                    suspend_account,
                 );
                 let got_data = !forwarded.is_empty();
                 for ev in forwarded {
@@ -893,11 +982,11 @@ impl MessageBusLoopState {
                 None
             }
             Err(DiscourseError::Unauthorized) => {
-                if !self.paused_for_account_switch {
+                if !self.should_suspend_account_notifications() {
                     debug!("MessageBus 收到 401，已移除通知频道订阅");
                     self.channels.retain(|ch, _| !is_account_notification_channel(ch));
                 } else {
-                    debug!("MessageBus 切号暂停过渡期间收到 401，保留原账号通知频道订阅与游标");
+                    debug!("MessageBus 切号/等待共享会话键过渡期间收到 401，保留原账号通知频道订阅与游标");
                 }
                 self.fail_count = 0;
                 self.consecutive_404 = 0;
@@ -1372,6 +1461,7 @@ mod tests {
             state.runtime_config = MessageBusRuntimeConfig {
                 long_polling_base_url: Some("https://poll.linux.do".to_string()),
                 shared_session_key: Some("sess-key".to_string()),
+                awaiting_shared_session_key: false,
             };
             state.seq = 9;
             state.fail_count = 3;
@@ -2413,6 +2503,386 @@ mod tests {
 
             handle.stop();
             server.abort();
+        });
+    }
+
+    #[test]
+    fn cross_origin_switch_awaits_shared_session_key_before_polling_or_advancing_user_cursors() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (event_tx, mut event_rx) = futures_mpsc::unbounded();
+            let mut state = MessageBusLoopState::new(
+                "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string(),
+                "https://linux.do",
+            );
+
+            // 1. 账号 A (uid=42, epoch=1) 绑定跨域长轮询基址与有效 key-a
+            state.dispatch_command(
+                MessageBusCommand::SetUserWithEpoch {
+                    user_id: Some(42),
+                    site_origin: "https://linux.do".to_string(),
+                    session_epoch: 1,
+                },
+                Some("https://linux.do"),
+            );
+            state.dispatch_command(MessageBusCommand::SetTopic(Some(100)), Some("https://linux.do"));
+            state.dispatch_command(
+                MessageBusCommand::ConfigureWithContext {
+                    long_polling_base_url: Some("https://poll.linux.do".to_string()),
+                    shared_session_key: Some("key-a".to_string()),
+                    site_origin: "https://linux.do".to_string(),
+                    user_id: Some(42),
+                    session_epoch: 1,
+                },
+                Some("https://linux.do"),
+            );
+            assert!(!state.runtime_config.awaiting_shared_session_key);
+            let active_a: HashMap<String, i64> = state.active_poll_channels().into_iter().collect();
+            assert_eq!(active_a.get("/notification/42"), Some(&-1));
+            assert_eq!(active_a.get("/notification-alert/42"), Some(&-1));
+            assert_eq!(active_a.get("/topic/100"), Some(&-1));
+
+            // 2. 跨域下同站切号到 B (uid=88, epoch=2)：清除旧键并标记 awaiting_shared_session_key = true
+            state.dispatch_command(
+                MessageBusCommand::SetUserWithEpoch {
+                    user_id: Some(88),
+                    site_origin: "https://linux.do".to_string(),
+                    session_epoch: 2,
+                },
+                Some("https://linux.do"),
+            );
+            assert_eq!(state.runtime_config.shared_session_key, None);
+            assert!(state.runtime_config.awaiting_shared_session_key);
+
+            // 个人通知频道暂停订阅，但 /topic/100 仍可正常订阅
+            let active_waiting: HashMap<String, i64> =
+                state.active_poll_channels().into_iter().collect();
+            assert!(!active_waiting.contains_key("/notification/88"));
+            assert!(!active_waiting.contains_key("/notification-alert/88"));
+            assert_eq!(active_waiting.get("/topic/100"), Some(&-1));
+
+            // 等待期间即使话题轮询回包附带匿名 /__status 或通知事件，绝不推进 B 的个人游标
+            let ctx_b = state.context.clone();
+            let anon_events = vec![
+                MessageBusEvent {
+                    channel: "/__status".to_string(),
+                    message_id: 0,
+                    data: serde_json::json!({
+                        "/notification/88": 999,
+                        "/notification-alert/88": 888,
+                        "/topic/100": 12
+                    }),
+                    ..Default::default()
+                },
+                MessageBusEvent {
+                    channel: "/notification-alert/88".to_string(),
+                    message_id: 777,
+                    data: serde_json::json!({"topic_id": 1, "post_number": 1}),
+                    ..Default::default()
+                },
+            ];
+            let _ = state.process_poll_outcome_if_current(Ok(anon_events), &ctx_b, &event_tx);
+            assert_eq!(state.channels.get("/notification/88"), Some(&-1));
+            assert_eq!(state.channels.get("/notification-alert/88"), Some(&-1));
+            assert_eq!(state.channels.get("/topic/100"), Some(&12));
+            assert!(event_rx.try_recv().is_err());
+
+            // 等待期间即使收到 401 也不删个人频道占位
+            let _ = state.process_poll_outcome_if_current(
+                Err(DiscourseError::Unauthorized),
+                &ctx_b,
+                &event_tx,
+            );
+            assert_eq!(state.channels.get("/notification/88"), Some(&-1));
+            assert_eq!(state.channels.get("/notification-alert/88"), Some(&-1));
+
+            // 过期上下文或仍无 key 的跨域 ConfigureWithContext 不得解除等待
+            state.dispatch_command(
+                MessageBusCommand::ConfigureWithContext {
+                    long_polling_base_url: Some("https://poll.linux.do".to_string()),
+                    shared_session_key: Some("key-a-stale".to_string()),
+                    site_origin: "https://linux.do".to_string(),
+                    user_id: Some(42),
+                    session_epoch: 1,
+                },
+                Some("https://linux.do"),
+            );
+            assert!(state.runtime_config.awaiting_shared_session_key);
+
+            state.dispatch_command(
+                MessageBusCommand::ConfigureWithContext {
+                    long_polling_base_url: Some("https://poll.linux.do".to_string()),
+                    shared_session_key: None,
+                    site_origin: "https://linux.do".to_string(),
+                    user_id: Some(88),
+                    session_epoch: 2,
+                },
+                Some("https://linux.do"),
+            );
+            assert!(state.runtime_config.awaiting_shared_session_key);
+
+            // 3. 收到匹配 B 上下文且带合法 shared_session_key 的 ConfigureWithContext 后立即恢复
+            state.wait_until = Some(tokio::time::Instant::now() + Duration::from_secs(30));
+            state.dispatch_command(
+                MessageBusCommand::ConfigureWithContext {
+                    long_polling_base_url: Some("https://poll.linux.do".to_string()),
+                    shared_session_key: Some("key-b".to_string()),
+                    site_origin: "https://linux.do".to_string(),
+                    user_id: Some(88),
+                    session_epoch: 2,
+                },
+                Some("https://linux.do"),
+            );
+            assert!(!state.runtime_config.awaiting_shared_session_key);
+            assert_eq!(state.wait_until, None);
+            let active_resumed: HashMap<String, i64> =
+                state.active_poll_channels().into_iter().collect();
+            assert_eq!(active_resumed.get("/notification/88"), Some(&-1));
+            assert_eq!(active_resumed.get("/notification-alert/88"), Some(&-1));
+
+            // 4. 同 UID 会话代次推进同样清空旧键并重新等待新键；若清除跨域基址（回落主站）则同样解除等待
+            state.dispatch_command(
+                MessageBusCommand::SetUserWithEpoch {
+                    user_id: Some(88),
+                    site_origin: "https://linux.do".to_string(),
+                    session_epoch: 3,
+                },
+                Some("https://linux.do"),
+            );
+            assert!(state.runtime_config.awaiting_shared_session_key);
+            assert!(
+                !state
+                    .active_poll_channels()
+                    .iter()
+                    .any(|(ch, _)| is_account_notification_channel(ch))
+            );
+            state.dispatch_command(
+                MessageBusCommand::ConfigureWithContext {
+                    long_polling_base_url: None,
+                    shared_session_key: None,
+                    site_origin: "https://linux.do".to_string(),
+                    user_id: Some(88),
+                    session_epoch: 3,
+                },
+                Some("https://linux.do"),
+            );
+            assert!(!state.runtime_config.awaiting_shared_session_key);
+            assert!(
+                state
+                    .active_poll_channels()
+                    .iter()
+                    .any(|(ch, _)| ch == "/notification/88")
+            );
+        });
+    }
+
+    #[test]
+    fn spawn_message_bus_cross_origin_switch_suspends_user_polling_until_configure_with_context() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU8, Ordering},
+        };
+        use futures::StreamExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Debug, Clone)]
+        struct CrossOriginPollReq {
+            headers_lower: String,
+            body: String,
+        }
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            // 主站 origin（127.0.0.1）与独立跨域长轮询端点（localhost）
+            let main_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let main_port = main_listener.local_addr().unwrap().port();
+            let poll_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let poll_port = poll_listener.local_addr().unwrap().port();
+
+            let main_origin = format!("http://127.0.0.1:{main_port}");
+            let poll_origin = format!("http://localhost:{poll_port}");
+
+            let recorded = Arc::new(std::sync::Mutex::new(Vec::<CrossOriginPollReq>::new()));
+            let recorded_c = Arc::clone(&recorded);
+            let phase = Arc::new(AtomicU8::new(0));
+            let phase_c = Arc::clone(&phase);
+
+            let (a_done_tx, a_done_rx) = tokio::sync::oneshot::channel::<()>();
+            let a_done_tx = Arc::new(std::sync::Mutex::new(Some(a_done_tx)));
+            let (b_done_tx, b_done_rx) = tokio::sync::oneshot::channel::<()>();
+            let b_done_tx = Arc::new(std::sync::Mutex::new(Some(b_done_tx)));
+
+            let poll_srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = poll_listener.accept().await else {
+                        break;
+                    };
+                    let rec = Arc::clone(&recorded_c);
+                    let ph = phase_c.load(Ordering::SeqCst);
+                    let a_tx = Arc::clone(&a_done_tx);
+                    let b_tx = Arc::clone(&b_done_tx);
+
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let mut expected_total: Option<usize> = None;
+                        loop {
+                            let n = stream.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if expected_total.is_none()
+                                && let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]);
+                                let content_len = hdr_str
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (k, v) = line.split_once(':')?;
+                                        k.trim()
+                                            .eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                expected_total = Some(hdr_end + 4 + content_len);
+                            }
+                            if let Some(total) = expected_total
+                                && buf.len() >= total
+                            {
+                                break;
+                            }
+                        }
+                        let raw_req = String::from_utf8_lossy(&buf).to_string();
+                        let (hdr_part, body_part) =
+                            raw_req.split_once("\r\n\r\n").unwrap_or((&raw_req, ""));
+                        if let Ok(mut g) = rec.lock() {
+                            g.push(CrossOriginPollReq {
+                                headers_lower: hdr_part.to_ascii_lowercase(),
+                                body: body_part.to_string(),
+                            });
+                        }
+
+                        let body = if ph == 0 {
+                            if let Ok(mut g) = a_tx.lock()
+                                && let Some(tx) = g.take()
+                            {
+                                let _ = tx.send(());
+                            }
+                            r#"[{"channel":"/notification-alert/42","message_id":10,"data":{"topic_id":101,"post_number":1}}]"#
+                        } else if hdr_part.to_ascii_lowercase().contains("x-shared-session-key: key_b") {
+                            if let Ok(mut g) = b_tx.lock()
+                                && let Some(tx) = g.take()
+                            {
+                                let _ = tx.send(());
+                            }
+                            r#"[{"channel":"/notification-alert/88","message_id":25,"data":{"topic_id":202,"post_number":2}}]"#
+                        } else {
+                            // 若未携带 key_b 却收到个人频道轮询，服务端模拟匿名推进 /__status
+                            r#"[{"channel":"/__status","data":{"/notification/88":999,"/notification-alert/88":999}}]"#
+                        };
+                        let raw = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(raw.as_bytes()).await;
+                    });
+                }
+            });
+
+            // main_listener 保持空闲监听即可（确保 origin 端口合法）
+            let main_srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = main_listener.accept().await else {
+                        break;
+                    };
+                    let _ = stream.shutdown().await;
+                }
+            });
+
+            let client = DiscourseClient::new(&main_origin).unwrap();
+            let (handle, mut event_rx) = spawn_message_bus(&rt, client);
+
+            // 1. 账号 A (uid=42, epoch=1) 使用跨域轮询 + key_a
+            handle.set_user_with_epoch(Some(42), &main_origin, 1);
+            handle.configure_with_context(
+                Some(poll_origin.clone()),
+                Some("key_a".to_string()),
+                &main_origin,
+                Some(42),
+                1,
+            );
+            tokio::time::timeout(Duration::from_secs(5), a_done_rx)
+                .await
+                .expect("账号 A 应向跨域端点发起轮询")
+                .unwrap();
+            let ev_a = tokio::time::timeout(Duration::from_secs(5), event_rx.next())
+                .await
+                .expect("应收到账号 A 提醒")
+                .unwrap();
+            assert_eq!(ev_a.channel, "/notification-alert/42");
+
+            // 2. 同站切号到 B (uid=88, epoch=2)，此时尚无 B 的 ConfigureWithContext
+            phase.store(1, Ordering::SeqCst);
+            handle.set_user_with_epoch(Some(88), &main_origin, 2);
+            // 投递一个旧账号 A 的延迟回填（必须被忽略且不得解除等待）
+            handle.configure_with_context(
+                Some(poll_origin.clone()),
+                Some("key_a_late".to_string()),
+                &main_origin,
+                Some(42),
+                1,
+            );
+
+            // 等待超过防抖窗口（600ms），确认绝不以匿名请求向跨域端点订阅 B 的个人通知频道
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            {
+                let reqs = recorded.lock().unwrap();
+                assert!(
+                    reqs.iter().all(|r| !r.body.contains("88")),
+                    "shared_session_key 就绪前绝不得以匿名请求订阅 B 的个人频道: {reqs:?}"
+                );
+            }
+
+            // 3. 收到匹配 B 上下文的 ConfigureWithContext 后，立即恢复并用 key_b + 初始游标 -1 拉取
+            handle.configure_with_context(
+                Some(poll_origin),
+                Some("key_b".to_string()),
+                &main_origin,
+                Some(88),
+                2,
+            );
+            tokio::time::timeout(Duration::from_secs(5), b_done_rx)
+                .await
+                .expect("收到新配置后应立即恢复跨域轮询")
+                .unwrap();
+            let ev_b = tokio::time::timeout(Duration::from_secs(5), event_rx.next())
+                .await
+                .expect("应收到账号 B 精准提醒事件")
+                .unwrap();
+            assert_eq!(ev_b.channel, "/notification-alert/88");
+            assert_eq!(ev_b.message_id, 25);
+            assert_eq!(ev_b.user_id, Some(88));
+            assert_eq!(ev_b.session_epoch, 2);
+
+            let last_req = recorded.lock().unwrap().last().cloned().unwrap();
+            assert!(
+                last_req.headers_lower.contains("x-shared-session-key: key_b"),
+                "恢复后应携带新账号 key_b: {}",
+                last_req.headers_lower
+            );
+            assert!(
+                last_req.body.contains("%2Fnotification-alert%2F88=-1")
+                    || last_req.body.contains("/notification-alert/88=-1"),
+                "等待期间未推进匿名游标，恢复后应仍以 -1 起始: {}",
+                last_req.body
+            );
+
+            handle.stop();
+            poll_srv.abort();
+            main_srv.abort();
         });
     }
 }

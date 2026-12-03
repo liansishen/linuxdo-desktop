@@ -110,6 +110,7 @@ struct CsrfTokenState {
 #[derive(Debug, Clone)]
 struct WriteSyncContext {
     expected_gen: u64,
+    expected_session_epoch: u64,
     expected_origin: String,
 }
 
@@ -146,8 +147,10 @@ struct ClientInner {
     csrf_last_failed_at: Mutex<Option<Instant>>,
     media_cdn: RwLock<MediaCdnConfig>,
     scheduler: Arc<RequestScheduler>,
-    /// 串行化会话/站点切换（`apply_session`/`switch_site_origin`/`clear_session`）与快照冻结/即时回写校验，避免并发撕裂与跨号污染。
+    /// 串行化会话/站点切换（`apply_session`/`switch_site_origin`/`clear_session`/`bump_session_epoch`）与快照冻结/即时回写校验，避免并发撕裂与跨号污染。
     session_mutation_lock: Mutex<u64>,
+    /// 主客户端实时单调递增会话代次，供冻结写客户端做未切号条件回写校验。
+    active_session_epoch: Arc<AtomicU64>,
 }
 
 enum RequestPayload {
@@ -523,6 +526,7 @@ impl DiscourseClient {
                 media_cdn: RwLock::new(MediaCdnConfig::default()),
                 scheduler: RequestScheduler::new(RateLimitConfig::default()),
                 session_mutation_lock: Mutex::new(0),
+                active_session_epoch: Arc::new(AtomicU64::new(0)),
             }),
             pinned_site: None,
         })
@@ -619,6 +623,17 @@ impl DiscourseClient {
             .and_then(|p| p.write_sync.as_ref())
     }
 
+    fn write_sync_matches_main_locked(
+        &self,
+        gen_guard: &u64,
+        sync_ctx: &WriteSyncContext,
+    ) -> bool {
+        *gen_guard == sync_ctx.expected_gen
+            && self.inner.active_session_epoch.load(Ordering::SeqCst)
+                == sync_ctx.expected_session_epoch
+            && self.scheduler_main_base_url() == sync_ctx.expected_origin
+    }
+
     fn capture_direct_sync_context(&self) -> Option<WriteSyncContext> {
         if self.pinned_site.is_some() {
             return None;
@@ -626,6 +641,7 @@ impl DiscourseClient {
         let expected_gen = self.inner.session_mutation_lock.lock().ok().map(|g| *g)?;
         Some(WriteSyncContext {
             expected_gen,
+            expected_session_epoch: self.inner.active_session_epoch.load(Ordering::SeqCst),
             expected_origin: self.current_origin(),
         })
     }
@@ -641,9 +657,7 @@ impl DiscourseClient {
         let Ok(gen_guard) = self.inner.session_mutation_lock.lock() else {
             return;
         };
-        if *gen_guard != sync_ctx.expected_gen
-            || self.scheduler_main_base_url() != sync_ctx.expected_origin
-        {
+        if !self.write_sync_matches_main_locked(&gen_guard, sync_ctx) {
             return;
         }
         self.inner
@@ -660,9 +674,7 @@ impl DiscourseClient {
         let Ok(gen_guard) = self.inner.session_mutation_lock.lock() else {
             return;
         };
-        if *gen_guard != sync_ctx.expected_gen
-            || self.scheduler_main_base_url() != sync_ctx.expected_origin
-        {
+        if !self.write_sync_matches_main_locked(&gen_guard, sync_ctx) {
             return;
         }
         if self
@@ -728,9 +740,7 @@ impl DiscourseClient {
         let Ok(gen_guard) = self.inner.session_mutation_lock.lock() else {
             return;
         };
-        if *gen_guard != sync_ctx.expected_gen
-            || self.scheduler_main_base_url() != sync_ctx.expected_origin
-        {
+        if !self.write_sync_matches_main_locked(&gen_guard, sync_ctx) {
             return;
         }
         let main_csrf_seq_now = self
@@ -846,10 +856,7 @@ impl DiscourseClient {
                 self.inner
                     .session_mutation_lock
                     .lock()
-                    .map(|g| {
-                        *g == sync_ctx.expected_gen
-                            && self.scheduler_main_base_url() == sync_ctx.expected_origin
-                    })
+                    .map(|g| self.write_sync_matches_main_locked(&g, sync_ctx))
                     .unwrap_or(false)
             } else {
                 true
@@ -1012,13 +1019,31 @@ impl DiscourseClient {
         self.base_url()
     }
 
-    fn build_pinned_snapshot(&self, for_write_scope: bool) -> Self {
+    /// 返回主客户端当前单调递增会话代次（每次 `apply_session`/`switch_site_origin`/`clear_session`/`bump_session_epoch` 推进）。
+    pub fn active_session_epoch(&self) -> u64 {
+        self.inner.active_session_epoch.load(Ordering::SeqCst)
+    }
+
+    /// 推进主客户端会话代次，使此前创建的条件回写写客户端在后续响应中停止向主存储回写。
+    pub fn bump_session_epoch(&self) -> u64 {
+        if self.pinned_site.is_some() {
+            warn!("固定会话快照客户端禁止推进主客户端会话代次");
+            return self.active_session_epoch();
+        }
+        if let Ok(mut gen_guard) = self.inner.session_mutation_lock.lock() {
+            *gen_guard = gen_guard.wrapping_add(1);
+            return self
+                .inner
+                .active_session_epoch
+                .fetch_add(1, Ordering::SeqCst)
+                .wrapping_add(1);
+        }
+        self.active_session_epoch()
+    }
+
+    fn build_pinned_snapshot(&self, write_sync_epoch: Option<Option<u64>>) -> Self {
         if let Some(ref pinned) = self.pinned_site {
-            let pinned_store = Arc::new(SharedCookieStore::from_snapshot(
-                pinned.cookie_store.export_all(),
-                false,
-            ));
-            let csrf_snapshot = pinned
+            let csrf_raw = pinned
                 .csrf_token
                 .read()
                 .map(|c| c.clone())
@@ -1028,6 +1053,41 @@ impl DiscourseClient {
                 .read()
                 .map(|g| g.clone())
                 .unwrap_or_default();
+            let preserved_sync = if let Some(maybe_expected_epoch) = write_sync_epoch
+                && let Some(ref prev_sync) = pinned.write_sync
+                && maybe_expected_epoch.is_none_or(|e| e == prev_sync.expected_session_epoch)
+            {
+                let still_matches = self
+                    .inner
+                    .session_mutation_lock
+                    .lock()
+                    .map(|g| self.write_sync_matches_main_locked(&g, prev_sync))
+                    .unwrap_or(false);
+                still_matches.then(|| prev_sync.clone())
+            } else {
+                None
+            };
+            let (pinned_store, csrf_snapshot) = if preserved_sync.is_some() {
+                (
+                    Arc::new(SharedCookieStore::from_write_scope_snapshot(
+                        pinned.cookie_store.export_all(),
+                        Arc::clone(self.inner.cookie_store.seq_counter()),
+                    )),
+                    csrf_raw,
+                )
+            } else {
+                // 独立序列源（从 1 起算）绝不继承原高水位 CSRF 序号，避免刷新后的新令牌因序号较小被自己拒写。
+                (
+                    Arc::new(SharedCookieStore::from_snapshot(
+                        pinned.cookie_store.export_all(),
+                        false,
+                    )),
+                    CsrfTokenState {
+                        token: csrf_raw.token,
+                        seq: 0,
+                    },
+                )
+            };
             return Self {
                 inner: Arc::clone(&self.inner),
                 pinned_site: Some(Arc::new(PinnedSiteState {
@@ -1038,31 +1098,55 @@ impl DiscourseClient {
                     media_cdn: RwLock::new(media_snapshot),
                     user_agent: pinned.user_agent.clone(),
                     accept_language: pinned.accept_language.clone(),
-                    write_sync: None,
+                    write_sync: preserved_sync,
                 })),
             };
         }
 
         let gen_guard = self.inner.session_mutation_lock.lock().ok();
         let start_gen = gen_guard.as_ref().map(|g| **g).unwrap_or(0);
+        let current_epoch = self.inner.active_session_epoch.load(Ordering::SeqCst);
         let origin = self.current_origin();
-        let pinned_store = if for_write_scope {
-            Arc::new(SharedCookieStore::from_write_scope_snapshot(
-                self.inner.cookie_store.export_all(),
-                Arc::clone(self.inner.cookie_store.seq_counter()),
-            ))
-        } else {
-            Arc::new(SharedCookieStore::from_snapshot(
-                self.inner.cookie_store.export_all(),
-                false,
-            ))
+        let write_sync = match write_sync_epoch {
+            Some(None) => Some(WriteSyncContext {
+                expected_gen: start_gen,
+                expected_session_epoch: current_epoch,
+                expected_origin: origin.clone(),
+            }),
+            Some(Some(expected_session_epoch)) if expected_session_epoch == current_epoch => {
+                Some(WriteSyncContext {
+                    expected_gen: start_gen,
+                    expected_session_epoch,
+                    expected_origin: origin.clone(),
+                })
+            }
+            Some(Some(_)) | None => None,
         };
-        let csrf_snapshot = self
+        let cookies = self.inner.cookie_store.export_all();
+        let csrf_raw = self
             .inner
             .csrf_token
             .read()
             .map(|c| c.clone())
             .unwrap_or_default();
+        let (pinned_store, csrf_snapshot) = if write_sync.is_some() {
+            (
+                Arc::new(SharedCookieStore::from_write_scope_snapshot(
+                    cookies,
+                    Arc::clone(self.inner.cookie_store.seq_counter()),
+                )),
+                csrf_raw,
+            )
+        } else {
+            // 独立序列源的隔离仓只继承 Cookie 与令牌字符串，本地 CSRF 水位归零从 0 起步。
+            (
+                Arc::new(SharedCookieStore::from_snapshot(cookies, false)),
+                CsrfTokenState {
+                    token: csrf_raw.token,
+                    seq: 0,
+                },
+            )
+        };
         let media_snapshot = self
             .inner
             .media_cdn
@@ -1076,17 +1160,14 @@ impl DiscourseClient {
         Self {
             inner: Arc::clone(&self.inner),
             pinned_site: Some(Arc::new(PinnedSiteState {
-                origin: origin.clone(),
+                origin,
                 cookie_store: pinned_store,
                 csrf_token: RwLock::new(csrf_snapshot),
                 csrf_last_failed_at: Mutex::new(None),
                 media_cdn: RwLock::new(media_snapshot),
                 user_agent: ua_snapshot,
                 accept_language: lang_snapshot,
-                write_sync: for_write_scope.then_some(WriteSyncContext {
-                    expected_gen: start_gen,
-                    expected_origin: origin,
-                }),
+                write_sync,
             })),
         }
     }
@@ -1095,7 +1176,19 @@ impl DiscourseClient {
     ///
     /// 此后原共享客户端切换站点、`apply_session` 换号或 `clear_session` 清空，均不会篡改本快照发出的 `Host`、`Origin` 与 `Cookie`。
     pub fn pinned_to_current_session(&self) -> Self {
-        self.build_pinned_snapshot(false)
+        self.build_pinned_snapshot(None)
+    }
+
+    /// 在同步入口处冻结当前站点与会话快照，并绑定主存储与预期会话代次；
+    /// 仅当收到响应头时父主客户端仍在同一 `origin` 且 `active_session_epoch == expected_session_epoch`，
+    /// 才按共享因果序列条件将 `Set-Cookie` 与刷新后的 CSRF 回写主存储（否则静默只更新自身隔离快照）。
+    pub fn pinned_write_client_for_session(&self, expected_session_epoch: u64) -> Self {
+        self.build_pinned_snapshot(Some(Some(expected_session_epoch)))
+    }
+
+    /// `pinned_write_client_for_session` 的便捷形式：原子捕获主客户端当前 `active_session_epoch`。
+    pub fn pinned_write_client_for_current_session(&self) -> Self {
+        self.build_pinned_snapshot(Some(None))
     }
 
     /// `pinned_to_current_session` 的语义别名：返回不可被并发切号/切站篡改的隔离快照客户端。
@@ -1116,7 +1209,7 @@ impl DiscourseClient {
             };
         }
         PinnedWriteScope {
-            client: Cow::Owned(self.build_pinned_snapshot(true)),
+            client: Cow::Owned(self.build_pinned_snapshot(Some(None))),
         }
     }
 
@@ -1132,6 +1225,9 @@ impl DiscourseClient {
         }
         if let Ok(mut gen_guard) = self.inner.session_mutation_lock.lock() {
             *gen_guard = gen_guard.wrapping_add(1);
+            self.inner
+                .active_session_epoch
+                .fetch_add(1, Ordering::SeqCst);
             if let Ok(mut guard) = self.inner.base_url.write() {
                 *guard = normalized;
             }
@@ -1195,6 +1291,9 @@ impl DiscourseClient {
         let mut ua_changed = false;
         if let Ok(mut gen_guard) = self.inner.session_mutation_lock.lock() {
             *gen_guard = gen_guard.wrapping_add(1);
+            self.inner
+                .active_session_epoch
+                .fetch_add(1, Ordering::SeqCst);
             let cur_base = self.base_url();
             let sess_base = session.site_origin.trim().trim_end_matches('/');
             let same_origin = !sess_base.is_empty()
@@ -1334,6 +1433,9 @@ impl DiscourseClient {
         }
         if let Ok(mut gen_guard) = self.inner.session_mutation_lock.lock() {
             *gen_guard = gen_guard.wrapping_add(1);
+            self.inner
+                .active_session_epoch
+                .fetch_add(1, Ordering::SeqCst);
             self.clear_session_fields();
         }
     }
@@ -7530,6 +7632,478 @@ mod tests {
                 Some("csrf-3-fresh"),
                 "慢首页 H1 读完正文后不得用老 meta csrf 覆写 csrf-3-fresh"
             );
+
+            srv.abort();
+        });
+    }
+
+    #[test]
+    fn mock_http_isolated_snapshot_resets_csrf_seq_watermarks_after_high_main_seq() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let captured = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+            let captured_c = Arc::clone(&captured);
+
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let cap = Arc::clone(&captured_c);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let mut expected_total: Option<usize> = None;
+                        loop {
+                            let n = stream.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if expected_total.is_none()
+                                && let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]);
+                                let content_len = hdr_str
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (k, v) = line.split_once(':')?;
+                                        k.trim()
+                                            .eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                expected_total = Some(hdr_end + 4 + content_len);
+                            }
+                            if let Some(total) = expected_total
+                                && buf.len() >= total
+                            {
+                                break;
+                            }
+                        }
+                        let raw_req = String::from_utf8_lossy(&buf).to_string();
+                        let (hdr_part, _body_part) =
+                            raw_req.split_once("\r\n\r\n").unwrap_or((&raw_req, ""));
+                        let req_line = hdr_part.lines().next().unwrap_or("").to_string();
+                        let hdr_lower = hdr_part.to_ascii_lowercase();
+                        if let Ok(mut g) = cap.lock() {
+                            g.push((req_line.clone(), hdr_lower.clone()));
+                        }
+
+                        let (status, body) = if req_line.starts_with("GET /session/csrf") {
+                            (200, r#"{"csrf":"csrf-isolated-fresh"}"#.to_string())
+                        } else if req_line.starts_with("POST /posts.json") {
+                            if hdr_lower.contains("x-csrf-token: csrf-isolated-fresh") {
+                                (
+                                    200,
+                                    r#"{"post":{"id":777,"topic_id":10,"post_number":2,"username":"alice","created_at":"2026-12-03T10:00:00Z"}}"#.to_string(),
+                                )
+                            } else {
+                                (403, "BAD CSRF".to_string())
+                            }
+                        } else {
+                            (200, "{}".to_string())
+                        };
+                        let raw = format!(
+                            "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(raw.as_bytes()).await;
+                    });
+                }
+            });
+
+            let base = format!("http://127.0.0.1:{port}");
+            let client = DiscourseClient::new(&base).unwrap();
+            // 先把主客户端序列水位推进到 > 20
+            for idx in 1..=25_u32 {
+                client.apply_session(&PersistedSession {
+                    site_origin: base.clone(),
+                    username: Some("alice".to_string()),
+                    user_agent: DEFAULT_USER_AGENT.to_string(),
+                    csrf_token: Some(format!("csrf-main-{idx}")),
+                    accept_language: None,
+                    cookies: vec![StoredCookie {
+                        name: "_t".to_string(),
+                        value: format!("tok-main-{idx}"),
+                        domain: "127.0.0.1".to_string(),
+                        path: "/".to_string(),
+                        secure: false,
+                        http_only: true,
+                        expires_at_unix: None,
+                    }],
+                });
+            }
+            let main_csrf_seq = client.inner.csrf_token.read().unwrap().seq;
+            assert!(main_csrf_seq > 20, "主仓 CSRF 水位应大于 20: {main_csrf_seq}");
+
+            // 生成独立序列源的隔离仓快照，本地 CSRF 水位必须归零且 Cookie 序号从 1 起算
+            let snap = client.pinned_to_current_session();
+            assert_eq!(snap.cookie_store().seq_watermarks(), (1, 0, 0));
+            assert_eq!(
+                snap.pinned_site.as_ref().unwrap().csrf_token.read().unwrap().seq,
+                0
+            );
+            assert_eq!(snap.read_csrf_token().as_deref(), Some("csrf-main-25"));
+
+            // 触发 BAD CSRF 后清除旧 CSRF 并刷新写入，再自动重放必须带出新令牌
+            let outcome = snap
+                .create_reply(10, "isolated csrf replay check", None, None)
+                .await
+                .unwrap();
+            assert_eq!(outcome.post.as_ref().map(|p| p.id), Some(777));
+            assert_eq!(
+                snap.read_csrf_token().as_deref(),
+                Some("csrf-isolated-fresh")
+            );
+            // 隔离仓二次派生（nested）同样归零水位
+            let nested = snap.pinned_to_current_session();
+            assert_eq!(
+                nested
+                    .pinned_site
+                    .as_ref()
+                    .unwrap()
+                    .csrf_token
+                    .read()
+                    .unwrap()
+                    .seq,
+                0
+            );
+            // 主客户端旧 CSRF 未被隔离仓改写
+            assert_eq!(
+                client.export_session(&None).csrf_token.as_deref(),
+                Some("csrf-main-25")
+            );
+
+            let reqs = captured.lock().unwrap().clone();
+            assert_eq!(reqs.len(), 3);
+            assert!(reqs[0].0.starts_with("POST /posts.json"));
+            assert!(reqs[0].1.contains("x-csrf-token: csrf-main-25"));
+            assert!(reqs[1].0.starts_with("GET /session/csrf"));
+            assert!(reqs[2].0.starts_with("POST /posts.json"));
+            assert!(reqs[2].1.contains("x-csrf-token: csrf-isolated-fresh"));
+
+            srv.abort();
+        });
+    }
+
+    #[test]
+    fn mock_http_pinned_write_client_syncs_unswitched_renewals_and_blocks_post_switch_overwrite() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let base = format!("http://127.0.0.1:{port}");
+            let other_site = "http://localhost:59998".to_string();
+
+            let (inflight_seen_tx, inflight_seen_rx) = tokio::sync::oneshot::channel::<()>();
+            let (inflight_go_tx, inflight_go_rx) = tokio::sync::oneshot::channel::<()>();
+            let inflight_seen_tx = Arc::new(Mutex::new(Some(inflight_seen_tx)));
+            let inflight_go_rx = Arc::new(tokio::sync::Mutex::new(Some(inflight_go_rx)));
+            let post_hits = Arc::new(AtomicUsize::new(0));
+            let csrf_hits = Arc::new(AtomicUsize::new(0));
+            let captured = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+            let captured_c = Arc::clone(&captured);
+
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let cap = Arc::clone(&captured_c);
+                    let seen_tx = Arc::clone(&inflight_seen_tx);
+                    let go_rx = Arc::clone(&inflight_go_rx);
+                    let post_hits_c = Arc::clone(&post_hits);
+                    let csrf_hits_c = Arc::clone(&csrf_hits);
+
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let mut expected_total: Option<usize> = None;
+                        loop {
+                            let n = stream.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if expected_total.is_none()
+                                && let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]);
+                                let content_len = hdr_str
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (k, v) = line.split_once(':')?;
+                                        k.trim()
+                                            .eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                expected_total = Some(hdr_end + 4 + content_len);
+                            }
+                            if let Some(total) = expected_total
+                                && buf.len() >= total
+                            {
+                                break;
+                            }
+                        }
+                        let raw_req = String::from_utf8_lossy(&buf).to_string();
+                        let (hdr_part, body_part) =
+                            raw_req.split_once("\r\n\r\n").unwrap_or((&raw_req, ""));
+                        let req_line = hdr_part.lines().next().unwrap_or("").to_string();
+                        let hdr_lower = hdr_part.to_ascii_lowercase();
+                        if let Ok(mut g) = cap.lock() {
+                            g.push((req_line.clone(), hdr_lower.clone()));
+                        }
+
+                        if req_line.starts_with("PUT /notifications/mark-read") {
+                            // 未切号期间核心写操作：触发一次 BAD CSRF 刷新并下发 _t / _forum_session 续期
+                            let hit = post_hits_c.fetch_add(1, Ordering::SeqCst);
+                            if hit == 0 {
+                                let body = "BAD CSRF";
+                                let raw = format!(
+                                    "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = stream.write_all(raw.as_bytes()).await;
+                            } else {
+                                let raw = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: _t=tok_a_renewed; Path=/; HttpOnly\r\nSet-Cookie: _forum_session=sess_a_renewed; Path=/; HttpOnly\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                                let _ = stream.write_all(raw.as_bytes()).await;
+                            }
+                        } else if req_line.starts_with("POST /topics/timings") {
+                            if body_part.contains("timings%5B101%5D") || body_part.contains("timings[101]") {
+                                let raw = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: _t=tok_a_timings_renewed; Path=/; HttpOnly\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                                let _ = stream.write_all(raw.as_bytes()).await;
+                            } else {
+                                // 在途切号实验：收到请求后暂停响应头，等待主客户端切号后再下发旧账号续期
+                                if let Ok(mut g) = seen_tx.lock()
+                                    && let Some(tx) = g.take()
+                                {
+                                    let _ = tx.send(());
+                                }
+                                if let Some(rx) = go_rx.lock().await.take() {
+                                    let _ = rx.await;
+                                }
+                                let raw = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: _t=tok_a_stale_after_switch; Path=/; HttpOnly\r\nSet-Cookie: _forum_session=sess_a_stale_after_switch; Path=/; HttpOnly\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                                let _ = stream.write_all(raw.as_bytes()).await;
+                            }
+                        } else if req_line.starts_with("GET /session/csrf") {
+                            let idx = csrf_hits_c.fetch_add(1, Ordering::SeqCst);
+                            let body = if idx == 0 {
+                                r#"{"csrf":"csrf-a-refreshed"}"#
+                            } else {
+                                r#"{"csrf":"csrf-a-post-switch"}"#
+                            };
+                            let raw = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(raw.as_bytes()).await;
+                        } else {
+                            let _ = stream
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                                )
+                                .await;
+                        }
+                    });
+                }
+            });
+
+            let client = DiscourseClient::new(&base).unwrap();
+            client.apply_session(&PersistedSession {
+                site_origin: base.clone(),
+                username: Some("alice".to_string()),
+                user_agent: DEFAULT_USER_AGENT.to_string(),
+                csrf_token: Some("csrf-a-init".to_string()),
+                accept_language: None,
+                cookies: vec![
+                    StoredCookie {
+                        name: "_t".to_string(),
+                        value: "tok_a_init".to_string(),
+                        domain: "127.0.0.1".to_string(),
+                        path: "/".to_string(),
+                        secure: false,
+                        http_only: true,
+                        expires_at_unix: None,
+                    },
+                    StoredCookie {
+                        name: "_forum_session".to_string(),
+                        value: "sess_a_init".to_string(),
+                        domain: "127.0.0.1".to_string(),
+                        path: "/".to_string(),
+                        secure: false,
+                        http_only: true,
+                        expires_at_unix: None,
+                    },
+                ],
+            });
+
+            // (a) 未切号期间：条件回写写客户端收到的新 _t / _forum_session 与刷新后 CSRF 必须同步回主客户端
+            let epoch_a = client.active_session_epoch();
+            let write_a_ok = client.pinned_write_client_for_session(epoch_a);
+            let auth_ver_before = client.auth_cookie_version();
+            write_a_ok.mark_notifications_read(None).await.unwrap();
+
+            assert!(client.auth_cookie_version() > auth_ver_before);
+            assert_eq!(
+                client.export_session(&None).csrf_token.as_deref(),
+                Some("csrf-a-refreshed")
+            );
+            let main_cookies_a = client.cookie_store().export_all();
+            assert!(
+                main_cookies_a
+                    .iter()
+                    .any(|c| c.name == "_t" && c.value == "tok_a_renewed"),
+                "未切号期间新 _t 应同步回主客户端: {main_cookies_a:?}"
+            );
+            assert!(
+                main_cookies_a
+                    .iter()
+                    .any(|c| c.name == "_forum_session" && c.value == "sess_a_renewed"),
+                "未切号期间新 _forum_session 应同步回主客户端: {main_cookies_a:?}"
+            );
+
+            // 同一写客户端继续发阅读计时上报，收到的 _t 续期同样同步回主客户端
+            let auth_ver_before_timings = client.auth_cookie_version();
+            write_a_ok
+                .report_timings(10, 500, &[(101, 500)])
+                .await
+                .unwrap();
+            assert!(client.auth_cookie_version() > auth_ver_before_timings);
+            assert!(
+                client
+                    .cookie_store()
+                    .export_all()
+                    .iter()
+                    .any(|c| c.name == "_t" && c.value == "tok_a_timings_renewed")
+            );
+
+            // (b) 发送在途发生同站切号：旧写客户端携带原账号凭据发往服务器，切号后回来的续期与 CSRF 绝不污染主客户端
+            let write_a_race = client.pinned_write_client_for_session(client.active_session_epoch());
+            let write_a_race_clone = write_a_race.clone();
+            let race_task = tokio::spawn(async move {
+                write_a_race_clone
+                    .report_timings(10, 800, &[(202, 800)])
+                    .await
+            });
+
+            tokio::time::timeout(Duration::from_secs(5), inflight_seen_rx)
+                .await
+                .expect("在途写请求应已到达服务端")
+                .unwrap();
+
+            // 在途期间主客户端同站切号为 bob
+            client.apply_session(&PersistedSession {
+                site_origin: base.clone(),
+                username: Some("bob".to_string()),
+                user_agent: DEFAULT_USER_AGENT.to_string(),
+                csrf_token: Some("csrf-b-active".to_string()),
+                accept_language: None,
+                cookies: vec![
+                    StoredCookie {
+                        name: "_t".to_string(),
+                        value: "tok_b_active".to_string(),
+                        domain: "127.0.0.1".to_string(),
+                        path: "/".to_string(),
+                        secure: false,
+                        http_only: true,
+                        expires_at_unix: None,
+                    },
+                    StoredCookie {
+                        name: "_forum_session".to_string(),
+                        value: "sess_b_active".to_string(),
+                        domain: "127.0.0.1".to_string(),
+                        path: "/".to_string(),
+                        secure: false,
+                        http_only: true,
+                        expires_at_unix: None,
+                    },
+                ],
+            });
+            assert!(client.active_session_epoch() > epoch_a);
+
+            // 放行旧请求响应，之后再对旧写客户端调用一次 refresh_csrf_token 模拟晚到 CSRF 刷新
+            let _ = inflight_go_tx.send(());
+            race_task.await.unwrap().unwrap();
+            let refreshed_on_stale = write_a_race.refresh_csrf_token().await.unwrap();
+            assert_eq!(refreshed_on_stale, "csrf-a-post-switch");
+
+            // 旧写客户端自身隔离快照拿到的是旧账号续期，且发出的请求不携带 bob Cookie
+            assert!(
+                write_a_race
+                    .cookie_store()
+                    .export_all()
+                    .iter()
+                    .any(|c| c.name == "_t" && c.value == "tok_a_stale_after_switch")
+            );
+            assert_eq!(
+                write_a_race.read_csrf_token().as_deref(),
+                Some("csrf-a-post-switch")
+            );
+
+            // 主客户端 bob 的 _t / _forum_session / CSRF 完全未被覆盖
+            assert_eq!(
+                client.export_session(&None).csrf_token.as_deref(),
+                Some("csrf-b-active")
+            );
+            let main_cookies_b = client.cookie_store().export_all();
+            assert!(
+                main_cookies_b
+                    .iter()
+                    .any(|c| c.name == "_t" && c.value == "tok_b_active")
+            );
+            assert!(
+                main_cookies_b
+                    .iter()
+                    .any(|c| c.name == "_forum_session" && c.value == "sess_b_active")
+            );
+            assert!(
+                !main_cookies_b
+                    .iter()
+                    .any(|c| c.value.contains("tok_a_stale_after_switch")
+                        || c.value.contains("sess_a_stale_after_switch"))
+            );
+
+            // 验证所有通过 write_a_ok / write_a_race 发出的请求都只带 alice 的 Cookie，绝不混发 bob 的 tok_b_active
+            let reqs_alice = captured.lock().unwrap().clone();
+            assert!(
+                reqs_alice
+                    .iter()
+                    .all(|(_, hdr)| !hdr.contains("tok_b_active")),
+                "旧账号写客户端请求绝不得携带新账号 tok_b_active: {reqs_alice:?}"
+            );
+
+            // (c) 显式 bump_session_epoch 与跨站 switch_site_origin 后，旧写客户端或过期 epoch 创建的写客户端同样禁止回写主客户端
+            let epoch_b = client.active_session_epoch();
+            let write_b_bumped = client.pinned_write_client_for_session(epoch_b);
+            let bumped = client.bump_session_epoch();
+            assert_eq!(bumped, epoch_b + 1);
+            let write_b_stale_arg = client.pinned_write_client_for_session(epoch_b);
+            write_b_bumped.refresh_csrf_token().await.unwrap();
+            write_b_stale_arg.refresh_csrf_token().await.unwrap();
+            assert_eq!(
+                client.export_session(&None).csrf_token.as_deref(),
+                Some("csrf-b-active")
+            );
+
+            let write_b_site = client.pinned_write_client_for_current_session();
+            client.switch_site_origin(&other_site);
+            write_b_site.refresh_csrf_token().await.unwrap();
+            assert_eq!(client.current_origin(), other_site);
+            assert_eq!(client.export_session(&None).csrf_token, None);
 
             srv.abort();
         });
