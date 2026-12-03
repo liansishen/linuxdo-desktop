@@ -9,7 +9,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use anyhow::Context as _;
@@ -45,6 +45,7 @@ use linuxdo_core::{
     deeplink::{
         DeepLinkCommand, PrimaryInstanceGuard, build_notification_deeplink,
         build_notifications_panel_deeplink, parse_deeplink_command, register_hkcu_protocol,
+        session_scoped_data_path,
     },
     local_state::{
         AccountProfileSlot, LocalAppState, WindowStateMode, load_local_state_for_site,
@@ -67,13 +68,14 @@ use linuxdo_core::{
 use linuxdo_discourse::{
     AiChatMessage, AiCompletionRequest, BookmarkEntry, ChatChannelItem, ChatMessageItem,
     ComposerLengthKind, CurrentUser, DiscourseClient, DiscourseError, EcoOAuthPrepared,
-    EcoServiceKind, GroupItem, MessageBusEvent, MessageBusHandle, MyChatChannels,
-    NotificationAlertPayload, NotificationItem, PostPoll, PostReaction,
-    PostRevisionDetail, PreloadedSiteConfig, RateLimitConfig, ReadonlyPostSnapshot,
+    EcoServiceKind, GroupItem, MESSAGE_BUS_CURSOR_ESTABLISHED_CHANNEL, MessageBusEvent,
+    MessageBusHandle, MyChatChannels, NotificationAlertPayload, NotificationItem, PostPoll,
+    PostReaction, PostRevisionDetail, PreloadedSiteConfig, RateLimitConfig, ReadonlyPostSnapshot,
     ReadonlyTopicStreamSnapshot, SearchPostHit, SearchUserHit, SiteCategory, SiteInfo,
     SitePostLimits, TopPeriod, TopicDetailData, TopicFeedFilter, TopicListItem, TopicListPage,
     TopicPost, TrustLevelProgress, UserActionItem, UserBadgeItem, UserCardInfo, UserProfile,
-    UserSummaryStats, build_fallback_trust_level_progress, parse_notification_alert_payload,
+    UserSummaryStats, build_fallback_trust_level_progress,
+    parse_message_bus_cursor_established_payload, parse_notification_alert_payload,
     resolve_avatar_url, resolve_composer_min_length, resolve_topic_title_limits, spawn_message_bus,
 };
 use linuxdo_media::{DiskMediaCache, MediaCacheStats, is_avatar_media_url};
@@ -722,16 +724,32 @@ pub(crate) struct OrphanComposerCloseInput<'a> {
     pub can_auto_conditional_save: bool,
 }
 
-/// 同站切号过渡期在途聊天附件上传结算结果。
+/// 同站切号过渡期在途聊天附件上传结算结果（携带完整目标票据以便严格隔离回放）。
 #[derive(Clone)]
 pub(crate) struct ParkedChatUploadResult {
+    pub(crate) scope: UiWriteScopeSnapshot,
     pub(crate) is_thread: bool,
     pub(crate) op_id: u64,
     pub(crate) channel_id: Option<u64>,
     pub(crate) thread_id: Option<u64>,
+    pub(crate) target_gen: u64,
     pub(crate) upload_id: u64,
     pub(crate) original_filename: String,
     pub(crate) short_url: Option<String>,
+}
+
+/// 同站切号过渡期在途聊天发送成功结算回执（保留新编辑、仅按匹配原文与上传 ID 清理原提交内容）。
+#[derive(Clone)]
+pub(crate) struct ParkedChatSendSettlement {
+    pub(crate) op_id: u64,
+    pub(crate) is_thread: bool,
+    pub(crate) channel_id: Option<u64>,
+    pub(crate) thread_id: Option<u64>,
+    pub(crate) target_gen: u64,
+    pub(crate) sent_raw: String,
+    pub(crate) sent_upload_ids: Vec<u64>,
+    pub(crate) sent_msg: Option<ChatMessageItem>,
+    pub(crate) fetched_msgs: Vec<ChatMessageItem>,
 }
 
 /// 同站切号过渡期停放的原账号聊天写状态快照（仅当真正换号才释放旧界面归属，切号失败无损恢复）。
@@ -740,29 +758,46 @@ pub(crate) struct ParkedChatWriteSnapshot {
     pub(crate) sending: bool,
     pub(crate) sending_op_id: Option<u64>,
     pub(crate) sending_channel_id: Option<u64>,
+    pub(crate) active_send_snapshot: Option<(u64, u64, String, Vec<u64>)>,
     pub(crate) thread_sending: bool,
     pub(crate) thread_sending_op_id: Option<u64>,
     pub(crate) thread_sending_id: Option<u64>,
+    pub(crate) active_thread_send_snapshot: Option<(u64, u64, String, Vec<u64>)>,
     pub(crate) active_upload_ops: HashSet<u64>,
     pub(crate) active_thread_upload_ops: HashSet<u64>,
     pub(crate) channel_membership_in_flight: HashSet<u64>,
-    pub(crate) settled_channel_success: Option<(u64, Vec<ChatMessageItem>, Option<u64>)>,
-    pub(crate) settled_thread_success: Option<(u64, Vec<ChatMessageItem>, Option<u64>)>,
+    pub(crate) settled_channel_send: Option<ParkedChatSendSettlement>,
+    pub(crate) settled_thread_send: Option<ParkedChatSendSettlement>,
     pub(crate) settled_uploads: Vec<ParkedChatUploadResult>,
     pub(crate) settled_joined_channels: Vec<u64>,
     pub(crate) settled_left_channels: Vec<u64>,
     pub(crate) settled_errors: Vec<String>,
 }
 
-/// 同站切号过渡期停放的原账号资料面板写状态快照。
+/// 同站切号过渡期已成功发送的站内私信结算回执。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParkedPmSettlement {
+    pub(crate) op_id: u64,
+    pub(crate) write_epoch: u64,
+    pub(crate) target_username: String,
+    pub(crate) sent_title: String,
+    pub(crate) sent_body: String,
+    pub(crate) created_topic_id: Option<u64>,
+}
+
+/// 同站切号过渡期停放的原账号资料面板写状态快照（显式绑定停放时的写代次与目标用户名）。
 #[derive(Clone, Default)]
 pub(crate) struct ParkedProfileWriteSnapshot {
+    pub(crate) parked_write_epoch: u64,
+    pub(crate) parked_target_username: String,
     pub(crate) pm_submitting: bool,
     pub(crate) pm_sending_op_id: Option<u64>,
+    pub(crate) active_pm_snapshot: Option<(u64, String, String)>,
     pub(crate) group_action_in_flight: HashSet<u64>,
-    pub(crate) settled_pm_success_tid: Option<Option<u64>>,
-    pub(crate) settled_group_results: Vec<(u64, bool)>,
-    pub(crate) settled_badge_toggles: Vec<(u64, bool)>,
+    pub(crate) group_op_ids: HashMap<u64, u64>,
+    pub(crate) settled_pm_success: Option<ParkedPmSettlement>,
+    pub(crate) settled_group_results: Vec<(u64, u64, bool)>,
+    pub(crate) settled_badge_toggles: Vec<(u64, u64, bool)>,
 }
 
 /// 真实换号或切回同身份时按 `(site, uid)` 无损停放的编辑器正文、未决核对与在途提交。
@@ -825,7 +860,7 @@ enum DeeplinkVerifySlotState {
     },
 }
 
-/// 正常流程与关窗退出共享的 OAuth 兑换状态阶段。
+/// 正常流程与关窗退出共享的 OAuth 兑换状态阶段（严格区分未发出 / 在途 / 未知结果，杜绝重兑已消费 OTP）。
 #[derive(Clone)]
 enum OAuthRedeemPhase {
     WaitingBrowserCallback,
@@ -833,6 +868,7 @@ enum OAuthRedeemPhase {
     InFlightOnMain {
         wait_tx: Arc<tokio::sync::watch::Sender<Option<bool>>>,
     },
+    OutcomeUncertain,
 }
 
 #[derive(Clone)]
@@ -846,23 +882,191 @@ struct ActiveOAuthExchange {
     phase: OAuthRedeemPhase,
 }
 
-/// 尚未真正渲染展示给用户的在途通知深链（若未展示完即关窗或切走，严禁提前标读消未读）。
+/// 跨线程/后台/UI/关窗全路径共享的唯一单调凭据落盘序号分配器与文件临界区。
+#[derive(Default)]
+struct CredPersistSharedState {
+    next_seq: u64,
+    latest_op_by_site: HashMap<ForumSite, u64>,
+}
+
+#[derive(Default)]
+pub(crate) struct CredPersistCoordinator {
+    io_mutex: std::sync::Mutex<()>,
+    state: std::sync::Mutex<CredPersistSharedState>,
+}
+
+impl CredPersistCoordinator {
+    pub(crate) fn allocate_op_for_site(&self, site: ForumSite) -> u64 {
+        let Ok(mut st) = self.state.lock() else {
+            return 1;
+        };
+        st.next_seq = st.next_seq.wrapping_add(1).max(1);
+        let seq = st.next_seq;
+        st.latest_op_by_site.insert(site, seq);
+        seq
+    }
+
+    pub(crate) fn commit_session_if_latest(
+        &self,
+        site: ForumSite,
+        expected_op: u64,
+        sess: &PersistedSession,
+        slot_uname: Option<&str>,
+        clear_eco: bool,
+    ) -> anyhow::Result<bool> {
+        let _io_lock = self.io_mutex.lock();
+        let still_latest = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|st| st.latest_op_by_site.get(&site).copied())
+            == Some(expected_op);
+        if !still_latest {
+            return Ok(false);
+        }
+        if clear_eco {
+            let _ = delete_eco_cookies();
+        }
+        save_session_for_site(site, sess)?;
+        if let Some(uname) = slot_uname
+            && !uname.is_empty()
+            && let Err(err) = save_account_session_for_site(site, uname, sess)
+        {
+            warn!("同步多账号槽位会话失败: {err:#}");
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn clear_site_if_latest(
+        &self,
+        site: ForumSite,
+        expected_op: u64,
+    ) -> anyhow::Result<bool> {
+        let _io_lock = self.io_mutex.lock();
+        let still_latest = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|st| st.latest_op_by_site.get(&site).copied())
+            == Some(expected_op);
+        if !still_latest {
+            return Ok(false);
+        }
+        clear_session_for_site(site)?;
+        if site.supports_ld_ecosystem() {
+            let _ = delete_eco_cookies();
+        }
+        let _ = std::fs::remove_dir_all(webview2_user_data_dir_for_site(site));
+        Ok(true)
+    }
+
+    pub(crate) fn allocate_and_save_if_valid<F>(
+        &self,
+        site: ForumSite,
+        sess: &PersistedSession,
+        slot_uname: Option<&str>,
+        still_valid: F,
+    ) -> bool
+    where
+        F: FnOnce() -> bool,
+    {
+        let _io_lock = self.io_mutex.lock();
+        if !still_valid() {
+            return false;
+        }
+        // 在同一临界区内基于唯一分配器推进版本号并写盘，彻底避免 UI/Tokio 双计数器撞号与放锁后再写窗口
+        let allocated_op = self.allocate_op_for_site(site);
+        let still_latest = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|st| st.latest_op_by_site.get(&site).copied())
+            == Some(allocated_op);
+        if !still_latest {
+            return false;
+        }
+        if save_session_for_site(site, sess).is_err() {
+            return false;
+        }
+        if let Some(uname) = slot_uname
+            && !uname.is_empty()
+        {
+            let _ = save_account_session_for_site(site, uname, sess);
+        }
+        true
+    }
+}
+
+/// 启动与切站共用的单一原子冷启动所有权状态（彻底消除忙标志与操作代次分离卡死）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum BootstrapState {
+    #[default]
+    Idle,
+    SwitchingSitePendingBootstrap {
+        site: ForumSite,
+        switch_gen: u64,
+    },
+    InFlight {
+        op_gen: u64,
+    },
+}
+
+/// 实时流断层/缺正文补流重试状态（定时器票据与累积重试次数严格分离，防止每轮归零固定间隔死循环）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TopicStreamRetryState {
+    identity: SessionIdentityKey,
+    topic_id: u64,
+    attempts: u32,
+    timer_seq: Option<u64>,
+}
+
+/// 持久交接磁盘条目（绑定当前 Windows 登录会话文件，直至真正展示定位完成或明确终态才删除）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HandoffDeeplinkEntry {
+    pub id: String,
+    pub uri: String,
+    pub created_at: u64,
+}
+
+/// 排队等待站点切换、身份验证或执行的深链指令（可选关联持久交接条目 ID）。
+#[derive(Debug, Clone)]
+struct QueuedDeepLinkCommand {
+    cmd: DeepLinkCommand,
+    handoff_id: Option<String>,
+}
+
+/// 尚未真正展示并定位到用户面前的深链记录阶段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeepLinkDisplayStage {
+    PendingNav {
+        nav_gen: u64,
+    },
+    BackgroundLoading {
+        open_gen: u64,
+    },
+    DeferredActivation,
+    ReadyLayoutScroll,
+}
+
+/// 尚未真正渲染并完成布局定位给用户的深链通知/话题记录（覆盖无 `notification_id` 与多条并发深链）。
 #[derive(Clone)]
 struct PendingDeepLinkMarkReadOnDisplay {
+    display_id: u64,
     site: ForumSite,
     identity: SessionIdentityKey,
     topic_id: u64,
     post_number: Option<u32>,
     notification_id: Option<u64>,
     account_user_id: Option<u64>,
-    nav_gen: u64,
+    handoff_id: Option<String>,
+    stage: DeepLinkDisplayStage,
 }
 
-/// 真关窗或退出前托管到进程最外层 (`main.rs`) 执行的收尾载荷（避开 GPUI 200ms 退出限制）。
+/// 真关窗或退出前托管到进程最外层 (`main.rs`) 执行的收尾载荷（避开 GPUI 200ms 退出限制，先落盘交接并极速放锁）。
 pub(crate) struct ShutdownHandoffPayload {
     pub ready_oauth_redeems: Vec<(ForumSite, u64, String, Option<String>, PersistedSession)>,
     pub in_flight_oauth_waits: Vec<tokio::sync::watch::Receiver<Option<bool>>>,
-    pub handoff_deeplink_uris: Vec<String>,
+    pub handoff_entries: Vec<HandoffDeeplinkEntry>,
     pub site: ForumSite,
     pub local_state: LocalAppState,
     pub cookie_flush: Option<CookiePersistenceSnapshot>,
@@ -870,8 +1074,7 @@ pub(crate) struct ShutdownHandoffPayload {
     pub media_cache: Arc<DiskMediaCache>,
     pub proxy_opt: Option<String>,
     pub rate_cfg: RateLimitConfig,
-    pub cred_mutex: Arc<std::sync::Mutex<()>>,
-    pub latest_cred_op_by_site: Arc<std::sync::Mutex<HashMap<ForumSite, u64>>>,
+    pub cred_coordinator: Arc<CredPersistCoordinator>,
     pub active_auth_op_gen: Arc<AtomicU64>,
     pub active_site_slot: Arc<AtomicU64>,
     pub account_switch_flag: Arc<AtomicBool>,
@@ -1122,12 +1325,15 @@ pub(crate) struct ProfilePanelState {
     pub group_has_more: bool,
     pub group_action_in_flight: HashSet<u64>,
     pub group_op_ids: HashMap<u64, u64>,
+    pub badge_op_ids: HashMap<u64, u64>,
     pub trust_progress: Option<TrustLevelProgress>,
     pub trust_error: Option<String>,
     pub pm_sent_mode: bool,
     pub pm_composer_open: bool,
     pub pm_submitting: bool,
     pub pm_sending_op_id: Option<u64>,
+    pub active_pm_snapshot: Option<(u64, String, String)>,
+    pub pending_pm_clear_if_matches: Option<(u64, String, String)>,
     pub header_req_gen: u64,
     pub tab_req_gen: u64,
     pub write_epoch: u64,
@@ -1142,10 +1348,14 @@ impl ProfilePanelState {
 
     pub(crate) fn park_writes_for_switch(&mut self) -> ParkedProfileWriteSnapshot {
         ParkedProfileWriteSnapshot {
+            parked_write_epoch: self.write_epoch,
+            parked_target_username: self.target_username.clone(),
             pm_submitting: std::mem::take(&mut self.pm_submitting),
             pm_sending_op_id: self.pm_sending_op_id.take(),
+            active_pm_snapshot: self.active_pm_snapshot.take(),
             group_action_in_flight: std::mem::take(&mut self.group_action_in_flight),
-            settled_pm_success_tid: None,
+            group_op_ids: self.group_op_ids.clone(),
+            settled_pm_success: None,
             settled_group_results: Vec::new(),
             settled_badge_toggles: Vec::new(),
         }
@@ -1154,13 +1364,25 @@ impl ProfilePanelState {
     pub(crate) fn restore_writes_on_switch_abort(
         &mut self,
         snap: ParkedProfileWriteSnapshot,
-    ) -> Option<Option<u64>> {
+    ) -> Option<ParkedPmSettlement> {
+        let matches_target = self.write_epoch == snap.parked_write_epoch
+            && self.target_username.eq_ignore_ascii_case(&snap.parked_target_username);
+        if !matches_target {
+            return None;
+        }
         self.pm_submitting = snap.pm_submitting;
         self.pm_sending_op_id = snap.pm_sending_op_id;
+        self.active_pm_snapshot = snap.active_pm_snapshot;
         for gid in snap.group_action_in_flight {
             self.group_action_in_flight.insert(gid);
         }
-        for (gid, is_member) in snap.settled_group_results {
+        for (gid, op_id) in snap.group_op_ids {
+            self.group_op_ids.entry(gid).or_insert(op_id);
+        }
+        for (gid, expected_op_id, is_member) in snap.settled_group_results {
+            if self.group_op_ids.get(&gid).copied() == Some(expected_op_id) {
+                self.group_op_ids.remove(&gid);
+            }
             if let Some(grp) = self.groups.iter_mut().find(|g| g.id == gid)
                 && grp.is_member != is_member
             {
@@ -1172,12 +1394,15 @@ impl ProfilePanelState {
                 }
             }
         }
-        for (bid, featured) in snap.settled_badge_toggles {
-            if let Some(badge) = self.badges.iter_mut().find(|b| b.user_badge_id == bid) {
-                badge.is_favorite = featured;
+        for (bid, op_id, revert_fav) in snap.settled_badge_toggles {
+            if self.badge_op_ids.get(&bid).copied() == Some(op_id) {
+                self.badge_op_ids.remove(&bid);
+                if let Some(badge) = self.badges.iter_mut().find(|b| b.user_badge_id == bid) {
+                    badge.is_favorite = revert_fav;
+                }
             }
         }
-        snap.settled_pm_success_tid
+        snap.settled_pm_success
     }
 
     #[allow(dead_code)]
@@ -1185,8 +1410,10 @@ impl ProfilePanelState {
         self.write_epoch = self.write_epoch.wrapping_add(1);
         self.group_action_in_flight.clear();
         self.group_op_ids.clear();
+        self.badge_op_ids.clear();
         self.pm_submitting = false;
         self.pm_sending_op_id = None;
+        self.active_pm_snapshot = None;
     }
 
     pub(crate) fn reset_for_handoff(&mut self) {
@@ -1220,6 +1447,8 @@ pub(crate) struct ChatOverlayState {
     pub sending: bool,
     pub sending_op_id: Option<u64>,
     pub sending_channel_id: Option<u64>,
+    pub active_send_snapshot: Option<(u64, u64, String, Vec<u64>)>,
+    pub pending_input_clear_if_matches: Option<(u64, String)>,
     pub reply_to: Option<(u64, String, String)>,
     pub req_gen: u64,
     pub channels_req_gen: u64,
@@ -1241,6 +1470,8 @@ pub(crate) struct ChatOverlayState {
     pub thread_sending: bool,
     pub thread_sending_op_id: Option<u64>,
     pub thread_sending_id: Option<u64>,
+    pub active_thread_send_snapshot: Option<(u64, u64, String, Vec<u64>)>,
+    pub pending_thread_input_clear_if_matches: Option<(u64, String)>,
     pub thread_req_gen: u64,
     pub pending_uploads: Vec<(u64, String, Option<String>)>,
     pub uploading_count: usize,
@@ -1271,14 +1502,16 @@ impl ChatOverlayState {
             sending: std::mem::take(&mut self.sending),
             sending_op_id: self.sending_op_id.take(),
             sending_channel_id: self.sending_channel_id.take(),
+            active_send_snapshot: self.active_send_snapshot.take(),
             thread_sending: std::mem::take(&mut self.thread_sending),
             thread_sending_op_id: self.thread_sending_op_id.take(),
             thread_sending_id: self.thread_sending_id.take(),
+            active_thread_send_snapshot: self.active_thread_send_snapshot.take(),
             active_upload_ops: std::mem::take(&mut self.active_upload_ops),
             active_thread_upload_ops: std::mem::take(&mut self.active_thread_upload_ops),
             channel_membership_in_flight: std::mem::take(&mut self.channel_membership_in_flight),
-            settled_channel_success: None,
-            settled_thread_success: None,
+            settled_channel_send: None,
+            settled_thread_send: None,
             settled_uploads: Vec::new(),
             settled_joined_channels: Vec::new(),
             settled_left_channels: Vec::new(),
@@ -1296,9 +1529,11 @@ impl ChatOverlayState {
         self.sending = snap.sending;
         self.sending_op_id = snap.sending_op_id;
         self.sending_channel_id = snap.sending_channel_id;
+        self.active_send_snapshot = snap.active_send_snapshot.clone();
         self.thread_sending = snap.thread_sending;
         self.thread_sending_op_id = snap.thread_sending_op_id;
         self.thread_sending_id = snap.thread_sending_id;
+        self.active_thread_send_snapshot = snap.active_thread_send_snapshot.clone();
         for op_id in &snap.active_upload_ops {
             self.active_upload_ops.insert(*op_id);
         }
@@ -1319,9 +1554,11 @@ impl ChatOverlayState {
         self.sending = false;
         self.sending_op_id = None;
         self.sending_channel_id = None;
+        self.active_send_snapshot = None;
         self.thread_sending = false;
         self.thread_sending_op_id = None;
         self.thread_sending_id = None;
+        self.active_thread_send_snapshot = None;
         self.thread_loading = false;
         self.uploading_count = 0;
         self.active_upload_ops.clear();
@@ -1424,6 +1661,9 @@ pub(crate) struct ActiveTopicDetail {
     pub reported_read_posts: HashSet<u32>,
     pub owner_identity: Option<SessionIdentityKey>,
     pub pending_realtime_tail_post_number: Option<u32>,
+    pub pending_realtime_missing_post: bool,
+    pub realtime_appended_stream_ids: Vec<u64>,
+    pub realtime_stream_version: u64,
 }
 
 impl ActiveTopicDetail {
@@ -1464,7 +1704,14 @@ impl ActiveTopicDetail {
             reported_read_posts,
             owner_identity,
             pending_realtime_tail_post_number: None,
+            pending_realtime_missing_post: false,
+            realtime_appended_stream_ids: Vec::new(),
+            realtime_stream_version: 0,
         }
+    }
+
+    pub(crate) fn has_pending_realtime_gap(&self) -> bool {
+        self.pending_realtime_tail_post_number.is_some() || self.pending_realtime_missing_post
     }
 
     fn append_posts(&mut self, new_posts: Vec<TopicPost>, site_origin: &str) {
@@ -1493,6 +1740,10 @@ impl ActiveTopicDetail {
             self.loaded_post_ids.insert(post_id);
             if !self.data.stream_post_ids.contains(&post_id) {
                 self.data.stream_post_ids.push(post_id);
+                if !self.realtime_appended_stream_ids.contains(&post_id) {
+                    self.realtime_appended_stream_ids.push(post_id);
+                }
+                self.realtime_stream_version = self.realtime_stream_version.wrapping_add(1);
             }
             self.rendered_posts.push(new_rendered);
             self.rendered_posts.sort_by_key(|r| r.post.post_number);
@@ -1592,6 +1843,10 @@ impl ActiveTopicDetail {
                 for post in &deferred_new {
                     if !self.data.stream_post_ids.contains(&post.id) {
                         self.data.stream_post_ids.push(post.id);
+                        if !self.realtime_appended_stream_ids.contains(&post.id) {
+                            self.realtime_appended_stream_ids.push(post.id);
+                        }
+                        self.realtime_stream_version = self.realtime_stream_version.wrapping_add(1);
                     }
                 }
             } else {
@@ -1777,6 +2032,21 @@ impl ActiveTopicDetail {
             return;
         }
 
+        // Discourse 大主题合法省略完整 stream，下发 isMegaTopic 与 stream_last_id（lastId）；若流尾 ID 已到达且低于 pending 即确认原尾楼已删
+        if can_clear_deleted_tail
+            && fresh.is_mega_topic
+            && server_visible_tail_no < pending
+            && fresh.stream_last_id.is_some_and(|tail_id| {
+                self.loaded_post_ids.contains(&tail_id)
+                    || fresh.posts.iter().any(|p| p.id == tail_id)
+            })
+        {
+            self.data.highest_post_number = server_visible_tail_no.max(max_loaded_no);
+            self.data.posts_count = fresh.posts_count.max(self.rendered_posts.len() as u32);
+            self.pending_realtime_tail_post_number = None;
+            return;
+        }
+
         // 定向响应缺流 ID 或遇中间断层跳过插帖时，严禁提前清尾标，继续向上记录需要追平的最高尾号
         if server_visible_tail_no > pending {
             self.pending_realtime_tail_post_number = Some(server_visible_tail_no);
@@ -1785,6 +2055,8 @@ impl ActiveTopicDetail {
 
     fn replace_loaded_window(&mut self, mut fresh: TopicDetailData, site_origin: &str) {
         merge_topic_detail_metadata(&mut self.data, &fresh);
+        self.realtime_appended_stream_ids
+            .retain(|id| !self.data.stream_post_ids.contains(id));
         fresh.posts.sort_by_key(|p| p.post_number);
         let mut loaded_post_ids = HashSet::with_capacity(fresh.posts.len());
         let rendered_posts: Vec<RenderedPost> = fresh
@@ -1810,6 +2082,38 @@ impl ActiveTopicDetail {
         self.reconcile_pending_realtime_tail_with_fresh(&fresh_copy, true);
     }
 
+    /// 合并并发请求期间实时总线追加到分页流的未确认 ID，避免迟到的详情快照静默抹除新到楼层 ID。
+    pub(crate) fn merge_snapshot_preserving_recent_realtime(
+        &mut self,
+        fresh: &TopicDetailData,
+        pre_req_realtime_ids: Option<&HashSet<u64>>,
+    ) -> bool {
+        let mut preserved_ids = Vec::new();
+        for &rt_id in &self.realtime_appended_stream_ids {
+            let arrived_during_req = pre_req_realtime_ids
+                .is_none_or(|pre| !pre.contains(&rt_id));
+            if arrived_during_req && !fresh.stream_post_ids.contains(&rt_id) {
+                preserved_ids.push(rt_id);
+            }
+        }
+        merge_topic_detail_metadata(&mut self.data, fresh);
+        let mut appended_unconfirmed = false;
+        if !preserved_ids.is_empty() && !self.data.stream_post_ids.is_empty() {
+            for id in preserved_ids {
+                if !self.data.stream_post_ids.contains(&id) {
+                    self.data.stream_post_ids.push(id);
+                    appended_unconfirmed = true;
+                }
+            }
+            let total_ids = self.data.stream_post_ids.len() as u32;
+            self.data.posts_count = self.data.posts_count.max(total_ids);
+            if appended_unconfirmed {
+                self.pending_realtime_missing_post = true;
+            }
+        }
+        appended_unconfirmed
+    }
+
     /// 合并定向跳楼响应：相邻或重叠时直接合并，若跨越未加载区段则切换至连续目标阅读窗口以保留上下分页能力。
     pub(crate) fn apply_jump_window(&mut self, fresh: TopicDetailData, site_origin: &str) {
         merge_topic_detail_metadata(&mut self.data, &fresh);
@@ -1822,13 +2126,23 @@ impl ActiveTopicDetail {
         }
     }
 
-    /// 合并后台尾部增量同步：保持当前窗口连续性；若新窗口与当前已载区段存在断层则仅刷新流元数据而不制造中段空洞。
+    /// 合并后台尾部增量同步：保持当前窗口连续性并保留并发实时新到达的流 ID；若存在断层则仅刷新流元数据。
+    #[cfg(test)]
     pub(crate) fn apply_background_tail_sync(
         &mut self,
         fresh: &TopicDetailData,
         site_origin: &str,
     ) -> usize {
-        merge_topic_detail_metadata(&mut self.data, fresh);
+        self.apply_background_tail_sync_with_pre_ids(fresh, None, site_origin)
+    }
+
+    pub(crate) fn apply_background_tail_sync_with_pre_ids(
+        &mut self,
+        fresh: &TopicDetailData,
+        pre_req_realtime_ids: Option<&HashSet<u64>>,
+        site_origin: &str,
+    ) -> usize {
+        let preserved = self.merge_snapshot_preserving_recent_realtime(fresh, pre_req_realtime_ids);
         self.last_synced_at = Instant::now();
         if self.would_create_stream_gap_with(&fresh.posts) {
             self.reconcile_pending_realtime_tail_with_fresh(fresh, true);
@@ -1837,6 +2151,18 @@ impl ActiveTopicDetail {
         let before_len = self.rendered_posts.len();
         self.append_posts(fresh.posts.clone(), site_origin);
         self.reconcile_pending_realtime_tail_with_fresh(fresh, true);
+        if !preserved && self.pending_realtime_tail_post_number.is_none() {
+            let covers_stream_tail = if fresh.is_mega_topic {
+                fresh
+                    .stream_last_id
+                    .is_some_and(|lid| self.loaded_post_ids.contains(&lid))
+            } else {
+                !fresh.stream_post_ids.is_empty() && self.later_remaining_count() == 0
+            };
+            if covers_stream_tail {
+                self.pending_realtime_missing_post = false;
+            }
+        }
         self.rendered_posts.len().saturating_sub(before_len)
     }
 
@@ -1861,6 +2187,10 @@ pub(crate) fn merge_topic_detail_metadata(target: &mut TopicDetailData, fresh: &
     }
     target.posts_count = target.posts_count.max(fresh.posts_count);
     target.highest_post_number = target.highest_post_number.max(fresh.highest_post_number);
+    target.is_mega_topic |= fresh.is_mega_topic;
+    if fresh.stream_last_id.is_some() {
+        target.stream_last_id = fresh.stream_last_id;
+    }
     if !fresh.stream_post_ids.is_empty() {
         // 允许服务端删帖或可见性变更导致的新权威流缩短，并清理不再存在于权威流里的失效已载计数依赖
         target.stream_post_ids = fresh.stream_post_ids.clone();
@@ -1875,6 +2205,16 @@ pub(crate) fn merge_topic_detail_metadata(target: &mut TopicDetailData, fresh: &
                 .max(fresh.posts.iter().map(|p| p.post_number).max().unwrap_or(0));
             target.posts_count = fresh.posts_count;
         }
+    } else if fresh.is_mega_topic
+        && !fresh.posts.is_empty()
+        && fresh
+            .stream_last_id
+            .is_some_and(|tail_id| fresh.posts.iter().any(|p| p.id == tail_id))
+    {
+        target.highest_post_number = fresh
+            .highest_post_number
+            .max(fresh.posts.iter().map(|p| p.post_number).max().unwrap_or(0));
+        target.posts_count = fresh.posts_count;
     }
     if target.created_by_user_id.is_none() && fresh.created_by_user_id.is_some() {
         target.created_by_user_id = fresh.created_by_user_id;
@@ -2360,27 +2700,25 @@ pub(crate) fn evaluate_orphan_composer_close(
     if !should_close_composer_for_tabs(input.mode, input.open_tabs) {
         return OrphanComposerCloseDecision::NotOrphaned;
     }
-    if !input.has_non_empty_content
-        || (!input.is_submitting && !input.is_uploading && input.matches_saved_fingerprint)
-    {
-        return OrphanComposerCloseDecision::CloseNow;
-    }
     if input.is_submitting || input.is_uploading {
         return OrphanComposerCloseDecision::KeepRetained {
             try_save_first: false,
             reason: "当前回复正在发送或上传附件，已保留编辑器防止关闭标签丢失内容",
         };
     }
-    if matches!(input.mode, ComposerMode::EditPost { .. }) {
-        return OrphanComposerCloseDecision::KeepRetained {
-            try_save_first: false,
-            reason: "当前楼层编辑正文尚未提交保存，已保留编辑器避免丢失修改",
-        };
-    }
     if input.has_in_flight_draft_op_for_key {
         return OrphanComposerCloseDecision::KeepRetained {
             try_save_first: false,
             reason: "同草稿键正处于发送或草稿同步占用中，已保留可恢复编辑器以防丢失本地修改",
+        };
+    }
+    if !input.has_non_empty_content || input.matches_saved_fingerprint {
+        return OrphanComposerCloseDecision::CloseNow;
+    }
+    if matches!(input.mode, ComposerMode::EditPost { .. }) {
+        return OrphanComposerCloseDecision::KeepRetained {
+            try_save_first: false,
+            reason: "当前楼层编辑正文尚未提交保存，已保留编辑器避免丢失修改",
         };
     }
     if !input.auto_save_enabled {
@@ -2402,24 +2740,29 @@ pub(crate) fn evaluate_orphan_composer_close(
 }
 
 fn pending_handoff_deeplinks_path() -> std::path::PathBuf {
-    app_data_dir().join("pending_handoff_deeplinks.json")
+    session_scoped_data_path("pending_handoff_deeplinks", "json")
 }
 
-fn save_pending_handoff_deeplinks_to(path: &std::path::Path, uris: &[String]) {
-    if uris.is_empty() {
+fn save_handoff_entries_to(path: &std::path::Path, entries: &[HandoffDeeplinkEntry]) {
+    if entries.is_empty() {
         let _ = std::fs::remove_file(path);
         return;
     }
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let json_entries: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|e| {
+            serde_json::json!({
+                "id": e.id,
+                "uri": e.uri,
+                "created_at": e.created_at,
+            })
+        })
+        .collect();
     let payload = serde_json::json!({
-        "created_at": now_secs,
-        "uris": uris,
+        "entries": json_entries,
     });
     if let Ok(bytes) = serde_json::to_vec_pretty(&payload) {
         let tmp = path.with_extension("json.tmp");
@@ -2435,42 +2778,97 @@ fn save_pending_handoff_deeplinks_to(path: &std::path::Path, uris: &[String]) {
     }
 }
 
-fn save_pending_handoff_deeplinks(uris: &[String]) {
-    let path = pending_handoff_deeplinks_path();
-    save_pending_handoff_deeplinks_to(&path, uris);
-}
-
-fn take_valid_pending_handoff_deeplinks_from(
-    path: &std::path::Path,
-    max_age_secs: u64,
-) -> Vec<String> {
+fn load_handoff_entries_from(path: &std::path::Path) -> Vec<HandoffDeeplinkEntry> {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
-    let _ = std::fs::remove_file(path);
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
         return Vec::new();
     };
-    let created_at = val.get("created_at").and_then(|v| v.as_u64()).unwrap_or(0);
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    if created_at == 0 || now_secs.saturating_sub(created_at) > max_age_secs {
-        return Vec::new();
+    if let Some(arr) = val.get("entries").and_then(|v| v.as_array()) {
+        return arr
+            .iter()
+            .filter_map(|item| {
+                let id = item.get("id").and_then(|v| v.as_str())?.trim().to_string();
+                let uri = item.get("uri").and_then(|v| v.as_str())?.to_string();
+                if id.is_empty() || parse_deeplink_command(&uri).is_err() {
+                    return None;
+                }
+                let created_at = item.get("created_at").and_then(|v| v.as_u64()).unwrap_or(0);
+                Some(HandoffDeeplinkEntry {
+                    id,
+                    uri,
+                    created_at,
+                })
+            })
+            .collect();
     }
+    // 兼容旧版数组结构（仅保留合法深链，且不再在读取时删除原文件，也不再受限于 180s 短 TTL）
+    let created_at = val.get("created_at").and_then(|v| v.as_u64()).unwrap_or(0);
     val.get("uris")
         .and_then(|v| v.as_array())
         .into_iter()
         .flatten()
-        .filter_map(|item| item.as_str().map(str::to_string))
-        .filter(|uri| parse_deeplink_command(uri).is_ok())
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            let uri = item.as_str()?.to_string();
+            parse_deeplink_command(&uri).ok()?;
+            Some(HandoffDeeplinkEntry {
+                id: format!("legacy-{created_at}-{idx}"),
+                uri,
+                created_at,
+            })
+        })
         .collect()
 }
 
-fn take_valid_pending_handoff_deeplinks(max_age_secs: u64) -> Vec<String> {
+fn acknowledge_handoff_deeplink_from(path: &std::path::Path, entry_id: &str) {
+    if entry_id.is_empty() {
+        return;
+    }
+    let mut entries = load_handoff_entries_from(path);
+    let before = entries.len();
+    entries.retain(|e| e.id != entry_id);
+    if entries.len() != before {
+        save_handoff_entries_to(path, &entries);
+    }
+}
+
+fn save_handoff_entries_merging_disk(path: &std::path::Path, incoming: &[HandoffDeeplinkEntry]) {
+    let mut merged = load_handoff_entries_from(path);
+    for entry in incoming {
+        if !merged
+            .iter()
+            .any(|e| e.id == entry.id || e.uri == entry.uri)
+        {
+            merged.push(entry.clone());
+        }
+    }
+    save_handoff_entries_to(path, &merged);
+}
+
+fn load_pending_handoff_deeplinks() -> Vec<HandoffDeeplinkEntry> {
     let path = pending_handoff_deeplinks_path();
-    take_valid_pending_handoff_deeplinks_from(&path, max_age_secs)
+    load_handoff_entries_from(&path)
+}
+
+fn acknowledge_handoff_deeplink(entry_id: &str) {
+    let path = pending_handoff_deeplinks_path();
+    acknowledge_handoff_deeplink_from(&path, entry_id);
+}
+
+/// 关窗期间先于释放单实例锁执行的极速持久化交接阶段（仅写入会话隔离的未展示深链文件，绝不阻塞新实例接管）。
+pub(crate) fn flush_shutdown_deeplinks_before_lock_release(handoff_handle: &ShutdownHandoffHandle) {
+    let entries_opt = handoff_handle.lock().ok().and_then(|mut slot| {
+        slot.as_mut()
+            .map(|payload| std::mem::take(&mut payload.handoff_entries))
+    });
+    if let Some(entries) = entries_opt
+        && !entries.is_empty()
+    {
+        let path = pending_handoff_deeplinks_path();
+        save_handoff_entries_merging_disk(&path, &entries);
+    }
 }
 
 fn forum_site_code(site: ForumSite) -> u64 {
@@ -2480,7 +2878,7 @@ fn forum_site_code(site: ForumSite) -> u64 {
     }
 }
 
-/// 在 GPUI 事件循环退出后、进程返回前于 `main.rs` 阻塞执行停机收尾载荷（避开 GPUI 200ms 强杀，确保 OAuth 落盘与本地安全持久化完成）。
+/// 在主实例锁已释放后、进程返回前于 `main.rs` 阻塞执行其余停机收尾载荷（OAuth 落盘、安全持久化与清缓存，绝不占用接管预算）。
 pub(crate) fn execute_shutdown_handoff(
     tokio_rt: &Arc<Runtime>,
     handoff_handle: &ShutdownHandoffHandle,
@@ -2492,11 +2890,16 @@ pub(crate) fn execute_shutdown_handoff(
         return;
     }
 
+    // 兜底写入（正常路径已在 main.rs 放锁前完成）
+    if !payload.handoff_entries.is_empty() {
+        let path = pending_handoff_deeplinks_path();
+        save_handoff_entries_merging_disk(&path, &payload.handoff_entries);
+    }
+
     let site = payload.site;
     let proxy_opt = payload.proxy_opt.clone();
     let rate_cfg = payload.rate_cfg;
-    let cred_mutex = Arc::clone(&payload.cred_mutex);
-    let latest_ops = Arc::clone(&payload.latest_cred_op_by_site);
+    let cred_coordinator = Arc::clone(&payload.cred_coordinator);
     let active_auth_op_gen = Arc::clone(&payload.active_auth_op_gen);
     let active_site_slot = Arc::clone(&payload.active_site_slot);
     let account_switch_flag = Arc::clone(&payload.account_switch_flag);
@@ -2532,35 +2935,21 @@ pub(crate) fn execute_shutdown_handoff(
                         if let Some(key) = api_key {
                             let _ = staging.revoke_user_api_key(&key).await;
                         }
-                        if active_auth_op_gen.load(Ordering::SeqCst) != expected_op_gen
-                            || active_site_slot.load(Ordering::SeqCst)
-                                != forum_site_code(oauth_site)
-                            || account_switch_flag.load(Ordering::SeqCst)
-                        {
-                            continue;
-                        }
                         if let Some(user) = user_opt {
                             let next_sess = staging.export_session(&Some(user.clone()));
                             let uname = user.username.clone();
-                            let _io_lock = cred_mutex.lock();
-                            if active_auth_op_gen.load(Ordering::SeqCst) != expected_op_gen
-                                || account_switch_flag.load(Ordering::SeqCst)
-                            {
-                                continue;
-                            }
-                            if let Ok(mut ops) = latest_ops.lock() {
-                                let next_op = ops
-                                    .get(&oauth_site)
-                                    .copied()
-                                    .unwrap_or(0)
-                                    .wrapping_add(1)
-                                    .max(1);
-                                ops.insert(oauth_site, next_op);
-                            }
-                            if save_session_for_site(oauth_site, &next_sess).is_ok() {
-                                let _ = save_account_session_for_site(
-                                    oauth_site, &uname, &next_sess,
-                                );
+                            let saved = cred_coordinator.allocate_and_save_if_valid(
+                                oauth_site,
+                                &next_sess,
+                                Some(&uname),
+                                || {
+                                    active_auth_op_gen.load(Ordering::SeqCst) == expected_op_gen
+                                        && active_site_slot.load(Ordering::SeqCst)
+                                            == forum_site_code(oauth_site)
+                                        && !account_switch_flag.load(Ordering::SeqCst)
+                                },
+                            );
+                            if saved {
                                 saved_oauth_accounts.push((oauth_site, uname));
                             }
                         }
@@ -2579,28 +2968,26 @@ pub(crate) fn execute_shutdown_handoff(
         payload.local_state.active_account = Some(uname);
     }
 
-    save_pending_handoff_deeplinks(&payload.handoff_deeplink_uris);
-
     if let Some(snap) = payload.cookie_flush {
         if let Some((sess, slot_uname)) = snap.session_opt {
-            let can_save = if let Some(cred_op) = snap.cred_op {
-                let _io_lock = snap.cred_mutex.lock();
-                snap.latest_cred_op_by_site
-                    .lock()
-                    .ok()
-                    .and_then(|m| m.get(&snap.site).copied())
-                    == Some(cred_op)
+            let commit_res = if let Some(cred_op) = snap.cred_op {
+                snap.cred_coordinator.commit_session_if_latest(
+                    snap.site,
+                    cred_op,
+                    &sess,
+                    slot_uname.as_deref(),
+                    false,
+                )
             } else {
-                true
+                Ok(snap.cred_coordinator.allocate_and_save_if_valid(
+                    snap.site,
+                    &sess,
+                    slot_uname.as_deref(),
+                    || true,
+                ))
             };
-            if can_save {
-                if let Err(err) = save_session_for_site(snap.site, &sess) {
-                    warn!("退出前兜底保存主站会话失败: {err:#}");
-                } else if let Some(uname) = slot_uname
-                    && let Err(err) = save_account_session_for_site(snap.site, &uname, &sess)
-                {
-                    warn!("退出前同步多账号槽位会话失败: {err:#}");
-                }
+            if let Err(err) = commit_res {
+                warn!("退出前兜底保存主站会话失败: {err:#}");
             }
         }
         if snap.site.supports_ld_ecosystem()
@@ -3487,8 +3874,7 @@ pub(crate) struct CookiePersistenceSnapshot {
     eco_ver: u64,
     auth_op_gen: u64,
     cred_op: Option<u64>,
-    cred_mutex: Arc<std::sync::Mutex<()>>,
-    latest_cred_op_by_site: Arc<std::sync::Mutex<HashMap<ForumSite, u64>>>,
+    cred_coordinator: Arc<CredPersistCoordinator>,
     session_opt: Option<(PersistedSession, Option<String>)>,
     eco_opt: Option<Vec<StoredCookie>>,
 }
@@ -3887,13 +4273,12 @@ pub struct WorkspaceView {
     pub(crate) account_switch_in_flight: bool,
     pub(crate) parked_switch_state: Option<ParkedSwitchComposerState>,
     parked_identity_work: HashMap<(ForumSite, Option<u64>), ParkedIdentityComposerWork>,
-    cred_persist_mutex: Arc<std::sync::Mutex<()>>,
-    latest_cred_op_by_site: Arc<std::sync::Mutex<HashMap<ForumSite, u64>>>,
-    cred_op_seq: u64,
+    restored_submission_routes: HashMap<(ForumSite, u64, Option<u64>, u64), u64>,
+    cred_coordinator: Arc<CredPersistCoordinator>,
     auth_session_verify_gen: u64,
     auth_verify_in_flight: bool,
     startup_credentials_loaded: bool,
-    active_bootstrap_op_gen: Option<u64>,
+    bootstrap_state: BootstrapState,
     deeplink_recheck_attempts: u32,
     deeplink_verify_slot: DeeplinkVerifySlotState,
     deeplink_verify_timer_seq: u64,
@@ -3901,8 +4286,9 @@ pub struct WorkspaceView {
     deeplink_inbox: Arc<DeeplinkInbox>,
     primary_instance_guard: Option<Arc<PrimaryInstanceGuard>>,
     shutdown_handoff: ShutdownHandoffHandle,
-    in_flight_deeplink_nav: Option<PendingDeepLinkMarkReadOnDisplay>,
-    bg_deeplink_mark_reads: HashMap<u64, PendingDeepLinkMarkReadOnDisplay>,
+    deeplink_display_seq: u64,
+    pending_deeplink_displays: Vec<PendingDeepLinkMarkReadOnDisplay>,
+    handoff_entry_seq: u64,
     pending_composer_inputs_sync: Option<(u64, String, String, String)>,
     pub(crate) user_card_req_seq: u64,
     pub(crate) post_revision_req_seq: u64,
@@ -3966,11 +4352,15 @@ pub struct WorkspaceView {
     pub(crate) auth_in_flight: bool,
     pub(crate) oauth_waiting: bool,
     active_oauth: Option<ActiveOAuthExchange>,
-    shared_key_retry_state: Option<(ForumSite, u64, u64, u32)>,
+    shared_key_retry_state: Option<(ForumSite, u64, u64, u64, u32)>,
     shared_key_retry_seq: u64,
-    handoff_notif_backfill_pending: Option<(ForumSite, u64, u64, Instant)>,
-    pending_topic_stream_retry: Option<(SessionIdentityKey, u64, u32)>,
+    handoff_notif_backfill_pending: Option<(ForumSite, u64, u64, u64, Instant)>,
+    handoff_notif_backfill_retry_state: Option<(ForumSite, u64, u64, u64, Instant, u32, u64)>,
+    handoff_notif_backfill_seq: u64,
+    pending_topic_stream_retry: Option<TopicStreamRetryState>,
+    stream_retry_timer_seq: u64,
     pub(crate) last_persisted_auth_cookie_ver: u64,
+    last_observed_core_auth_ver: u64,
     pub(crate) last_persisted_eco_cookie_ver: u64,
     pub(crate) last_failed_eco_cookie_ver: u64,
     last_rate_limit_toast_at: Option<Instant>,
@@ -3987,8 +4377,7 @@ pub struct WorkspaceView {
     pub(crate) cf_anim_phase: u8,
     pending_cf_retry_topics: bool,
     pending_cf_retry_topic: Option<PendingTopicNavigationRetry>,
-    bootstrap_in_flight: bool,
-    pending_deeplink_commands: VecDeque<DeepLinkCommand>,
+    pending_deeplink_commands: VecDeque<QueuedDeepLinkCommand>,
     last_alert_toast_at: Option<Instant>,
     recent_alert_notif_ids: VecDeque<(u64, Instant)>,
     recent_alert_targets: VecDeque<(RecentAlertTarget, Instant)>,
@@ -4491,13 +4880,12 @@ impl WorkspaceView {
             account_switch_in_flight: false,
             parked_switch_state: None,
             parked_identity_work: HashMap::new(),
-            cred_persist_mutex: Arc::new(std::sync::Mutex::new(())),
-            latest_cred_op_by_site: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            cred_op_seq: 0,
+            restored_submission_routes: HashMap::new(),
+            cred_coordinator: Arc::new(CredPersistCoordinator::default()),
             auth_session_verify_gen: 0,
             auth_verify_in_flight: false,
             startup_credentials_loaded: false,
-            active_bootstrap_op_gen: None,
+            bootstrap_state: BootstrapState::Idle,
             deeplink_recheck_attempts: 0,
             deeplink_verify_slot: DeeplinkVerifySlotState::Idle,
             deeplink_verify_timer_seq: 0,
@@ -4505,8 +4893,9 @@ impl WorkspaceView {
             deeplink_inbox,
             primary_instance_guard,
             shutdown_handoff,
-            in_flight_deeplink_nav: None,
-            bg_deeplink_mark_reads: HashMap::new(),
+            deeplink_display_seq: 0,
+            pending_deeplink_displays: Vec::new(),
+            handoff_entry_seq: 0,
             pending_composer_inputs_sync: None,
             user_card_req_seq: 0,
             post_revision_req_seq: 0,
@@ -4572,8 +4961,12 @@ impl WorkspaceView {
             shared_key_retry_state: None,
             shared_key_retry_seq: 0,
             handoff_notif_backfill_pending: None,
+            handoff_notif_backfill_retry_state: None,
+            handoff_notif_backfill_seq: 0,
             pending_topic_stream_retry: None,
+            stream_retry_timer_seq: 0,
             last_persisted_auth_cookie_ver: 0,
+            last_observed_core_auth_ver: 0,
             last_persisted_eco_cookie_ver: 0,
             last_failed_eco_cookie_ver: 0,
             last_rate_limit_toast_at: None,
@@ -4590,7 +4983,6 @@ impl WorkspaceView {
             cf_anim_phase: 0,
             pending_cf_retry_topics: false,
             pending_cf_retry_topic: None,
-            bootstrap_in_flight: false,
             pending_deeplink_commands: VecDeque::new(),
             last_alert_toast_at: None,
             recent_alert_notif_ids: VecDeque::new(),
@@ -4795,9 +5187,12 @@ impl WorkspaceView {
         if let Some(rx) = deeplink_wake_rx {
             view.listen_deeplink_callbacks(rx, cx);
         }
-        for uri in take_valid_pending_handoff_deeplinks(180) {
-            if let Ok(cmd) = parse_deeplink_command(&uri) {
-                view.pending_deeplink_commands.push_back(cmd);
+        for entry in load_pending_handoff_deeplinks() {
+            if let Ok(cmd) = parse_deeplink_command(&entry.uri) {
+                view.pending_deeplink_commands.push_back(QueuedDeepLinkCommand {
+                    cmd,
+                    handoff_id: Some(entry.id),
+                });
             }
         }
         view.listen_message_bus_events(mb_rx, cx);
@@ -4848,8 +5243,12 @@ impl WorkspaceView {
         self.credential_epoch
     }
 
+    fn is_bootstrap_in_flight(&self) -> bool {
+        !matches!(self.bootstrap_state, BootstrapState::Idle)
+    }
+
     fn has_committable_bootstrap(&self) -> bool {
-        self.bootstrap_in_flight && self.active_bootstrap_op_gen == Some(self.auth_op_gen)
+        matches!(self.bootstrap_state, BootstrapState::InFlight { op_gen } if op_gen == self.auth_op_gen)
     }
 
     fn populate_shutdown_handoff_payload(&mut self) {
@@ -4875,7 +5274,7 @@ impl WorkspaceView {
                 *slot = Some(ShutdownHandoffPayload {
                     ready_oauth_redeems: Vec::new(),
                     in_flight_oauth_waits: Vec::new(),
-                    handoff_deeplink_uris: Vec::new(),
+                    handoff_entries: Vec::new(),
                     site,
                     local_state: layout_snapshot,
                     cookie_flush,
@@ -4883,8 +5282,7 @@ impl WorkspaceView {
                     media_cache: Arc::clone(&self.media_cache),
                     proxy_opt,
                     rate_cfg,
-                    cred_mutex: Arc::clone(&self.cred_persist_mutex),
-                    latest_cred_op_by_site: Arc::clone(&self.latest_cred_op_by_site),
+                    cred_coordinator: Arc::clone(&self.cred_coordinator),
                     active_auth_op_gen: Arc::clone(&self.shared_auth_op_gen),
                     active_site_slot: Arc::clone(&self.shared_active_site_code),
                     account_switch_flag: Arc::clone(&self.shared_account_switch_in_flight),
@@ -4903,16 +5301,11 @@ impl WorkspaceView {
     }
 
     fn bump_cred_op_for_site(&mut self, site: ForumSite) -> u64 {
-        self.cred_op_seq = self.cred_op_seq.wrapping_add(1).max(1);
-        let seq = self.cred_op_seq;
-        if let Ok(mut guard) = self.latest_cred_op_by_site.lock() {
-            guard.insert(site, seq);
-        }
-        seq
+        self.cred_coordinator.allocate_op_for_site(site)
     }
 
     fn take_pending_cookie_persistence_snapshot(&mut self) -> Option<CookiePersistenceSnapshot> {
-        if self.account_switch_in_flight || self.bootstrap_in_flight {
+        if self.account_switch_in_flight || self.is_bootstrap_in_flight() {
             return None;
         }
         let auth_ver = self.client.auth_cookie_version();
@@ -4961,8 +5354,7 @@ impl WorkspaceView {
             eco_ver,
             auth_op_gen: self.auth_op_gen,
             cred_op,
-            cred_mutex: Arc::clone(&self.cred_persist_mutex),
-            latest_cred_op_by_site: Arc::clone(&self.latest_cred_op_by_site),
+            cred_coordinator: Arc::clone(&self.cred_coordinator),
             session_opt,
             eco_opt,
         })
@@ -4987,8 +5379,7 @@ impl WorkspaceView {
                 let eco_ver = snap.eco_ver;
                 let auth_op_gen = snap.auth_op_gen;
                 let cred_op = snap.cred_op;
-                let cred_mutex = snap.cred_mutex;
-                let latest_map = snap.latest_cred_op_by_site;
+                let cred_coordinator = snap.cred_coordinator;
                 let session_opt = snap.session_opt;
                 let eco_opt = snap.eco_opt;
                 let attempted_eco = eco_opt.is_some();
@@ -4996,29 +5387,17 @@ impl WorkspaceView {
                     let auth_ok = if let (Some((sess, slot_uname)), Some(op_seq)) =
                         (session_opt, cred_op)
                     {
-                        let _io_lock = cred_mutex.lock();
-                        let still_latest = latest_map
-                            .lock()
-                            .ok()
-                            .and_then(|m| m.get(&site).copied())
-                            == Some(op_seq);
-                        if !still_latest {
-                            false
-                        } else {
-                            match save_session_for_site(site, &sess) {
-                                Ok(()) => {
-                                    if let Some(uname) = slot_uname
-                                        && let Err(err) =
-                                            save_account_session_for_site(site, &uname, &sess)
-                                    {
-                                        warn!("后台持久化多账号槽位会话失败: {err:#}");
-                                    }
-                                    true
-                                }
-                                Err(err) => {
-                                    warn!("后台持久化轮换后的主站会话失败: {err:#}");
-                                    false
-                                }
+                        match cred_coordinator.commit_session_if_latest(
+                            site,
+                            op_seq,
+                            &sess,
+                            slot_uname.as_deref(),
+                            false,
+                        ) {
+                            Ok(saved) => saved,
+                            Err(err) => {
+                                warn!("后台持久化轮换后的主站会话失败: {err:#}");
+                                false
                             }
                         }
                     } else {
@@ -5042,7 +5421,7 @@ impl WorkspaceView {
                 .await
                 .unwrap_or((false, false));
 
-                let _ = this.update(cx, |view, _| {
+                let _ = this.update(cx, |view, cx| {
                     if saved_auth
                         && view.active_site == site
                         && view.auth_op_gen == auth_op_gen
@@ -5050,9 +5429,15 @@ impl WorkspaceView {
                         && auth_ver > view.last_persisted_auth_cookie_ver
                     {
                         view.last_persisted_auth_cookie_ver = auth_ver;
-                        view.bump_credential_epoch();
-                        view.sync_message_bus_user_session();
-                        view.refresh_same_user_pinned_write_clients();
+                        let core_auth_ver = view.client.core_auth_cookie_version();
+                        // #22: 仅核心认证 Cookie (_t/_forum_session) 变更时推进 credential_epoch 并重拉跨源共享键，防止非认证 Cookie 变化误停个人总线或核心认证变化漏取键
+                        if core_auth_ver > view.last_observed_core_auth_ver {
+                            view.last_observed_core_auth_ver = core_auth_ver;
+                            view.bump_credential_epoch();
+                            view.sync_message_bus_user_session();
+                            view.refresh_same_user_pinned_write_clients();
+                            view.fetch_preloaded_config_after(true, Duration::ZERO, cx);
+                        }
                     }
                     if saved_eco && view.active_site == site && eco_ver > view.last_persisted_eco_cookie_ver
                     {
@@ -5948,7 +6333,7 @@ impl WorkspaceView {
         let expected_switch_gen = self.site_switch_gen;
         let expected_identity = self.current_identity_key();
         let req_gen = self.committed_detail_gen;
-        let client = self.client.pinned_to_current_session();
+        let client = self.client.pinned_session_client_for_current_session();
         let tokio_rt = self.tokio_rt.clone();
         self.show_persistent_notice(format!("正在加载 #{target_post_number} 楼原文..."), cx);
 
@@ -6106,7 +6491,7 @@ impl WorkspaceView {
         let nav_gen = self.nav_req_gen;
         self.jump_req_gen = self.jump_req_gen.wrapping_add(1);
         let jump_gen = self.jump_req_gen;
-        let client = self.client.pinned_to_current_session();
+        let client = self.client.pinned_session_client_for_current_session();
         let tokio_rt = self.tokio_rt.clone();
         self.show_persistent_notice(
             if fallback_last_loaded {
@@ -7293,13 +7678,17 @@ impl WorkspaceView {
         }
 
         let pm_op_id = self.profile_panel.next_write_op_id();
+        let op_epoch = self.profile_panel.write_epoch;
+        let op_target_uname = self.profile_panel.target_username.clone();
         self.profile_panel.pm_submitting = true;
         self.profile_panel.pm_sending_op_id = Some(pm_op_id);
+        self.profile_panel.active_pm_snapshot = Some((op_epoch, title.clone(), raw.clone()));
         cx.notify();
 
         let (scope, client) = self.snapshot_ui_write_scope();
-        let op_epoch = self.profile_panel.write_epoch;
         let tokio_rt = self.tokio_rt.clone();
+        let submitted_title = title.clone();
+        let submitted_raw = raw.clone();
         let win_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
             let res = spawn_tokio(&tokio_rt, async move {
@@ -7314,9 +7703,10 @@ impl WorkspaceView {
                         && view.active_site == scope.site
                         && view.parked_switch_state.as_ref().is_some_and(|p| {
                             p.prev_identity == scope.identity
-                                && p.parked_profile_writes
-                                    .as_ref()
-                                    .is_some_and(|pw| pw.pm_sending_op_id == Some(pm_op_id))
+                                && p.parked_profile_writes.as_ref().is_some_and(|pw| {
+                                    pw.parked_write_epoch == op_epoch
+                                        && pw.pm_sending_op_id == Some(pm_op_id)
+                                })
                         });
                     if is_parked {
                         if let Some(ref mut parked) = view.parked_switch_state
@@ -7324,9 +7714,17 @@ impl WorkspaceView {
                         {
                             pw.pm_submitting = false;
                             pw.pm_sending_op_id = None;
+                            pw.active_pm_snapshot = None;
                             match res {
                                 Ok(out) => {
-                                    pw.settled_pm_success_tid = Some(out.topic_id);
+                                    pw.settled_pm_success = Some(ParkedPmSettlement {
+                                        op_id: pm_op_id,
+                                        write_epoch: op_epoch,
+                                        target_username: op_target_uname,
+                                        sent_title: submitted_title,
+                                        sent_body: submitted_raw,
+                                        created_topic_id: out.topic_id,
+                                    });
                                     parked.settled_notices.push("站内私信已发送成功".to_string());
                                 }
                                 Err(err) => {
@@ -7336,24 +7734,27 @@ impl WorkspaceView {
                         }
                         return;
                     }
-                    if view.profile_panel.write_epoch == op_epoch
-                        && view.profile_panel.pm_sending_op_id == Some(pm_op_id)
-                    {
+                    let matches_op = view.profile_panel.write_epoch == op_epoch
+                        && view.profile_panel.pm_sending_op_id == Some(pm_op_id);
+                    if matches_op {
                         view.profile_panel.pm_submitting = false;
                         view.profile_panel.pm_sending_op_id = None;
+                        view.profile_panel.active_pm_snapshot = None;
                     }
-                    if !view.ui_write_identity_matches(scope)
-                        || view.profile_panel.write_epoch != op_epoch
-                    {
+                    if !view.ui_write_identity_matches(scope) || !matches_op {
                         return;
                     }
                     match res {
                         Ok(out) => {
                             view.profile_panel.pm_composer_open = false;
-                            view.pm_title_input
-                                .update(cx, |s, cx| s.set_value("", window, cx));
-                            view.pm_body_input
-                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            if view.pm_title_input.read(cx).value().trim() == submitted_title {
+                                view.pm_title_input
+                                    .update(cx, |s, cx| s.set_value("", window, cx));
+                            }
+                            if view.pm_body_input.read(cx).value() == submitted_raw {
+                                view.pm_body_input
+                                    .update(cx, |s, cx| s.set_value("", window, cx));
+                            }
                             view.show_notice("站内私信已发送成功", cx);
                             if let Some(tid) = out.topic_id {
                                 view.select_topic(tid, Some(1), cx);
@@ -8570,14 +8971,21 @@ impl WorkspaceView {
     fn advance_auth_op_gen(&mut self) -> u64 {
         let next = self.bump_auth_op_gen();
         self.auth_session_verify_gen = self.auth_session_verify_gen.wrapping_add(1).max(1);
-        self.active_bootstrap_op_gen = None;
+        if matches!(self.bootstrap_state, BootstrapState::InFlight { .. }) {
+            self.bootstrap_state = BootstrapState::Idle;
+        }
         next
     }
 
     pub(crate) fn has_pending_oauth_otp(&self) -> bool {
-        self.active_oauth
-            .as_ref()
-            .is_some_and(|o| o.site == self.active_site && o.otp.is_some())
+        self.active_oauth.as_ref().is_some_and(|o| {
+            o.site == self.active_site
+                && o.otp.is_some()
+                && matches!(
+                    o.phase,
+                    OAuthRedeemPhase::ReadyToRedeem | OAuthRedeemPhase::InFlightOnMain { .. }
+                )
+        })
     }
 
     fn clear_deeplink_verify_slot(&mut self) {
@@ -8595,9 +9003,11 @@ impl WorkspaceView {
 
     fn preempt_active_auth_operations_inner(&mut self, keep_candidate_oauth: bool) -> u64 {
         let preserved_oauth = if keep_candidate_oauth {
-            self.active_oauth
-                .take()
-                .filter(|o| o.site == self.active_site && o.otp.is_some())
+            self.active_oauth.take().filter(|o| {
+                o.site == self.active_site
+                    && o.otp.is_some()
+                    && !matches!(o.phase, OAuthRedeemPhase::OutcomeUncertain)
+            })
         } else {
             None
         };
@@ -8689,6 +9099,55 @@ impl WorkspaceView {
         );
     }
 
+    /// 将停放或重回账号的编辑器与未决记录归属代次同步对齐当前 `session_gen`，并注册原请求回包映射路由。
+    fn align_restored_composer_and_uncertain_to_current_session(&mut self) {
+        let cur_sgen = self.session_gen;
+        let site = self.active_site;
+        let uid = self.current_user.as_ref().map(|u| u.id);
+
+        for ((r_site, _, r_uid, _), mapped_sgen) in self.restored_submission_routes.iter_mut() {
+            if *r_site == site && *r_uid == uid && *mapped_sgen != cur_sgen {
+                *mapped_sgen = cur_sgen;
+            }
+        }
+
+        for state in self.uncertain_submissions.values_mut() {
+            if state.ctx.site == site && state.ctx.author_user_id == uid {
+                let orig_sgen = state.ctx.session_gen;
+                if orig_sgen != cur_sgen {
+                    self.restored_submission_routes
+                        .insert((site, orig_sgen, uid, state.ctx.submission_id), cur_sgen);
+                    state.ctx.session_gen = cur_sgen;
+                }
+            }
+        }
+
+        let old_targets = std::mem::take(&mut self.in_flight_submit_targets);
+        for ((s, orig_sgen, u, tkey), sub_id) in old_targets {
+            if s == site && u == uid && orig_sgen != cur_sgen {
+                self.restored_submission_routes
+                    .insert((s, orig_sgen, u, sub_id), cur_sgen);
+                self.in_flight_submit_targets
+                    .insert((s, cur_sgen, u, tkey), sub_id);
+            } else {
+                self.in_flight_submit_targets
+                    .insert((s, orig_sgen, u, tkey), sub_id);
+            }
+        }
+
+        for backup in self.in_flight_resend_backups.values_mut() {
+            if backup.ctx.site == site && backup.ctx.author_user_id == uid {
+                let orig_sgen = backup.ctx.session_gen;
+                if orig_sgen != cur_sgen {
+                    self.restored_submission_routes
+                        .insert((site, orig_sgen, uid, backup.ctx.submission_id), cur_sgen);
+                    backup.ctx.session_gen = cur_sgen;
+                }
+            }
+        }
+        self.refresh_same_user_pinned_write_clients();
+    }
+
     fn maybe_restore_parked_identity_work(&mut self, cx: &mut Context<Self>) {
         let cur_id = self.current_identity_key();
         let Some(parked) = self
@@ -8710,7 +9169,7 @@ impl WorkspaceView {
             self.in_flight_submit_targets = parked.in_flight_submit_targets;
             self.in_flight_resend_backups = parked.in_flight_resend_backups;
             self.pending_composer_upload_replacements = parked.pending_upload_replacements;
-            self.refresh_same_user_pinned_write_clients();
+            self.align_restored_composer_and_uncertain_to_current_session();
             if let Some(comp) = self.composer.as_mut() {
                 comp.instance_id = comp.instance_id.max(1);
                 let sync_id = comp.instance_id;
@@ -8822,25 +9281,18 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let cred_op = self.bump_cred_op_for_site(site);
-        let cred_mutex = Arc::clone(&self.cred_persist_mutex);
-        let latest_map = Arc::clone(&self.latest_cred_op_by_site);
+        let cred_coordinator = Arc::clone(&self.cred_coordinator);
         let tokio_rt = Arc::clone(&self.tokio_rt);
+        let slot_uname = session.username.clone();
         cx.spawn(async move |this, cx| {
             let res = spawn_blocking_io(&tokio_rt, move || {
-                let _io_lock = cred_mutex.lock();
-                let still_latest = latest_map
-                    .lock()
-                    .ok()
-                    .and_then(|m| m.get(&site).copied())
-                    == Some(cred_op);
-                if !still_latest {
-                    return Ok(false);
-                }
-                if clear_eco {
-                    let _ = delete_eco_cookies();
-                }
-                save_session_for_site(site, &session)?;
-                Ok::<bool, anyhow::Error>(true)
+                cred_coordinator.commit_session_if_latest(
+                    site,
+                    cred_op,
+                    &session,
+                    slot_uname.as_deref(),
+                    clear_eco,
+                )
             })
             .await;
             let _ = this.update(cx, |view, _| {
@@ -9150,6 +9602,7 @@ impl WorkspaceView {
                         view.clear_deeplink_verify_slot();
 
                         view.client.apply_session(&verified_session);
+                        view.last_observed_core_auth_ver = view.client.core_auth_cookie_version();
                         view.bump_credential_epoch();
                         let auth_ver = view.client.auth_cookie_version();
                         view.last_persisted_eco_cookie_ver = view.client.eco_cookie_version();
@@ -9168,7 +9621,7 @@ impl WorkspaceView {
                             .reset_with_uniform_height(0, TOPIC_ROW_HEIGHT_HINT);
                         view.commit_session_identity_change(Some(user.clone()), true);
                         if same_uid {
-                            view.refresh_same_user_pinned_write_clients();
+                            view.align_restored_composer_and_uncertain_to_current_session();
                         } else {
                             view.maybe_restore_parked_identity_work(cx);
                         }
@@ -9185,6 +9638,7 @@ impl WorkspaceView {
                             site,
                             user.id,
                             view.session_gen,
+                            view.credential_epoch,
                             Instant::now(),
                         ));
                         view.fetch_preloaded_config_after(true, Duration::ZERO, cx);
@@ -9212,7 +9666,7 @@ impl WorkspaceView {
                     Err(err) => {
                         view.restore_parked_switch_state_on_abort(cx);
                         view.clear_loading_toast();
-                        view.handle_discourse_error(&err, cx);
+                        view.handle_candidate_account_error(&username, &err, cx);
                         view.drain_pending_deeplink_commands_for_site(site, cx);
                     }
                 }
@@ -9220,6 +9674,43 @@ impl WorkspaceView {
             });
         })
         .detach();
+    }
+
+    /// 独立呈现候选切号失败原因：遇到 Cloudflare 挑战仅展示独立报错提示，绝不经通用挑战处理器改写已恢复原账号的重试或过盾状态。
+    fn handle_candidate_account_error(
+        &mut self,
+        username: &str,
+        err: &DiscourseError,
+        cx: &mut Context<Self>,
+    ) {
+        match err {
+            DiscourseError::CfChallenge { status, .. } => {
+                self.show_error(
+                    format!(
+                        "切换目标账号 @{username} 时触发 Cloudflare 验证（HTTP {status}），已回退并保留原账号会话与原验证状态"
+                    ),
+                    false,
+                    cx,
+                );
+            }
+            DiscourseError::RateLimited { retry_after_secs } => {
+                let wait = retry_after_secs
+                    .map(|s| format!("（建议 {s} 秒后再试）"))
+                    .unwrap_or_default();
+                self.show_error(
+                    format!("切换账号 @{username} 遇到限流（HTTP 429）{wait}，已保留当前会话"),
+                    false,
+                    cx,
+                );
+            }
+            _ => {
+                self.show_error(
+                    format!("切换账号 @{username} 失败，已保留原有登录会话: {err}"),
+                    false,
+                    cx,
+                );
+            }
+        }
     }
 
     fn restore_parked_switch_state_on_abort(&mut self, cx: &mut Context<Self>) {
@@ -9234,8 +9725,8 @@ impl WorkspaceView {
         let mut had_stashed_notif_activity = false;
         let mut settled_notices = Vec::new();
         let mut pending_sync_resaves = Vec::new();
-        let mut settled_chat: Option<ParkedChatWriteSnapshot> = None;
-        let mut settled_pm_tid: Option<Option<u64>> = None;
+        let mut settled_chat: Option<(UiWriteScopeSnapshot, ParkedChatWriteSnapshot)> = None;
+        let mut settled_pm: Option<ParkedPmSettlement> = None;
 
         if let Some(parked) = self.parked_switch_state.take() {
             was_auth_verify = parked.was_auth_verify_in_flight;
@@ -9247,6 +9738,12 @@ impl WorkspaceView {
             had_stashed_notif_activity = parked.had_stashed_notif_activity;
             settled_notices = parked.settled_notices;
             if parked.prev_identity == cur_identity {
+                let prev_scope = UiWriteScopeSnapshot {
+                    site: parked.prev_identity.site,
+                    switch_gen: self.site_switch_gen,
+                    identity: parked.prev_identity,
+                    committed_detail_gen: self.committed_detail_gen,
+                };
                 self.composer = parked.composer;
                 self.composer_minimized = parked.composer_minimized;
                 self.active_composer_submission_id = parked.active_composer_submission_id;
@@ -9256,6 +9753,14 @@ impl WorkspaceView {
                 self.in_flight_resend_backups = parked.in_flight_resend_backups;
                 self.pending_composer_upload_replacements = parked.pending_upload_replacements;
                 self.in_flight_composer_draft_save_seq = parked.in_flight_draft_save_seq;
+                if let Some(comp) = self.composer.as_ref() {
+                    self.pending_composer_inputs_sync = Some((
+                        comp.instance_id,
+                        parked.title_text,
+                        parked.tags_text,
+                        parked.body_text,
+                    ));
+                }
                 for (k, v) in parked.last_saved_draft_by_key {
                     self.last_saved_draft_by_key.insert(k, v);
                 }
@@ -9264,10 +9769,13 @@ impl WorkspaceView {
                     self.pending_draft_sync_by_key.insert(k, v);
                 }
                 if let Some(chat_snap) = parked.parked_chat_writes {
-                    settled_chat = Some(self.chat_overlay.restore_writes_on_switch_abort(chat_snap));
+                    settled_chat = Some((
+                        prev_scope,
+                        self.chat_overlay.restore_writes_on_switch_abort(chat_snap),
+                    ));
                 }
                 if let Some(prof_snap) = parked.parked_profile_writes {
-                    settled_pm_tid = self.profile_panel.restore_writes_on_switch_abort(prof_snap);
+                    settled_pm = self.profile_panel.restore_writes_on_switch_abort(prof_snap);
                 }
                 if !self
                     .selected_uncertain_key
@@ -9294,12 +9802,25 @@ impl WorkspaceView {
             self.cf_challenge_url = Some(url);
             self.cf_verify_phase = CfVerifyPhase::ManualRequired;
         }
-        if let Some(chat_snap) = settled_chat {
-            self.apply_parked_chat_settled_results(chat_snap, cx);
+        if let Some((prev_scope, chat_snap)) = settled_chat {
+            self.apply_parked_chat_settled_results(prev_scope, chat_snap, cx);
         }
-        if let Some(pm_tid_opt) = settled_pm_tid {
-            self.show_notice("私信已发送成功", cx);
-            if let Some(tid) = pm_tid_opt {
+        if let Some(pm_settled) = settled_pm {
+            if self.profile_panel.write_epoch == pm_settled.write_epoch
+                && self
+                    .profile_panel
+                    .target_username
+                    .eq_ignore_ascii_case(&pm_settled.target_username)
+            {
+                self.profile_panel.pm_composer_open = false;
+                self.profile_panel.pending_pm_clear_if_matches = Some((
+                    pm_settled.write_epoch,
+                    pm_settled.sent_title,
+                    pm_settled.sent_body,
+                ));
+            }
+            self.show_notice("站内私信已发送成功", cx);
+            if let Some(tid) = pm_settled.created_topic_id {
                 self.open_topic_for_navigation(tid, None, false, cx);
             }
         }
@@ -9319,6 +9840,7 @@ impl WorkspaceView {
                 cur_identity.site,
                 uid,
                 cur_identity.session_gen,
+                self.credential_epoch,
                 Instant::now(),
                 cx,
             );
@@ -9360,29 +9882,36 @@ impl WorkspaceView {
 
     fn apply_parked_chat_settled_results(
         &mut self,
+        expected_scope: UiWriteScopeSnapshot,
         snap: ParkedChatWriteSnapshot,
         cx: &mut Context<Self>,
     ) {
-        if let Some((cid, msgs, sent_id)) = snap.settled_channel_success
+        if !self.ui_write_identity_matches(expected_scope) {
+            return;
+        }
+        if let Some(send) = snap.settled_channel_send
+            && !send.is_thread
+            && let Some(cid) = send.channel_id
             && self.chat_overlay.active_channel_id == Some(cid)
+            && self.chat_overlay.target_gen == send.target_gen
         {
-            for m in msgs {
+            let _ = send.op_id;
+            for m in send.fetched_msgs {
                 if !self.chat_overlay.messages.iter().any(|x| x.id == m.id) {
                     self.chat_overlay.messages.push(m);
                 }
             }
-            if let Some(mid) = sent_id
-                && self
-                    .chat_overlay
-                    .channels
-                    .public_channels
-                    .iter()
-                    .chain(self.chat_overlay.channels.direct_message_channels.iter())
-                    .any(|c| c.id == cid)
+            if let Some(sent_m) = send.sent_msg
+                && !self.chat_overlay.messages.iter().any(|x| x.id == sent_m.id)
             {
-                self.chat_overlay.reply_to = None;
-                let _ = mid;
+                self.chat_overlay.messages.push(sent_m);
             }
+            self.chat_overlay.reply_to = None;
+            self.chat_overlay
+                .pending_uploads
+                .retain(|(id, _, _)| !send.sent_upload_ids.contains(id));
+            self.chat_overlay.pending_input_clear_if_matches =
+                Some((send.target_gen, send.sent_raw));
         }
         let mut need_reload_channels = false;
         for joined_cid in snap.settled_joined_channels {
@@ -9421,10 +9950,14 @@ impl WorkspaceView {
         if need_reload_channels && self.chat_overlay.open {
             self.load_chat_channels(true, cx);
         }
-        if let Some((tid, msgs, _)) = snap.settled_thread_success
+        if let Some(send) = snap.settled_thread_send
+            && send.is_thread
+            && let Some(tid) = send.thread_id
             && self.chat_overlay.active_thread_id == Some(tid)
+            && self.chat_overlay.target_gen == send.target_gen
         {
-            for m in msgs {
+            let _ = send.op_id;
+            for m in send.fetched_msgs {
                 if !self
                     .chat_overlay
                     .thread_messages
@@ -9434,9 +9967,19 @@ impl WorkspaceView {
                     self.chat_overlay.thread_messages.push(m);
                 }
             }
+            self.chat_overlay
+                .thread_pending_uploads
+                .retain(|(id, _, _)| !send.sent_upload_ids.contains(id));
+            self.chat_overlay.pending_thread_input_clear_if_matches =
+                Some((send.target_gen, send.sent_raw));
         }
         for up in snap.settled_uploads {
             let _ = up.op_id;
+            if !self.ui_write_identity_matches(up.scope)
+                || self.chat_overlay.target_gen != up.target_gen
+            {
+                continue;
+            }
             if up.is_thread
                 && let Some(tid) = up.thread_id
                 && self.chat_overlay.active_thread_id == Some(tid)
@@ -9528,7 +10071,7 @@ impl WorkspaceView {
                 identity: self.current_identity_key(),
                 committed_detail_gen: self.committed_detail_gen,
             },
-            self.client.pinned_to_current_session(),
+            self.client.pinned_session_client_for_current_session(),
         )
     }
 
@@ -9824,6 +10367,7 @@ impl WorkspaceView {
             self.pending_scroll_y = None;
             self.pending_bottom_sync_topic = None;
             self.clear_scroll_anchor();
+            self.retire_stale_waiting_nav_deeplinks(None);
         }
     }
 
@@ -9925,6 +10469,7 @@ impl WorkspaceView {
                 }
                 if let WorkspaceTabKind::Topic(tid) = t.kind {
                     self.topic_detail_cache.remove(&tid);
+                    self.discard_pending_deeplink_displays_for_topic(tid);
                 }
                 self.open_tabs.remove(i);
             } else {
@@ -9973,6 +10518,7 @@ impl WorkspaceView {
                 let keep_retained = self.open_tabs.iter().any(|t| {
                     t.kind == WorkspaceTabKind::Topic(tid) && (!t.is_preview || t.pinned)
                 });
+                self.rebind_deeplink_displays_for_tab_activation(tid);
                 self.open_topic_for_navigation(tid, Some(target_no), keep_retained, cx);
             }
             return true;
@@ -10081,6 +10627,7 @@ impl WorkspaceView {
                     self.detail = Some(cached);
                     self.detail_identity = Some(self.current_identity_key());
                     self.topic_opened_at = Some((topic_id, Instant::now(), post_numbers));
+                    self.promote_tab_activation_deeplink_displays(topic_id);
                     self.sync_active_topic_new_posts(topic_id, cx);
                     cx.notify();
                     true
@@ -10089,6 +10636,7 @@ impl WorkspaceView {
                     let keep_retained = self.open_tabs.iter().any(|t| {
                         t.kind == WorkspaceTabKind::Topic(topic_id) && (!t.is_preview || t.pinned)
                     });
+                    self.rebind_deeplink_displays_for_tab_activation(topic_id);
                     self.open_topic_for_navigation_internal(
                         topic_id,
                         TopicNavigationOptions {
@@ -10218,6 +10766,7 @@ impl WorkspaceView {
         let closed_tid = match &kind {
             WorkspaceTabKind::Topic(tid) => {
                 self.topic_detail_cache.remove(tid);
+                self.discard_pending_deeplink_displays_for_topic(*tid);
                 Some(*tid)
             }
             _ => None,
@@ -10272,6 +10821,7 @@ impl WorkspaceView {
         self.bump_committed_detail_gen();
         self.open_tabs.clear();
         self.topic_detail_cache.clear();
+        self.discard_all_pending_deeplink_displays(None);
         self.last_left_tab = None;
         self.active_tab = None;
         self.flush_reading_timings();
@@ -10538,6 +11088,7 @@ impl WorkspaceView {
             self.recent_alert_targets.clear();
             self.shared_key_retry_state = None;
             self.handoff_notif_backfill_pending = None;
+            self.handoff_notif_backfill_retry_state = None;
             self.pending_topic_stream_retry = None;
             self.invalidate_account_scoped_caches();
         }
@@ -10787,7 +11338,7 @@ impl WorkspaceView {
                 )
             {
                 parked.had_stashed_notif_activity = true;
-                if parked.stashed_mb_events.len() < 512 {
+                if parked.stashed_mb_events.len() < 2048 {
                     parked.stashed_mb_events.push(ev);
                 } else {
                     parked.stashed_mb_overflowed = true;
@@ -10796,6 +11347,33 @@ impl WorkspaceView {
             return;
         }
         if !self.message_bus_event_matches_current(&ev) {
+            return;
+        }
+        if ev.channel == MESSAGE_BUS_CURSOR_ESTABLISHED_CHANNEL {
+            if let Ok(payload) = parse_message_bus_cursor_established_payload(&ev.data)
+                && payload.credential_epoch == self.credential_epoch
+                && payload.user_id == self.current_user.as_ref().map(|u| u.id)
+                && payload
+                    .cursors
+                    .keys()
+                    .any(|ch| ch.starts_with("/notification/") || ch.starts_with("/notification-alert/"))
+                && let Some((b_site, b_uid, b_sgen, b_cepoch, since_at)) =
+                    self.handoff_notif_backfill_pending
+                && b_site == self.active_site
+                && Some(b_uid) == payload.user_id
+                && b_sgen == self.session_gen
+                && b_cepoch == self.credential_epoch
+            {
+                self.handoff_notif_backfill_pending = None;
+                self.run_handoff_notifications_backfill(
+                    b_site,
+                    b_uid,
+                    b_sgen,
+                    b_cepoch,
+                    since_at,
+                    cx,
+                );
+            }
             return;
         }
         if let Some(uid_str) = ev.channel.strip_prefix("/notification-alert/") {
@@ -11001,7 +11579,7 @@ impl WorkspaceView {
                     let expected_switch_gen = self.site_switch_gen;
                     let expected_identity = self.current_identity_key();
                     let expected_detail_gen = self.committed_detail_gen;
-                    let client = self.client.pinned_to_current_session();
+                    let client = self.client.pinned_session_client_for_current_session();
                     let tokio_rt = self.tokio_rt.clone();
                     cx.spawn(async move |this, cx| {
                         cx.background_executor()
@@ -11081,6 +11659,16 @@ impl WorkspaceView {
                                     }
                                 }
                                 Err(_) => {
+                                    if let Some(active) = view.detail.as_mut()
+                                        && active.data.id == tid
+                                    {
+                                        active.pending_realtime_missing_post = true;
+                                    }
+                                    if let Some(cached) = view.topic_detail_cache.get_mut(&tid)
+                                        && cached.owner_identity == Some(expected_identity)
+                                    {
+                                        cached.pending_realtime_missing_post = true;
+                                    }
                                     if batch_has_created {
                                         view.sync_topic_stream_after_realtime_gap(tid, cx);
                                     }
@@ -11657,7 +12245,7 @@ impl WorkspaceView {
         cx.notify();
 
         if cached_raw.is_none() {
-            let client = self.client.pinned_to_current_session();
+            let client = self.client.pinned_session_client_for_current_session();
             let tokio_rt = self.tokio_rt.clone();
             let req_gen = self.composer_draft_gen;
             let expected_site = self.active_site;
@@ -13440,11 +14028,14 @@ impl WorkspaceView {
                     view.in_flight_composer_draft_save_seq = None;
                 }
 
+                let same_user_on_site = view.active_site == expected_site
+                    && view.site_switch_gen == expected_switch_gen
+                    && !is_parked_match
+                    && !view.account_switch_in_flight
+                    && view.current_user.as_ref().map(|u| u.id) == expected_uid;
                 if view.active_site != expected_site
                     || view.site_switch_gen != expected_switch_gen
-                    || (!is_parked_match
-                        && (view.account_switch_in_flight
-                            || view.current_identity_key() != expected_identity))
+                    || (!is_parked_match && !same_user_on_site)
                 {
                     return;
                 }
@@ -13507,10 +14098,22 @@ impl WorkspaceView {
                             return;
                         }
                         if let Some(active) = view.detail.as_mut()
-                            && view.detail_identity == Some(expected_identity)
+                            && view.detail_identity.is_some_and(|id| {
+                                id.site == expected_site && id.user_id == expected_uid
+                            })
                             && draft_key == format!("topic_{}", active.data.id)
                         {
                             active.data.draft_sequence = active.data.draft_sequence.max(next_seq);
+                        }
+                        if let Some(cached) = draft_key
+                            .strip_prefix("topic_")
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .and_then(|tid| view.topic_detail_cache.get_mut(&tid))
+                            && cached.owner_identity.is_some_and(|id| {
+                                id.site == expected_site && id.user_id == expected_uid
+                            })
+                        {
+                            cached.data.draft_sequence = cached.data.draft_sequence.max(next_seq);
                         }
                         let mut exact_saved = false;
                         if let Some(comp) = view.composer.as_mut()
@@ -13540,9 +14143,9 @@ impl WorkspaceView {
                                 view.pending_draft_sync_by_key.remove(&dkey_tuple);
                             }
                         }
-                        if let Some(pending_req) =
-                            view.pending_draft_sync_by_key.get(&dkey_tuple).cloned()
-                            && key_op_still_current
+                        if !view.active_draft_key_ops.contains_key(&dkey_tuple)
+                            && let Some(pending_req) =
+                                view.pending_draft_sync_by_key.get(&dkey_tuple).cloned()
                         {
                             view.schedule_or_run_pending_draft_resave_for_key(pending_req, cx);
                         }
@@ -13586,6 +14189,18 @@ impl WorkspaceView {
                         {
                             comp.draft_status = Some(format!("草稿保存未完成: {err}"));
                             cx.notify();
+                        }
+                        if !view.active_draft_key_ops.contains_key(&dkey_tuple)
+                            && let Some(pending_req) = view
+                                .pending_draft_sync_by_key
+                                .get(&dkey_tuple)
+                                .filter(|r| {
+                                    r.instance_id != expected_instance_id
+                                        || r.content_version > expected_content_version
+                                })
+                                .cloned()
+                        {
+                            view.schedule_or_run_pending_draft_resave_for_key(pending_req, cx);
                         }
                     }
                 }
@@ -13891,6 +14506,15 @@ impl WorkspaceView {
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
+                let mut ctx = ctx;
+                if let Some(mapped_sgen) = view.restored_submission_routes.remove(&(
+                    ctx.site,
+                    ctx.session_gen,
+                    ctx.author_user_id,
+                    ctx.submission_id,
+                )) {
+                    ctx.session_gen = mapped_sgen;
+                }
                 let target_key: InFlightSubmitTargetKey = (
                     ctx.site,
                     ctx.session_gen,
@@ -14689,6 +15313,57 @@ impl WorkspaceView {
         .detach();
     }
 
+    fn resolve_uncertain_state_for_callback_mut(
+        &mut self,
+        expected_site: ForumSite,
+        expected_session: u64,
+        expected_uid: Option<u64>,
+        submission_id: u64,
+        key: &UncertainSubmissionKey,
+    ) -> (Option<&mut UncertainSubmissionState>, bool) {
+        let effective_session = if self.active_site == expected_site
+            && self.current_user.as_ref().map(|u| u.id) == expected_uid
+            && let Some(&mapped) = self.restored_submission_routes.get(&(
+                expected_site,
+                expected_session,
+                expected_uid,
+                submission_id,
+            )) {
+            mapped
+        } else {
+            expected_session
+        };
+        let parked_match = self.account_switch_in_flight
+            && self.active_site == expected_site
+            && self.parked_switch_state.as_ref().is_some_and(|p| {
+                p.prev_identity.site == expected_site
+                    && p.prev_identity.session_gen == effective_session
+                    && p.prev_identity.user_id == expected_uid
+            });
+        if parked_match {
+            return (
+                self.parked_switch_state
+                    .as_mut()
+                    .and_then(|p| p.uncertain_submissions.get_mut(key)),
+                false,
+            );
+        }
+        if self.active_site == expected_site
+            && !self.account_switch_in_flight
+            && self.session_gen == effective_session
+            && self.current_user.as_ref().map(|u| u.id) == expected_uid
+        {
+            return (self.uncertain_submissions.get_mut(key), true);
+        }
+        (
+            self.parked_identity_work
+                .get_mut(&(expected_site, expected_uid))
+                .filter(|w| w.session_gen == effective_session)
+                .and_then(|w| w.uncertain_submissions.get_mut(key)),
+            false,
+        )
+    }
+
     pub(crate) fn reconcile_uncertain_submission(
         &mut self,
         key: UncertainSubmissionKey,
@@ -14748,29 +15423,14 @@ impl WorkspaceView {
                     .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
                     let _ = this.update(cx, |view, cx| {
-                        let parked_match = view.account_switch_in_flight
-                            && view.active_site == expected_site
-                            && view.parked_switch_state.as_ref().is_some_and(|p| {
-                                p.prev_identity.site == expected_site
-                                    && p.prev_identity.session_gen == expected_session
-                                    && p.prev_identity.user_id == expected_uid
-                            });
-                        let target_state = if parked_match {
-                            view.parked_switch_state
-                                .as_mut()
-                                .and_then(|p| p.uncertain_submissions.get_mut(&key))
-                        } else if view.active_site == expected_site
-                            && !view.account_switch_in_flight
-                            && view.session_gen == expected_session
-                            && view.current_user.as_ref().map(|u| u.id) == expected_uid
-                        {
-                            view.uncertain_submissions.get_mut(&key)
-                        } else {
-                            view.parked_identity_work
-                                .get_mut(&(expected_site, expected_uid))
-                                .filter(|w| w.session_gen == expected_session)
-                                .and_then(|w| w.uncertain_submissions.get_mut(&key))
-                        };
+                        let (target_state, should_notify) = view
+                            .resolve_uncertain_state_for_callback_mut(
+                                expected_site,
+                                expected_session,
+                                expected_uid,
+                                submission_id,
+                                &key,
+                            );
                         let Some(state) = target_state else {
                             return;
                         };
@@ -14796,11 +15456,7 @@ impl WorkspaceView {
                                     UncertainReconcilePhase::CheckFailed(format!("{err}"));
                             }
                         }
-                        if view.active_site == expected_site
-                            && !view.account_switch_in_flight
-                            && view.session_gen == expected_session
-                            && view.current_user.as_ref().map(|u| u.id) == expected_uid
-                        {
+                        if should_notify {
                             cx.notify();
                         }
                     });
@@ -14866,29 +15522,14 @@ impl WorkspaceView {
                         .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
                     let _ = this.update(cx, |view, cx| {
-                        let parked_match = view.account_switch_in_flight
-                            && view.active_site == expected_site
-                            && view.parked_switch_state.as_ref().is_some_and(|p| {
-                                p.prev_identity.site == expected_site
-                                    && p.prev_identity.session_gen == expected_session
-                                    && p.prev_identity.user_id == expected_uid
-                            });
-                        let target_state = if parked_match {
-                            view.parked_switch_state
-                                .as_mut()
-                                .and_then(|p| p.uncertain_submissions.get_mut(&key))
-                        } else if view.active_site == expected_site
-                            && !view.account_switch_in_flight
-                            && view.session_gen == expected_session
-                            && view.current_user.as_ref().map(|u| u.id) == expected_uid
-                        {
-                            view.uncertain_submissions.get_mut(&key)
-                        } else {
-                            view.parked_identity_work
-                                .get_mut(&(expected_site, expected_uid))
-                                .filter(|w| w.session_gen == expected_session)
-                                .and_then(|w| w.uncertain_submissions.get_mut(&key))
-                        };
+                        let (target_state, should_notify) = view
+                            .resolve_uncertain_state_for_callback_mut(
+                                expected_site,
+                                expected_session,
+                                expected_uid,
+                                submission_id,
+                                &key,
+                            );
                         let Some(state) = target_state else {
                             return;
                         };
@@ -14917,11 +15558,7 @@ impl WorkspaceView {
                                     UncertainReconcilePhase::CheckFailed(format!("{err}"));
                             }
                         }
-                        if view.active_site == expected_site
-                            && !view.account_switch_in_flight
-                            && view.session_gen == expected_session
-                            && view.current_user.as_ref().map(|u| u.id) == expected_uid
-                        {
+                        if should_notify {
                             cx.notify();
                         }
                     });
@@ -15187,6 +15824,7 @@ impl WorkspaceView {
         }
         // 显式重发始终使用原完整冻结快照（标题、标签、分类、正文、草稿序号全匹配）
         let mut next_ctx = state.ctx.clone();
+        next_ctx.session_gen = self.session_gen;
         self.composer_submit_seq = self.composer_submit_seq.wrapping_add(1).max(1);
         next_ctx.submission_id = self.composer_submit_seq;
         next_ctx.pinned_client = self.client.pinned_write_client_for_current_session();
@@ -15820,7 +16458,7 @@ impl WorkspaceView {
         let expected_switch_gen = self.site_switch_gen;
         let expected_identity = self.current_identity_key();
         let expected_detail_gen = self.committed_detail_gen;
-        let client = self.client.pinned_to_current_session();
+        let client = self.client.pinned_session_client_for_current_session();
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let res = spawn_tokio(&tokio_rt, async move {
@@ -17159,6 +17797,7 @@ impl WorkspaceView {
         if self.notifications_panel.open {
             self.load_notifications(cx);
         } else {
+            self.maybe_resume_pending_cf_retry_topic(cx);
             cx.notify();
         }
     }
@@ -17181,16 +17820,27 @@ impl WorkspaceView {
         self.load_notifications(cx);
     }
 
+    fn resume_pending_cf_retry_record(
+        &mut self,
+        retry: PendingTopicNavigationRetry,
+        cx: &mut Context<Self>,
+    ) {
+        self.rebind_deeplink_displays_for_cf_retry(&retry);
+        self.open_topic_for_navigation_internal(retry.topic_id, retry.options, cx);
+    }
+
     fn maybe_resume_pending_cf_retry_topic(&mut self, cx: &mut Context<Self>) {
         if let Some(retry) = self.pending_cf_retry_topic.take() {
             if self.should_resume_pending_cf_retry(&retry) {
-                self.open_topic_for_navigation_internal(retry.topic_id, retry.options, cx);
+                self.resume_pending_cf_retry_record(retry, cx);
             } else if retry.site == self.active_site
                 && retry.identity == self.current_identity_key()
                 && retry.nav_gen == self.nav_req_gen
                 && retry.tabs_reset_gen == self.tabs_reset_gen
             {
                 self.pending_cf_retry_topic = Some(retry);
+            } else {
+                self.retire_stale_waiting_nav_deeplinks(None);
             }
         }
     }
@@ -17238,7 +17888,7 @@ impl WorkspaceView {
         self.notifications_panel.loading = true;
         cx.notify();
 
-        let client = self.client.pinned_to_current_session();
+        let client = self.client.pinned_session_client_for_current_session();
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let res = spawn_tokio(&tokio_rt, async move {
@@ -17306,7 +17956,7 @@ impl WorkspaceView {
         let expected_site = self.active_site;
         let expected_switch_gen = self.site_switch_gen;
         let expected_identity = self.current_identity_key();
-        let client = self.client.pinned_to_current_session();
+        let client = self.client.pinned_session_client_for_current_session();
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let res = spawn_tokio(&tokio_rt, async move {
@@ -17609,7 +18259,7 @@ impl WorkspaceView {
         )> = Vec::new();
         let mut in_flight_oauth_waits: Vec<tokio::sync::watch::Receiver<Option<bool>>> =
             Vec::new();
-        let mut handoff_deeplink_uris: Vec<String> = Vec::new();
+        let mut handoff_entries: Vec<HandoffDeeplinkEntry> = Vec::new();
 
         let mut active_oauth = self.active_oauth.take();
         if let Some(ref oauth) = active_oauth {
@@ -17634,25 +18284,13 @@ impl WorkspaceView {
                     }
                     active_oauth = None;
                 }
-                OAuthRedeemPhase::WaitingBrowserCallback => {}
+                OAuthRedeemPhase::WaitingBrowserCallback | OAuthRedeemPhase::OutcomeUncertain => {}
             }
         }
 
-        // 未真正加载展示到用户的在途/后台深链：严禁关窗前偷跑标读，全部降级重放 URI 等待下次启动继续打开
-        if let Some(pending) = self.in_flight_deeplink_nav.take()
-            && let Ok(uri) = build_notification_deeplink(
-                pending.site,
-                Some(pending.topic_id),
-                pending.post_number,
-                pending.notification_id,
-                pending.account_user_id,
-            )
-        {
-            handoff_deeplink_uris.push(uri);
-        }
-        let bg_pending: Vec<PendingDeepLinkMarkReadOnDisplay> =
-            self.bg_deeplink_mark_reads.drain().map(|(_, v)| v).collect();
-        for pending in bg_pending {
+        // #26/#27: 所有尚未真正渲染展示定位给用户的深链记录（含无 notification_id 与后台未激活标签）全部完整降级交接至持久文件，绝不偷跑标读
+        let pending_displays = std::mem::take(&mut self.pending_deeplink_displays);
+        for pending in pending_displays {
             if let Ok(uri) = build_notification_deeplink(
                 pending.site,
                 Some(pending.topic_id),
@@ -17660,20 +18298,26 @@ impl WorkspaceView {
                 pending.notification_id,
                 pending.account_user_id,
             ) {
-                handoff_deeplink_uris.push(uri);
+                let entry = self.build_handoff_entry_with_id(pending.handoff_id, uri);
+                if !handoff_entries.iter().any(|e| e.id == entry.id || e.uri == entry.uri) {
+                    handoff_entries.push(entry);
+                }
             }
         }
 
-        let mut queued_cmds: Vec<DeepLinkCommand> =
+        let mut queued_cmds: Vec<QueuedDeepLinkCommand> =
             self.pending_deeplink_commands.drain(..).collect();
         for uri in buffered {
             if let Ok(cmd) = parse_deeplink_command(&uri) {
-                queued_cmds.push(cmd);
+                queued_cmds.push(QueuedDeepLinkCommand {
+                    cmd,
+                    handoff_id: None,
+                });
             }
         }
 
-        for cmd in queued_cmds {
-            match cmd {
+        for queued in queued_cmds {
+            match queued.cmd {
                 DeepLinkCommand::AuthCallback { raw_uri } => {
                     if let Some(oauth) = active_oauth.as_ref()
                         && matches!(oauth.phase, OAuthRedeemPhase::WaitingBrowserCallback)
@@ -17708,7 +18352,10 @@ impl WorkspaceView {
                         notification_id,
                         account_user_id,
                     ) {
-                        handoff_deeplink_uris.push(uri);
+                        let entry = self.build_handoff_entry_with_id(queued.handoff_id, uri);
+                        if !handoff_entries.iter().any(|e| e.id == entry.id || e.uri == entry.uri) {
+                            handoff_entries.push(entry);
+                        }
                     }
                 }
                 DeepLinkCommand::OpenNotificationsPanel {
@@ -17716,7 +18363,10 @@ impl WorkspaceView {
                     account_user_id,
                 } => {
                     if let Ok(uri) = build_notifications_panel_deeplink(site, account_user_id) {
-                        handoff_deeplink_uris.push(uri);
+                        let entry = self.build_handoff_entry_with_id(queued.handoff_id, uri);
+                        if !handoff_entries.iter().any(|e| e.id == entry.id || e.uri == entry.uri) {
+                            handoff_entries.push(entry);
+                        }
                     }
                 }
             }
@@ -17735,9 +18385,13 @@ impl WorkspaceView {
         {
             payload.ready_oauth_redeems.extend(ready_oauth_redeems);
             payload.in_flight_oauth_waits.extend(in_flight_oauth_waits);
-            for uri in handoff_deeplink_uris {
-                if !payload.handoff_deeplink_uris.contains(&uri) {
-                    payload.handoff_deeplink_uris.push(uri);
+            for entry in handoff_entries {
+                if !payload
+                    .handoff_entries
+                    .iter()
+                    .any(|e| e.id == entry.id || e.uri == entry.uri)
+                {
+                    payload.handoff_entries.push(entry);
                 }
             }
         }
@@ -17796,14 +18450,21 @@ impl WorkspaceView {
                     | DeepLinkCommand::OpenNotificationsPanel { site, .. } => *site,
                     DeepLinkCommand::AuthCallback { .. } => unreachable!(),
                 };
+                let queued = QueuedDeepLinkCommand {
+                    cmd: other,
+                    handoff_id: None,
+                };
                 if target_site != self.active_site {
-                    self.pending_deeplink_commands.push_back(other);
+                    self.pending_deeplink_commands.push_back(queued);
                     self.switch_site_internal(target_site, true, cx);
                     return;
                 }
-                if self.bootstrap_in_flight || self.auth_verify_in_flight || self.account_switch_in_flight {
-                    self.pending_deeplink_commands.push_back(other);
-                    if !self.bootstrap_in_flight
+                if self.is_bootstrap_in_flight()
+                    || self.auth_verify_in_flight
+                    || self.account_switch_in_flight
+                {
+                    self.pending_deeplink_commands.push_back(queued);
+                    if !self.is_bootstrap_in_flight()
                         && self.auth_verify_in_flight
                         && !self.account_switch_in_flight
                         && !self.auth_in_flight
@@ -17821,7 +18482,7 @@ impl WorkspaceView {
                     }
                     return;
                 }
-                self.dispatch_verified_deeplink_command(other, cx);
+                self.dispatch_verified_deeplink_command(queued, cx);
             }
         }
     }
@@ -17840,24 +18501,24 @@ impl WorkspaceView {
         }
         let mut remaining = VecDeque::new();
         let mut ready = Vec::new();
-        while let Some(cmd) = self.pending_deeplink_commands.pop_front() {
-            let matches_site = match &cmd {
+        while let Some(queued) = self.pending_deeplink_commands.pop_front() {
+            let matches_site = match &queued.cmd {
                 DeepLinkCommand::OpenNotification { site, .. }
                 | DeepLinkCommand::OpenNotificationsPanel { site, .. } => *site == target_site,
                 DeepLinkCommand::AuthCallback { .. } => true,
             };
             if matches_site {
-                ready.push(cmd);
+                ready.push(queued);
             } else {
-                remaining.push_back(cmd);
+                remaining.push_back(queued);
             }
         }
         self.pending_deeplink_commands = remaining;
         let open_topic_total = ready
             .iter()
-            .filter(|cmd| {
+            .filter(|q| {
                 matches!(
-                    cmd,
+                    &q.cmd,
                     DeepLinkCommand::OpenNotification {
                         topic_id: Some(_),
                         ..
@@ -17866,30 +18527,32 @@ impl WorkspaceView {
             })
             .count();
         let mut open_topic_seen = 0usize;
-        for cmd in ready {
+        for queued in ready {
             if let DeepLinkCommand::OpenNotification {
                 site,
                 topic_id: Some(tid),
                 post_number,
                 notification_id,
                 account_user_id,
-            } = cmd
+            } = queued.cmd
             {
                 open_topic_seen += 1;
                 if open_topic_seen < open_topic_total {
                     if site != self.active_site {
+                        self.acknowledge_handoff_entry_opt(queued.handoff_id);
                         continue;
                     }
                     if self.account_switch_in_flight {
-                        self.pending_deeplink_commands.push_back(
-                            DeepLinkCommand::OpenNotification {
+                        self.pending_deeplink_commands.push_back(QueuedDeepLinkCommand {
+                            cmd: DeepLinkCommand::OpenNotification {
                                 site,
                                 topic_id: Some(tid),
                                 post_number,
                                 notification_id,
                                 account_user_id,
                             },
-                        );
+                            handoff_id: queued.handoff_id,
+                        });
                         continue;
                     }
                     if let Err(msg) = verify_deeplink_account_access(
@@ -17897,38 +18560,41 @@ impl WorkspaceView {
                         self.current_user.as_ref(),
                         false,
                     ) {
+                        self.acknowledge_handoff_entry_opt(queued.handoff_id);
                         self.show_error(msg, false, cx);
                         if self.current_user.is_none() {
                             self.open_profile_panel(None, cx);
                         }
                         continue;
                     }
-                    let pending_mark = notification_id.map(|nid| PendingDeepLinkMarkReadOnDisplay {
-                        site,
-                        identity: self.current_identity_key(),
-                        topic_id: tid,
+                    self.open_topic_retained_in_background(
+                        tid,
                         post_number,
-                        notification_id: Some(nid),
                         account_user_id,
-                        nav_gen: 0,
-                    });
-                    self.open_topic_retained_in_background(tid, post_number, pending_mark, cx);
+                        notification_id,
+                        queued.handoff_id,
+                        cx,
+                    );
                     continue;
                 }
                 self.dispatch_verified_deeplink_command(
-                    DeepLinkCommand::OpenNotification {
-                        site,
-                        topic_id: Some(tid),
-                        post_number,
-                        notification_id,
-                        account_user_id,
+                    QueuedDeepLinkCommand {
+                        cmd: DeepLinkCommand::OpenNotification {
+                            site,
+                            topic_id: Some(tid),
+                            post_number,
+                            notification_id,
+                            account_user_id,
+                        },
+                        handoff_id: queued.handoff_id,
                     },
                     cx,
                 );
             } else {
-                self.dispatch_verified_deeplink_command(cmd, cx);
+                self.dispatch_verified_deeplink_command(queued, cx);
             }
         }
+        self.maybe_resume_pending_cf_retry_topic(cx);
     }
 
     fn fail_pending_deeplink_commands_on_cancel(
@@ -17938,12 +18604,13 @@ impl WorkspaceView {
     ) -> bool {
         let mut had_blocked_notif = false;
         let mut remaining = VecDeque::new();
-        while let Some(cmd) = self.pending_deeplink_commands.pop_front() {
-            match cmd {
-                DeepLinkCommand::AuthCallback { .. } => remaining.push_back(cmd),
+        while let Some(queued) = self.pending_deeplink_commands.pop_front() {
+            match queued.cmd {
+                DeepLinkCommand::AuthCallback { .. } => remaining.push_back(queued),
                 DeepLinkCommand::OpenNotification { .. }
                 | DeepLinkCommand::OpenNotificationsPanel { .. } => {
                     had_blocked_notif = true;
+                    self.acknowledge_handoff_entry_opt(queued.handoff_id);
                 }
             }
         }
@@ -18048,7 +18715,7 @@ impl WorkspaceView {
             return;
         }
         self.deeplink_verify_slot = DeeplinkVerifySlotState::RequestInFlight { key: verify_key };
-        let client = self.client.pinned_to_current_session();
+        let client = self.client.pinned_session_client_for_current_session();
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let res = spawn_tokio(&tokio_rt, async move { client.fetch_current_user().await })
@@ -18122,6 +18789,246 @@ impl WorkspaceView {
         .detach();
     }
 
+    fn allocate_deeplink_display_id(&mut self) -> u64 {
+        self.deeplink_display_seq = self.deeplink_display_seq.wrapping_add(1).max(1);
+        self.deeplink_display_seq
+    }
+
+    fn allocate_handoff_entry_id(&mut self) -> String {
+        self.handoff_entry_seq = self.handoff_entry_seq.wrapping_add(1).max(1);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        format!("dl-{now_ms}-{}", self.handoff_entry_seq)
+    }
+
+    fn build_handoff_entry_with_id(
+        &mut self,
+        id_opt: Option<String>,
+        uri: String,
+    ) -> HandoffDeeplinkEntry {
+        let created_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let id = id_opt
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.allocate_handoff_entry_id());
+        HandoffDeeplinkEntry { id, uri, created_at }
+    }
+
+    fn acknowledge_handoff_entry_opt(&self, handoff_id: Option<String>) {
+        let Some(entry_id) = handoff_id.filter(|s| !s.is_empty()) else {
+            return;
+        };
+        self.tokio_rt.spawn_blocking(move || {
+            acknowledge_handoff_deeplink(&entry_id);
+        });
+    }
+
+    fn discard_pending_deeplink_displays_for_topic(&mut self, topic_id: u64) {
+        let cur_site = self.active_site;
+        let mut i = 0;
+        while i < self.pending_deeplink_displays.len() {
+            if self.pending_deeplink_displays[i].site == cur_site
+                && self.pending_deeplink_displays[i].topic_id == topic_id
+            {
+                let removed = self.pending_deeplink_displays.remove(i);
+                self.acknowledge_handoff_entry_opt(removed.handoff_id);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn discard_all_pending_deeplink_displays(&mut self, keep_site: Option<ForumSite>) {
+        let mut i = 0;
+        while i < self.pending_deeplink_displays.len() {
+            let keep = keep_site.is_some_and(|s| self.pending_deeplink_displays[i].site == s);
+            if !keep {
+                let removed = self.pending_deeplink_displays.remove(i);
+                self.acknowledge_handoff_entry_opt(removed.handoff_id);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn retire_stale_waiting_nav_deeplinks(&mut self, active_topic_id: Option<u64>) {
+        let cf_retry_match = self
+            .pending_cf_retry_topic
+            .as_ref()
+            .map(|r| (r.site, r.identity, r.topic_id, r.nav_gen));
+        let cur_nav_gen = self.nav_req_gen;
+        let mut i = 0;
+        while i < self.pending_deeplink_displays.len() {
+            let remove = match self.pending_deeplink_displays[i].stage {
+                DeepLinkDisplayStage::PendingNav { nav_gen } if nav_gen != 0 => {
+                    let item = &self.pending_deeplink_displays[i];
+                    let keep_for_cf = cf_retry_match
+                        == Some((item.site, item.identity, item.topic_id, nav_gen));
+                    let keep_for_active =
+                        active_topic_id == Some(item.topic_id) && nav_gen == cur_nav_gen;
+                    !keep_for_cf && !keep_for_active
+                }
+                _ => false,
+            };
+            if remove {
+                let removed = self.pending_deeplink_displays.remove(i);
+                self.acknowledge_handoff_entry_opt(removed.handoff_id);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn rebind_deeplink_displays_for_cf_retry(&mut self, retry: &PendingTopicNavigationRetry) {
+        for item in &mut self.pending_deeplink_displays {
+            if item.site == retry.site
+                && item.identity == retry.identity
+                && item.topic_id == retry.topic_id
+                && matches!(
+                    item.stage,
+                    DeepLinkDisplayStage::PendingNav { nav_gen } if nav_gen == retry.nav_gen
+                )
+            {
+                item.stage = DeepLinkDisplayStage::PendingNav { nav_gen: 0 };
+            }
+        }
+    }
+
+    fn rebind_deeplink_displays_for_tab_activation(&mut self, topic_id: u64) {
+        let cur_site = self.active_site;
+        let cur_id = self.current_identity_key();
+        for item in &mut self.pending_deeplink_displays {
+            if item.site == cur_site
+                && item.identity == cur_id
+                && item.topic_id == topic_id
+                && matches!(item.stage, DeepLinkDisplayStage::DeferredActivation)
+            {
+                item.stage = DeepLinkDisplayStage::PendingNav { nav_gen: 0 };
+            }
+        }
+    }
+
+    fn promote_tab_activation_deeplink_displays(&mut self, topic_id: u64) {
+        let cur_site = self.active_site;
+        let cur_id = self.current_identity_key();
+        for item in &mut self.pending_deeplink_displays {
+            if item.site == cur_site
+                && item.identity == cur_id
+                && item.topic_id == topic_id
+                && matches!(
+                    item.stage,
+                    DeepLinkDisplayStage::DeferredActivation
+                        | DeepLinkDisplayStage::PendingNav { nav_gen: 0 }
+                )
+            {
+                item.stage = DeepLinkDisplayStage::ReadyLayoutScroll;
+            }
+        }
+    }
+
+    fn promote_deeplink_displays_nav_to_layout(
+        &mut self,
+        site: ForumSite,
+        identity: SessionIdentityKey,
+        topic_id: u64,
+        nav_gen_opt: Option<u64>,
+    ) {
+        for item in &mut self.pending_deeplink_displays {
+            if item.site != site || item.identity != identity || item.topic_id != topic_id {
+                continue;
+            }
+            let should_promote = match item.stage {
+                DeepLinkDisplayStage::DeferredActivation => true,
+                DeepLinkDisplayStage::PendingNav { nav_gen } => {
+                    nav_gen == 0 || nav_gen_opt == Some(nav_gen)
+                }
+                DeepLinkDisplayStage::BackgroundLoading { .. }
+                | DeepLinkDisplayStage::ReadyLayoutScroll => false,
+            };
+            if should_promote {
+                item.stage = DeepLinkDisplayStage::ReadyLayoutScroll;
+            }
+        }
+    }
+
+    pub(crate) fn has_ready_visible_deeplink_displays(&self) -> bool {
+        if self.detail_loading
+            || self.account_switch_in_flight
+            || self.pending_scroll_post.is_some()
+            || self.pending_scroll_y.is_some()
+        {
+            return false;
+        }
+        let Some(WorkspaceTabKind::Topic(active_tid)) = self.active_tab else {
+            return false;
+        };
+        let cur_id = self.current_identity_key();
+        if self.detail_identity != Some(cur_id)
+            || !self.detail.as_ref().is_some_and(|d| d.data.id == active_tid)
+        {
+            return false;
+        }
+        self.pending_deeplink_displays.iter().any(|item| {
+            item.site == self.active_site
+                && item.identity == cur_id
+                && item.topic_id == active_tid
+                && matches!(item.stage, DeepLinkDisplayStage::ReadyLayoutScroll)
+        })
+    }
+
+    pub(crate) fn settle_visible_deeplink_displays(
+        &mut self,
+        active_tid: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.detail_loading
+            || self.account_switch_in_flight
+            || self.pending_scroll_post.is_some()
+            || self.pending_scroll_y.is_some()
+            || self.active_tab != Some(WorkspaceTabKind::Topic(active_tid))
+        {
+            return;
+        }
+        let cur_site = self.active_site;
+        let cur_id = self.current_identity_key();
+        if self.detail_identity != Some(cur_id)
+            || !self.detail.as_ref().is_some_and(|d| d.data.id == active_tid)
+        {
+            return;
+        }
+        let mut ready = Vec::new();
+        let mut i = 0;
+        while i < self.pending_deeplink_displays.len() {
+            let matches = {
+                let d = &self.pending_deeplink_displays[i];
+                d.site == cur_site
+                    && d.identity == cur_id
+                    && d.topic_id == active_tid
+                    && matches!(d.stage, DeepLinkDisplayStage::ReadyLayoutScroll)
+            };
+            if matches {
+                ready.push(self.pending_deeplink_displays.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        for item in ready {
+            if item.notification_id.is_some() {
+                self.verify_deeplink_notification_mark_read(
+                    Some(item.topic_id),
+                    item.post_number,
+                    item.notification_id,
+                    cx,
+                );
+            }
+            self.acknowledge_handoff_entry_opt(item.handoff_id);
+        }
+    }
+
     fn verify_deeplink_notification_mark_read(
         &mut self,
         topic_id: Option<u64>,
@@ -18141,12 +19048,14 @@ impl WorkspaceView {
         }
     }
 
-    /// 并行打开多条深链通知时，除最后一条外均独立后台加载并创建保留标签，仅当真实加载成功才标读已确认的通知。
+    /// 并行打开多条深链通知时，除最后一条外均独立后台加载并创建保留标签；仅当真实切入激活且展示定位完成后才标读并核销磁盘交接。
     fn open_topic_retained_in_background(
         &mut self,
         topic_id: u64,
         explicit_post: Option<u32>,
-        pending_mark_read: Option<PendingDeepLinkMarkReadOnDisplay>,
+        account_user_id: Option<u64>,
+        notification_id: Option<u64>,
+        handoff_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
         let explicit_post = explicit_post.filter(|&n| n > 0);
@@ -18162,22 +19071,45 @@ impl WorkspaceView {
         {
             let title = active.data.title.clone();
             let slug = active.data.slug.clone();
-            if self.upsert_open_tab_with_role(target_kind.clone(), &title, &slug, true, cx)
-                && let Some(tab) = self.open_tabs.iter_mut().find(|t| t.kind == target_kind)
-            {
+            if !self.upsert_open_tab_with_role(target_kind.clone(), &title, &slug, true, cx) {
+                let display_id = self.allocate_deeplink_display_id();
+                self.pending_deeplink_displays.push(PendingDeepLinkMarkReadOnDisplay {
+                    display_id,
+                    site: self.active_site,
+                    identity: cur_id,
+                    topic_id,
+                    post_number: explicit_post,
+                    notification_id,
+                    account_user_id,
+                    handoff_id,
+                    stage: DeepLinkDisplayStage::DeferredActivation,
+                });
+                return;
+            }
+            if let Some(tab) = self.open_tabs.iter_mut().find(|t| t.kind == target_kind) {
                 tab.background_open_gen = 0;
                 if explicit_post.is_some() {
                     tab.pending_target_post = explicit_post;
                 }
             }
-            if let Some(pmr) = pending_mark_read {
-                self.verify_deeplink_notification_mark_read(
-                    Some(pmr.topic_id),
-                    pmr.post_number,
-                    pmr.notification_id,
-                    cx,
-                );
-            }
+            let is_currently_visible =
+                self.active_tab.as_ref() == Some(&target_kind) && !self.detail_loading;
+            let display_id = self.allocate_deeplink_display_id();
+            self.pending_deeplink_displays.push(PendingDeepLinkMarkReadOnDisplay {
+                display_id,
+                site: self.active_site,
+                identity: cur_id,
+                topic_id,
+                post_number: explicit_post,
+                notification_id,
+                account_user_id,
+                handoff_id,
+                stage: if is_currently_visible {
+                    DeepLinkDisplayStage::ReadyLayoutScroll
+                } else {
+                    DeepLinkDisplayStage::DeferredActivation
+                },
+            });
             return;
         }
         if let Some(cached) = self.cached_topic_detail(topic_id)
@@ -18186,22 +19118,28 @@ impl WorkspaceView {
         {
             let title = cached.data.title.clone();
             let slug = cached.data.slug.clone();
-            if self.upsert_open_tab_with_role(target_kind.clone(), &title, &slug, true, cx)
-                && let Some(tab) = self.open_tabs.iter_mut().find(|t| t.kind == target_kind)
-            {
+            if !self.upsert_open_tab_with_role(target_kind.clone(), &title, &slug, true, cx) {
+                self.acknowledge_handoff_entry_opt(handoff_id);
+                return;
+            }
+            if let Some(tab) = self.open_tabs.iter_mut().find(|t| t.kind == target_kind) {
                 tab.background_open_gen = 0;
                 if explicit_post.is_some() {
                     tab.pending_target_post = explicit_post;
                 }
             }
-            if let Some(pmr) = pending_mark_read {
-                self.verify_deeplink_notification_mark_read(
-                    Some(pmr.topic_id),
-                    pmr.post_number,
-                    pmr.notification_id,
-                    cx,
-                );
-            }
+            let display_id = self.allocate_deeplink_display_id();
+            self.pending_deeplink_displays.push(PendingDeepLinkMarkReadOnDisplay {
+                display_id,
+                site: self.active_site,
+                identity: cur_id,
+                topic_id,
+                post_number: explicit_post,
+                notification_id,
+                account_user_id,
+                handoff_id,
+                stage: DeepLinkDisplayStage::DeferredActivation,
+            });
             return;
         }
 
@@ -18229,13 +19167,23 @@ impl WorkspaceView {
             true,
             cx,
         ) {
+            self.acknowledge_handoff_entry_opt(handoff_id);
             return;
         }
         self.bg_retained_open_gen = self.bg_retained_open_gen.wrapping_add(1).max(1);
         let open_gen = self.bg_retained_open_gen;
-        if let Some(pmr) = pending_mark_read {
-            self.bg_deeplink_mark_reads.insert(open_gen, pmr);
-        }
+        let display_id = self.allocate_deeplink_display_id();
+        self.pending_deeplink_displays.push(PendingDeepLinkMarkReadOnDisplay {
+            display_id,
+            site: self.active_site,
+            identity: cur_id,
+            topic_id,
+            post_number: explicit_post,
+            notification_id,
+            account_user_id,
+            handoff_id,
+            stage: DeepLinkDisplayStage::BackgroundLoading { open_gen },
+        });
         if let Some(tab) = self.open_tabs.iter_mut().find(|t| t.kind == target_kind) {
             tab.pending_target_post = explicit_post;
             tab.background_open_gen = open_gen;
@@ -18245,7 +19193,8 @@ impl WorkspaceView {
         let expected_switch_gen = self.site_switch_gen;
         let expected_identity = cur_id;
         let expected_tabs_reset_gen = self.tabs_reset_gen;
-        let client = self.client.pinned_to_current_session();
+        let pre_req_realtime_ids = self.capture_pre_req_realtime_ids(topic_id, expected_identity);
+        let client = self.client.pinned_session_client_for_current_session();
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let res = spawn_tokio(&tokio_rt, async move {
@@ -18255,7 +19204,6 @@ impl WorkspaceView {
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
-                let pending_mr = view.bg_deeplink_mark_reads.remove(&open_gen);
                 if view.active_site != expected_site
                     || view.site_switch_gen != expected_switch_gen
                     || view.account_switch_in_flight
@@ -18270,6 +19218,15 @@ impl WorkspaceView {
                     .find(|t| t.kind == target_kind)
                     .is_some_and(|t| t.background_open_gen == open_gen);
                 if !still_targeted {
+                    let mut i = 0;
+                    while i < view.pending_deeplink_displays.len() {
+                        if view.pending_deeplink_displays[i].display_id == display_id {
+                            let removed = view.pending_deeplink_displays.remove(i);
+                            view.acknowledge_handoff_entry_opt(removed.handoff_id);
+                        } else {
+                            i += 1;
+                        }
+                    }
                     return;
                 }
                 match res {
@@ -18284,15 +19241,24 @@ impl WorkspaceView {
                         if view.detail_identity == Some(expected_identity)
                             && let Some(active) = view.detail.as_mut().filter(|d| d.data.id == topic_id)
                         {
-                            merge_topic_detail_metadata(&mut active.data, &data);
+                            let _ = active.merge_snapshot_preserving_recent_realtime(
+                                &data,
+                                Some(&pre_req_realtime_ids),
+                            );
                             active.reconcile_pending_realtime_tail_with_fresh(&data, true);
                             let snapshot = active.clone();
                             view.cache_topic_detail(&snapshot);
                         } else {
-                            let bg_detail = ActiveTopicDetail::from_data_with_identity(
+                            let mut bg_detail = ActiveTopicDetail::from_data_with_identity(
                                 data.clone(),
                                 view.site_origin(),
                                 Some(expected_identity),
+                            );
+                            view.apply_recent_realtime_ids_into(
+                                topic_id,
+                                expected_identity,
+                                &mut bg_detail,
+                                &pre_req_realtime_ids,
                             );
                             view.cache_topic_detail(&bg_detail);
                         }
@@ -18303,21 +19269,39 @@ impl WorkspaceView {
                             tab.is_preview = false;
                             tab.background_open_gen = 0;
                         }
-                        if let Some(pmr) = pending_mr {
-                            view.verify_deeplink_notification_mark_read(
-                                Some(pmr.topic_id),
-                                pmr.post_number,
-                                pmr.notification_id,
-                                cx,
-                            );
+                        let is_currently_visible = view.active_tab.as_ref() == Some(&target_kind)
+                            && !view.detail_loading
+                            && view.detail_identity == Some(expected_identity);
+                        for item in &mut view.pending_deeplink_displays {
+                            if item.display_id == display_id
+                                && matches!(
+                                    item.stage,
+                                    DeepLinkDisplayStage::BackgroundLoading { open_gen: g } if g == open_gen
+                                )
+                            {
+                                item.stage = if is_currently_visible {
+                                    DeepLinkDisplayStage::ReadyLayoutScroll
+                                } else {
+                                    DeepLinkDisplayStage::DeferredActivation
+                                };
+                            }
                         }
-                        // 后台加载只更新自身标签与缓存，绝不跨过后续用户/深链操作抢占前台导航
+                        // 后台加载只更新自身标签与缓存，绝不提前标读，亦不跨过后续操作抢占前台导航
                         cx.notify();
                     }
                     Err(err) => {
                         if let Some(tab) = view.open_tabs.iter_mut().find(|t| t.kind == target_kind)
                         {
                             tab.background_open_gen = 0;
+                        }
+                        let mut i = 0;
+                        while i < view.pending_deeplink_displays.len() {
+                            if view.pending_deeplink_displays[i].display_id == display_id {
+                                let removed = view.pending_deeplink_displays.remove(i);
+                                view.acknowledge_handoff_entry_opt(removed.handoff_id);
+                            } else {
+                                i += 1;
+                            }
                         }
                         view.present_topic_navigation_error(&err, cx);
                     }
@@ -18329,11 +19313,13 @@ impl WorkspaceView {
 
     fn dispatch_verified_deeplink_command(
         &mut self,
-        cmd: DeepLinkCommand,
+        queued: QueuedDeepLinkCommand,
         cx: &mut Context<Self>,
     ) {
-        match cmd {
+        let handoff_id = queued.handoff_id;
+        match queued.cmd {
             DeepLinkCommand::AuthCallback { raw_uri } => {
+                self.acknowledge_handoff_entry_opt(handoff_id);
                 self.handle_browser_oauth_callback(raw_uri, cx);
             }
             DeepLinkCommand::OpenNotificationsPanel {
@@ -18341,15 +19327,17 @@ impl WorkspaceView {
                 account_user_id,
             } => {
                 if site != self.active_site {
+                    self.acknowledge_handoff_entry_opt(handoff_id);
                     return;
                 }
                 if self.account_switch_in_flight {
-                    self.pending_deeplink_commands.push_back(
-                        DeepLinkCommand::OpenNotificationsPanel {
+                    self.pending_deeplink_commands.push_back(QueuedDeepLinkCommand {
+                        cmd: DeepLinkCommand::OpenNotificationsPanel {
                             site,
                             account_user_id,
                         },
-                    );
+                        handoff_id,
+                    });
                     return;
                 }
                 if let Err(msg) = verify_deeplink_account_access(
@@ -18357,6 +19345,7 @@ impl WorkspaceView {
                     self.current_user.as_ref(),
                     true,
                 ) {
+                    self.acknowledge_handoff_entry_opt(handoff_id);
                     self.show_error(msg, false, cx);
                     if self.current_user.is_none() {
                         self.open_profile_panel(None, cx);
@@ -18364,6 +19353,7 @@ impl WorkspaceView {
                     return;
                 }
                 self.ensure_notifications_panel_open(cx);
+                self.acknowledge_handoff_entry_opt(handoff_id);
             }
             DeepLinkCommand::OpenNotification {
                 site,
@@ -18373,18 +19363,20 @@ impl WorkspaceView {
                 account_user_id,
             } => {
                 if site != self.active_site {
+                    self.acknowledge_handoff_entry_opt(handoff_id);
                     return;
                 }
                 if self.account_switch_in_flight {
-                    self.pending_deeplink_commands.push_back(
-                        DeepLinkCommand::OpenNotification {
+                    self.pending_deeplink_commands.push_back(QueuedDeepLinkCommand {
+                        cmd: DeepLinkCommand::OpenNotification {
                             site,
                             topic_id,
                             post_number,
                             notification_id,
                             account_user_id,
                         },
-                    );
+                        handoff_id,
+                    });
                     return;
                 }
                 if let Err(msg) = verify_deeplink_account_access(
@@ -18392,6 +19384,7 @@ impl WorkspaceView {
                     self.current_user.as_ref(),
                     false,
                 ) {
+                    self.acknowledge_handoff_entry_opt(handoff_id);
                     self.show_error(msg, false, cx);
                     if self.current_user.is_none() {
                         self.open_profile_panel(None, cx);
@@ -18400,16 +19393,18 @@ impl WorkspaceView {
                 }
 
                 if let Some(tid) = topic_id {
-                    self.in_flight_deeplink_nav = notification_id.map(|nid| {
-                        PendingDeepLinkMarkReadOnDisplay {
-                            site,
-                            identity: self.current_identity_key(),
-                            topic_id: tid,
-                            post_number,
-                            notification_id: Some(nid),
-                            account_user_id,
-                            nav_gen: self.nav_req_gen,
-                        }
+                    let display_id = self.allocate_deeplink_display_id();
+                    let cur_id = self.current_identity_key();
+                    self.pending_deeplink_displays.push(PendingDeepLinkMarkReadOnDisplay {
+                        display_id,
+                        site,
+                        identity: cur_id,
+                        topic_id: tid,
+                        post_number,
+                        notification_id,
+                        account_user_id,
+                        handoff_id,
+                        stage: DeepLinkDisplayStage::PendingNav { nav_gen: 0 },
                     });
                     self.open_topic_for_navigation(tid, post_number, true, cx);
                 } else {
@@ -18420,6 +19415,7 @@ impl WorkspaceView {
                         cx,
                     );
                     self.ensure_notifications_panel_open(cx);
+                    self.acknowledge_handoff_entry_opt(handoff_id);
                 }
             }
         }
@@ -18600,16 +19596,31 @@ impl WorkspaceView {
         }
         let prev_pending_len = self.pending_deeplink_commands.len();
         if preserve_target_deeplinks {
-            self.pending_deeplink_commands.retain(|cmd| match cmd {
-                DeepLinkCommand::OpenNotification { site, .. }
-                | DeepLinkCommand::OpenNotificationsPanel { site, .. } => *site == target,
-                DeepLinkCommand::AuthCallback { .. } => false,
-            });
+            let mut kept = VecDeque::new();
+            while let Some(q) = self.pending_deeplink_commands.pop_front() {
+                let keep = match &q.cmd {
+                    DeepLinkCommand::OpenNotification { site, .. }
+                    | DeepLinkCommand::OpenNotificationsPanel { site, .. } => *site == target,
+                    DeepLinkCommand::AuthCallback { .. } => false,
+                };
+                if keep {
+                    kept.push_back(q);
+                } else {
+                    self.acknowledge_handoff_entry_opt(q.handoff_id);
+                }
+            }
+            self.pending_deeplink_commands = kept;
         } else {
-            self.pending_deeplink_commands.clear();
+            while let Some(q) = self.pending_deeplink_commands.pop_front() {
+                self.acknowledge_handoff_entry_opt(q.handoff_id);
+            }
         }
         let dropped_deeplinks = prev_pending_len.saturating_sub(self.pending_deeplink_commands.len());
-        self.bootstrap_in_flight = true;
+        let next_switch_gen = self.site_switch_gen.wrapping_add(1);
+        self.bootstrap_state = BootstrapState::SwitchingSitePendingBootstrap {
+            site: target,
+            switch_gen: next_switch_gen,
+        };
         self.auth_verify_in_flight = true;
         self.startup_credentials_loaded = false;
         self.deeplink_recheck_attempts = 0;
@@ -18641,14 +19652,17 @@ impl WorkspaceView {
         self.set_account_switch_in_flight(false);
         self.message_bus.set_paused_for_account_switch(false);
         self.parked_switch_state = None;
-        self.in_flight_deeplink_nav = None;
-        self.bg_deeplink_mark_reads.clear();
+        self.discard_all_pending_deeplink_displays(if preserve_target_deeplinks {
+            Some(target)
+        } else {
+            None
+        });
         self.in_flight_submit_targets.clear();
         self.in_flight_resend_backups.clear();
         self.uncertain_submissions.clear();
         self.selected_uncertain_key = None;
-        self.active_draft_key_ops
-            .retain(|(s, _, _), _| *s != prev_site);
+        self.restored_submission_routes
+            .retain(|(s, _, _, _), _| *s != prev_site);
         self.last_saved_draft_by_key
             .retain(|(s, _, _), _| *s != prev_site);
         self.pending_draft_sync_by_key
@@ -18670,6 +19684,7 @@ impl WorkspaceView {
         self.message_bus
             .switch_site_context(target.base_url(), self.session_gen);
         self.client.switch_site_origin(target.base_url());
+        self.last_observed_core_auth_ver = self.client.core_auth_cookie_version();
         self.bump_credential_epoch();
         self.last_persisted_auth_cookie_ver = self.client.auth_cookie_version();
         self.last_persisted_eco_cookie_ver = self.client.eco_cookie_version();
@@ -18781,12 +19796,11 @@ impl WorkspaceView {
     }
 
     fn bootstrap(&mut self, cx: &mut Context<Self>) {
-        self.bootstrap_in_flight = true;
         self.auth_verify_in_flight = true;
         self.startup_credentials_loaded = false;
         self.deeplink_recheck_attempts = 0;
         let op_gen = self.preempt_active_auth_operations();
-        self.active_bootstrap_op_gen = Some(op_gen);
+        self.bootstrap_state = BootstrapState::InFlight { op_gen };
         let auth_verify_gen = self.auth_session_verify_gen;
         let tokio_rt = self.tokio_rt.clone();
         let boot_site = self.active_site;
@@ -19105,10 +20119,12 @@ impl WorkspaceView {
         if self.site_switch_gen != switch_gen || self.active_site != boot_site {
             return;
         }
-        let is_active_bootstrap = self.active_bootstrap_op_gen == Some(op_gen);
+        let is_active_bootstrap = matches!(
+            self.bootstrap_state,
+            BootstrapState::InFlight { op_gen: cur } if cur == op_gen
+        );
         if is_active_bootstrap {
-            self.bootstrap_in_flight = false;
-            self.active_bootstrap_op_gen = None;
+            self.bootstrap_state = BootstrapState::Idle;
         }
 
         let topics_blocked = matches!(
@@ -19131,7 +20147,7 @@ impl WorkspaceView {
         let mut session_ready_for_deeplinks = false;
         let mut pending_recheck_delay: Option<u64> = None;
         let mut cf_challenge_handled_in_auth = false;
-        let mut preloaded_cfg_scope: Option<(ForumSite, Option<u64>, u64)> = None;
+        let mut preloaded_cfg_scope: Option<(ForumSite, Option<u64>, u64, u64)> = None;
         if can_commit_auth {
             self.startup_credentials_loaded = true;
             if let Some(sess) = staged_session {
@@ -19141,6 +20157,7 @@ impl WorkspaceView {
                 }
                 self.client.apply_session(&sess_with_user);
             }
+            self.last_observed_core_auth_ver = self.client.core_auth_cookie_version();
             if !staged_eco.is_empty() && boot_site.supports_ld_ecosystem() {
                 self.client.merge_cookies(&staged_eco);
             }
@@ -19244,13 +20261,21 @@ impl WorkspaceView {
                 boot_site,
                 self.current_user.as_ref().map(|u| u.id),
                 self.session_gen,
+                self.credential_epoch,
             ));
         }
 
-        if let Some((cfg_site, cfg_uid, cfg_sgen)) = preloaded_cfg_scope
+        if let Some((cfg_site, cfg_uid, cfg_sgen, cfg_cred_epoch)) = preloaded_cfg_scope
             && let Some(cfg) = preloaded_cfg
         {
-            self.apply_preloaded_config_to_workspace(cfg, cfg_site, cfg_uid, cfg_sgen, cx);
+            self.apply_preloaded_config_to_workspace(
+                cfg,
+                cfg_site,
+                cfg_uid,
+                cfg_sgen,
+                cfg_cred_epoch,
+                cx,
+            );
         }
 
         if self.topics_req_gen != req_gen {
@@ -19293,9 +20318,9 @@ impl WorkspaceView {
                     .reset_with_uniform_height(self.filtered_indices.len(), TOPIC_ROW_HEIGHT_HINT);
 
                 self.clear_loading_toast();
-                let has_pending_deeplink_for_site = self.pending_deeplink_commands.iter().any(|cmd| {
+                let has_pending_deeplink_for_site = self.pending_deeplink_commands.iter().any(|q| {
                     matches!(
-                        cmd,
+                        &q.cmd,
                         DeepLinkCommand::OpenNotification { site, .. }
                         | DeepLinkCommand::OpenNotificationsPanel { site, .. }
                         if *site == boot_site
@@ -19717,7 +20742,7 @@ impl WorkspaceView {
         }
 
         if self.auth_verify_in_flight
-            && !self.bootstrap_in_flight
+            && !self.is_bootstrap_in_flight()
             && !self.account_switch_in_flight
             && !self.pending_deeplink_commands.is_empty()
             && !self.client.is_cf_or_rate_limited()
@@ -19777,12 +20802,14 @@ impl WorkspaceView {
         expected_site: ForumSite,
         expected_user_id: Option<u64>,
         expected_session_gen: u64,
+        expected_credential_epoch: u64,
         cx: &mut Context<Self>,
     ) {
         if self.active_site != expected_site
             || self.account_switch_in_flight
             || self.current_user.as_ref().map(|u| u.id) != expected_user_id
             || self.session_gen != expected_session_gen
+            || self.credential_epoch != expected_credential_epoch
         {
             return;
         }
@@ -19824,21 +20851,56 @@ impl WorkspaceView {
             expected_site.base_url(),
             expected_user_id,
             expected_session_gen,
-            self.credential_epoch,
+            expected_credential_epoch,
         );
 
         if let Some(uid) = expected_user_id {
             if needs_cross_origin_key {
-                self.schedule_shared_session_key_retry(expected_site, uid, expected_session_gen, cx);
+                self.schedule_shared_session_key_retry(
+                    expected_site,
+                    uid,
+                    expected_session_gen,
+                    expected_credential_epoch,
+                    cx,
+                );
             } else {
                 self.shared_key_retry_state = None;
-                if let Some((b_site, b_uid, b_sgen, since_at)) = self.handoff_notif_backfill_pending
+                // #7 / #14: 保留 handoff_notif_backfill_pending 至首轮 MessageBus 通知游标实际建立完成（MESSAGE_BUS_CURSOR_ESTABLISHED_CHANNEL）；若同 UID 游标原先已 >=0 而未再发建标事件，则 4 秒后兜底回查
+                if let Some((b_site, b_uid, b_sgen, b_cepoch, _since_at)) =
+                    self.handoff_notif_backfill_pending
                     && b_site == expected_site
                     && b_uid == uid
                     && b_sgen == expected_session_gen
+                    && b_cepoch == expected_credential_epoch
                 {
-                    self.handoff_notif_backfill_pending = None;
-                    self.run_handoff_notifications_backfill(b_site, b_uid, b_sgen, since_at, cx);
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_secs(4)).await;
+                        let _ = this.update(cx, |view, cx| {
+                            if let Some((p_site, p_uid, p_sgen, p_cepoch, p_since)) =
+                                view.handoff_notif_backfill_pending
+                                && p_site == b_site
+                                && p_uid == b_uid
+                                && p_sgen == b_sgen
+                                && p_cepoch == b_cepoch
+                                && view.active_site == p_site
+                                && !view.account_switch_in_flight
+                                && view.current_user.as_ref().map(|u| u.id) == Some(p_uid)
+                                && view.session_gen == p_sgen
+                                && view.credential_epoch == p_cepoch
+                            {
+                                view.handoff_notif_backfill_pending = None;
+                                view.run_handoff_notifications_backfill(
+                                    p_site,
+                                    p_uid,
+                                    p_sgen,
+                                    p_cepoch,
+                                    p_since,
+                                    cx,
+                                );
+                            }
+                        });
+                    })
+                    .detach();
                 }
             }
         }
@@ -19849,30 +20911,35 @@ impl WorkspaceView {
         site: ForumSite,
         uid: u64,
         sgen: u64,
+        cred_epoch: u64,
         cx: &mut Context<Self>,
     ) {
         if self.active_site != site
             || self.account_switch_in_flight
             || self.current_user.as_ref().map(|u| u.id) != Some(uid)
             || self.session_gen != sgen
+            || self.credential_epoch != cred_epoch
         {
             return;
         }
         let next_attempt = match self.shared_key_retry_state {
-            Some((s, u, g, att)) if s == site && u == uid && g == sgen => att.saturating_add(1),
+            Some((s, u, g, ce, att))
+                if s == site && u == uid && g == sgen && ce == cred_epoch =>
+            {
+                att.saturating_add(1)
+            }
             _ => 1,
         };
-        if next_attempt > 3 {
-            self.shared_key_retry_state = None;
-            return;
-        }
-        self.shared_key_retry_state = Some((site, uid, sgen, next_attempt));
+        // #7: 移除 3 次放弃上限，采用截断指数退避（2 -> 5 -> 10 -> 20 -> 30s 上限）直至拿到跨源共享键或离开当前凭据代次
+        self.shared_key_retry_state = Some((site, uid, sgen, cred_epoch, next_attempt));
         self.shared_key_retry_seq = self.shared_key_retry_seq.wrapping_add(1).max(1);
         let retry_seq = self.shared_key_retry_seq;
         let delay_secs = match next_attempt {
             1 => 2,
             2 => 5,
-            _ => 10,
+            3 => 10,
+            4 => 20,
+            _ => 30,
         };
         cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -19884,10 +20951,82 @@ impl WorkspaceView {
                     || view.account_switch_in_flight
                     || view.current_user.as_ref().map(|u| u.id) != Some(uid)
                     || view.session_gen != sgen
+                    || view.credential_epoch != cred_epoch
                 {
                     return;
                 }
                 view.fetch_preloaded_config_after(true, Duration::ZERO, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn schedule_handoff_notifications_backfill_retry(
+        &mut self,
+        site: ForumSite,
+        uid: u64,
+        sgen: u64,
+        cred_epoch: u64,
+        since_at: Instant,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_site != site
+            || self.account_switch_in_flight
+            || self.current_user.as_ref().map(|u| u.id) != Some(uid)
+            || self.session_gen != sgen
+            || self.credential_epoch != cred_epoch
+        {
+            return;
+        }
+        let next_attempt = match self.handoff_notif_backfill_retry_state {
+            Some((s, u, g, ce, _, att, _))
+                if s == site && u == uid && g == sgen && ce == cred_epoch =>
+            {
+                att.saturating_add(1)
+            }
+            _ => 1,
+        };
+        if next_attempt > 4 {
+            self.handoff_notif_backfill_retry_state = None;
+            return;
+        }
+        self.handoff_notif_backfill_seq = self.handoff_notif_backfill_seq.wrapping_add(1).max(1);
+        let retry_seq = self.handoff_notif_backfill_seq;
+        self.handoff_notif_backfill_retry_state =
+            Some((site, uid, sgen, cred_epoch, since_at, next_attempt, retry_seq));
+        let delay_secs = match next_attempt {
+            1 => 2,
+            2 => 5,
+            3 => 10,
+            _ => 20,
+        };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(delay_secs))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                let Some((r_site, r_uid, r_sgen, r_cepoch, r_since, _, r_seq)) =
+                    view.handoff_notif_backfill_retry_state
+                else {
+                    return;
+                };
+                if view.handoff_notif_backfill_seq != retry_seq
+                    || r_seq != retry_seq
+                    || r_site != site
+                    || r_uid != uid
+                    || r_sgen != sgen
+                    || r_cepoch != cred_epoch
+                    || view.active_site != site
+                    || view.account_switch_in_flight
+                    || view.current_user.as_ref().map(|u| u.id) != Some(uid)
+                    || view.session_gen != sgen
+                    || view.credential_epoch != cred_epoch
+                {
+                    return;
+                }
+                view.run_handoff_notifications_backfill(
+                    site, uid, sgen, cred_epoch, r_since, cx,
+                );
             });
         })
         .detach();
@@ -19898,17 +21037,19 @@ impl WorkspaceView {
         expected_site: ForumSite,
         expected_uid: u64,
         expected_sgen: u64,
-        _since_at: Instant,
+        expected_cred_epoch: u64,
+        since_at: Instant,
         cx: &mut Context<Self>,
     ) {
         if self.active_site != expected_site
             || self.account_switch_in_flight
             || self.current_user.as_ref().map(|u| u.id) != Some(expected_uid)
             || self.session_gen != expected_sgen
+            || self.credential_epoch != expected_cred_epoch
         {
             return;
         }
-        let client = self.client.pinned_to_current_session();
+        let client = self.client.pinned_session_client_for_current_session();
         let tokio_rt = self.tokio_rt.clone();
         let expected_identity = SessionIdentityKey {
             site: expected_site,
@@ -19922,16 +21063,34 @@ impl WorkspaceView {
             .await
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
-            let Ok(data) = res else {
-                return;
+            let data = match res {
+                Ok(data) => data,
+                Err(_) => {
+                    let _ = this.update(cx, |view, cx| {
+                        view.schedule_handoff_notifications_backfill_retry(
+                            expected_site,
+                            expected_uid,
+                            expected_sgen,
+                            expected_cred_epoch,
+                            since_at,
+                            cx,
+                        );
+                    });
+                    return;
+                }
             };
             let _ = this.update(cx, |view, cx| {
                 if view.active_site != expected_site
                     || view.account_switch_in_flight
                     || view.current_identity_key() != expected_identity
+                    || view.credential_epoch != expected_cred_epoch
                 {
                     return;
                 }
+                view.handoff_notif_backfill_retry_state = None;
+                let has_existing_panel =
+                    view.notifications_panel.items_identity == Some(expected_identity)
+                        && !view.notifications_panel.items.is_empty();
                 let known_ids: HashSet<u64> = if view.notifications_panel.items_identity
                     == Some(expected_identity)
                 {
@@ -19943,15 +21102,65 @@ impl WorkspaceView {
                 } else {
                     HashSet::new()
                 };
+                let locally_read_ids: HashSet<u64> = if has_existing_panel {
+                    view.notifications_panel
+                        .items
+                        .iter()
+                        .filter(|n| n.read)
+                        .map(|n| n.id)
+                        .collect()
+                } else {
+                    HashSet::new()
+                };
                 let mut new_unread = Vec::new();
                 for item in &data.notifications {
                     if !item.read && !known_ids.contains(&item.id) {
                         new_unread.push(item.clone());
                     }
                 }
-                view.notifications_panel.items = data.notifications;
-                view.notifications_panel.total_rows = data.total_rows;
-                view.notifications_panel.items_identity = Some(expected_identity);
+                // #23: 已初始化通知面板时按 ID 增量合并，保留 unread_only 筛选与本地已读状态，绝不全量覆盖丢过滤或回退已读态
+                if has_existing_panel {
+                    let mut existing_by_id: HashMap<u64, usize> = HashMap::new();
+                    let mut merged = view.notifications_panel.items.clone();
+                    for (idx, it) in merged.iter().enumerate() {
+                        existing_by_id.insert(it.id, idx);
+                    }
+                    let mut prepend = Vec::new();
+                    for mut item in data.notifications {
+                        if locally_read_ids.contains(&item.id) {
+                            item.read = true;
+                        }
+                        if view.notifications_panel.unread_only && item.read {
+                            if let Some(&idx) = existing_by_id.get(&item.id) {
+                                merged[idx].read = true;
+                            }
+                            continue;
+                        }
+                        if let Some(&idx) = existing_by_id.get(&item.id) {
+                            merged[idx] = item;
+                        } else {
+                            prepend.push(item);
+                        }
+                    }
+                    if !prepend.is_empty() {
+                        prepend.extend(merged);
+                        view.notifications_panel.items = prepend;
+                    } else {
+                        view.notifications_panel.items = merged;
+                    }
+                    if !view.notifications_panel.unread_only {
+                        view.notifications_panel.total_rows =
+                            view.notifications_panel.total_rows.max(data.total_rows);
+                    }
+                } else {
+                    view.notifications_panel.items = if view.notifications_panel.unread_only {
+                        data.notifications.into_iter().filter(|n| !n.read).collect()
+                    } else {
+                        data.notifications
+                    };
+                    view.notifications_panel.total_rows = data.total_rows;
+                    view.notifications_panel.items_identity = Some(expected_identity);
+                }
                 let unread_cnt = view
                     .notifications_panel
                     .items
@@ -20009,28 +21218,48 @@ impl WorkspaceView {
         let expected_site = self.active_site;
         let expected_switch_gen = self.site_switch_gen;
         let expected_identity = self.current_identity_key();
+        let expected_credential_epoch = self.credential_epoch;
         let tokio_rt = self.tokio_rt.clone();
-        let client = self.client.pinned_to_current_session();
+        let client = self.client.pinned_session_client_for_current_session();
         cx.spawn(async move |this, cx| {
             if !delay.is_zero() {
                 cx.background_executor().timer(delay).await;
             }
-            let should_skip = this
-                .update(cx, |view, _| {
-                    view.active_site != expected_site
+            let skip_reason = this
+                .update(cx, |view, cx| {
+                    let stale_identity = view.active_site != expected_site
                         || view.site_switch_gen != expected_switch_gen
                         || view.account_switch_in_flight
                         || view.current_identity_key() != expected_identity
-                        || view.auth_in_flight
+                        || view.credential_epoch != expected_credential_epoch;
+                    if stale_identity {
+                        return Some(true);
+                    }
+                    let transient_block = view.auth_in_flight
                         || view.cf_challenge_url.is_some()
                         || matches!(
                             view.cf_verify_phase,
                             CfVerifyPhase::AutoVerifying | CfVerifyPhase::ManualRequired
                         )
-                        || view.client.is_cf_or_rate_limited()
+                        || view.client.is_cf_or_rate_limited();
+                    if transient_block {
+                        if let Some(uid) = expected_identity.user_id
+                            && (force || view.handoff_notif_backfill_pending.is_some())
+                        {
+                            view.schedule_shared_session_key_retry(
+                                expected_site,
+                                uid,
+                                expected_identity.session_gen,
+                                expected_credential_epoch,
+                                cx,
+                            );
+                        }
+                        return Some(true);
+                    }
+                    None
                 })
-                .unwrap_or(true);
-            if should_skip {
+                .unwrap_or(Some(true));
+            if skip_reason.is_some() {
                 return;
             }
             let res = spawn_tokio(&tokio_rt, async move {
@@ -20044,6 +21273,7 @@ impl WorkspaceView {
                             || view.site_switch_gen != expected_switch_gen
                             || view.account_switch_in_flight
                             || view.current_identity_key() != expected_identity
+                            || view.credential_epoch != expected_credential_epoch
                         {
                             return;
                         }
@@ -20052,6 +21282,7 @@ impl WorkspaceView {
                             expected_site,
                             expected_identity.user_id,
                             expected_identity.session_gen,
+                            expected_credential_epoch,
                             cx,
                         );
                         cx.notify();
@@ -20063,6 +21294,7 @@ impl WorkspaceView {
                             || view.site_switch_gen != expected_switch_gen
                             || view.account_switch_in_flight
                             || view.current_identity_key() != expected_identity
+                            || view.credential_epoch != expected_credential_epoch
                         {
                             return;
                         }
@@ -20073,6 +21305,7 @@ impl WorkspaceView {
                                 expected_site,
                                 uid,
                                 expected_identity.session_gen,
+                                expected_credential_epoch,
                                 cx,
                             );
                         }
@@ -20093,6 +21326,58 @@ impl WorkspaceView {
         self.sync_active_topic_stream_inner(topic_id, true, cx);
     }
 
+    fn capture_pre_req_realtime_ids(
+        &self,
+        topic_id: u64,
+        expected_identity: SessionIdentityKey,
+    ) -> HashSet<u64> {
+        let mut ids = HashSet::new();
+        if self.detail_identity == Some(expected_identity)
+            && let Some(active) = self.detail.as_ref().filter(|d| d.data.id == topic_id)
+        {
+            ids.extend(active.realtime_appended_stream_ids.iter().copied());
+        }
+        if let Some(cached) = self
+            .topic_detail_cache
+            .get(&topic_id)
+            .filter(|c| c.owner_identity == Some(expected_identity))
+        {
+            ids.extend(cached.realtime_appended_stream_ids.iter().copied());
+        }
+        ids
+    }
+
+    fn apply_recent_realtime_ids_into(
+        &self,
+        topic_id: u64,
+        expected_identity: SessionIdentityKey,
+        target: &mut ActiveTopicDetail,
+        pre_req_realtime_ids: &HashSet<u64>,
+    ) {
+        let current_ids = self.capture_pre_req_realtime_ids(topic_id, expected_identity);
+        let mut added_unconfirmed = false;
+        for rt_id in current_ids {
+            if pre_req_realtime_ids.contains(&rt_id) {
+                continue;
+            }
+            if !target.realtime_appended_stream_ids.contains(&rt_id) {
+                target.realtime_appended_stream_ids.push(rt_id);
+            }
+            if !target.data.stream_post_ids.is_empty()
+                && !target.data.stream_post_ids.contains(&rt_id)
+                && !target.loaded_post_ids.contains(&rt_id)
+            {
+                target.data.stream_post_ids.push(rt_id);
+                let total_ids = target.data.stream_post_ids.len() as u32;
+                target.data.posts_count = target.data.posts_count.max(total_ids);
+                added_unconfirmed = true;
+            }
+        }
+        if added_unconfirmed {
+            target.pending_realtime_missing_post = true;
+        }
+    }
+
     fn sync_active_topic_stream_inner(
         &mut self,
         topic_id: u64,
@@ -20103,7 +21388,7 @@ impl WorkspaceView {
         let active_has_gap = self
             .detail
             .as_ref()
-            .is_some_and(|d| d.data.id == topic_id && d.pending_realtime_tail_post_number.is_some());
+            .is_some_and(|d| d.data.id == topic_id && d.has_pending_realtime_gap());
         let has_realtime_gap = force_for_realtime_gap || active_has_gap;
 
         if self.auth_in_flight
@@ -20131,7 +21416,7 @@ impl WorkspaceView {
             .is_some_and(|t| t.posts_count > active.data.posts_count);
         let elapsed = active.last_synced_at.elapsed();
         let should_sync = if has_realtime_gap {
-            elapsed >= Duration::from_millis(800) || active.pending_realtime_tail_post_number.is_some()
+            elapsed >= Duration::from_millis(800) || active.has_pending_realtime_gap()
         } else {
             (list_has_more && elapsed >= Duration::from_secs(5)) || elapsed >= Duration::from_secs(120)
         };
@@ -20139,15 +21424,17 @@ impl WorkspaceView {
             return;
         }
 
-        if let Some((ref retry_id, retry_tid, _)) = self.pending_topic_stream_retry
-            && *retry_id == cur_identity
-            && retry_tid == topic_id
+        if let Some(ref st) = self.pending_topic_stream_retry
+            && st.identity == cur_identity
+            && st.topic_id == topic_id
             && !has_realtime_gap
         {
             self.pending_topic_stream_retry = None;
         }
 
         self.topic_sync_in_flight.insert(topic_id);
+        let pre_req_realtime_ids: HashSet<u64> =
+            active.realtime_appended_stream_ids.iter().copied().collect();
         let max_loaded_no = active
             .rendered_posts
             .iter()
@@ -20163,7 +21450,7 @@ impl WorkspaceView {
         let expected_switch_gen = self.site_switch_gen;
         let expected_identity = cur_identity;
         let expected_detail_gen = self.committed_detail_gen;
-        let client = self.client.pinned_to_current_session();
+        let client = self.client.pinned_session_client_for_current_session();
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let res = spawn_tokio(&tokio_rt, async move {
@@ -20193,8 +21480,7 @@ impl WorkspaceView {
                         if view.committed_detail_gen == expected_detail_gen
                             && view.detail.as_ref().is_some_and(|d| {
                                 d.data.id == topic_id
-                                    && (has_realtime_gap
-                                        || d.pending_realtime_tail_post_number.is_some())
+                                    && (has_realtime_gap || d.has_pending_realtime_gap())
                             })
                         {
                             view.schedule_topic_stream_gap_retry(
@@ -20217,10 +21503,14 @@ impl WorkspaceView {
                     && view.detail_identity == Some(expected_identity)
                     && let Some(active) = view.detail.as_mut().filter(|d| d.data.id == topic_id)
                 {
-                    let had_pending = active.pending_realtime_tail_post_number.is_some();
+                    let had_pending = active.has_pending_realtime_gap();
                     let prev_stream_len = active.data.stream_post_ids.len();
-                    added_count = active.apply_background_tail_sync(&fresh, origin);
-                    still_has_pending_gap = active.pending_realtime_tail_post_number.is_some();
+                    added_count = active.apply_background_tail_sync_with_pre_ids(
+                        &fresh,
+                        Some(&pre_req_realtime_ids),
+                        origin,
+                    );
+                    still_has_pending_gap = active.has_pending_realtime_gap();
                     reconciled_stream = had_pending
                         && (!still_has_pending_gap
                             || active.data.stream_post_ids.len() > prev_stream_len);
@@ -20231,7 +21521,11 @@ impl WorkspaceView {
                     .get_mut(&topic_id)
                     .filter(|c| c.owner_identity == Some(expected_identity))
                 {
-                    added_count = cached.apply_background_tail_sync(&fresh, origin);
+                    added_count = cached.apply_background_tail_sync_with_pre_ids(
+                        &fresh,
+                        Some(&pre_req_realtime_ids),
+                        origin,
+                    );
                 }
 
                 if let Some(topic) = view.topics.iter_mut().find(|t| t.id == topic_id)
@@ -20242,9 +21536,9 @@ impl WorkspaceView {
                 }
 
                 if !still_has_pending_gap {
-                    if let Some((ref retry_id, retry_tid, _)) = view.pending_topic_stream_retry
-                        && *retry_id == expected_identity
-                        && retry_tid == topic_id
+                    if let Some(ref st) = view.pending_topic_stream_retry
+                        && st.identity == expected_identity
+                        && st.topic_id == topic_id
                     {
                         view.pending_topic_stream_retry = None;
                     }
@@ -20287,15 +21581,27 @@ impl WorkspaceView {
             return;
         }
         let next_attempt = match self.pending_topic_stream_retry {
-            Some((id, tid, _)) if id == cur_id && tid == topic_id => return,
-            Some((_, _, att)) => att.saturating_add(1),
-            None => 1,
+            Some(ref st) if st.identity == cur_id && st.topic_id == topic_id => {
+                // #24: 定时器仍在等待中（timer_seq.is_some()）时防重入；若 timer_seq 为 None 表示上轮同步已醒来并失败，则真实递增尝试次数
+                if st.timer_seq.is_some() {
+                    return;
+                }
+                st.attempts.saturating_add(1)
+            }
+            _ => 1,
         };
         if next_attempt > 5 {
             self.pending_topic_stream_retry = None;
             return;
         }
-        self.pending_topic_stream_retry = Some((cur_id, topic_id, next_attempt));
+        self.stream_retry_timer_seq = self.stream_retry_timer_seq.wrapping_add(1).max(1);
+        let timer_seq = self.stream_retry_timer_seq;
+        self.pending_topic_stream_retry = Some(TopicStreamRetryState {
+            identity: cur_id,
+            topic_id,
+            attempts: next_attempt,
+            timer_seq: Some(timer_seq),
+        });
         let base_delay = match next_attempt {
             1 => 2,
             2 => 4,
@@ -20318,26 +21624,29 @@ impl WorkspaceView {
                 .timer(Duration::from_secs(delay_secs))
                 .await;
             let _ = this.update(cx, |view, cx| {
-                let Some((id, tid, att)) = view.pending_topic_stream_retry else {
+                let Some(ref mut st) = view.pending_topic_stream_retry else {
                     return;
                 };
-                if id != cur_id || tid != topic_id || att != next_attempt {
+                if st.identity != cur_id || st.topic_id != topic_id || st.timer_seq != Some(timer_seq) {
                     return;
                 }
-                view.pending_topic_stream_retry = None;
+                st.timer_seq = None;
                 if view.account_switch_in_flight
                     || view.current_identity_key() != cur_id
                     || view.committed_detail_gen != expected_detail_gen
                     || view.selected_topic_id != Some(topic_id)
                 {
+                    view.pending_topic_stream_retry = None;
                     return;
                 }
                 if view
                     .detail
                     .as_ref()
-                    .is_some_and(|d| d.data.id == topic_id && d.pending_realtime_tail_post_number.is_some())
+                    .is_some_and(|d| d.data.id == topic_id && d.has_pending_realtime_gap())
                 {
                     view.sync_topic_stream_after_realtime_gap(topic_id, cx);
+                } else {
+                    view.pending_topic_stream_retry = None;
                 }
             });
         })
@@ -20736,9 +22045,6 @@ impl WorkspaceView {
 
         // 命中当前已加载话题且非强制刷新、非加载中、身份匹配：直接复用并精确定位，不重发全帖请求
         let cur_id = self.current_identity_key();
-        let pending_deeplink_mark = self.in_flight_deeplink_nav.take().filter(|p| {
-            p.site == self.active_site && p.identity == cur_id && p.topic_id == topic_id
-        });
         let current_has_target = !opts.force_refresh
             && !self.detail_loading
             && !self.account_switch_in_flight
@@ -20769,19 +22075,10 @@ impl WorkspaceView {
                 open_as_retained,
                 cx,
             ) {
-                if let Some(pmr) = pending_deeplink_mark {
-                    self.in_flight_deeplink_nav = Some(pmr);
-                }
                 return;
             }
-            if let Some(pmr) = pending_deeplink_mark {
-                self.verify_deeplink_notification_mark_read(
-                    Some(pmr.topic_id),
-                    pmr.post_number,
-                    pmr.notification_id,
-                    cx,
-                );
-            }
+            self.promote_deeplink_displays_nav_to_layout(self.active_site, cur_id, topic_id, None);
+            self.retire_stale_waiting_nav_deeplinks(Some(topic_id));
             if let Some(intent) = history_nav.take() {
                 self.commit_history_nav_intent(intent);
             }
@@ -20880,19 +22177,10 @@ impl WorkspaceView {
                 open_as_retained,
                 cx,
             ) {
-                if let Some(pmr) = pending_deeplink_mark {
-                    self.in_flight_deeplink_nav = Some(pmr);
-                }
                 return;
             }
-            if let Some(pmr) = pending_deeplink_mark {
-                self.verify_deeplink_notification_mark_read(
-                    Some(pmr.topic_id),
-                    pmr.post_number,
-                    pmr.notification_id,
-                    cx,
-                );
-            }
+            self.promote_deeplink_displays_nav_to_layout(self.active_site, cur_id, topic_id, None);
+            self.retire_stale_waiting_nav_deeplinks(Some(topic_id));
             if let Some(intent) = history_nav.take() {
                 self.commit_history_nav_intent(intent);
             }
@@ -20995,9 +22283,6 @@ impl WorkspaceView {
             &precheck_policy,
         ) == TabUpsertOutcome::CapacityBlockedNoCandidate
         {
-            if let Some(pmr) = pending_deeplink_mark {
-                self.in_flight_deeplink_nav = Some(pmr);
-            }
             self.show_error(
                 "已打开标签页达到 16 个上限，且其余标签均处于固定、当前、刚离开、草稿或发送中保护状态，请先手动关闭部分标签",
                 false,
@@ -21034,10 +22319,17 @@ impl WorkspaceView {
         self.jump_req_gen = self.jump_req_gen.wrapping_add(1);
         self.pending_nav_topic_id = Some(topic_id);
         self.pending_history_nav = history_nav.take().map(|intent| (nav_gen, intent));
-        if let Some(mut pmr) = pending_deeplink_mark {
-            pmr.nav_gen = nav_gen;
-            self.in_flight_deeplink_nav = Some(pmr);
+        let cur_site = self.active_site;
+        for item in &mut self.pending_deeplink_displays {
+            if item.site == cur_site
+                && item.identity == cur_id
+                && item.topic_id == topic_id
+                && matches!(item.stage, DeepLinkDisplayStage::PendingNav { nav_gen: 0 })
+            {
+                item.stage = DeepLinkDisplayStage::PendingNav { nav_gen };
+            }
         }
+        self.retire_stale_waiting_nav_deeplinks(Some(topic_id));
 
         if show_detail_skeleton {
             self.detail_loading = true;
@@ -21068,7 +22360,8 @@ impl WorkspaceView {
         let expected_switch_gen = self.site_switch_gen;
         let expected_identity = self.current_identity_key();
         let expected_tabs_reset_gen = self.tabs_reset_gen;
-        let client = self.client.pinned_to_current_session();
+        let pre_req_realtime_ids = self.capture_pre_req_realtime_ids(topic_id, expected_identity);
+        let client = self.client.pinned_session_client_for_current_session();
         let tokio_rt = self.tokio_rt.clone();
 
         cx.notify();
@@ -21097,6 +22390,7 @@ impl WorkspaceView {
                     .take()
                     .and_then(|(g, intent)| if g == nav_gen { Some(intent) } else { None });
                 if had_existing_tab && !view.open_tabs.iter().any(|t| t.kind == target_kind) {
+                    view.discard_pending_deeplink_displays_for_topic(topic_id);
                     view.pending_nav_topic_id = None;
                     view.detail_loading = false;
                     view.clear_loading_toast();
@@ -21133,6 +22427,18 @@ impl WorkspaceView {
                             let in_loaded_window =
                                 data.posts.iter().any(|p| p.post_number == resume_no);
                             if !in_loaded_window {
+                                for item in &mut view.pending_deeplink_displays {
+                                    if item.site == expected_site
+                                        && item.identity == expected_identity
+                                        && item.topic_id == topic_id
+                                        && matches!(
+                                            item.stage,
+                                            DeepLinkDisplayStage::PendingNav { nav_gen: g } if g == nav_gen
+                                        )
+                                    {
+                                        item.stage = DeepLinkDisplayStage::PendingNav { nav_gen: 0 };
+                                    }
+                                }
                                 view.open_topic_for_navigation_internal(
                                     topic_id,
                                     TopicNavigationOptions {
@@ -21241,6 +22547,12 @@ impl WorkspaceView {
                             view.site_origin(),
                             Some(expected_identity),
                         );
+                        view.apply_recent_realtime_ids_into(
+                            tid,
+                            expected_identity,
+                            &mut active,
+                            &pre_req_realtime_ids,
+                        );
                         if opts.allow_last_read_divider {
                             active.last_read_divider_post = active
                                 .data
@@ -21286,19 +22598,12 @@ impl WorkspaceView {
                         view.detail = Some(active);
                         view.detail_identity = Some(expected_identity);
                         view.topic_opened_at = Some((tid, Instant::now(), post_numbers));
-                        if let Some(pmr) = view.in_flight_deeplink_nav.take().filter(|p| {
-                            p.site == expected_site
-                                && p.identity == expected_identity
-                                && p.topic_id == tid
-                                && p.nav_gen == nav_gen
-                        }) {
-                            view.verify_deeplink_notification_mark_read(
-                                Some(pmr.topic_id),
-                                pmr.post_number,
-                                pmr.notification_id,
-                                cx,
-                            );
-                        }
+                        view.promote_deeplink_displays_nav_to_layout(
+                            expected_site,
+                            expected_identity,
+                            tid,
+                            Some(nav_gen),
+                        );
                         if opts.force_refresh {
                             view.show_notice("已强制刷新当前话题内容", cx);
                         }
@@ -21322,13 +22627,26 @@ impl WorkspaceView {
                                     history_nav: pending_hnav,
                                 },
                             });
-                        } else if view.in_flight_deeplink_nav.as_ref().is_some_and(|p| {
-                            p.site == expected_site
-                                && p.identity == expected_identity
-                                && p.topic_id == topic_id
-                                && p.nav_gen == nav_gen
-                        }) {
-                            view.in_flight_deeplink_nav = None;
+                        } else {
+                            let mut i = 0;
+                            while i < view.pending_deeplink_displays.len() {
+                                let remove = {
+                                    let p = &view.pending_deeplink_displays[i];
+                                    p.site == expected_site
+                                        && p.identity == expected_identity
+                                        && p.topic_id == topic_id
+                                        && matches!(
+                                            p.stage,
+                                            DeepLinkDisplayStage::PendingNav { nav_gen: g } if g == nav_gen
+                                        )
+                                };
+                                if remove {
+                                    let removed = view.pending_deeplink_displays.remove(i);
+                                    view.acknowledge_handoff_entry_opt(removed.handoff_id);
+                                } else {
+                                    i += 1;
+                                }
+                            }
                         }
                         view.present_topic_navigation_error(&err, cx);
                     }
@@ -21388,7 +22706,7 @@ impl WorkspaceView {
         self.loading_earlier_posts = true;
         self.clear_error_toast();
 
-        let client = self.client.pinned_to_current_session();
+        let client = self.client.pinned_session_client_for_current_session();
         let tokio_rt = self.tokio_rt.clone();
         cx.notify();
 
@@ -21452,7 +22770,7 @@ impl WorkspaceView {
         let topic_id = detail.data.id;
         let next_ids = detail.next_missing_post_ids(POSTS_LOAD_BATCH);
         if next_ids.is_empty() {
-            if detail.pending_realtime_tail_post_number.is_some() {
+            if detail.has_pending_realtime_gap() {
                 self.sync_topic_stream_after_realtime_gap(topic_id, cx);
             }
             return;
@@ -21468,7 +22786,7 @@ impl WorkspaceView {
         self.posts_load_more_failed = false;
         self.clear_error_toast();
 
-        let client = self.client.pinned_to_current_session();
+        let client = self.client.pinned_session_client_for_current_session();
         let tokio_rt = self.tokio_rt.clone();
         cx.notify();
 
@@ -21955,7 +23273,7 @@ impl WorkspaceView {
             .as_ref()
             .filter(|o| {
                 o.site == self.active_site
-                    && !matches!(o.phase, OAuthRedeemPhase::InFlightOnMain { .. })
+                    && matches!(o.phase, OAuthRedeemPhase::ReadyToRedeem)
             })
             .and_then(|o| o.otp.clone())
         {
@@ -21973,10 +23291,23 @@ impl WorkspaceView {
         let switch_gen = self.site_switch_gen;
         let prev_oauth = self.active_oauth.take().filter(|o| o.site == site);
         let api_key_to_revoke = prev_oauth.as_ref().and_then(|o| o.api_key.clone());
-        let initial_session = prev_oauth
-            .as_ref()
-            .and_then(|o| o.base_session.clone())
-            .unwrap_or_else(|| self.client.export_session(&None));
+        // #18: 始终合并当前主客户端最新 Cookie（如刚通过 CF 验证获得的 cf_clearance），防止沿用过期 base_session 覆盖新盾凭据
+        let current_base = self.client.export_session(&None);
+        let initial_session = match prev_oauth.as_ref().and_then(|o| o.base_session.as_ref()) {
+            Some(prev_base) => {
+                let mut merged = prev_base.clone();
+                merged.cookies =
+                    merge_cookies_by_name(prev_base.cookies.clone(), current_base.cookies);
+                if merged.user_agent.trim().is_empty() {
+                    merged.user_agent = current_base.user_agent;
+                }
+                if merged.accept_language.is_none() {
+                    merged.accept_language = current_base.accept_language;
+                }
+                merged
+            }
+            None => current_base,
+        };
 
         let op_gen = self.preempt_active_auth_operations();
         let (wait_tx, _wait_rx) = tokio::sync::watch::channel(None::<bool>);
@@ -22003,8 +23334,7 @@ impl WorkspaceView {
         let proxy_opt = self.app_settings.active_proxy_url().map(str::to_string);
         let rate_cfg = self.client.rate_limit_config();
         let tokio_rt = self.tokio_rt.clone();
-        let cred_mutex = Arc::clone(&self.cred_persist_mutex);
-        let latest_ops = Arc::clone(&self.latest_cred_op_by_site);
+        let cred_coordinator = Arc::clone(&self.cred_coordinator);
         let shared_auth_op_gen = Arc::clone(&self.shared_auth_op_gen);
         let shared_active_site_code = Arc::clone(&self.shared_active_site_code);
         let shared_switch_flag = Arc::clone(&self.shared_account_switch_in_flight);
@@ -22034,38 +23364,21 @@ impl WorkspaceView {
                 }
                 let verified_user = user_res.as_ref().ok().and_then(|u| u.clone());
                 let staged_session = staging.export_session(&verified_user);
-                let mut persisted_in_tokio = false;
-                if let Some(ref u) = verified_user {
-                    let still_valid = shared_auth_op_gen.load(Ordering::SeqCst) == op_gen
-                        && shared_active_site_code.load(Ordering::SeqCst) == forum_site_code(site)
-                        && !shared_switch_flag.load(Ordering::SeqCst);
-                    if still_valid {
-                        let _io_lock = cred_mutex.lock();
-                        if shared_auth_op_gen.load(Ordering::SeqCst) == op_gen
-                            && shared_active_site_code.load(Ordering::SeqCst)
-                                == forum_site_code(site)
-                            && !shared_switch_flag.load(Ordering::SeqCst)
-                        {
-                            if let Ok(mut ops) = latest_ops.lock() {
-                                let next_op = ops
-                                    .get(&site)
-                                    .copied()
-                                    .unwrap_or(0)
-                                    .wrapping_add(1)
-                                    .max(1);
-                                ops.insert(site, next_op);
-                            }
-                            if save_session_for_site(site, &staged_session).is_ok() {
-                                let _ = save_account_session_for_site(
-                                    site,
-                                    &u.username,
-                                    &staged_session,
-                                );
-                                persisted_in_tokio = true;
-                            }
-                        }
-                    }
-                }
+                let persisted_in_tokio = if let Some(ref u) = verified_user {
+                    cred_coordinator.allocate_and_save_if_valid(
+                        site,
+                        &staged_session,
+                        Some(&u.username),
+                        || {
+                            shared_auth_op_gen.load(Ordering::SeqCst) == op_gen
+                                && shared_active_site_code.load(Ordering::SeqCst)
+                                    == forum_site_code(site)
+                                && !shared_switch_flag.load(Ordering::SeqCst)
+                        },
+                    )
+                } else {
+                    false
+                };
                 let _ = wait_tx_bg.send(Some(persisted_in_tokio));
                 Ok((user_res, staged_session, persisted_in_tokio))
             })
@@ -22094,6 +23407,7 @@ impl WorkspaceView {
                         view.startup_credentials_loaded = true;
 
                         view.client.apply_session(&staged_session);
+                        view.last_observed_core_auth_ver = view.client.core_auth_cookie_version();
                         view.bump_credential_epoch();
                         let auth_ver = view.client.auth_cookie_version();
                         if persisted_in_tokio {
@@ -22135,11 +23449,7 @@ impl WorkspaceView {
                             if view.should_resume_pending_cf_retry(retry) {
                                 if let Some(retry) = view.pending_cf_retry_topic.take() {
                                     continued_retry_topic = true;
-                                    view.open_topic_for_navigation_internal(
-                                        retry.topic_id,
-                                        retry.options,
-                                        cx,
-                                    );
+                                    view.resume_pending_cf_retry_record(retry, cx);
                                 }
                             } else if retry.site != view.active_site
                                 || retry.identity != view.current_identity_key()
@@ -22147,12 +23457,14 @@ impl WorkspaceView {
                                 || retry.tabs_reset_gen != view.tabs_reset_gen
                             {
                                 view.pending_cf_retry_topic = None;
+                                view.retire_stale_waiting_nav_deeplinks(None);
                             }
                         }
                         view.handoff_notif_backfill_pending = Some((
                             site,
                             user.id,
                             view.session_gen,
+                            view.credential_epoch,
                             Instant::now(),
                         ));
                         view.fetch_preloaded_config_after(true, Duration::ZERO, cx);
@@ -22258,9 +23570,6 @@ impl WorkspaceView {
                         view.cf_verify_phase = CfVerifyPhase::ManualRequired;
                         view.cf_challenge_url = Some(url);
                         view.clear_loading_toast();
-                        let _ = view.resume_interrupted_auth_verification_after_candidate_failure(
-                            site, None, cx,
-                        );
                         view.show_error(
                             format!(
                                 "兑换授权口令遇到 Cloudflare 验证（HTTP {status}），请先过 CF 盾，通过后将自动继续登录"
@@ -22274,6 +23583,7 @@ impl WorkspaceView {
                 Err(err) => {
                     let msg = format!("{err}");
                     let clear_otp = matches!(err, DiscourseError::Unauthorized | DiscourseError::Parse(_));
+                    let outcome_uncertain = !clear_otp && err.is_write_outcome_uncertain();
                     let _ = this.update(cx, |view, cx| {
                         if view.site_switch_gen != switch_gen
                             || view.active_site != site
@@ -22285,6 +23595,11 @@ impl WorkspaceView {
                         if clear_otp {
                             view.active_oauth = None;
                             view.cf_for_candidate_oauth = false;
+                        } else if outcome_uncertain {
+                            if let Some(ref mut oauth) = view.active_oauth {
+                                oauth.phase = OAuthRedeemPhase::OutcomeUncertain;
+                            }
+                            view.cf_for_candidate_oauth = false;
                         } else if let Some(ref mut oauth) = view.active_oauth {
                             oauth.phase = OAuthRedeemPhase::ReadyToRedeem;
                         }
@@ -22292,7 +23607,15 @@ impl WorkspaceView {
                         let _ = view.resume_interrupted_auth_verification_after_candidate_failure(
                             site, None, cx,
                         );
-                        view.show_error(format!("授权口令兑换失败: {msg}"), false, cx);
+                        if outcome_uncertain {
+                            view.show_error(
+                                format!("授权口令兑换请求结果未知（已禁用自动重放 OTP 以防重复消耗）: {msg}"),
+                                false,
+                                cx,
+                            );
+                        } else {
+                            view.show_error(format!("授权口令兑换失败: {msg}"), false, cx);
+                        }
                         cx.notify();
                     });
                 }
@@ -22722,6 +24045,7 @@ impl WorkspaceView {
         self.cf_verify_phase = CfVerifyPhase::Idle;
 
         self.client.apply_session(&staged_session);
+        self.last_observed_core_auth_ver = self.client.core_auth_cookie_version();
         self.bump_credential_epoch();
         let auth_cookie_ver = self.client.auth_cookie_version();
         self.enqueue_serialized_primary_session_save(
@@ -22738,6 +24062,10 @@ impl WorkspaceView {
             && (verified_user.is_none() || self.cf_for_candidate_oauth);
         if can_resume_candidate_oauth {
             self.cf_for_candidate_oauth = false;
+            let refreshed_base = self.client.export_session(&None);
+            if let Some(ref mut oauth) = self.active_oauth {
+                oauth.base_session = Some(refreshed_base);
+            }
             self.clear_error_toast();
             self.show_persistent_notice(
                 "已完成 Cloudflare 验证，正在自动续兑浏览器 OAuth 口令...",
@@ -22784,6 +24112,7 @@ impl WorkspaceView {
                 site,
                 user.id,
                 self.session_gen,
+                self.credential_epoch,
                 Instant::now(),
             ));
             self.fetch_preloaded_config_after(true, Duration::ZERO, cx);
@@ -22801,8 +24130,8 @@ impl WorkspaceView {
                 self.auth_verify_in_flight = false;
                 self.deeplink_recheck_attempts = 0;
                 self.drain_pending_deeplink_commands_for_site(self.active_site, cx);
-            } else if self.bootstrap_in_flight || !self.startup_credentials_loaded {
-                if !self.bootstrap_in_flight {
+            } else if self.is_bootstrap_in_flight() || !self.startup_credentials_loaded {
+                if !self.is_bootstrap_in_flight() {
                     self.bootstrap(cx);
                 }
             } else if !self.client.has_auth_token() {
@@ -22825,7 +24154,7 @@ impl WorkspaceView {
         if let Some(retry) = retry_topic {
             if self.should_resume_pending_cf_retry(&retry) {
                 continued_retry_topic = true;
-                self.open_topic_for_navigation_internal(retry.topic_id, retry.options, cx);
+                self.resume_pending_cf_retry_record(retry, cx);
             } else if retry.site == self.active_site
                 && retry.identity == self.current_identity_key()
                 && retry.nav_gen == self.nav_req_gen
@@ -22833,6 +24162,8 @@ impl WorkspaceView {
             {
                 // 仅被通知面板/待处理深链暂缓时保留有效 CF 重试，待当前拦截解除或同身份恢复后不丢失
                 self.pending_cf_retry_topic = Some(retry);
+            } else {
+                self.retire_stale_waiting_nav_deeplinks(None);
             }
         }
         if !is_cf_mode {
@@ -23128,8 +24459,10 @@ impl WorkspaceView {
             "已退出登录，未能打开待处理深链通知",
             cx,
         );
+        self.discard_all_pending_deeplink_displays(None);
         let _ = prev_uid;
         self.client.clear_session();
+        self.last_observed_core_auth_ver = self.client.core_auth_cookie_version();
         self.bump_credential_epoch();
         self.last_persisted_auth_cookie_ver = self.client.auth_cookie_version();
         self.last_persisted_eco_cookie_ver = self.client.eco_cookie_version();
@@ -23156,26 +24489,11 @@ impl WorkspaceView {
         }
 
         let cred_op = self.bump_cred_op_for_site(site);
-        let cred_mutex = Arc::clone(&self.cred_persist_mutex);
-        let latest_map = Arc::clone(&self.latest_cred_op_by_site);
+        let cred_coordinator = Arc::clone(&self.cred_coordinator);
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |_, _| {
             let res = spawn_blocking_io(&tokio_rt, move || {
-                let _io_lock = cred_mutex.lock();
-                let still_latest = latest_map
-                    .lock()
-                    .ok()
-                    .and_then(|m| m.get(&site).copied())
-                    == Some(cred_op);
-                if !still_latest {
-                    return Ok(());
-                }
-                let cred_res = clear_session_for_site(site);
-                if site.supports_ld_ecosystem() {
-                    let _ = delete_eco_cookies();
-                }
-                let _ = std::fs::remove_dir_all(webview2_user_data_dir_for_site(site));
-                cred_res
+                cred_coordinator.clear_site_if_latest(site, cred_op)
             })
             .await;
             if let Ok(Err(err)) = res {
@@ -23263,6 +24581,45 @@ impl Render for WorkspaceView {
                     self.replace_composer_placeholder(&placeholder, &replacement, window, cx);
                 }
             }
+        }
+        if let Some((expected_epoch, expected_title, expected_raw)) =
+            self.profile_panel.pending_pm_clear_if_matches.take()
+            && self.profile_panel.write_epoch == expected_epoch
+        {
+            if self.pm_title_input.read(cx).value().trim() == expected_title {
+                self.pm_title_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+            }
+            if self.pm_body_input.read(cx).value() == expected_raw {
+                self.pm_body_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+            }
+        }
+        if let Some((expected_target_gen, expected_raw)) =
+            self.chat_overlay.pending_input_clear_if_matches.take()
+            && self.chat_overlay.target_gen == expected_target_gen
+            && self.chat_input.read(cx).value().trim() == expected_raw
+        {
+            self.chat_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        if let Some((expected_target_gen, expected_raw)) =
+            self.chat_overlay.pending_thread_input_clear_if_matches.take()
+            && self.chat_overlay.target_gen == expected_target_gen
+            && self.chat_thread_input.read(cx).value().trim() == expected_raw
+        {
+            self.chat_thread_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        if self.has_ready_visible_deeplink_displays()
+            && let Some(WorkspaceTabKind::Topic(active_tid)) = self.active_tab
+        {
+            let weak = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    view.settle_visible_deeplink_displays(active_tid, cx);
+                });
+            });
         }
         let palette = *cx.global::<ClaudePalette>();
         let text_color = cx.theme().foreground;
@@ -24904,6 +26261,8 @@ mod tests {
         let stream = ReadonlyTopicStreamSnapshot {
             topic_id: 500,
             stream_post_ids: vec![10, 11, 12, 13],
+            is_mega_topic: false,
+            stream_last_id: Some(13),
             highest_post_number: 13,
             posts: vec![
                 ReadonlyPostSnapshot {
@@ -25154,6 +26513,8 @@ mod tests {
             has_accepted_answer: false,
             tags: vec![],
             stream_post_ids: vec![1, 2],
+            is_mega_topic: false,
+            stream_last_id: Some(2),
             posts: vec![],
         };
         let mut partial = target.clone();
@@ -25452,6 +26813,8 @@ mod tests {
             has_accepted_answer: false,
             tags: vec![],
             stream_post_ids: stream.clone(),
+            is_mega_topic: false,
+            stream_last_id: stream.last().copied(),
             posts: range.map(mk_post).collect(),
         };
 
@@ -25896,6 +27259,8 @@ mod tests {
             has_accepted_answer: false,
             tags: vec![],
             stream_post_ids: (1..=total).map(|n| 1000 + n as u64).collect(),
+            is_mega_topic: false,
+            stream_last_id: (total > 0).then(|| 1000 + total as u64),
             posts: range.map(mk_post).collect(),
         };
 
@@ -25988,6 +27353,8 @@ mod tests {
             has_accepted_answer: false,
             tags: vec![],
             stream_post_ids: vec![2001, 2002, 2003, 2004],
+            is_mega_topic: false,
+            stream_last_id: Some(2004),
             posts: vec![mk_post(1, "p1"), mk_post(2, "p2")],
         };
         let mut active_mid = super::ActiveTopicDetail::from_data(detail_with_later, "https://linux.do");
@@ -26026,6 +27393,8 @@ mod tests {
             has_accepted_answer: false,
             tags: vec![],
             stream_post_ids: vec![2001, 2002],
+            is_mega_topic: false,
+            stream_last_id: Some(2002),
             posts: vec![mk_post(1, "p1"), mk_post(2, "p2")],
         };
         let mut active_tail = super::ActiveTopicDetail::from_data(detail_at_tail, "https://linux.do");
@@ -26245,6 +27614,8 @@ mod tests {
             has_accepted_answer: false,
             tags: vec![],
             stream_post_ids: vec![3001, 3002, 3003],
+            is_mega_topic: false,
+            stream_last_id: Some(3003),
             posts: vec![mk_post(1, "p1"), mk_post(2, "p2"), mk_post(3, "p3")],
         };
 
@@ -26295,6 +27666,8 @@ mod tests {
             has_accepted_answer: false,
             tags: vec![],
             stream_post_ids: vec![3001, 3002, 3003, 3004, 3005],
+            is_mega_topic: false,
+            stream_last_id: Some(3005),
             posts: vec![mk_post(4, "p4"), mk_post(5, "p5")],
         };
         let synced = active.apply_background_tail_sync(&fresh, "https://linux.do");
@@ -26401,9 +27774,13 @@ mod tests {
 
     #[test]
     fn chat_and_profile_switch_park_restore_and_handoff_preserve_monotonic_epochs() {
+        use linuxdo_core::ForumSite;
         use linuxdo_discourse::{GroupItem, UserBadgeItem};
 
-        use super::{ChatOverlayState, ParkedChatUploadResult, ProfilePanelState};
+        use super::{
+            ChatOverlayState, ParkedChatUploadResult, ParkedPmSettlement, ProfilePanelState,
+            SessionIdentityKey, UiWriteScopeSnapshot,
+        };
 
         let mut chat = ChatOverlayState {
             req_gen: 10,
@@ -26432,10 +27809,21 @@ mod tests {
         // 停放期间不得推高 write_epoch，确保中止后恢复的原在途回调继续有效
         assert_eq!(chat.write_epoch, 4);
         parked_chat.settled_uploads.push(ParkedChatUploadResult {
+            scope: UiWriteScopeSnapshot {
+                site: ForumSite::LinuxDo,
+                switch_gen: 1,
+                identity: SessionIdentityKey {
+                    site: ForumSite::LinuxDo,
+                    session_gen: 2,
+                    user_id: Some(9),
+                },
+                committed_detail_gen: 1,
+            },
             is_thread: false,
             op_id: 22,
             channel_id: Some(88),
             thread_id: None,
+            target_gen: 15,
             upload_id: 500,
             original_filename: "a.png".into(),
             short_url: Some("upload://a".into()),
@@ -26462,6 +27850,7 @@ mod tests {
         assert_eq!(chat.uploading_count, 0);
 
         let mut prof = ProfilePanelState {
+            target_username: "alice".into(),
             header_req_gen: 3,
             tab_req_gen: 7,
             write_epoch: 2,
@@ -26469,6 +27858,8 @@ mod tests {
             pm_submitting: true,
             pm_sending_op_id: Some(10),
             group_action_in_flight: [5].into_iter().collect(),
+            group_op_ids: [(5, 100)].into_iter().collect(),
+            badge_op_ids: [(77, 101)].into_iter().collect(),
             groups: vec![GroupItem {
                 id: 5,
                 name: "dev".into(),
@@ -26508,12 +27899,19 @@ mod tests {
         assert!(!prof.pm_submitting);
         assert!(prof.group_action_in_flight.is_empty());
         assert_eq!(prof.write_epoch, 2);
-        parked_prof.settled_group_results.push((5, true));
-        parked_prof.settled_badge_toggles.push((77, true));
-        parked_prof.settled_pm_success_tid = Some(Some(321));
+        parked_prof.settled_group_results.push((5, 100, true));
+        parked_prof.settled_badge_toggles.push((77, 101, true));
+        parked_prof.settled_pm_success = Some(ParkedPmSettlement {
+            op_id: 10,
+            write_epoch: 2,
+            target_username: "alice".into(),
+            sent_title: "title".into(),
+            sent_body: "body".into(),
+            created_topic_id: Some(321),
+        });
 
         let pm_res = prof.restore_writes_on_switch_abort(parked_prof);
-        assert_eq!(pm_res, Some(Some(321)));
+        assert_eq!(pm_res.as_ref().and_then(|p| p.created_topic_id), Some(321));
         assert!(prof.groups[0].is_member);
         assert_eq!(prof.groups[0].user_count, 11);
         assert!(prof.badges[0].is_favorite);
@@ -26785,6 +28183,8 @@ mod tests {
             has_accepted_answer: false,
             tags: vec![],
             stream_post_ids: (1..=stream_end).map(|n| 5000 + n as u64).collect(),
+            is_mega_topic: false,
+            stream_last_id: (stream_end > 0).then(|| 5000 + stream_end as u64),
             posts: range.map(mk_post).collect(),
         };
 
@@ -26804,42 +28204,78 @@ mod tests {
 
     #[test]
     fn deeplink_handoff_file_roundtrip_filters_invalid_uris_and_ttl() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
         use linuxdo_core::ForumSite;
 
         use super::{
-            DeeplinkVerifySlotState, save_pending_handoff_deeplinks_to,
-            take_valid_pending_handoff_deeplinks_from,
+            DeeplinkVerifySlotState, HandoffDeeplinkEntry, acknowledge_handoff_deeplink_from,
+            load_handoff_entries_from, save_handoff_entries_merging_disk, save_handoff_entries_to,
         };
 
         let uniq = format!(
             "linuxdo_test_handoff_{}_{}.json",
             std::process::id(),
-            super::SystemTime::now()
-                .duration_since(super::UNIX_EPOCH)
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         );
         let path = std::env::temp_dir().join(uniq);
         let _ = std::fs::remove_file(&path);
 
-        let valid_uri = "linuxdo-desktop://open?site=linuxdo&topic_id=123&post_number=4".to_string();
-        let invalid_uri = "https://evil.example.com/not-a-deeplink".to_string();
-        save_pending_handoff_deeplinks_to(&path, &[valid_uri.clone(), invalid_uri]);
+        let e1 = HandoffDeeplinkEntry {
+            id: "dl-1".into(),
+            uri: "linuxdo-desktop://open?site=linuxdo&topic_id=123&post_number=4".into(),
+            created_at: 1, // 绝不再受 180s 短 TTL 淘汰限制
+        };
+        let e_invalid = HandoffDeeplinkEntry {
+            id: "dl-bad".into(),
+            uri: "https://evil.example.com/not-a-deeplink".into(),
+            created_at: 1,
+        };
+        save_handoff_entries_to(&path, &[e1.clone(), e_invalid]);
         assert!(path.exists());
 
-        let taken = take_valid_pending_handoff_deeplinks_from(&path, 180);
-        assert_eq!(taken, vec![valid_uri]);
+        // 读取时既不过期淘汰，也绝不删除原文件，仅过滤非法 URI
+        let loaded = load_handoff_entries_from(&path);
+        assert_eq!(loaded, vec![e1.clone()]);
+        assert!(path.exists());
+
+        // 合并写入（同 id / 同 uri 去重，追加新记录）
+        let e2 = HandoffDeeplinkEntry {
+            id: "dl-2".into(),
+            uri: "linuxdo-desktop://notifications?site=linuxdo".into(),
+            created_at: 2,
+        };
+        save_handoff_entries_merging_disk(&path, &[e1.clone(), e2.clone()]);
+        let merged = load_handoff_entries_from(&path);
+        assert_eq!(merged, vec![e1.clone(), e2.clone()]);
+
+        // 按指定条目 ID 核销后仅删除已处理条目，保留未完成项
+        acknowledge_handoff_deeplink_from(&path, "dl-1");
+        let after_ack = load_handoff_entries_from(&path);
+        assert_eq!(after_ack, vec![e2]);
+        assert!(path.exists());
+
+        // 核销最后一条后清理文件
+        acknowledge_handoff_deeplink_from(&path, "dl-2");
+        assert!(load_handoff_entries_from(&path).is_empty());
         assert!(!path.exists());
 
-        // 过期文件应被自动拒绝并清理
-        let stale = serde_json::json!({
+        // 兼容旧版 "uris" 数组结构，不再短 TTL 丢弃
+        let legacy = serde_json::json!({
             "created_at": 1,
             "uris": ["linuxdo-desktop://notifications?site=linuxdo"]
         });
-        std::fs::write(&path, serde_json::to_vec(&stale).expect("json")).expect("write");
-        let expired = take_valid_pending_handoff_deeplinks_from(&path, 180);
-        assert!(expired.is_empty());
-        assert!(!path.exists());
+        std::fs::write(&path, serde_json::to_vec(&legacy).expect("json")).expect("write");
+        let loaded_legacy = load_handoff_entries_from(&path);
+        assert_eq!(loaded_legacy.len(), 1);
+        assert_eq!(
+            loaded_legacy[0].uri,
+            "linuxdo-desktop://notifications?site=linuxdo"
+        );
+        let _ = std::fs::remove_file(&path);
 
         // 单槽互斥状态区分
         let slot_req = DeeplinkVerifySlotState::RequestInFlight {
@@ -26851,5 +28287,314 @@ mod tests {
         };
         assert_ne!(slot_req, slot_timer);
         assert_eq!(DeeplinkVerifySlotState::default(), DeeplinkVerifySlotState::Idle);
+    }
+
+    #[test]
+    fn cred_persist_coordinator_serializes_and_gates_by_latest_op() {
+        use linuxdo_core::ForumSite;
+
+        use super::{CredPersistCoordinator, PersistedSession};
+
+        let coord = CredPersistCoordinator::default();
+        let op1 = coord.allocate_op_for_site(ForumSite::LinuxDo);
+        let op2 = coord.allocate_op_for_site(ForumSite::LinuxDo);
+        let op_other = coord.allocate_op_for_site(ForumSite::IdcFlare);
+        assert!(op2 > op1);
+        assert!(op_other > op2);
+
+        let dummy_sess = PersistedSession {
+            site_origin: ForumSite::LinuxDo.base_url().to_string(),
+            username: Some("tester".into()),
+            user_agent: "test".into(),
+            csrf_token: None,
+            accept_language: None,
+            cookies: Vec::new(),
+        };
+
+        // 过时的序号提交与清理必须被门控直接忽略且返回 Ok(false)，绝不写坏磁盘凭据
+        assert!(!coord
+            .commit_session_if_latest(ForumSite::LinuxDo, op1, &dummy_sess, Some("tester"), false)
+            .expect("gated commit"));
+        assert!(!coord
+            .clear_site_if_latest(ForumSite::LinuxDo, op1)
+            .expect("gated clear"));
+
+        // 原子校验闭包返回 false 时应跳过分配与写盘
+        assert!(!coord.allocate_and_save_if_valid(
+            ForumSite::LinuxDo,
+            &dummy_sess,
+            Some("tester"),
+            || false
+        ));
+    }
+
+    #[test]
+    fn oauth_redeem_phase_outcome_uncertain_and_bootstrap_state_are_isolated() {
+        use linuxdo_core::ForumSite;
+        use linuxdo_discourse::DiscourseError;
+
+        use super::{BootstrapState, OAuthRedeemPhase};
+
+        assert_eq!(BootstrapState::default(), BootstrapState::Idle);
+        let switching = BootstrapState::SwitchingSitePendingBootstrap {
+            site: ForumSite::IdcFlare,
+            switch_gen: 5,
+        };
+        let inflight = BootstrapState::InFlight { op_gen: 9 };
+        assert_ne!(switching, inflight);
+        assert_ne!(BootstrapState::Idle, inflight);
+
+        let err_uncertain = DiscourseError::HttpStatus {
+            status: 504,
+            body_preview: "gateway timeout".into(),
+        };
+        assert!(err_uncertain.is_write_outcome_uncertain());
+        assert!(!DiscourseError::Unauthorized.is_write_outcome_uncertain());
+        assert!(!DiscourseError::Network("pre-send error".into()).is_write_outcome_uncertain());
+
+        let phase = OAuthRedeemPhase::OutcomeUncertain;
+        assert!(!matches!(phase, OAuthRedeemPhase::ReadyToRedeem));
+        assert!(!matches!(phase, OAuthRedeemPhase::WaitingBrowserCallback));
+    }
+
+    #[test]
+    fn orphan_composer_close_protects_in_flight_draft_op_even_if_fingerprint_matches() {
+        use super::{
+            ComposerMode, OrphanComposerCloseDecision, OrphanComposerCloseInput,
+            evaluate_orphan_composer_close,
+        };
+
+        let mode = ComposerMode::Reply {
+            topic_id: 999,
+            topic_title: "t".into(),
+            reply_to_post_number: None,
+            reply_to_username: None,
+        };
+        let decision = evaluate_orphan_composer_close(OrphanComposerCloseInput {
+            mode: &mode,
+            open_tabs: &[],
+            has_non_empty_content: true,
+            matches_saved_fingerprint: true,
+            is_submitting: false,
+            is_uploading: false,
+            has_in_flight_draft_op_for_key: true,
+            auto_save_enabled: true,
+            rate_or_cf_limited: false,
+            can_auto_conditional_save: true,
+        });
+        assert_eq!(
+            decision,
+            OrphanComposerCloseDecision::KeepRetained {
+                try_save_first: false,
+                reason: "同草稿键正处于发送或草稿同步占用中，已保留可恢复编辑器以防丢失本地修改",
+            }
+        );
+    }
+
+    #[test]
+    fn profile_and_chat_abort_guards_enforce_epoch_and_target_identity() {
+        use std::collections::HashSet;
+
+        use linuxdo_discourse::GroupItem;
+
+        use super::{
+            ChatOverlayState, ParkedChatSendSettlement, ParkedPmSettlement, ProfilePanelState,
+        };
+
+        let mut prof = ProfilePanelState {
+            target_username: "bob".into(),
+            write_epoch: 10,
+            groups: vec![GroupItem {
+                id: 8,
+                name: "g".into(),
+                display_name: "G".into(),
+                full_name: None,
+                bio_excerpt: None,
+                flair_url: None,
+                flair_color: None,
+                flair_bg_color: None,
+                user_count: 1,
+                public_admission: true,
+                public_exit: true,
+                is_member: false,
+                automatic: false,
+            }],
+            ..Default::default()
+        };
+        let mut wrong_snap = prof.park_writes_for_switch();
+        wrong_snap.parked_target_username = "alice".into(); // 已切换查看他人的面板
+        wrong_snap.settled_group_results.push((8, 99, true));
+        wrong_snap.settled_pm_success = Some(ParkedPmSettlement {
+            op_id: 1,
+            write_epoch: 10,
+            target_username: "alice".into(),
+            sent_title: "hi".into(),
+            sent_body: "body".into(),
+            created_topic_id: Some(777),
+        });
+        assert!(prof.restore_writes_on_switch_abort(wrong_snap).is_none());
+        assert!(!prof.groups[0].is_member);
+
+        let mut chat = ChatOverlayState {
+            target_gen: 5,
+            write_epoch: 3,
+            active_channel_id: Some(12),
+            pending_uploads: vec![
+                (1, "a".into(), Some("u1".into())),
+                (2, "b".into(), Some("u2".into())),
+            ],
+            ..Default::default()
+        };
+        let mut parked_chat = chat.park_writes_for_switch();
+        assert_eq!(parked_chat.settled_uploads.len(), 0);
+        parked_chat.settled_channel_send = Some(ParkedChatSendSettlement {
+            op_id: 1,
+            is_thread: false,
+            channel_id: Some(12),
+            thread_id: None,
+            target_gen: 5,
+            sent_raw: "msg".into(),
+            sent_upload_ids: vec![1],
+            sent_msg: None,
+            fetched_msgs: Vec::new(),
+        });
+        let restored = chat.restore_writes_on_switch_abort(parked_chat);
+        assert!(restored.settled_channel_send.is_some());
+        let sent_ids: HashSet<u64> = restored
+            .settled_channel_send
+            .expect("send settlement")
+            .sent_upload_ids
+            .into_iter()
+            .collect();
+        chat.pending_uploads.retain(|(id, _, _)| !sent_ids.contains(id));
+        assert_eq!(chat.pending_uploads.len(), 1);
+        assert_eq!(chat.pending_uploads[0].0, 2);
+    }
+
+    #[test]
+    fn mega_topic_and_concurrent_realtime_ids_preserve_stream_continuity() {
+        use std::collections::HashSet;
+
+        use linuxdo_core::ForumSite;
+        use linuxdo_discourse::{TopicDetailData, TopicPost};
+
+        use super::{ActiveTopicDetail, SessionIdentityKey, TopicStreamRetryState};
+
+        let mk_post = |num: u32, id: u64| TopicPost {
+            id,
+            post_number: num,
+            post_type: 1,
+            user_id: Some(1),
+            username: "u".into(),
+            name: None,
+            avatar_url: None,
+            cooked: format!("<p>{num}</p>"),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: String::new(),
+            like_count: 0,
+            liked: false,
+            bookmarked: false,
+            bookmark_id: None,
+            reactions: vec![],
+            current_user_reaction: None,
+            can_edit: false,
+            version: 1,
+            raw: None,
+            reply_count: 0,
+            reply_to_post_number: None,
+            reply_to_user: None,
+            moderator: false,
+            admin: false,
+            accepted_answer: false,
+            read: false,
+            ios_device_name: None,
+            boosts: vec![],
+            can_boost: false,
+            polls: vec![],
+            polls_votes: std::collections::HashMap::new(),
+        };
+        let initial = TopicDetailData {
+            id: 10,
+            title: "Mega".into(),
+            slug: "mega".into(),
+            category_id: 1,
+            created_by_user_id: Some(1),
+            created_by_username: Some("op".into()),
+            created_by_name: None,
+            posts_count: 3,
+            highest_post_number: 3,
+            last_read_post_number: Some(1),
+            views: 1,
+            like_count: 0,
+            participant_count: 1,
+            participants: vec![],
+            notification_level: 1,
+            bookmarked: false,
+            bookmark_id: None,
+            draft_sequence: 1,
+            created_at: String::new(),
+            last_posted_at: String::new(),
+            closed: false,
+            archived: false,
+            has_accepted_answer: false,
+            tags: vec![],
+            stream_post_ids: vec![101, 102, 103],
+            is_mega_topic: true,
+            stream_last_id: Some(103),
+            posts: vec![mk_post(1, 101), mk_post(2, 102)],
+        };
+        let mut active = ActiveTopicDetail::from_data(initial, "https://linux.do");
+        let pre_req: HashSet<u64> = active.realtime_appended_stream_ids.iter().copied().collect();
+
+        // 模拟并发请求期间 MessageBus 刚插入了 #104 流 ID，但迟到的 snapshot 里还没有 104
+        active.realtime_appended_stream_ids.push(104);
+        let stale_snapshot = TopicDetailData {
+            posts: vec![mk_post(3, 103)],
+            stream_post_ids: vec![101, 102, 103],
+            is_mega_topic: true,
+            stream_last_id: Some(103),
+            ..active.data.clone()
+        };
+        let added = active.apply_background_tail_sync_with_pre_ids(
+            &stale_snapshot,
+            Some(&pre_req),
+            "https://linux.do",
+        );
+        assert_eq!(added, 1);
+        assert!(active.data.stream_post_ids.contains(&104));
+        assert!(active.has_pending_realtime_gap());
+
+        // 后续 fresh 权威流同步到了 stream_last_id == 104 且加载齐 104 后，超大帖尾部缺口才彻底关闭
+        let fresh_with_104 = TopicDetailData {
+            posts_count: 4,
+            highest_post_number: 4,
+            stream_post_ids: vec![101, 102, 103, 104],
+            is_mega_topic: true,
+            stream_last_id: Some(104),
+            posts: vec![mk_post(4, 104)],
+            ..active.data.clone()
+        };
+        let pre_req_after: HashSet<u64> = active.realtime_appended_stream_ids.iter().copied().collect();
+        let added2 = active.apply_background_tail_sync_with_pre_ids(
+            &fresh_with_104,
+            Some(&pre_req_after),
+            "https://linux.do",
+        );
+        assert_eq!(added2, 1);
+        assert!(!active.has_pending_realtime_gap());
+
+        // 验证 TopicStreamRetryState 分离 timer_seq 票据与 attempts 计数
+        let st = TopicStreamRetryState {
+            identity: SessionIdentityKey {
+                site: ForumSite::LinuxDo,
+                session_gen: 1,
+                user_id: Some(1),
+            },
+            topic_id: 10,
+            attempts: 2,
+            timer_seq: None,
+        };
+        assert_eq!(st.attempts, 2);
+        assert!(st.timer_seq.is_none());
     }
 }

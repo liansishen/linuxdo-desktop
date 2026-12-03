@@ -424,15 +424,20 @@ impl WorkspaceView {
         let reply_id = self.chat_overlay.reply_to.as_ref().map(|r| r.0);
 
         let op_id = self.chat_overlay.next_write_op_id();
+        let target_gen = self.chat_overlay.target_gen;
         self.chat_overlay.sending = true;
         self.chat_overlay.sending_op_id = Some(op_id);
         self.chat_overlay.sending_channel_id = Some(channel_id);
+        self.chat_overlay.active_send_snapshot =
+            Some((op_id, target_gen, text.clone(), upload_ids.clone()));
         cx.notify();
 
         let (scope, client) = self.snapshot_ui_write_scope();
         let op_epoch = self.chat_overlay.write_epoch;
         let tokio_rt = self.tokio_rt.clone();
         let sent_text = text.clone();
+        let submitted_raw = text;
+        let submitted_uploads = upload_ids.clone();
         let win_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
             let send_res = spawn_tokio(&tokio_rt, async move {
@@ -464,12 +469,23 @@ impl WorkspaceView {
                         cw.sending = false;
                         cw.sending_op_id = None;
                         cw.sending_channel_id = None;
+                        cw.active_send_snapshot = None;
                         match send_res {
                             Ok((sent_id, maybe_latest)) => {
-                                if let Some(msgs) = maybe_latest {
-                                    cw.settled_channel_success =
-                                        Some((channel_id, msgs, sent_id));
-                                }
+                                let _ = sent_id;
+                                cw.settled_channel_send = Some(
+                                    crate::workspace::ParkedChatSendSettlement {
+                                        op_id,
+                                        is_thread: false,
+                                        channel_id: Some(channel_id),
+                                        thread_id: None,
+                                        target_gen,
+                                        sent_raw: submitted_raw,
+                                        sent_upload_ids: submitted_uploads,
+                                        sent_msg: None,
+                                        fetched_msgs: maybe_latest.unwrap_or_default(),
+                                    },
+                                );
                                 parked.settled_notices.push("聊天消息已发送".to_string());
                             }
                             Err(err) => {
@@ -485,6 +501,7 @@ impl WorkspaceView {
                     view.chat_overlay.sending = false;
                     view.chat_overlay.sending_op_id = None;
                     view.chat_overlay.sending_channel_id = None;
+                    view.chat_overlay.active_send_snapshot = None;
                 }
                 if !view.ui_write_identity_matches(scope) || !matches_op {
                     return;
@@ -492,9 +509,15 @@ impl WorkspaceView {
                 match send_res {
                     Ok((_sent_id, maybe_latest)) => {
                         view.chat_overlay.reply_to = None;
-                        view.chat_overlay.pending_uploads.clear();
+                        view.chat_overlay
+                            .pending_uploads
+                            .retain(|(id, _, _)| !submitted_uploads.contains(id));
                         let _ = win_handle.update(cx, |_, window, cx| {
-                            view.chat_input.update(cx, |s, cx| s.set_value("", window, cx));
+                            if view.chat_overlay.target_gen == target_gen
+                                && view.chat_input.read(cx).value().trim() == submitted_raw
+                            {
+                                view.chat_input.update(cx, |s, cx| s.set_value("", window, cx));
+                            }
                         });
                         if let Some(latest) = maybe_latest
                             && view.chat_overlay.active_channel_id == Some(channel_id)
@@ -1179,14 +1202,19 @@ impl WorkspaceView {
         }
 
         let op_id = self.chat_overlay.next_write_op_id();
+        let target_gen = self.chat_overlay.target_gen;
         self.chat_overlay.thread_sending = true;
         self.chat_overlay.thread_sending_op_id = Some(op_id);
         self.chat_overlay.thread_sending_id = Some(thread_id);
+        self.chat_overlay.active_thread_send_snapshot =
+            Some((op_id, target_gen, text.clone(), upload_ids.clone()));
         cx.notify();
 
         let (scope, client) = self.snapshot_ui_write_scope();
         let op_epoch = self.chat_overlay.write_epoch;
         let tokio_rt = self.tokio_rt.clone();
+        let submitted_raw = text.clone();
+        let submitted_uploads = upload_ids.clone();
         let win_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
             let res = spawn_tokio(&tokio_rt, async move {
@@ -1221,12 +1249,23 @@ impl WorkspaceView {
                         cw.thread_sending = false;
                         cw.thread_sending_op_id = None;
                         cw.thread_sending_id = None;
+                        cw.active_thread_send_snapshot = None;
                         match res {
                             Ok((sent_id, maybe_latest)) => {
-                                if let Some(msgs) = maybe_latest {
-                                    cw.settled_thread_success =
-                                        Some((thread_id, msgs, sent_id));
-                                }
+                                let _ = sent_id;
+                                cw.settled_thread_send = Some(
+                                    crate::workspace::ParkedChatSendSettlement {
+                                        op_id,
+                                        is_thread: true,
+                                        channel_id: Some(channel_id),
+                                        thread_id: Some(thread_id),
+                                        target_gen,
+                                        sent_raw: submitted_raw,
+                                        sent_upload_ids: submitted_uploads,
+                                        sent_msg: None,
+                                        fetched_msgs: maybe_latest.unwrap_or_default(),
+                                    },
+                                );
                                 parked.settled_notices.push("聊天话题回复已发送".to_string());
                             }
                             Err(err) => {
@@ -1242,16 +1281,23 @@ impl WorkspaceView {
                     view.chat_overlay.thread_sending = false;
                     view.chat_overlay.thread_sending_op_id = None;
                     view.chat_overlay.thread_sending_id = None;
+                    view.chat_overlay.active_thread_send_snapshot = None;
                 }
                 if !view.ui_write_identity_matches(scope) || !matches_op {
                     return;
                 }
                 match res {
                     Ok((_sent_id, maybe_latest)) => {
-                        view.chat_overlay.thread_pending_uploads.clear();
+                        view.chat_overlay
+                            .thread_pending_uploads
+                            .retain(|(id, _, _)| !submitted_uploads.contains(id));
                         let _ = win_handle.update(cx, |_, window, cx| {
-                            view.chat_thread_input
-                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            if view.chat_overlay.target_gen == target_gen
+                                && view.chat_thread_input.read(cx).value().trim() == submitted_raw
+                            {
+                                view.chat_thread_input
+                                    .update(cx, |s, cx| s.set_value("", window, cx));
+                            }
                         });
                         if let Some(latest) = maybe_latest
                             && view.chat_overlay.active_thread_id == Some(thread_id)
@@ -1539,10 +1585,12 @@ impl WorkspaceView {
                                     let url_opt = (!uploaded.url.trim().is_empty())
                                         .then_some(uploaded.url);
                                     cw.settled_uploads.push(crate::workspace::ParkedChatUploadResult {
+                                        scope: upload_ctx.scope,
                                         is_thread: upload_ctx.is_thread,
                                         op_id,
                                         channel_id: upload_ctx.channel_id,
                                         thread_id: upload_ctx.thread_id,
+                                        target_gen: upload_ctx.target_gen,
                                         upload_id: uid,
                                         original_filename: uploaded.original_filename,
                                         short_url: url_opt,

@@ -580,6 +580,9 @@ impl WorkspaceView {
                     }
                     let max_y = f32::from(view.detail_scroll_handle.max_offset().y).max(0.0);
                     if view.apply_pending_post_scroll(max_y) {
+                        if let Some(tid) = view.detail.as_ref().map(|d| d.data.id) {
+                            view.settle_visible_deeplink_displays(tid, cx);
+                        }
                         cx.notify();
                     }
                 });
@@ -5949,6 +5952,8 @@ mod tests {
             has_accepted_answer: false,
             tags: vec![],
             stream_post_ids: vec![],
+            is_mega_topic: false,
+            stream_last_id: None,
             posts: vec![],
         }
     }

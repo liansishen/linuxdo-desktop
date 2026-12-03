@@ -334,10 +334,11 @@ fn main() {
                 }
             }
         });
-    crate::workspace::execute_shutdown_handoff(&outer_tokio_rt, &shutdown_handoff);
+    crate::workspace::flush_shutdown_deeplinks_before_lock_release(&shutdown_handoff);
     if let Ok(mut slot) = primary_guard_holder.lock() {
         *slot = None;
     }
+    crate::workspace::execute_shutdown_handoff(&outer_tokio_rt, &shutdown_handoff);
 }
 
 #[cfg(test)]

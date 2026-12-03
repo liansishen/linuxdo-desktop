@@ -214,22 +214,26 @@ impl WorkspaceView {
             let _ = this.update(cx, |view, cx| {
                 let is_parked = view.account_switch_in_flight
                     && view.active_site == scope.site
-                    && view.profile_panel.group_op_ids.get(&group_id).copied() == Some(op_id)
                     && view.parked_switch_state.as_ref().is_some_and(|p| {
                         p.prev_identity == scope.identity
                             && p.parked_profile_writes.as_ref().is_some_and(|pw| {
-                                pw.group_action_in_flight.contains(&group_id)
+                                pw.parked_write_epoch == op_epoch
+                                    && pw.group_op_ids.get(&group_id).copied() == Some(op_id)
+                                    && pw.group_action_in_flight.contains(&group_id)
                             })
                     });
                 if is_parked {
-                    view.profile_panel.group_op_ids.remove(&group_id);
+                    if view.profile_panel.group_op_ids.get(&group_id).copied() == Some(op_id) {
+                        view.profile_panel.group_op_ids.remove(&group_id);
+                    }
                     if let Some(ref mut parked) = view.parked_switch_state
                         && let Some(ref mut pw) = parked.parked_profile_writes
                     {
+                        pw.group_op_ids.remove(&group_id);
                         pw.group_action_in_flight.remove(&group_id);
                         match res {
                             Ok(()) => {
-                                pw.settled_group_results.push((group_id, !currently_member));
+                                pw.settled_group_results.push((group_id, op_id, !currently_member));
                                 parked.settled_notices.push(
                                     if currently_member {
                                         "已退出该群组".to_string()
@@ -312,7 +316,8 @@ impl WorkspaceView {
             return;
         }
         let prev_fav = self.profile_panel.badges[pos].is_favorite;
-        let _op_id = self.profile_panel.next_write_op_id();
+        let op_id = self.profile_panel.next_write_op_id();
+        self.profile_panel.badge_op_ids.insert(user_badge_id, op_id);
         self.profile_panel.badges[pos].is_favorite = !prev_fav;
         cx.notify();
 
@@ -329,24 +334,41 @@ impl WorkspaceView {
             let _ = this.update(cx, |view, cx| {
                 let is_parked = view.account_switch_in_flight
                     && view.active_site == scope.site
-                    && view
-                        .parked_switch_state
-                        .as_ref()
-                        .is_some_and(|p| p.prev_identity == scope.identity);
+                    && view.parked_switch_state.as_ref().is_some_and(|p| {
+                        p.prev_identity == scope.identity
+                            && p.parked_profile_writes
+                                .as_ref()
+                                .is_some_and(|pw| pw.parked_write_epoch == op_epoch)
+                    });
                 if is_parked {
-                    if let Err(err) = res
-                        && let Some(ref mut parked) = view.parked_switch_state
+                    if let Some(ref mut parked) = view.parked_switch_state
+                        && let Some(ref mut pw) = parked.parked_profile_writes
                     {
-                        if let Some(ref mut pw) = parked.parked_profile_writes {
-                            pw.settled_badge_toggles.push((user_badge_id, prev_fav));
+                        match res {
+                            Ok(()) => {
+                                parked.settled_notices.push(
+                                    if !prev_fav {
+                                        "已将徽章设为资料卡片展示星标".to_string()
+                                    } else {
+                                        "已取消徽章星标展示".to_string()
+                                    },
+                                );
+                            }
+                            Err(err) => {
+                                pw.settled_badge_toggles
+                                    .push((user_badge_id, op_id, prev_fav));
+                                parked.settled_notices.push(format!("徽章操作失败: {err}"));
+                            }
                         }
-                        parked.settled_notices.push(format!("徽章操作失败: {err}"));
                     }
                     return;
                 }
-                if !view.ui_write_identity_matches(scope)
-                    || view.profile_panel.write_epoch != op_epoch
-                {
+                let matches_op = view.profile_panel.write_epoch == op_epoch
+                    && view.profile_panel.badge_op_ids.get(&user_badge_id).copied() == Some(op_id);
+                if matches_op {
+                    view.profile_panel.badge_op_ids.remove(&user_badge_id);
+                }
+                if !view.ui_write_identity_matches(scope) || !matches_op {
                     return;
                 }
                 match res {
