@@ -51,6 +51,7 @@ struct CookieStoreState {
 pub struct SharedCookieStore {
     state: RwLock<CookieStoreState>,
     auth_version: AtomicU64,
+    core_auth_version: AtomicU64,
     eco_version: AtomicU64,
     seq_counter: Arc<AtomicU64>,
 }
@@ -66,6 +67,7 @@ impl SharedCookieStore {
         Self {
             state: RwLock::new(CookieStoreState::default()),
             auth_version: AtomicU64::new(0),
+            core_auth_version: AtomicU64::new(0),
             eco_version: AtomicU64::new(0),
             seq_counter: Arc::new(AtomicU64::new(1)),
         }
@@ -80,6 +82,7 @@ impl SharedCookieStore {
                 baseline_seq: 0,
             }),
             auth_version: AtomicU64::new(0),
+            core_auth_version: AtomicU64::new(0),
             eco_version: AtomicU64::new(0),
             seq_counter: Arc::new(AtomicU64::new(1)),
         }
@@ -97,6 +100,7 @@ impl SharedCookieStore {
                 baseline_seq: 0,
             }),
             auth_version: AtomicU64::new(0),
+            core_auth_version: AtomicU64::new(0),
             eco_version: AtomicU64::new(0),
             seq_counter,
         }
@@ -122,6 +126,18 @@ impl SharedCookieStore {
         self.seq_counter.fetch_add(1, Ordering::SeqCst)
     }
 
+    fn bump_versions(&self, auth_changed: bool, core_auth_changed: bool, eco_changed: bool) {
+        if auth_changed {
+            self.auth_version.fetch_add(1, Ordering::Relaxed);
+        }
+        if core_auth_changed {
+            self.core_auth_version.fetch_add(1, Ordering::Relaxed);
+        }
+        if eco_changed {
+            self.eco_version.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// 仅当某变更的因果序号严格更新于目标键最新序号（且大于整库重置基线）时才应用到本存储，防止逆序覆写。
     pub(crate) fn apply_sequenced_mutations_if_newer(
         &self,
@@ -132,6 +148,7 @@ impl SharedCookieStore {
         }
         let mut any_changed = false;
         let mut auth_changed = false;
+        let mut core_auth_changed = false;
         let mut eco_changed = false;
         if let Ok(mut guard) = self.state.write() {
             for item in mutations {
@@ -145,19 +162,15 @@ impl SharedCookieStore {
                 if item.seq <= floor {
                     continue;
                 }
-                let (changed, a, e) = apply_cookie_mutation(&mut guard.cookies, &item.mutation);
+                let impact = apply_cookie_mutation(&mut guard.cookies, &item.mutation);
                 guard.key_seqs.insert(key, item.seq);
-                any_changed |= changed;
-                auth_changed |= a;
-                eco_changed |= e;
+                any_changed |= impact.changed;
+                auth_changed |= impact.essential_changed;
+                core_auth_changed |= impact.core_auth_changed;
+                eco_changed |= impact.eco_changed;
             }
         }
-        if auth_changed {
-            self.auth_version.fetch_add(1, Ordering::Relaxed);
-        }
-        if eco_changed {
-            self.eco_version.fetch_add(1, Ordering::Relaxed);
-        }
+        self.bump_versions(auth_changed, core_auth_changed, eco_changed);
         any_changed
     }
 
@@ -180,6 +193,13 @@ impl SharedCookieStore {
 
     pub fn auth_version(&self) -> u64 {
         self.auth_version.load(Ordering::Relaxed)
+    }
+
+    /// 核心会话认证 Cookie（`_t` / `_forum_session`）真实新增、值变更或删除的单调版本号。
+    ///
+    /// Cloudflare（`cf_clearance` / `__cf_bm` / `cf_use_ob`）、统计 Cookie 及仅续期过期时间戳的写入不会推进此版本。
+    pub fn core_auth_version(&self) -> u64 {
+        self.core_auth_version.load(Ordering::Relaxed)
     }
 
     pub fn eco_version(&self) -> u64 {
@@ -243,15 +263,21 @@ impl SharedCookieStore {
     /// 批量合并导入 Cookie，同名同域覆盖更新。
     pub fn upsert_many(&self, incoming: &[StoredCookie]) {
         let mut auth_changed = false;
+        let mut core_auth_changed = false;
         let mut eco_changed = false;
         if let Ok(mut guard) = self.state.write() {
             for cookie in incoming {
                 let seq = self.allocate_seq();
                 let key = cookie_seq_key_parts(&cookie.name, &cookie.domain, &cookie.path);
                 guard.key_seqs.insert(key, seq);
-                if upsert_cookie_inner(&mut guard.cookies, cookie.clone()) {
+                let (changed, value_changed) =
+                    upsert_cookie_inner_with_value_change(&mut guard.cookies, cookie.clone());
+                if changed {
                     if is_essential_cookie_name(&cookie.name) {
                         auth_changed = true;
+                    }
+                    if value_changed && is_core_auth_cookie_name(&cookie.name) {
+                        core_auth_changed = true;
                     }
                     if is_eco_cookie(cookie) {
                         eco_changed = true;
@@ -259,12 +285,7 @@ impl SharedCookieStore {
                 }
             }
         }
-        if auth_changed {
-            self.auth_version.fetch_add(1, Ordering::Relaxed);
-        }
-        if eco_changed {
-            self.eco_version.fetch_add(1, Ordering::Relaxed);
-        }
+        self.bump_versions(auth_changed, core_auth_changed, eco_changed);
     }
 
     /// 清空全部内存 Cookie。
@@ -421,6 +442,7 @@ impl SharedCookieStore {
             return (0, Vec::new());
         };
         let mut auth_changed = false;
+        let mut core_auth_changed = false;
         let mut eco_changed = false;
         let mut max_seq = 0_u64;
         let mut recorded = Vec::new();
@@ -451,22 +473,18 @@ impl SharedCookieStore {
                 if seq <= floor {
                     continue;
                 }
-                let (_, a, e) = apply_cookie_mutation(&mut guard.cookies, &mutation);
+                let impact = apply_cookie_mutation(&mut guard.cookies, &mutation);
                 guard.key_seqs.insert(key, seq);
-                auth_changed |= a;
-                eco_changed |= e;
+                auth_changed |= impact.essential_changed;
+                core_auth_changed |= impact.core_auth_changed;
+                eco_changed |= impact.eco_changed;
                 max_seq = max_seq.max(seq);
                 if collect_mutations {
                     recorded.push(SequencedCookieMutation { seq, mutation });
                 }
             }
         }
-        if auth_changed {
-            self.auth_version.fetch_add(1, Ordering::Relaxed);
-        }
-        if eco_changed {
-            self.eco_version.fetch_add(1, Ordering::Relaxed);
-        }
+        self.bump_versions(auth_changed, core_auth_changed, eco_changed);
         (max_seq, recorded)
     }
 
@@ -698,16 +716,58 @@ fn cookie_seq_key(mutation: &RecordedCookieMutation) -> (String, String, String)
     }
 }
 
+/// 判断 Cookie 名称是否属于 Discourse 核心会话认证 Cookie（`_t` / `_forum_session`）。
+///
+/// Cloudflare 通行/风控 Cookie（`cf_clearance`、`__cf_bm`、`cf_use_ob`）及统计/普通 Cookie
+/// 不在此列，它们的轮换不会导致账号凭据或 MessageBus `shared_session_key` 失效。
+pub fn is_core_auth_cookie_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.eq_ignore_ascii_case("_t") || trimmed.eq_ignore_ascii_case("_forum_session")
+}
+
+/// 比较两组 Cookie 快照中的核心会话认证 Cookie（`_t` / `_forum_session`）是否发生实际新增、值变更或删除。
+///
+/// 忽略过期时间、标志位微调以及 Cloudflare / 统计等非核心认证 Cookie 的变更。
+pub fn core_auth_cookies_differ(prev: &[StoredCookie], next: &[StoredCookie]) -> bool {
+    let collect_core = |cookies: &[StoredCookie]| -> HashMap<(String, String, String), String> {
+        let mut map = HashMap::new();
+        for c in cookies {
+            if !is_core_auth_cookie_name(&c.name) || c.value.is_empty() {
+                continue;
+            }
+            let key = cookie_seq_key_parts(&c.name.to_ascii_lowercase(), &c.domain, &c.path);
+            map.insert(key, c.value.clone());
+        }
+        map
+    };
+    collect_core(prev) != collect_core(next)
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct CookieMutationImpact {
+    changed: bool,
+    essential_changed: bool,
+    core_auth_changed: bool,
+    eco_changed: bool,
+}
+
 fn apply_cookie_mutation(
     target: &mut Vec<StoredCookie>,
     mutation: &RecordedCookieMutation,
-) -> (bool, bool, bool) {
+) -> CookieMutationImpact {
     match mutation {
         RecordedCookieMutation::Set(cookie) => {
             let eco_hit = is_eco_cookie(cookie);
             let essential = is_essential_cookie_name(&cookie.name);
-            let changed = upsert_cookie_inner(target, cookie.clone());
-            (changed, changed && essential, changed && eco_hit)
+            let core_auth = is_core_auth_cookie_name(&cookie.name);
+            let (changed, value_changed) =
+                upsert_cookie_inner_with_value_change(target, cookie.clone());
+            CookieMutationImpact {
+                changed,
+                essential_changed: changed && essential,
+                core_auth_changed: value_changed && core_auth,
+                eco_changed: changed && eco_hit,
+            }
         }
         RecordedCookieMutation::Remove { name, domain, path } => {
             let before = target.len();
@@ -716,32 +776,47 @@ fn apply_cookie_mutation(
             });
             let changed = target.len() != before;
             let essential = is_essential_cookie_name(name);
+            let core_auth = is_core_auth_cookie_name(name);
             let eco_hit = eco_slot_key_for_cookie(name, domain).is_some();
-            (changed, changed && essential, changed && eco_hit)
+            CookieMutationImpact {
+                changed,
+                essential_changed: changed && essential,
+                core_auth_changed: changed && core_auth,
+                eco_changed: changed && eco_hit,
+            }
         }
     }
 }
 
 fn upsert_cookie_inner(target: &mut Vec<StoredCookie>, cookie: StoredCookie) -> bool {
+    upsert_cookie_inner_with_value_change(target, cookie).0
+}
+
+fn upsert_cookie_inner_with_value_change(
+    target: &mut Vec<StoredCookie>,
+    cookie: StoredCookie,
+) -> (bool, bool) {
     if let Some(existing) = target.iter_mut().find(|c| {
         c.name == cookie.name
             && domains_overlap(&c.domain, &cookie.domain)
             && c.path == cookie.path
     }) {
-        if existing.value == cookie.value
+        let value_changed = existing.value != cookie.value;
+        if !value_changed
             && existing.domain.eq_ignore_ascii_case(&cookie.domain)
             && existing.path == cookie.path
             && existing.secure == cookie.secure
             && existing.http_only == cookie.http_only
             && existing.expires_at_unix == cookie.expires_at_unix
         {
-            return false;
+            return (false, false);
         }
         *existing = cookie;
-        true
+        (true, value_changed)
     } else {
+        let added_non_empty = !cookie.value.is_empty();
         target.push(cookie);
-        true
+        (true, added_non_empty)
     }
 }
 
@@ -1124,5 +1199,112 @@ mod tests {
                 .iter()
                 .any(|c| c.name == "_t" && c.value == "tok_25")
         );
+    }
+
+    #[test]
+    fn core_auth_version_tracks_only_discourse_session_cookie_add_change_and_removal() {
+        let store = SharedCookieStore::new();
+        let url: Uri = "https://linux.do/latest.json".parse().unwrap();
+        assert_eq!(store.auth_version(), 0);
+        assert_eq!(store.core_auth_version(), 0);
+
+        // 1. Cloudflare 与统计 Cookie 写入/轮换均不得推进 core_auth_version
+        let cf_bm = HeaderValue::from_static("__cf_bm=bm_1; Domain=.linux.do; Path=/; Secure");
+        let cf_clr =
+            HeaderValue::from_static("cf_clearance=cf_1; Domain=.linux.do; Path=/; Secure");
+        let analytics = HeaderValue::from_static("_ga=GA1.2.123; Domain=.linux.do; Path=/");
+        store.set_cookies(&mut [cf_bm, cf_clr, analytics].iter(), &url);
+        assert_eq!(store.auth_version(), 1);
+        assert_eq!(store.core_auth_version(), 0);
+
+        // 2. 首次新增核心认证 Cookie (_t / _forum_session) 推进 core_auth_version
+        let t_v1 =
+            HeaderValue::from_static("_t=tok_1; Path=/; Max-Age=600; HttpOnly; Secure");
+        store.set_cookies(&mut [t_v1].iter(), &url);
+        assert_eq!(store.core_auth_version(), 1);
+        let auth_after_t1 = store.auth_version();
+
+        // 3. _t 仅滑动延长 Max-Age 而值完全不变：auth_version 递增供持久化续期，但 core_auth_version 不动
+        let t_same_val =
+            HeaderValue::from_static("_t=tok_1; Path=/; Max-Age=1200; HttpOnly; Secure");
+        store.set_cookies(&mut [t_same_val].iter(), &url);
+        assert_eq!(store.auth_version(), auth_after_t1 + 1);
+        assert_eq!(store.core_auth_version(), 1);
+
+        // 4. _forum_session 新增/轮换或 _t 值轮换或删除均推进 core_auth_version
+        let sess_v1 =
+            HeaderValue::from_static("_forum_session=sess_1; Path=/; HttpOnly; Secure");
+        store.set_cookies(&mut [sess_v1].iter(), &url);
+        assert_eq!(store.core_auth_version(), 2);
+
+        let t_v2 =
+            HeaderValue::from_static("_t=tok_2; Path=/; Max-Age=1200; HttpOnly; Secure");
+        store.set_cookies(&mut [t_v2].iter(), &url);
+        assert_eq!(store.core_auth_version(), 3);
+
+        let del_sess = HeaderValue::from_static("_forum_session=; Max-Age=0; Path=/");
+        store.set_cookies(&mut [del_sess].iter(), &url);
+        assert_eq!(store.core_auth_version(), 4);
+
+        // 删除一个本来不存在的 _forum_session 不推进 core_auth_version
+        let del_sess_again = HeaderValue::from_static("_forum_session=; Max-Age=0; Path=/");
+        store.set_cookies(&mut [del_sess_again].iter(), &url);
+        assert_eq!(store.core_auth_version(), 4);
+
+        // 5. core_auth_cookies_differ 精确忽略 CF / 统计 / 过期时间微调
+        let snap_a = vec![
+            StoredCookie {
+                name: "_t".to_string(),
+                value: "tok_2".to_string(),
+                domain: "linux.do".to_string(),
+                path: "/".to_string(),
+                secure: true,
+                http_only: true,
+                expires_at_unix: Some(1000),
+            },
+            StoredCookie {
+                name: "cf_clearance".to_string(),
+                value: "cf_old".to_string(),
+                domain: ".linux.do".to_string(),
+                path: "/".to_string(),
+                secure: true,
+                http_only: false,
+                expires_at_unix: Some(1000),
+            },
+        ];
+        let snap_same_core_diff_cf = vec![
+            StoredCookie {
+                name: "_t".to_string(),
+                value: "tok_2".to_string(),
+                domain: "linux.do".to_string(),
+                path: "/".to_string(),
+                secure: true,
+                http_only: true,
+                expires_at_unix: Some(2000),
+            },
+            StoredCookie {
+                name: "cf_clearance".to_string(),
+                value: "cf_new".to_string(),
+                domain: ".linux.do".to_string(),
+                path: "/".to_string(),
+                secure: true,
+                http_only: false,
+                expires_at_unix: Some(2000),
+            },
+            StoredCookie {
+                name: "__cf_bm".to_string(),
+                value: "bm_new".to_string(),
+                domain: ".linux.do".to_string(),
+                path: "/".to_string(),
+                secure: true,
+                http_only: false,
+                expires_at_unix: Some(2000),
+            },
+        ];
+        assert!(!core_auth_cookies_differ(&snap_a, &snap_same_core_diff_cf));
+
+        let mut snap_changed_core = snap_same_core_diff_cf.clone();
+        snap_changed_core[0].value = "tok_3".to_string();
+        assert!(core_auth_cookies_differ(&snap_a, &snap_changed_core));
     }
 }

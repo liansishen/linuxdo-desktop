@@ -1,6 +1,10 @@
 //! Discourse MessageBus 后台实时推送通道（事件驱动长轮询与指数/限流退避）。
 
-use std::{collections::HashMap, pin::pin, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    pin::pin,
+    time::Duration,
+};
 
 use futures::{
     channel::mpsc as futures_mpsc,
@@ -10,7 +14,14 @@ use tokio::{runtime::Runtime, sync::mpsc as tokio_mpsc};
 use tracing::{debug, warn};
 use url::Url;
 
-use crate::{api_models::MessageBusEvent, client::DiscourseClient, error::DiscourseError};
+use crate::{
+    api_models::{
+        MESSAGE_BUS_CURSOR_ESTABLISHED_CHANNEL, MessageBusCursorEstablishedPayload,
+        MessageBusEvent,
+    },
+    client::DiscourseClient,
+    error::DiscourseError,
+};
 
 /// 默认空闲补偿间隔、收到推送后快速续轮间隔、切帖防抖窗口、过盾恢复延迟与退避上下限。
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(15);
@@ -590,16 +601,19 @@ pub fn apply_message_bus_events(
     channels: &mut HashMap<String, i64>,
     events: Vec<MessageBusEvent>,
 ) -> (Vec<MessageBusEvent>, bool) {
-    apply_message_bus_events_filtered(channels, events, false)
+    let (forwarded, status_advanced, _) =
+        apply_message_bus_events_filtered_with_established(channels, events, false);
+    (forwarded, status_advanced)
 }
 
-fn apply_message_bus_events_filtered(
+fn apply_message_bus_events_filtered_with_established(
     channels: &mut HashMap<String, i64>,
     events: Vec<MessageBusEvent>,
     skip_account_notifications: bool,
-) -> (Vec<MessageBusEvent>, bool) {
+) -> (Vec<MessageBusEvent>, bool, BTreeMap<String, i64>) {
     let mut forwarded = Vec::with_capacity(events.len());
     let mut status_advanced = false;
+    let mut established_account_cursors = BTreeMap::new();
 
     for ev in events {
         if ev.channel == "/__status" {
@@ -613,6 +627,9 @@ fn apply_message_bus_events_filtered(
                         && let Some(cursor) = channels.get_mut(ch)
                         && (*cursor < 0 || id > *cursor)
                     {
+                        if *cursor < 0 && is_account_notification_channel(ch) {
+                            established_account_cursors.insert(ch.clone(), id);
+                        }
                         *cursor = id;
                         status_advanced = true;
                     }
@@ -634,11 +651,14 @@ fn apply_message_bus_events_filtered(
         forwarded.push(ev);
     }
 
-    (forwarded, status_advanced)
+    (forwarded, status_advanced, established_account_cursors)
 }
 
 /// 在核验轮询发起快照与当前上下文完全一致后，合并频道游标并为待转发事件写入不可变来源快照；
 /// 若来源站点、用户或世代号已过时，则直接丢弃过期响应而不污染频道游标或投递给 UI。
+///
+/// 当 `/__status` 首次将个人通知频道（`/notification/{uid}` 或 `/notification-alert/{uid}`）游标
+/// 从 `< 0` 推进到 `>= 0` 时，会合成一条 `/__linuxdo_desktop/cursor_established` 内部事件通知上层执行交接增量补拉。
 pub fn apply_message_bus_events_with_context(
     channels: &mut HashMap<String, i64>,
     events: Vec<MessageBusEvent>,
@@ -664,8 +684,34 @@ fn apply_message_bus_events_with_context_filtered(
     if !poll_ctx.matches_current(current_ctx) {
         return (Vec::new(), false);
     }
-    let (mut forwarded, status_advanced) =
-        apply_message_bus_events_filtered(channels, events, skip_account_notifications);
+    let (mut forwarded, status_advanced, established_cursors) =
+        apply_message_bus_events_filtered_with_established(
+            channels,
+            events,
+            skip_account_notifications,
+        );
+    if !established_cursors.is_empty() {
+        let payload = MessageBusCursorEstablishedPayload {
+            site_origin: poll_ctx.site_origin.clone(),
+            user_id: poll_ctx.user_id,
+            session_epoch: poll_ctx.session_epoch,
+            credential_epoch: poll_ctx.credential_epoch,
+            cursors: established_cursors,
+        };
+        if let Ok(data) = serde_json::to_value(payload) {
+            forwarded.insert(
+                0,
+                MessageBusEvent {
+                    channel: MESSAGE_BUS_CURSOR_ESTABLISHED_CHANNEL.to_string(),
+                    message_id: 0,
+                    data,
+                    site_origin: poll_ctx.site_origin.clone(),
+                    user_id: poll_ctx.user_id,
+                    session_epoch: poll_ctx.session_epoch,
+                },
+            );
+        }
+    }
     for ev in &mut forwarded {
         ev.site_origin = poll_ctx.site_origin.clone();
         ev.user_id = poll_ctx.user_id;
@@ -2191,6 +2237,9 @@ mod tests {
             assert_eq!(state.channels.get("/notification/42"), Some(&100));
             assert_eq!(state.channels.get("/notification-alert/42"), Some(&50));
             assert_eq!(state.channels.get("/topic/999"), Some(&10));
+            let est_ev = event_rx.try_recv().unwrap();
+            assert_eq!(est_ev.channel, MESSAGE_BUS_CURSOR_ESTABLISHED_CHANNEL);
+            assert!(event_rx.try_recv().is_err());
 
             // 2. 进入切号过渡暂停：active_poll_channels 不再包含账号通知频道，仅保留 topic
             state.dispatch_command(
@@ -3477,6 +3526,184 @@ mod tests {
             handle.stop();
             poll_srv.abort();
             main_srv.abort();
+        });
+    }
+
+    #[test]
+    fn apply_message_bus_events_with_context_emits_cursor_established_only_on_first_baseline_from_negative()
+    {
+        use crate::api_models::parse_message_bus_cursor_established_payload;
+
+        let mut channels = HashMap::from([
+            ("/notification/42".to_string(), -1_i64),
+            ("/notification-alert/42".to_string(), -1_i64),
+            ("/topic/100".to_string(), -1_i64),
+        ]);
+        let live_ctx = MessageBusContextSnapshot {
+            site_origin: "https://linux.do".to_string(),
+            user_id: Some(42),
+            session_epoch: 3,
+            credential_epoch: 5,
+        };
+        let stale_ctx = MessageBusContextSnapshot {
+            credential_epoch: 4,
+            ..live_ctx.clone()
+        };
+
+        let first_status = vec![MessageBusEvent {
+            channel: "/__status".to_string(),
+            message_id: 0,
+            data: serde_json::json!({
+                "/notification/42": 0,
+                "/notification-alert/42": 88,
+                "/topic/100": 12,
+            }),
+            ..Default::default()
+        }];
+
+        // 1. 过期上下文被拦截，绝不发出基线确立事件
+        let (stale_forwarded, stale_adv) = apply_message_bus_events_with_context(
+            &mut channels,
+            first_status.clone(),
+            &stale_ctx,
+            &live_ctx,
+        );
+        assert!(stale_forwarded.is_empty());
+        assert!(!stale_adv);
+        assert_eq!(channels.get("/notification/42"), Some(&-1));
+
+        // 2. 首次从 < 0 推进个人频道游标到 >= 0 时，发出合成基线确立事件（不含 /topic/100）
+        let (forwarded, advanced) = apply_message_bus_events_with_context(
+            &mut channels,
+            first_status,
+            &live_ctx,
+            &live_ctx,
+        );
+        assert!(advanced);
+        assert_eq!(forwarded.len(), 1);
+        assert_eq!(forwarded[0].channel, MESSAGE_BUS_CURSOR_ESTABLISHED_CHANNEL);
+        assert_eq!(forwarded[0].site_origin, "https://linux.do");
+        assert_eq!(forwarded[0].user_id, Some(42));
+        assert_eq!(forwarded[0].session_epoch, 3);
+        let payload = parse_message_bus_cursor_established_payload(&forwarded[0].data).unwrap();
+        assert_eq!(payload.site_origin, "https://linux.do");
+        assert_eq!(payload.user_id, Some(42));
+        assert_eq!(payload.session_epoch, 3);
+        assert_eq!(payload.credential_epoch, 5);
+        assert_eq!(payload.cursors.len(), 2);
+        assert_eq!(payload.cursors.get("/notification/42"), Some(&0));
+        assert_eq!(payload.cursors.get("/notification-alert/42"), Some(&88));
+        assert!(!payload.cursors.contains_key("/topic/100"));
+
+        // 3. 后续游标继续从 0/88 向前推进时，不再重复发出基线确立事件
+        let follow_status = vec![MessageBusEvent {
+            channel: "/__status".to_string(),
+            message_id: 0,
+            data: serde_json::json!({
+                "/notification/42": 5,
+                "/notification-alert/42": 90,
+            }),
+            ..Default::default()
+        }];
+        let (forwarded_2, advanced_2) = apply_message_bus_events_with_context(
+            &mut channels,
+            follow_status,
+            &live_ctx,
+            &live_ctx,
+        );
+        assert!(advanced_2);
+        assert!(forwarded_2.is_empty());
+        assert_eq!(channels.get("/notification/42"), Some(&5));
+        assert_eq!(channels.get("/notification-alert/42"), Some(&90));
+
+        // 4. skip_account_notifications=true 时不推进也不发合成事件
+        let mut paused_channels = HashMap::from([("/notification/42".to_string(), -1_i64)]);
+        let (paused_fwd, paused_adv) = apply_message_bus_events_with_context_filtered(
+            &mut paused_channels,
+            vec![MessageBusEvent {
+                channel: "/__status".to_string(),
+                message_id: 0,
+                data: serde_json::json!({ "/notification/42": 10 }),
+                ..Default::default()
+            }],
+            &live_ctx,
+            &live_ctx,
+            true,
+        );
+        assert!(paused_fwd.is_empty());
+        assert!(!paused_adv);
+        assert_eq!(paused_channels.get("/notification/42"), Some(&-1));
+    }
+
+    #[test]
+    fn spawn_message_bus_emits_cursor_established_event_after_initial_status() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use futures::StreamExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use crate::api_models::parse_message_bus_cursor_established_payload;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_c = Arc::clone(&hits);
+
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let idx = hits_c.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf).await;
+                        let body = if idx == 0 {
+                            r#"[{"channel":"/__status","data":{"/notification/42":120,"/notification-alert/42":55}}]"#
+                        } else {
+                            r#"[{"channel":"/notification-alert/42","message_id":56,"data":{"topic_id":77,"post_number":3}}]"#
+                        };
+                        let raw = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(raw.as_bytes()).await;
+                    });
+                }
+            });
+
+            let base = format!("http://127.0.0.1:{port}");
+            let client = DiscourseClient::new(&base).unwrap();
+            let (handle, mut event_rx) = spawn_message_bus(&rt, client);
+            handle.set_user_session(Some(42), &base, 2, 7);
+
+            let ev_established = tokio::time::timeout(Duration::from_secs(5), event_rx.next())
+                .await
+                .expect("首轮 /__status 建立基线后应发出 cursor_established 合成事件")
+                .unwrap();
+            assert_eq!(ev_established.channel, MESSAGE_BUS_CURSOR_ESTABLISHED_CHANNEL);
+            assert_eq!(ev_established.site_origin, base);
+            assert_eq!(ev_established.user_id, Some(42));
+            assert_eq!(ev_established.session_epoch, 2);
+            let payload =
+                parse_message_bus_cursor_established_payload(&ev_established.data).unwrap();
+            assert_eq!(payload.credential_epoch, 7);
+            assert_eq!(payload.cursors.get("/notification/42"), Some(&120));
+            assert_eq!(payload.cursors.get("/notification-alert/42"), Some(&55));
+
+            let ev_alert = tokio::time::timeout(Duration::from_secs(5), event_rx.next())
+                .await
+                .expect("后续轮询应收到业务提醒事件")
+                .unwrap();
+            assert_eq!(ev_alert.channel, "/notification-alert/42");
+            assert_eq!(ev_alert.message_id, 56);
+
+            handle.stop();
+            server.abort();
         });
     }
 }

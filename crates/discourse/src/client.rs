@@ -1193,6 +1193,19 @@ impl DiscourseClient {
         self.build_pinned_snapshot(Some(None))
     }
 
+    /// `pinned_write_client_for_session` 的语义别名：适用于一切带认证 `GET`（普通/JSON/HTML 预加载）与写请求的条件回写冻结客户端。
+    ///
+    /// 请求期间始终固定在创建时的站点 `origin` 与 Cookie 快照上；仅当主客户端仍处于同一 `origin` 且
+    /// `active_session_epoch == expected_session_epoch` 时，响应头中的 `_t` / `_forum_session` 等续期才会按因果序号写回主仓。
+    pub fn pinned_session_client_for_session(&self, expected_session_epoch: u64) -> Self {
+        self.pinned_write_client_for_session(expected_session_epoch)
+    }
+
+    /// `pinned_session_client_for_session` 的便捷形式：原子捕获主客户端当前 `active_session_epoch`。
+    pub fn pinned_session_client_for_current_session(&self) -> Self {
+        self.pinned_write_client_for_current_session()
+    }
+
     /// `pinned_to_current_session` 的语义别名：返回不可被并发切号/切站篡改的隔离快照客户端。
     pub fn pinned_snapshot(&self) -> Self {
         self.pinned_to_current_session()
@@ -1267,6 +1280,11 @@ impl DiscourseClient {
 
     pub fn auth_cookie_version(&self) -> u64 {
         self.cookie_store().auth_version()
+    }
+
+    /// 返回核心会话认证 Cookie（`_t` / `_forum_session`）真实新增、值变更或删除的单调版本号。
+    pub fn core_auth_cookie_version(&self) -> u64 {
+        self.cookie_store().core_auth_version()
     }
 
     pub fn eco_cookie_version(&self) -> u64 {
@@ -8483,6 +8501,354 @@ mod tests {
                         || c.value.contains("sess_a_upload_stale")),
                 "切号后旧上传轮换绝不得污染 bob 新会话: {main_after_b:?}"
             );
+
+            srv.abort();
+        });
+    }
+
+    #[test]
+    fn mock_http_pinned_session_client_syncs_get_cookie_renewals_only_before_session_switch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let base = format!("http://127.0.0.1:{port}");
+            let other_site = "http://localhost:59997".to_string();
+
+            let captured = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+            let profile_hits = Arc::new(AtomicUsize::new(0));
+            let (race_seen_tx, race_seen_rx) = tokio::sync::oneshot::channel::<()>();
+            let (race_go_tx, race_go_rx) = tokio::sync::oneshot::channel::<()>();
+            let race_seen_tx = Arc::new(Mutex::new(Some(race_seen_tx)));
+            let race_go_rx = Arc::new(tokio::sync::Mutex::new(Some(race_go_rx)));
+
+            let srv = tokio::spawn({
+                let captured = Arc::clone(&captured);
+                let profile_hits = Arc::clone(&profile_hits);
+                async move {
+                    loop {
+                        let Ok((mut stream, _)) = listener.accept().await else {
+                            break;
+                        };
+                        let captured = Arc::clone(&captured);
+                        let profile_hits = Arc::clone(&profile_hits);
+                        let seen_tx = Arc::clone(&race_seen_tx);
+                        let go_rx = Arc::clone(&race_go_rx);
+
+                        tokio::spawn(async move {
+                            let mut buf = Vec::new();
+                            let mut tmp = [0u8; 4096];
+                            loop {
+                                let n = stream.read(&mut tmp).await.unwrap_or(0);
+                                if n == 0 {
+                                    break;
+                                }
+                                buf.extend_from_slice(&tmp[..n]);
+                                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                            let raw_req = String::from_utf8_lossy(&buf).to_string();
+                            let req_line = raw_req.lines().next().unwrap_or("").to_string();
+                            captured
+                                .lock()
+                                .unwrap()
+                                .push((req_line.clone(), raw_req.to_ascii_lowercase()));
+
+                            if req_line.starts_with("GET /chat/api/me/channels") {
+                                let body = r#"{"public_channels":[],"direct_message_channels":[]}"#;
+                                let raw = format!(
+                                    "HTTP/1.1 200 OK\r\nSet-Cookie: _t=tok_a_chat_get; Path=/; HttpOnly\r\nSet-Cookie: _forum_session=sess_a_chat_get; Path=/; HttpOnly\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = stream.write_all(raw.as_bytes()).await;
+                            } else if req_line.starts_with("GET /u/alice.json") {
+                                let idx = profile_hits.fetch_add(1, Ordering::SeqCst);
+                                let (t_val, s_val) = if idx == 0 {
+                                    ("tok_a_profile_get", "sess_a_profile_get")
+                                } else {
+                                    if let Ok(mut g) = seen_tx.lock()
+                                        && let Some(tx) = g.take()
+                                    {
+                                        let _ = tx.send(());
+                                    }
+                                    if let Some(rx) = go_rx.lock().await.take() {
+                                        let _ = rx.await;
+                                    }
+                                    ("tok_a_stale_get", "sess_a_stale_get")
+                                };
+                                let body = r#"{"user":{"id":1,"username":"alice"}}"#;
+                                let raw = format!(
+                                    "HTTP/1.1 200 OK\r\nSet-Cookie: _t={t_val}; Path=/; HttpOnly\r\nSet-Cookie: _forum_session={s_val}; Path=/; HttpOnly\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = stream.write_all(raw.as_bytes()).await;
+                            } else if req_line.starts_with("GET / ") {
+                                let html = r#"<html><head><meta name="csrf-token" content="csrf-a-html-get"></head><body><div data-preloaded="{&quot;siteSettings&quot;:&quot;{\&quot;min_post_length\&quot;:10}&quot;}"></div></body></html>"#;
+                                let raw = format!(
+                                    "HTTP/1.1 200 OK\r\nSet-Cookie: _t=tok_a_html_get; Path=/; HttpOnly\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    html.len(),
+                                    html
+                                );
+                                let _ = stream.write_all(raw.as_bytes()).await;
+                            } else {
+                                let _ = stream
+                                    .write_all(
+                                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                                    )
+                                    .await;
+                            }
+                        });
+                    }
+                }
+            });
+
+            let client = DiscourseClient::new(&base).unwrap();
+            client.apply_session(&PersistedSession {
+                site_origin: base.clone(),
+                username: Some("alice".to_string()),
+                user_agent: DEFAULT_USER_AGENT.to_string(),
+                csrf_token: Some("csrf-a-init".to_string()),
+                accept_language: None,
+                cookies: vec![
+                    StoredCookie {
+                        name: "_t".to_string(),
+                        value: "tok_a_init".to_string(),
+                        domain: "127.0.0.1".to_string(),
+                        path: "/".to_string(),
+                        secure: false,
+                        http_only: true,
+                        expires_at_unix: None,
+                    },
+                    StoredCookie {
+                        name: "_forum_session".to_string(),
+                        value: "sess_a_init".to_string(),
+                        domain: "127.0.0.1".to_string(),
+                        path: "/".to_string(),
+                        secure: false,
+                        http_only: true,
+                        expires_at_unix: None,
+                    },
+                ],
+            });
+
+            let epoch_a = client.active_session_epoch();
+            let pinned_get = client.pinned_session_client_for_session(epoch_a);
+
+            // (a) 未切号：JSON GET (Chat)、普通 GET (资料)、HTML 预加载 GET 收到的 _t / _forum_session / CSRF 全部回写主仓
+            let core_ver_0 = client.core_auth_cookie_version();
+            let _ = pinned_get.fetch_my_chat_channels().await.unwrap();
+            assert!(client.core_auth_cookie_version() > core_ver_0);
+            assert!(
+                client
+                    .cookie_store()
+                    .export_all()
+                    .iter()
+                    .any(|c| c.name == "_t" && c.value == "tok_a_chat_get")
+            );
+            assert!(
+                client
+                    .cookie_store()
+                    .export_all()
+                    .iter()
+                    .any(|c| c.name == "_forum_session" && c.value == "sess_a_chat_get")
+            );
+
+            let core_ver_1 = client.core_auth_cookie_version();
+            let profile = pinned_get.fetch_user_profile("alice").await.unwrap();
+            assert_eq!(profile.username, "alice");
+            assert!(client.core_auth_cookie_version() > core_ver_1);
+            assert!(
+                client
+                    .cookie_store()
+                    .export_all()
+                    .iter()
+                    .any(|c| c.name == "_t" && c.value == "tok_a_profile_get")
+            );
+
+            let core_ver_2 = client.core_auth_cookie_version();
+            let _ = pinned_get.fetch_preloaded_site_config().await.unwrap();
+            assert!(client.core_auth_cookie_version() > core_ver_2);
+            assert!(
+                client
+                    .cookie_store()
+                    .export_all()
+                    .iter()
+                    .any(|c| c.name == "_t" && c.value == "tok_a_html_get")
+            );
+            assert_eq!(
+                client.export_session(&None).csrf_token.as_deref(),
+                Some("csrf-a-html-get")
+            );
+
+            // (b) 冻结 GET 在途期间同站切号至 bob：旧请求续期仅留存自身隔离仓，绝不污染 bob 主仓
+            let pinned_race = client.pinned_session_client_for_session(client.active_session_epoch());
+            let pinned_race_c = pinned_race.clone();
+            let race_task = tokio::spawn(async move { pinned_race_c.fetch_user_profile("alice").await });
+
+            tokio::time::timeout(Duration::from_secs(5), race_seen_rx)
+                .await
+                .expect("在途冻结 GET 应已到达服务端")
+                .unwrap();
+
+            client.apply_session(&PersistedSession {
+                site_origin: base.clone(),
+                username: Some("bob".to_string()),
+                user_agent: DEFAULT_USER_AGENT.to_string(),
+                csrf_token: Some("csrf-b-active".to_string()),
+                accept_language: None,
+                cookies: vec![
+                    StoredCookie {
+                        name: "_t".to_string(),
+                        value: "tok_b_active".to_string(),
+                        domain: "127.0.0.1".to_string(),
+                        path: "/".to_string(),
+                        secure: false,
+                        http_only: true,
+                        expires_at_unix: None,
+                    },
+                    StoredCookie {
+                        name: "_forum_session".to_string(),
+                        value: "sess_b_active".to_string(),
+                        domain: "127.0.0.1".to_string(),
+                        path: "/".to_string(),
+                        secure: false,
+                        http_only: true,
+                        expires_at_unix: None,
+                    },
+                ],
+            });
+
+            let _ = race_go_tx.send(());
+            let race_prof = race_task.await.unwrap().unwrap();
+            assert_eq!(race_prof.username, "alice");
+            assert!(
+                pinned_race
+                    .cookie_store()
+                    .export_all()
+                    .iter()
+                    .any(|c| c.name == "_t" && c.value == "tok_a_stale_get")
+            );
+
+            let main_after_bob = client.cookie_store().export_all();
+            assert!(
+                main_after_bob
+                    .iter()
+                    .any(|c| c.name == "_t" && c.value == "tok_b_active")
+            );
+            assert!(
+                main_after_bob
+                    .iter()
+                    .any(|c| c.name == "_forum_session" && c.value == "sess_b_active")
+            );
+            assert!(
+                !main_after_bob
+                    .iter()
+                    .any(|c| c.value.contains("tok_a_stale_get")
+                        || c.value.contains("sess_a_stale_get"))
+            );
+
+            let reqs_alice = captured.lock().unwrap().clone();
+            assert!(
+                reqs_alice.iter().all(|(_, hdr)| !hdr.contains("tok_b_active")),
+                "alice 冻结读请求绝不可混发 bob 的 tok_b_active: {reqs_alice:?}"
+            );
+
+            // (c) 跨站切站后，旧代次冻结读客户端同样禁止回写新站
+            let stale_site_client = client.pinned_session_client_for_session(client.active_session_epoch());
+            client.switch_site_origin(&other_site);
+            let _ = stale_site_client.fetch_my_chat_channels().await.unwrap();
+            assert!(client.cookie_store().export_all().is_empty());
+
+            srv.abort();
+        });
+    }
+
+    #[test]
+    fn mock_http_core_auth_cookie_version_ignores_cf_and_non_auth_cookie_rotations() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let base = format!("http://127.0.0.1:{port}");
+            let step = Arc::new(AtomicUsize::new(0));
+
+            let srv = tokio::spawn({
+                let step = Arc::clone(&step);
+                async move {
+                    loop {
+                        let Ok((mut stream, _)) = listener.accept().await else {
+                            break;
+                        };
+                        let step = Arc::clone(&step);
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 4096];
+                            let _ = stream.read(&mut buf).await;
+                            let idx = step.fetch_add(1, Ordering::SeqCst);
+                            let body = r#"{"user":{"id":1,"username":"alice"}}"#;
+                            let set_cookie_headers = match idx {
+                                // 0: 仅轮换 CF 与统计 Cookie
+                                0 => "Set-Cookie: __cf_bm=bm_rot_1; Path=/\r\nSet-Cookie: cf_clearance=cf_rot_1; Path=/\r\nSet-Cookie: _ga=GA1.1.999; Path=/\r\n",
+                                // 1: 同值续期 _t Max-Age
+                                1 => "Set-Cookie: _t=tok_init; Path=/; Max-Age=7200; HttpOnly\r\n",
+                                // 2: 真正轮换 _t 新值
+                                _ => "Set-Cookie: _t=tok_rotated_real; Path=/; Max-Age=7200; HttpOnly\r\n",
+                            };
+                            let raw = format!(
+                                "HTTP/1.1 200 OK\r\n{set_cookie_headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(raw.as_bytes()).await;
+                        });
+                    }
+                }
+            });
+
+            let client = DiscourseClient::new(&base).unwrap();
+            client.apply_session(&PersistedSession {
+                site_origin: base.clone(),
+                username: Some("alice".to_string()),
+                user_agent: DEFAULT_USER_AGENT.to_string(),
+                csrf_token: Some("csrf-init".to_string()),
+                accept_language: None,
+                cookies: vec![StoredCookie {
+                    name: "_t".to_string(),
+                    value: "tok_init".to_string(),
+                    domain: "127.0.0.1".to_string(),
+                    path: "/".to_string(),
+                    secure: false,
+                    http_only: true,
+                    expires_at_unix: Some(1_000_000_000),
+                }],
+            });
+
+            let pinned = client.pinned_session_client_for_current_session();
+            let auth_0 = client.auth_cookie_version();
+            let core_0 = client.core_auth_cookie_version();
+
+            // 第 1 次：CF + 统计 Cookie 轮换 -> auth_cookie_version 递增，core_auth_cookie_version 保持不变
+            let _ = pinned.fetch_user_profile("alice").await.unwrap();
+            assert!(client.auth_cookie_version() > auth_0);
+            assert_eq!(client.core_auth_cookie_version(), core_0);
+
+            // 第 2 次：同值 _t 仅延寿 -> auth_cookie_version 递增，core_auth_cookie_version 仍保持不变
+            let auth_1 = client.auth_cookie_version();
+            let _ = pinned.fetch_user_profile("alice").await.unwrap();
+            assert!(client.auth_cookie_version() > auth_1);
+            assert_eq!(client.core_auth_cookie_version(), core_0);
+
+            // 第 3 次：_t 实际换值 -> core_auth_cookie_version 递增
+            let _ = pinned.fetch_user_profile("alice").await.unwrap();
+            assert_eq!(client.core_auth_cookie_version(), core_0 + 1);
 
             srv.abort();
         });

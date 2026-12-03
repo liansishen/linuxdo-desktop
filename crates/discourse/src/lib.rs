@@ -15,8 +15,8 @@ pub use api_models::{
     BookmarkEntry, ChatChannelItem, ChatMessageItem, ChatMessageUpload, ChatMessagesPage,
     ChatReactionItem, ChatSearchPage, ComposerLengthKind, CreatePostOutcome, CurrentUser,
     DEFAULT_FLAG_REASONS, FlagReasonOption, FollowingFeedPage, GlobalSearchResult, GroupDirectoryPage,
-    GroupItem, HashtagCandidate, MentionGroupCandidate, MentionUserCandidate, MessageBusEvent,
-    MyChatChannels, NotificationAlertPayload, NotificationItem, NotificationListData, PostBoost,
+    GroupItem, HashtagCandidate, MESSAGE_BUS_CURSOR_ESTABLISHED_CHANNEL, MentionGroupCandidate,
+    MentionUserCandidate, MessageBusCursorEstablishedPayload, MessageBusEvent, MyChatChannels, NotificationAlertPayload, NotificationItem, NotificationListData, PostBoost,
     PostPoll, PostPollOption, PostReaction, PostRevisionDetail, PreloadedHomeSnapshot,
     PreloadedSiteConfig, ReactionToggleResult, ReadonlyPostSnapshot, ReadonlyTopicStreamSnapshot,
     ReplyToUser, SearchPostHit, SearchUserHit, SiteCategory, SiteInfo, SitePostLimits, TopPeriod,
@@ -26,7 +26,8 @@ pub use api_models::{
     build_fallback_trust_level_progress, parse_browse_chat_channels_json, parse_chat_message_value,
     parse_chat_search_json, parse_connect_trust_level_html, parse_create_chat_thread_json,
     parse_following_feed_json, parse_groups_json, parse_hashtags_search_json,
-    parse_mention_search_json, parse_notification_alert_payload, parse_poll_only_response_json,
+    parse_mention_search_json, parse_message_bus_cursor_established_payload,
+    parse_notification_alert_payload, parse_poll_only_response_json,
     parse_poll_vote_response_json, parse_post_boost_json, parse_post_replies_json,
     parse_post_revision_json, parse_preloaded_home_html, parse_preloaded_site_config_html,
     parse_readonly_post_json, parse_readonly_topic_stream_json, parse_upload_result_json,
@@ -37,7 +38,9 @@ pub use cf::is_cf_challenge;
 pub use client::{
     DiscourseClient, normalize_route_template, parse_retry_after_secs, sanitize_url_for_log,
 };
-pub use cookie_store::SharedCookieStore;
+pub use cookie_store::{
+    SharedCookieStore, core_auth_cookies_differ, is_core_auth_cookie_name,
+};
 pub use error::{DiscourseError, TransportStage};
 pub use message_bus::{
     MessageBusCommand, MessageBusContextSnapshot, MessageBusHandle, spawn_message_bus,
