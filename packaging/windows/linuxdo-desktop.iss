@@ -82,20 +82,62 @@ const
   SHARED_ENTRY_LINUXDO = 1;
   SHARED_ENTRY_AUMID = 2;
 
-  { 须与 crates/core/src/deeplink.rs 中的 REGISTRY_COORD_MUTEX_NAME 严格一致 }
-  REGISTRY_COORD_MUTEX_NAME = 'Local\LinuxDo.Desktop.RegistryCoord.v1';
+  { 须与 crates/core/src/deeplink.rs 中的 %LOCALAPPDATA%\LinuxDoDesktop\registry-coord.v1.lock 保持严格一致 }
+  REGISTRY_COORD_LOCK_DIR = 'LinuxDoDesktop';
+  REGISTRY_COORD_LOCK_FILENAME = 'registry-coord.v1.lock';
   REGISTRY_COORD_WAIT_TIMEOUT_MS = 15000;
-  WAIT_OBJECT_0 = $00000000;
-  WAIT_ABANDONED = $00000080;
+  REGISTRY_COORD_POLL_STEP_MS = 15;
 
-function CreateMutexW(lpMutexAttributes: THandle; bInitialOwner: BOOL; lpName: String): THandle;
-  external 'CreateMutexW@kernel32.dll stdcall';
-function WaitForSingleObject(hHandle: THandle; dwMilliseconds: Cardinal): Cardinal;
-  external 'WaitForSingleObject@kernel32.dll stdcall';
-function ReleaseMutex(hMutex: THandle): BOOL;
-  external 'ReleaseMutex@kernel32.dll stdcall';
+  GENERIC_READ = $80000000;
+  GENERIC_WRITE = $40000000;
+  FILE_SHARE_READ = $00000001;
+  FILE_SHARE_WRITE = $00000002;
+  FILE_SHARE_DELETE = $00000004;
+  OPEN_ALWAYS = 4;
+  FILE_ATTRIBUTE_NORMAL = $00000080;
+  INVALID_HANDLE_VALUE = $FFFFFFFF;
+
+  LOCKFILE_FAIL_IMMEDIATELY = $00000001;
+  LOCKFILE_EXCLUSIVE_LOCK = $00000002;
+  ERROR_LOCK_VIOLATION = 33;
+
+type
+  TOverlapped = record
+    Internal: THandle;
+    InternalHigh: THandle;
+    Offset: Cardinal;
+    OffsetHigh: Cardinal;
+    hEvent: THandle;
+  end;
+
+function CreateFileW(
+  lpFileName: String;
+  dwDesiredAccess: Cardinal;
+  dwShareMode: Cardinal;
+  lpSecurityAttributes: THandle;
+  dwCreationDisposition: Cardinal;
+  dwFlagsAndAttributes: Cardinal;
+  hTemplateFile: THandle): THandle;
+  external 'CreateFileW@kernel32.dll stdcall';
+function LockFileEx(
+  hFile: THandle;
+  dwFlags: Cardinal;
+  dwReserved: Cardinal;
+  nNumberOfBytesToLockLow: Cardinal;
+  nNumberOfBytesToLockHigh: Cardinal;
+  var lpOverlapped: TOverlapped): BOOL;
+  external 'LockFileEx@kernel32.dll stdcall';
+function UnlockFileEx(
+  hFile: THandle;
+  dwReserved: Cardinal;
+  nNumberOfBytesToUnlockLow: Cardinal;
+  nNumberOfBytesToUnlockHigh: Cardinal;
+  var lpOverlapped: TOverlapped): BOOL;
+  external 'UnlockFileEx@kernel32.dll stdcall';
 function CloseHandle(hObject: THandle): BOOL;
   external 'CloseHandle@kernel32.dll stdcall';
+function GetTickCount(): Cardinal;
+  external 'GetTickCount@kernel32.dll stdcall';
 
 type
   TRegBackupValue = record
@@ -114,59 +156,140 @@ var
   SnapshotDiscourseExe: String;
   SnapshotLinuxDoExe: String;
   SnapshotAumidExe: String;
-  RegistryCoordMutexHandle: THandle;
-  MutexHeld: Boolean;
+  RegistryCoordLockHandle: THandle;
+  RegistryCoordLockHeld: Boolean;
 
-function AcquireRegistryCoordMutex(var OutHandle: THandle): Boolean;
+procedure InitZeroOverlapped(var Ov: TOverlapped);
+begin
+  Ov.Internal := 0;
+  Ov.InternalHigh := 0;
+  Ov.Offset := 0;
+  Ov.OffsetHigh := 0;
+  Ov.hEvent := 0;
+end;
+
+function GetRegistryCoordLockPath(): String;
 var
-  WaitResult: Cardinal;
+  LocalAppDataDir: String;
+begin
+  Result := '';
+  LocalAppDataDir := Trim(ExpandConstant('{localappdata}'));
+  if Length(LocalAppDataDir) = 0 then
+    Exit;
+  Result := AddBackslash(LocalAppDataDir) + REGISTRY_COORD_LOCK_DIR + '\' + REGISTRY_COORD_LOCK_FILENAME;
+end;
+
+function AcquireRegistryCoordLock(var OutHandle: THandle): Boolean;
+var
+  LockPath: String;
+  LockDir: String;
+  StartTick: Cardinal;
+  NowTick: Cardinal;
+  ElapsedMs: Cardinal;
+  LastErr: Longint;
+  Overlapped: TOverlapped;
 begin
   Result := False;
-  OutHandle := CreateMutexW(0, False, REGISTRY_COORD_MUTEX_NAME);
-  if OutHandle = 0 then
+  OutHandle := 0;
+  LockPath := GetRegistryCoordLockPath();
+  if Length(LockPath) = 0 then
     Exit;
 
-  WaitResult := WaitForSingleObject(OutHandle, REGISTRY_COORD_WAIT_TIMEOUT_MS);
-  if (WaitResult = WAIT_OBJECT_0) or (WaitResult = WAIT_ABANDONED) then
+  LockDir := ExtractFileDir(LockPath);
+  if (Length(LockDir) = 0) or (not ForceDirectories(LockDir)) then
+    Exit;
+
+  OutHandle := CreateFileW(
+    LockPath,
+    GENERIC_READ or GENERIC_WRITE,
+    FILE_SHARE_READ or FILE_SHARE_WRITE or FILE_SHARE_DELETE,
+    0,
+    OPEN_ALWAYS,
+    FILE_ATTRIBUTE_NORMAL,
+    0
+  );
+  if (OutHandle = 0) or (OutHandle = INVALID_HANDLE_VALUE) then
   begin
-    Result := True;
-  end
-  else
-  begin
-    CloseHandle(OutHandle);
     OutHandle := 0;
+    Exit;
   end;
-end;
 
-procedure ReleaseRegistryCoordMutex(const MutexHandle: THandle; const Owned: Boolean);
-begin
-  if MutexHandle <> 0 then
+  StartTick := GetTickCount();
+  while True do
   begin
-    if Owned then
-      ReleaseMutex(MutexHandle);
-    CloseHandle(MutexHandle);
+    InitZeroOverlapped(Overlapped);
+    if LockFileEx(
+      OutHandle,
+      LOCKFILE_EXCLUSIVE_LOCK or LOCKFILE_FAIL_IMMEDIATELY,
+      0,
+      1,
+      0,
+      Overlapped
+    ) then
+    begin
+      Result := True;
+      Exit;
+    end;
+
+    LastErr := DLLGetLastError();
+    if LastErr <> ERROR_LOCK_VIOLATION then
+    begin
+      CloseHandle(OutHandle);
+      OutHandle := 0;
+      Exit;
+    end;
+
+    NowTick := GetTickCount();
+    if NowTick >= StartTick then
+      ElapsedMs := NowTick - StartTick
+    else
+      ElapsedMs := ($FFFFFFFF - StartTick) + NowTick + 1;
+
+    if ElapsedMs >= REGISTRY_COORD_WAIT_TIMEOUT_MS then
+    begin
+      CloseHandle(OutHandle);
+      OutHandle := 0;
+      Exit;
+    end;
+
+    Sleep(REGISTRY_COORD_POLL_STEP_MS);
   end;
 end;
 
-function AcquireGlobalRegistryCoordMutex(): Boolean;
+procedure ReleaseRegistryCoordLock(const LockHandle: THandle; const Held: Boolean);
+var
+  Overlapped: TOverlapped;
 begin
-  if MutexHeld and (RegistryCoordMutexHandle <> 0) then
+  if (LockHandle <> 0) and (LockHandle <> INVALID_HANDLE_VALUE) then
+  begin
+    if Held then
+    begin
+      InitZeroOverlapped(Overlapped);
+      UnlockFileEx(LockHandle, 0, 1, 0, Overlapped);
+    end;
+    CloseHandle(LockHandle);
+  end;
+end;
+
+function AcquireGlobalRegistryCoordLock(): Boolean;
+begin
+  if RegistryCoordLockHeld and (RegistryCoordLockHandle <> 0) and (RegistryCoordLockHandle <> INVALID_HANDLE_VALUE) then
   begin
     Result := True;
     Exit;
   end;
-  RegistryCoordMutexHandle := 0;
-  MutexHeld := AcquireRegistryCoordMutex(RegistryCoordMutexHandle);
-  Result := MutexHeld;
+  RegistryCoordLockHandle := 0;
+  RegistryCoordLockHeld := AcquireRegistryCoordLock(RegistryCoordLockHandle);
+  Result := RegistryCoordLockHeld;
 end;
 
-procedure ReleaseGlobalRegistryCoordMutex();
+procedure ReleaseGlobalRegistryCoordLock();
 begin
-  if (RegistryCoordMutexHandle <> 0) or MutexHeld then
+  if ((RegistryCoordLockHandle <> 0) and (RegistryCoordLockHandle <> INVALID_HANDLE_VALUE)) or RegistryCoordLockHeld then
   begin
-    ReleaseRegistryCoordMutex(RegistryCoordMutexHandle, MutexHeld);
-    RegistryCoordMutexHandle := 0;
-    MutexHeld := False;
+    ReleaseRegistryCoordLock(RegistryCoordLockHandle, RegistryCoordLockHeld);
+    RegistryCoordLockHandle := 0;
+    RegistryCoordLockHeld := False;
   end;
 end;
 
@@ -520,9 +643,9 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssInstall then
   begin
-    if not AcquireGlobalRegistryCoordMutex() then
+    if not AcquireGlobalRegistryCoordLock() then
     begin
-      Log('Failed to acquire registry coordination mutex before install; aborting setup.');
+      Log('Failed to acquire cross-session registry coordination file lock before install; aborting setup.');
       if not WizardSilent then
         MsgBox(
           '无法获取注册表协调锁（可能有另一份 Linux.do Desktop 实例正在更新快捷方式或协议注册）。请关闭相关进程后重试安装。',
@@ -534,13 +657,13 @@ begin
   end
   else if CurStep = ssPostInstall then
   begin
-    ReleaseGlobalRegistryCoordMutex();
+    ReleaseGlobalRegistryCoordLock();
   end;
 end;
 
 procedure DeinitializeSetup();
 begin
-  ReleaseGlobalRegistryCoordMutex();
+  ReleaseGlobalRegistryCoordLock();
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -552,9 +675,9 @@ begin
 
   if CurUninstallStep = usUninstall then
   begin
-    if not AcquireGlobalRegistryCoordMutex() then
+    if not AcquireGlobalRegistryCoordLock() then
     begin
-      Log('Failed to acquire registry coordination mutex before uninstall; aborting uninstall.');
+      Log('Failed to acquire cross-session registry coordination file lock before uninstall; aborting uninstall.');
       if not UninstallSilent then
         MsgBox(
           '无法获取注册表协调锁（可能有另一份 Linux.do Desktop 实例正在更新快捷方式或协议注册）。请关闭相关进程后重试卸载。',
@@ -591,11 +714,11 @@ begin
   end
   else if CurUninstallStep = usPostUninstall then
   begin
-    if not MutexHeld then
+    if not RegistryCoordLockHeld then
     begin
-      if not AcquireGlobalRegistryCoordMutex() then
+      if not AcquireGlobalRegistryCoordLock() then
       begin
-        Log('Failed to hold/acquire registry coordination mutex in usPostUninstall; skipping registry mutations.');
+        Log('Failed to hold/acquire cross-session registry coordination file lock in usPostUninstall; skipping registry mutations.');
         ClearPreservedRegistryState();
         Exit;
       end;
@@ -611,12 +734,12 @@ begin
       end;
       ClearPreservedRegistryState();
     finally
-      ReleaseGlobalRegistryCoordMutex();
+      ReleaseGlobalRegistryCoordLock();
     end;
   end;
 end;
 
 procedure DeinitializeUninstall();
 begin
-  ReleaseGlobalRegistryCoordMutex();
+  ReleaseGlobalRegistryCoordLock();
 end;

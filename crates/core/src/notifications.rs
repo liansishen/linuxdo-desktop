@@ -885,11 +885,11 @@ mod windows_impl {
     pub(super) fn ensure_shortcut_at_with_coord_for_test(
         shortcut_path: &Path,
         exe_path: &Path,
-        mutex_name: &str,
+        lock_path: &Path,
         timeout_ms: u32,
     ) -> Result<StartMenuShortcutAction> {
         let _coord_guard =
-            crate::deeplink::acquire_registry_coord_guard_with(mutex_name, timeout_ms)?;
+            crate::deeplink::acquire_registry_coord_guard_with(lock_path, timeout_ms)?;
         ensure_shortcut_at_locked(shortcut_path, exe_path)
     }
 
@@ -1560,7 +1560,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_ensure_shortcut_returns_err_without_writing_when_coord_mutex_times_out() {
+    fn windows_ensure_shortcut_returns_err_without_writing_when_coord_lock_times_out() {
         let base_dir = crate::paths::app_data_dir()
             .join(format!("test-lnk-coord-timeout-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&base_dir).unwrap();
@@ -1568,34 +1568,44 @@ mod tests {
         let exe_path = base_dir.join("linuxdo-desktop.exe");
         std::fs::write(&exe_path, b"stub-exe").unwrap();
 
-        let mutex_name = format!(
-            "Local\\LinuxDo.Desktop.ShortcutCoordTimeout.{}",
-            uuid::Uuid::new_v4()
-        );
-        let holder = crate::deeplink::acquire_registry_coord_guard_with(&mutex_name, 2000)
+        let lock_path = base_dir
+            .join("LinuxDoDesktop")
+            .join("registry-coord.v1.lock");
+        let holder = crate::deeplink::acquire_registry_coord_guard_with(&lock_path, 2000)
             .expect("测试持锁必须成功");
 
         let lnk_c = lnk_path.clone();
         let exe_c = exe_path.clone();
-        let mutex_c = mutex_name.clone();
+        let lock_c = lock_path.clone();
         let res = std::thread::spawn(move || {
             super::windows_impl::ensure_shortcut_at_with_coord_for_test(
                 &lnk_c,
                 &exe_c,
-                &mutex_c,
-                40,
+                &lock_c,
+                45,
             )
         })
         .join()
         .unwrap();
 
-        assert!(res.is_err(), "协调互斥锁超时失败时必须返回 Err 而不是无锁强写");
+        assert!(res.is_err(), "协调文件锁超时失败时必须返回 Err 而不是无锁强写");
         assert!(
             !lnk_path.exists(),
-            "获取协调互斥锁失败时严禁创建或改写开始菜单快捷方式"
+            "获取协调文件锁失败时严禁创建或改写开始菜单快捷方式"
         );
 
         drop(holder);
+        // 持锁者释放后，同一协调锁路径上的快捷方式维护应恢复成功
+        let action = super::windows_impl::ensure_shortcut_at_with_coord_for_test(
+            &lnk_path,
+            &exe_path,
+            &lock_path,
+            2000,
+        )
+        .expect("释锁后快捷方式维护应正常获取协调锁并成功");
+        assert_eq!(action, StartMenuShortcutAction::Created);
+        assert!(lnk_path.exists());
+
         let _ = std::fs::remove_dir_all(&base_dir);
     }
 }
