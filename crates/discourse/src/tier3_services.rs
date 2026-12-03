@@ -916,8 +916,8 @@ impl DiscourseClient {
             builder = builder.header(REFERER, refr);
         }
 
-        let resp = builder
-            .send()
+        let resp = self
+            .send_builder_with_cookie_scope(builder)
             .await
             .map_err(|e| DiscourseError::Network(e.to_string()))?;
         let final_url = resp.uri().to_string();
@@ -1428,10 +1428,11 @@ impl DiscourseClient {
 
         let client = self.build_external_client_for_tier3(600, with_cookies)?;
         let (ua, _) = self.current_ua_and_lang_for_tier3();
-        let resp = client
+        let req = client
             .get(parsed.as_str())
-            .header(USER_AGENT, ua)
-            .send()
+            .header(USER_AGENT, ua);
+        let resp = self
+            .send_builder_with_cookie_scope(req)
             .await
             .map_err(|e| DiscourseError::Network(e.to_string()))?;
 
