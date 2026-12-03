@@ -39,7 +39,9 @@ pub use client::{
 };
 pub use cookie_store::SharedCookieStore;
 pub use error::{DiscourseError, TransportStage};
-pub use message_bus::{MessageBusCommand, MessageBusHandle, spawn_message_bus};
+pub use message_bus::{
+    MessageBusCommand, MessageBusContextSnapshot, MessageBusHandle, spawn_message_bus,
+};
 pub use mock::{filter_topics, generate_mock_dataset};
 pub use models::{CategoryDef, PostReply, TopicSummary};
 pub use scheduler::{RateLimitConfig, RateLimitScope, RequestPriority, RequestScheduler};

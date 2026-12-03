@@ -232,7 +232,7 @@ pub struct SiteInfo {
 }
 
 /// 真实话题列表条目（来自 `/latest.json` 等接口）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TopicListItem {
     pub id: u64,
     pub title: String,
@@ -246,6 +246,9 @@ pub struct TopicListItem {
     pub created_at: String,
     pub last_posted_at: String,
     pub author_username: String,
+    /// 后端明确标记为首楼发帖人（`Original Poster` / `原始发帖人`）时的可信题主用户名；关注流或缺少首楼创建者标记时为 `None`。
+    #[serde(default)]
+    pub op_username: Option<String>,
     #[serde(default)]
     pub author_name: Option<String>,
     pub author_avatar_url: Option<String>,
@@ -901,13 +904,22 @@ pub struct ChatMessagesPage {
 }
 
 /// MessageBus 实时消息条目。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MessageBusEvent {
     pub channel: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub message_id: i64,
     #[serde(default)]
     pub data: serde_json::Value,
+    /// 发起本次长轮询时的来源站点 origin 不可变快照（用于拦截跨站延迟消息）。
+    #[serde(default)]
+    pub site_origin: String,
+    /// 发起本次长轮询时的账户用户 ID 不可变快照（用于拦截同站切号或跨站同 UID 消息）。
+    #[serde(default)]
+    pub user_id: Option<u64>,
+    /// 发起本次长轮询时的会话/切站世代快照（用于核验事件是否仍属于当前会话）。
+    #[serde(default)]
+    pub session_epoch: u64,
 }
 
 /// MessageBus `/notification-alert/{uid}` 精准通知推送载荷。
@@ -916,6 +928,8 @@ pub struct NotificationAlertPayload {
     pub notification_type: Option<u32>,
     pub topic_id: Option<u64>,
     pub post_number: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_optional_u64")]
+    pub post_id: Option<u64>,
     pub topic_title: Option<String>,
     pub excerpt: Option<String>,
     pub username: Option<String>,
@@ -1490,7 +1504,11 @@ pub fn parse_topic_list_json(
         .topics
         .into_iter()
         .map(|t| {
-            let author = resolve_original_poster(&t.posters, &user_map);
+            let trusted_op = resolve_trusted_original_poster(&t.posters, &user_map);
+            let op_username =
+                trusted_op.and_then(|u| clean_optional_str(Some(u.username.clone())));
+            let author =
+                trusted_op.or_else(|| resolve_original_poster(&t.posters, &user_map));
             let author_username = author
                 .map(|u| u.username.clone())
                 .or_else(|| t.last_poster_username.clone())
@@ -1523,6 +1541,7 @@ pub fn parse_topic_list_json(
                 created_at,
                 last_posted_at,
                 author_username,
+                op_username,
                 author_name,
                 author_avatar_url,
                 last_poster_username: t.last_poster_username,
@@ -2212,6 +2231,7 @@ pub fn parse_notification_alert_payload(
         notification_type: obj.get("notification_type").and_then(parse_value_u32),
         topic_id: obj.get("topic_id").and_then(parse_value_u64),
         post_number: obj.get("post_number").and_then(parse_value_u32),
+        post_id: obj.get("post_id").and_then(parse_value_u64),
         topic_title: obj.get("topic_title").and_then(parse_trimmed_text),
         excerpt: obj.get("excerpt").and_then(parse_trimmed_text),
         username: obj
@@ -2228,6 +2248,7 @@ pub fn parse_notification_alert_payload(
     let has_any = payload.notification_type.is_some()
         || payload.topic_id.is_some()
         || payload.post_number.is_some()
+        || payload.post_id.is_some()
         || payload.topic_title.is_some()
         || payload.excerpt.is_some()
         || payload.username.is_some()
@@ -2912,19 +2933,27 @@ fn convert_raw_post(raw: RawPostItem, base_url: &str) -> TopicPost {
     }
 }
 
+fn resolve_trusted_original_poster<'a>(
+    posters: &[RawTopicPoster],
+    user_map: &'a HashMap<i64, RawTopicUser>,
+) -> Option<&'a RawTopicUser> {
+    let op = posters.iter().find(|p| {
+        p.description.contains("Original Poster") || p.description.contains("原始发帖人")
+    })?;
+    let uid = op.user_id?;
+    let user = user_map.get(&uid)?;
+    (!user.username.trim().is_empty()).then_some(user)
+}
+
 fn resolve_original_poster<'a>(
     posters: &[RawTopicPoster],
     user_map: &'a HashMap<i64, RawTopicUser>,
 ) -> Option<&'a RawTopicUser> {
-    let op = posters
-        .iter()
-        .find(|p| {
-            p.description.contains("Original Poster")
-                || p.description.contains("原始发帖人")
-        })
-        .or_else(|| posters.first())?;
-    let uid = op.user_id?;
-    user_map.get(&uid)
+    resolve_trusted_original_poster(posters, user_map).or_else(|| {
+        let first = posters.first()?;
+        let uid = first.user_id?;
+        user_map.get(&uid)
+    })
 }
 
 fn clean_excerpt_text(raw: &str) -> String {
@@ -3629,6 +3658,7 @@ pub fn parse_following_feed_json(
                 created_at: p.created_at.clone(),
                 last_posted_at: p.created_at,
                 author_username,
+                op_username: None,
                 author_name,
                 author_avatar_url,
                 last_poster_username: None,
@@ -5073,15 +5103,66 @@ mod tests {
         assert_eq!(page.topics.len(), 2);
         let item = &page.topics[0];
         assert_eq!(item.author_username, "liansishen");
+        assert_eq!(item.op_username.as_deref(), Some("liansishen"));
         assert_eq!(item.author_name.as_deref(), Some("连思神"));
         assert_eq!(item.last_read_post_number, Some(12));
         assert_eq!(page.topics[1].last_read_post_number, None);
+        assert_eq!(page.topics[1].author_username, "未知用户");
+        assert_eq!(page.topics[1].op_username, None);
         assert_eq!(
             item.author_avatar_url.as_deref(),
             Some("https://linux.do/user_avatar/linux.do/liansishen/96/1.png")
         );
         assert_eq!(item.tags, vec!["Rust", "GPUI"]);
         assert_eq!(item.excerpt.as_deref(), Some("实测 4K @ 165Hz ..."));
+    }
+
+    #[test]
+    fn distinguishes_display_author_from_trusted_op_username() {
+        let json = r#"{
+            "users": [
+                {"id": 10, "username": "alice_op", "name": "Alice", "avatar_template": "/a/{size}.png"},
+                {"id": 20, "username": "bob_replier", "name": "Bob", "avatar_template": "/b/{size}.png"}
+            ],
+            "topic_list": {
+                "topics": [
+                    {
+                        "id": 1,
+                        "title": "中文描述首楼作者",
+                        "slug": "zh-op",
+                        "posters": [
+                            {"description": "最新发帖人", "user_id": 20},
+                            {"description": "原始发帖人", "user_id": 10}
+                        ]
+                    },
+                    {
+                        "id": 2,
+                        "title": "仅有回帖者标记不得冒充题主",
+                        "slug": "only-recent-poster",
+                        "last_poster_username": "bob_replier",
+                        "posters": [
+                            {"description": "Most Recent Poster", "user_id": 20}
+                        ]
+                    },
+                    {
+                        "id": 3,
+                        "title": "仅回退 last_poster_username 不得冒充题主",
+                        "slug": "only-last-poster",
+                        "last_poster_username": "bob_replier",
+                        "posters": []
+                    }
+                ]
+            }
+        }"#;
+        let page = parse_topic_list_json(json, "https://linux.do", 0).unwrap();
+        assert_eq!(page.topics[0].author_username, "alice_op");
+        assert_eq!(page.topics[0].op_username.as_deref(), Some("alice_op"));
+
+        assert_eq!(page.topics[1].author_username, "bob_replier");
+        assert_eq!(page.topics[1].op_username, None);
+
+        assert_eq!(page.topics[2].author_username, "bob_replier");
+        assert_eq!(page.topics[2].op_username, None);
     }
 
     #[test]
@@ -5817,6 +5898,8 @@ mod tests {
         .unwrap();
         assert!(follow.has_more);
         assert_eq!(follow.next_before.as_deref(), Some("2026-12-01T12:00:00Z"));
+        assert_eq!(follow.topics[0].author_username, "alice");
+        assert_eq!(follow.topics[0].op_username, None);
         assert_eq!(follow.topics[0].jump_post_number, Some(8));
         assert_eq!(follow.topics[0].excerpt.as_deref(), Some("一段摘要"));
     }
@@ -6264,6 +6347,7 @@ mod tests {
             "notification_type": 2,
             "topic_id": 3282000,
             "post_number": 15,
+            "post_id": 556677,
             "topic_title": "  测试主题  ",
             "excerpt": "  回复内容摘要 ",
             "username": "  bob ",
@@ -6274,6 +6358,7 @@ mod tests {
         assert_eq!(p1.notification_type, Some(2));
         assert_eq!(p1.topic_id, Some(3282000));
         assert_eq!(p1.post_number, Some(15));
+        assert_eq!(p1.post_id, Some(556677));
         assert_eq!(p1.topic_title.as_deref(), Some("测试主题"));
         assert_eq!(p1.excerpt.as_deref(), Some("回复内容摘要"));
         assert_eq!(p1.username.as_deref(), Some("bob"));
@@ -6284,6 +6369,7 @@ mod tests {
             "notification_type": " 5 ",
             "topic_id": "10086",
             "post_number": "3",
+            "post_id": " 889900 ",
             "topic_title": "   ",
             "excerpt": "",
             "username": "alice",
@@ -6294,11 +6380,32 @@ mod tests {
         assert_eq!(p2.notification_type, Some(5));
         assert_eq!(p2.topic_id, Some(10086));
         assert_eq!(p2.post_number, Some(3));
+        assert_eq!(p2.post_id, Some(889900));
         assert_eq!(p2.topic_title, None);
         assert_eq!(p2.excerpt, None);
         assert_eq!(p2.username.as_deref(), Some("alice"));
         assert_eq!(p2.post_url, None);
         assert_eq!(p2.notification_id, Some(7788));
+
+        let post_id_only = parse_notification_alert_payload(&serde_json::json!({
+            "post_id": "4242"
+        }))
+        .expect("仅含 post_id 的 alert 也应成功解析");
+        assert_eq!(post_id_only.post_id, Some(4242));
+
+        let invalid_post_id = parse_notification_alert_payload(&serde_json::json!({
+            "post_id": -9,
+            "topic_id": 100
+        }))
+        .unwrap();
+        assert_eq!(invalid_post_id.post_id, None);
+
+        let direct_deser: NotificationAlertPayload = serde_json::from_value(serde_json::json!({
+            "topic_id": 123,
+            "post_id": " 9988 "
+        }))
+        .unwrap();
+        assert_eq!(direct_deser.post_id, Some(9988));
 
         assert!(parse_notification_alert_payload(&serde_json::json!({})).is_none());
         assert!(parse_notification_alert_payload(&serde_json::Value::Null).is_none());
