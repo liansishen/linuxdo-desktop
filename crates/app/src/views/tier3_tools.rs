@@ -1022,6 +1022,28 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    pub(crate) fn open_ai_assistant_and_summarize(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_ai_assistant_overlay(true, window, cx);
+        let session_key = self.current_ai_session_key();
+        let is_loading = self
+            .ai_assistant_overlay
+            .sessions
+            .get(&session_key)
+            .is_some_and(|s| s.loading);
+        if !is_loading {
+            self.send_ai_assistant_prompt(
+                Some("请用清晰条目总结这篇帖子的核心问题、各方观点和已有结论。".to_string()),
+                true,
+                None,
+                cx,
+            );
+        }
+    }
+
     fn check_ai_ready(&self) -> Result<AiCompletionRequest, String> {
         let cfg = &self.app_settings.ai_assistant;
         if cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() {

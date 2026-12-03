@@ -63,12 +63,10 @@ use linuxdo_discourse::{
     EcoServiceKind, GroupItem, MessageBusEvent, MessageBusHandle, MyChatChannels,
     NotificationItem, PostBoost, PostPoll, PostReaction, PostRevisionDetail, PreloadedSiteConfig,
     RateLimitConfig, SearchPostHit, SearchUserHit, SiteCategory, SiteInfo, SitePostLimits,
-    TopPeriod,
-    TopicAiSummary, TopicDetailData, TopicFeedFilter, TopicListItem, TopicListPage, TopicPost,
+    TopPeriod, TopicDetailData, TopicFeedFilter, TopicListItem, TopicListPage, TopicPost,
     TrustLevelProgress, UserActionItem, UserBadgeItem, UserCardInfo, UserProfile,
-    UserSummaryStats, build_fallback_trust_level_progress, parse_topic_ai_summary_value,
-    resolve_avatar_url, resolve_composer_min_length, resolve_topic_title_limits,
-    spawn_message_bus,
+    UserSummaryStats, build_fallback_trust_level_progress, resolve_avatar_url,
+    resolve_composer_min_length, resolve_topic_title_limits, spawn_message_bus,
 };
 use linuxdo_media::{DiskMediaCache, MediaCacheStats, is_avatar_media_url};
 use linuxdo_richtext::{
@@ -472,6 +470,7 @@ pub(crate) struct WorkspaceTab {
     #[allow(dead_code)]
     pub slug: String,
     pub scroll_y: f32,
+    pub last_post_number: Option<u32>,
     pub pinned: bool,
 }
 
@@ -1167,6 +1166,182 @@ fn chunk_reading_timings(post_numbers: &[u32], elapsed_ms: u64) -> Vec<Vec<(u32,
         .collect()
 }
 
+/// 通知推送计数增量聚合（支持仅下发普通/高优先级单边字段的载荷）。
+pub(crate) fn compute_unread_notifications_from_bus(
+    data: &serde_json::Value,
+    prev_count: u32,
+) -> u32 {
+    let new_unread = data
+        .get("unread_notifications")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32);
+    let new_hp = data
+        .get("unread_high_priority_notifications")
+        .or_else(|| data.get("unread_high_priority"))
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32);
+    match (new_unread, new_hp) {
+        (Some(a), Some(b)) => a.saturating_add(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => prev_count.saturating_add(1),
+    }
+}
+
+/// 帖子详情已渲染楼层的真实垂直布局快照（用于精确跳楼、短时重对齐与切回楼层记忆）。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RenderedPostLayoutSnapshot {
+    pub topic_id: Option<u64>,
+    pub content_origin_y: f32,
+    pub raw_post_tops: Vec<(u32, f32)>,
+    pub post_tops: Vec<(u32, f32)>,
+    pub measured: bool,
+    pub has_pending_scroll: bool,
+    pub anchor_target: Option<(u64, u32, f32)>,
+}
+
+impl RenderedPostLayoutSnapshot {
+    pub(crate) fn reset_for_topic(&mut self, topic_id: Option<u64>) {
+        self.topic_id = topic_id;
+        self.content_origin_y = 0.0;
+        self.raw_post_tops.clear();
+        self.post_tops.clear();
+        self.measured = false;
+        self.has_pending_scroll = false;
+        self.anchor_target = None;
+    }
+
+    pub(crate) fn record_raw_posts(&mut self, topic_id: u64, raw_tops: Vec<(u32, f32)>) {
+        if self.topic_id != Some(topic_id) {
+            self.reset_for_topic(Some(topic_id));
+        }
+        self.raw_post_tops = raw_tops;
+    }
+
+    pub(crate) fn finalize_frame(&mut self, topic_id: u64, content_origin_y: f32) {
+        if self.topic_id != Some(topic_id) {
+            self.reset_for_topic(Some(topic_id));
+        }
+        self.content_origin_y = content_origin_y;
+        self.post_tops = self
+            .raw_post_tops
+            .iter()
+            .map(|&(no, raw_y)| (no, (raw_y - content_origin_y).max(0.0)))
+            .collect();
+        self.measured = true;
+    }
+
+    pub(crate) fn anchor_drifted(&self, topic_id: u64) -> bool {
+        let Some((anchor_tid, anchor_post, last_top_y)) = self.anchor_target else {
+            return false;
+        };
+        if anchor_tid != topic_id || self.topic_id != Some(topic_id) || !self.measured {
+            return false;
+        }
+        self.post_tops
+            .iter()
+            .find(|&&(no, _)| no == anchor_post)
+            .is_some_and(|&(_, cur_top_y)| (cur_top_y - last_top_y).abs() > 1.5)
+    }
+}
+
+/// 基于真实布局快照查找目标楼层应滚动到的偏移量（预留 ~12px 顶部呼吸边距并夹紧到 `0..=max_offset_y`）。
+pub(crate) fn resolve_post_scroll_y_from_snapshot(
+    snap: &RenderedPostLayoutSnapshot,
+    topic_id: u64,
+    target_no: u32,
+    max_offset_y: f32,
+) -> Option<(u32, f32, f32)> {
+    if snap.topic_id != Some(topic_id) || snap.post_tops.is_empty() {
+        return None;
+    }
+    let found = snap
+        .post_tops
+        .iter()
+        .copied()
+        .find(|&(no, _)| no == target_no)
+        .or_else(|| snap.post_tops.iter().copied().find(|&(no, _)| no >= target_no))?;
+    let clamped_y = (found.1 - 12.0).clamp(0.0, max_offset_y.max(0.0));
+    Some((found.0, clamped_y, found.1))
+}
+
+/// 结合真实楼层坐标快照与当前滚动偏移量推断当前所在楼层号（接近底部 <= 60px 时记为最后一楼）。
+pub(crate) fn infer_current_post_number_from_snapshot(
+    rendered_posts: &[RenderedPost],
+    snap: &RenderedPostLayoutSnapshot,
+    topic_id: u64,
+    scrolled_y: f32,
+    max_offset_y: f32,
+) -> Option<u32> {
+    if rendered_posts.is_empty() {
+        return None;
+    }
+    if max_offset_y > 1.0 && (max_offset_y - scrolled_y) <= 60.0 {
+        if snap.topic_id == Some(topic_id)
+            && let Some(&(last_no, _)) = snap.post_tops.last()
+        {
+            return Some(last_no);
+        }
+        return rendered_posts.last().map(|rp| rp.post.post_number);
+    }
+    if snap.topic_id == Some(topic_id) && !snap.post_tops.is_empty() {
+        let anchor_line = scrolled_y + 40.0;
+        if let Some(pos) = snap
+            .post_tops
+            .iter()
+            .rposition(|&(_, top_y)| top_y <= anchor_line)
+        {
+            return Some(snap.post_tops[pos].0);
+        }
+        return snap.post_tops.first().map(|&(no, _)| no);
+    }
+    if max_offset_y <= 1.0 {
+        return rendered_posts.last().map(|rp| rp.post.post_number);
+    }
+    let ratio = (scrolled_y / max_offset_y).clamp(0.0, 1.0);
+    let idx = ((rendered_posts.len().saturating_sub(1) as f32) * ratio).round() as usize;
+    rendered_posts
+        .get(idx.min(rendered_posts.len().saturating_sub(1)))
+        .map(|rp| rp.post.post_number)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BottomSyncDecision {
+    SkipCooldownOrPending,
+    ScheduleTimer { wait_ms: u64 },
+    ExecuteSync { elapsed_ms: u64 },
+}
+
+/// 评估读完尾楼时的 2 秒防自锁同步决策：
+/// 未满 2 秒仅挂起待同步标记并预约定时器，绝不写入 `last_bottom_sync_at`；
+/// 满 2 秒后执行进度回写与计时上报。
+pub(crate) fn evaluate_bottom_sync_step(
+    topic_id: u64,
+    later_remaining: usize,
+    opened_elapsed: Duration,
+    last_bottom_sync_at: Option<(u64, Instant)>,
+    pending_bottom_sync_topic: Option<u64>,
+) -> BottomSyncDecision {
+    if later_remaining > 0 {
+        return BottomSyncDecision::SkipCooldownOrPending;
+    }
+    if let Some((last_tid, last_at)) = last_bottom_sync_at
+        && last_tid == topic_id
+        && last_at.elapsed() < Duration::from_secs(2)
+    {
+        return BottomSyncDecision::SkipCooldownOrPending;
+    }
+    if opened_elapsed < Duration::from_secs(2) {
+        if pending_bottom_sync_topic == Some(topic_id) {
+            return BottomSyncDecision::SkipCooldownOrPending;
+        }
+        let wait_ms = (2100_u128.saturating_sub(opened_elapsed.as_millis())).max(100) as u64;
+        return BottomSyncDecision::ScheduleTimer { wait_ms };
+    }
+    let elapsed_ms = (opened_elapsed.as_millis() as u64).clamp(1000, 300_000);
+    BottomSyncDecision::ExecuteSync { elapsed_ms }
+}
+
 /// 将阅读到达的最高楼层进度写回本地话题列表，及时刷新未读角标与标题灰显。
 fn apply_topic_read_progress(
     topics: &mut [TopicListItem],
@@ -1290,6 +1465,7 @@ fn upsert_open_tab_in(
             title: title.to_string(),
             slug: slug.to_string(),
             scroll_y: 0.0,
+            last_post_number: None,
             pinned: false,
         };
         if let Some(replace_idx) = open_tabs
@@ -1323,6 +1499,7 @@ fn upsert_open_tab_in(
             title: title.to_string(),
             slug: slug.to_string(),
             scroll_y: 0.0,
+            last_post_number: None,
             pinned: false,
         });
     }
@@ -1911,17 +2088,17 @@ pub struct WorkspaceView {
     pub(crate) pending_scroll_post: Option<u32>,
     pub(crate) pending_scroll_y: Option<f32>,
     pub(crate) post_scroll_queued: bool,
+    pub(crate) rendered_post_layout: Rc<RefCell<RenderedPostLayoutSnapshot>>,
+    pub(crate) scroll_anchor: Option<(u64, u32, Instant, f32)>,
+    scroll_anchor_expected_y: Option<f32>,
     topic_opened_at: Option<(u64, Instant, Vec<u32>)>,
     pub(crate) site_post_limits: SitePostLimits,
     pub(crate) user_premium_min_post_length: Option<u32>,
     preloaded_config_fetched_at: Option<Instant>,
     topic_sync_in_flight: HashSet<u64>,
     last_bottom_sync_at: Option<(u64, Instant)>,
-    pub(crate) topic_ai_summary: Option<TopicAiSummary>,
-    pub(crate) ai_summary_topic_id: Option<u64>,
-    pub(crate) ai_summary_loading: bool,
-    pub(crate) ai_summary_expanded: bool,
-    pub(crate) ai_summary_error: Option<String>,
+    pending_bottom_sync_topic: Option<u64>,
+    last_silent_notif_refresh_at: Option<Instant>,
 
     // 设置中心双栏与录制状态
     pub(crate) settings_category: SettingsCategory,
@@ -2475,17 +2652,17 @@ impl WorkspaceView {
             pending_scroll_post: None,
             pending_scroll_y: None,
             post_scroll_queued: false,
+            rendered_post_layout: Rc::new(RefCell::new(RenderedPostLayoutSnapshot::default())),
+            scroll_anchor: None,
+            scroll_anchor_expected_y: None,
             topic_opened_at: None,
             site_post_limits: SitePostLimits::default(),
             user_premium_min_post_length: None,
             preloaded_config_fetched_at: None,
             topic_sync_in_flight: HashSet::new(),
             last_bottom_sync_at: None,
-            topic_ai_summary: None,
-            ai_summary_topic_id: None,
-            ai_summary_loading: false,
-            ai_summary_expanded: false,
-            ai_summary_error: None,
+            pending_bottom_sync_topic: None,
+            last_silent_notif_refresh_at: None,
 
             settings_category: SettingsCategory::Appearance,
             settings_search_input,
@@ -2902,14 +3079,119 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    pub(crate) fn clear_scroll_anchor(&mut self) {
+        self.scroll_anchor = None;
+        self.scroll_anchor_expected_y = None;
+        self.rendered_post_layout.borrow_mut().anchor_target = None;
+    }
+
+    pub(crate) fn sync_detail_layout_render_state(&mut self) {
+        if self.detail_loading {
+            self.clear_scroll_anchor();
+            self.rendered_post_layout.borrow_mut().has_pending_scroll = false;
+            return;
+        }
+        let active_tid = self.detail.as_ref().map(|d| d.data.id);
+        if let Some((anchor_tid, _, started_at, _)) = self.scroll_anchor {
+            let expired = started_at.elapsed() > Duration::from_millis(1500);
+            let wrong_topic = active_tid != Some(anchor_tid);
+            let user_moved = self.scroll_anchor_expected_y.is_some_and(|expected_y| {
+                let cur_y = f32::from(self.detail_scroll_handle.offset().y);
+                (cur_y - expected_y).abs() > 2.5
+            });
+            if expired || wrong_topic || user_moved {
+                self.clear_scroll_anchor();
+            }
+        }
+        let mut snap = self.rendered_post_layout.borrow_mut();
+        snap.has_pending_scroll =
+            self.pending_scroll_post.is_some() || self.pending_scroll_y.is_some();
+        snap.anchor_target = self
+            .scroll_anchor
+            .map(|(tid, post_no, _, top_y)| (tid, post_no, top_y));
+    }
+
+    pub(crate) fn handle_detail_layout_prepainted(
+        &mut self,
+        topic_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.detail_loading
+            || self.detail.as_ref().is_none_or(|d| d.data.id != topic_id)
+        {
+            return;
+        }
+        let max_y = f32::from(self.detail_scroll_handle.max_offset().y).max(0.0);
+        let mut changed = false;
+        if self.pending_scroll_post.is_some() || self.pending_scroll_y.is_some() {
+            changed |= self.apply_pending_post_scroll(max_y);
+        } else {
+            changed |= self.realign_scroll_anchor_if_drifted(topic_id, max_y);
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn realign_scroll_anchor_if_drifted(&mut self, topic_id: u64, max_offset_y: f32) -> bool {
+        let Some((anchor_tid, anchor_post, started_at, last_top_y)) = self.scroll_anchor else {
+            return false;
+        };
+        if anchor_tid != topic_id || started_at.elapsed() > Duration::from_millis(1500) {
+            self.clear_scroll_anchor();
+            return false;
+        }
+        if let Some(expected_y) = self.scroll_anchor_expected_y {
+            let cur_y = f32::from(self.detail_scroll_handle.offset().y);
+            if (cur_y - expected_y).abs() > 2.5 {
+                self.clear_scroll_anchor();
+                return false;
+            }
+        }
+        let found = {
+            let snap = self.rendered_post_layout.borrow();
+            if snap.topic_id != Some(topic_id) || !snap.measured {
+                return false;
+            }
+            snap.post_tops
+                .iter()
+                .copied()
+                .find(|&(no, _)| no == anchor_post)
+        };
+        let Some((_, new_top_y)) = found else {
+            return false;
+        };
+        if (new_top_y - last_top_y).abs() <= 1.5 {
+            return false;
+        }
+        let target_y = (new_top_y - 12.0).clamp(0.0, max_offset_y.max(0.0));
+        let next_offset = -target_y;
+        self.detail_scroll_handle
+            .set_offset(point(px(0.), px(next_offset)));
+        self.last_detail_scroll_y = next_offset;
+        self.scroll_anchor = Some((anchor_tid, anchor_post, started_at, new_top_y));
+        self.scroll_anchor_expected_y = Some(next_offset);
+        self.rendered_post_layout.borrow_mut().anchor_target =
+            Some((anchor_tid, anchor_post, new_top_y));
+        true
+    }
+
     pub(crate) fn scroll_detail_to_top(&mut self, cx: &mut Context<Self>) {
+        self.clear_scroll_anchor();
+        self.pending_scroll_post = None;
+        self.pending_scroll_y = None;
         self.detail_scroll_handle.set_offset(point(px(0.), px(0.)));
+        self.last_detail_scroll_y = 0.0;
         cx.notify();
     }
 
     pub(crate) fn scroll_detail_to_bottom(&mut self, cx: &mut Context<Self>) {
+        self.clear_scroll_anchor();
+        self.pending_scroll_post = None;
+        self.pending_scroll_y = None;
         let max_y = f32::from(self.detail_scroll_handle.max_offset().y).max(0.0);
         self.detail_scroll_handle.set_offset(point(px(0.), px(-max_y)));
+        self.last_detail_scroll_y = -max_y;
         cx.notify();
     }
 
@@ -2927,6 +3209,9 @@ impl WorkspaceView {
         if self.detail.is_none() {
             return;
         }
+        self.clear_scroll_anchor();
+        self.pending_scroll_post = None;
+        self.pending_scroll_y = None;
         self.timeline_scrub_drag = true;
         self.update_timeline_scrub(mouse_y, cx);
     }
@@ -3005,8 +3290,12 @@ impl WorkspaceView {
     }
 
     pub(crate) fn toggle_only_op(&mut self, cx: &mut Context<Self>) {
+        self.clear_scroll_anchor();
+        self.pending_scroll_post = None;
+        self.pending_scroll_y = None;
         self.only_op_filter = !self.only_op_filter;
         self.detail_scroll_handle.set_offset(point(px(0.), px(0.)));
+        self.last_detail_scroll_y = 0.0;
         if self.only_op_filter {
             self.show_notice("已开启「只看楼主」筛选", cx);
         } else {
@@ -3502,16 +3791,22 @@ impl WorkspaceView {
             .iter()
             .find(|rp| rp.post.post_number == target_no)
         {
-            if self.only_op_filter && found.post.username != op_username {
+            let was_filtered = self.only_op_filter && found.post.username != op_username;
+            self.clear_scroll_anchor();
+            if was_filtered {
                 self.only_op_filter = false;
                 self.show_notice(format!("已恢复全部楼层并定位至 #{target_no} 楼"), cx);
             } else {
                 self.show_notice(format!("已定位至 #{target_no} 楼"), cx);
             }
+            self.highlighted_post_number = Some(target_no);
+            self.pending_scroll_y = None;
             self.pending_scroll_post = Some(target_no);
-            let max_y = f32::from(self.detail_scroll_handle.max_offset().y);
-            if max_y > 1.0 {
-                self.apply_pending_post_scroll(max_y);
+            if !was_filtered {
+                let max_y = f32::from(self.detail_scroll_handle.max_offset().y);
+                if max_y > 1.0 {
+                    self.apply_pending_post_scroll(max_y);
+                }
             }
             cx.notify();
             return;
@@ -3540,6 +3835,7 @@ impl WorkspaceView {
                         view.clear_loading_toast();
                         let mut found_notice: Option<String> = None;
                         let mut snapshot_to_cache: Option<ActiveTopicDetail> = None;
+                        let mut should_clear_anchor = false;
                         let origin = view.site_origin();
                         if let Some(active) = view.detail.as_mut()
                             && active.data.id == topic_id
@@ -3562,12 +3858,17 @@ impl WorkspaceView {
                                     view.only_op_filter = false;
                                 }
                                 view.highlighted_post_number = Some(target_no);
+                                view.pending_scroll_y = None;
                                 view.pending_scroll_post = Some(target_no);
+                                should_clear_anchor = true;
                                 found_notice = Some(format!("已定位至 #{target_no} 楼"));
                             } else {
                                 found_notice = Some(format!("未找到 #{target_no} 楼，可能已被删除"));
                             }
                             snapshot_to_cache = Some(active.clone());
+                        }
+                        if should_clear_anchor {
+                            view.clear_scroll_anchor();
                         }
                         if let Some(snapshot) = snapshot_to_cache {
                             view.cache_topic_detail(&snapshot);
@@ -3632,28 +3933,119 @@ impl WorkspaceView {
         (max_offset_y * ratio).clamp(0.0, max_offset_y)
     }
 
-    /// 按当前渲染楼层权重或标签记录估算并应用等待中的滚动位置。
+    fn apply_post_target_scroll_with_snapshot(
+        &mut self,
+        active_tid: u64,
+        target_no: u32,
+        max_y: f32,
+        snap: &RenderedPostLayoutSnapshot,
+    ) -> bool {
+        let Some(active) = self.detail.as_ref().filter(|d| d.data.id == active_tid) else {
+            return false;
+        };
+        if active.rendered_posts.is_empty() {
+            self.pending_scroll_post = None;
+            return false;
+        }
+        if let Some((matched_no, target_y, top_y)) =
+            resolve_post_scroll_y_from_snapshot(snap, active_tid, target_no, max_y)
+        {
+            self.pending_scroll_post = None;
+            let next_offset = -target_y;
+            self.detail_scroll_handle
+                .set_offset(point(px(0.), px(next_offset)));
+            self.last_detail_scroll_y = next_offset;
+            self.scroll_anchor = Some((active_tid, matched_no, Instant::now(), top_y));
+            self.scroll_anchor_expected_y = Some(next_offset);
+            self.rendered_post_layout.borrow_mut().anchor_target =
+                Some((active_tid, matched_no, top_y));
+            return true;
+        }
+
+        let op_username = active
+            .rendered_posts
+            .iter()
+            .find(|rp| rp.post.post_number == 1)
+            .or_else(|| active.rendered_posts.first())
+            .map(|rp| rp.post.username.as_str())
+            .unwrap_or("");
+        let visible_count = active
+            .rendered_posts
+            .iter()
+            .filter(|rp| !self.only_op_filter || rp.post.username == op_username)
+            .count();
+        if snap.post_tops.len() != visible_count {
+            return false;
+        }
+
+        self.pending_scroll_post = None;
+        if max_y <= 1.0 {
+            self.detail_scroll_handle.set_offset(point(px(0.), px(0.)));
+            self.last_detail_scroll_y = 0.0;
+            self.clear_scroll_anchor();
+            return true;
+        }
+        let y = self.scroll_offset_for_post_number(active, target_no, max_y);
+        let next_offset = -y;
+        self.detail_scroll_handle
+            .set_offset(point(px(0.), px(next_offset)));
+        self.last_detail_scroll_y = next_offset;
+        self.clear_scroll_anchor();
+        true
+    }
+
+    /// 按当前帖真实楼层坐标快照或标签滚动记录应用等待中的滚动位置。
     pub(crate) fn apply_pending_post_scroll(&mut self, max_offset_y: f32) -> bool {
+        if self.detail_loading {
+            return false;
+        }
+        let Some(active_tid) = self.detail.as_ref().map(|d| d.data.id) else {
+            return false;
+        };
+        let snap = self.rendered_post_layout.borrow().clone();
+        if snap.topic_id != Some(active_tid) || !snap.measured {
+            return false;
+        }
+
+        let max_y = max_offset_y.max(0.0);
         if let Some(target_y) = self.pending_scroll_y.take() {
-            if max_offset_y > 1.0 {
-                let clamped = target_y.clamp(-max_offset_y, 0.0);
-                self.detail_scroll_handle.set_offset(point(px(0.), px(clamped)));
+            let fallback_post = self.pending_scroll_post.take();
+            let desired_y = -target_y;
+            if max_y > 1.0 && desired_y.is_finite() && desired_y >= 0.0 && desired_y <= max_y + 16.0
+            {
+                let clamped = (-desired_y).clamp(-max_y, 0.0);
+                self.detail_scroll_handle
+                    .set_offset(point(px(0.), px(clamped)));
+                self.last_detail_scroll_y = clamped;
+                self.clear_scroll_anchor();
                 return true;
             }
-            return false;
+            if let Some(target_no) = fallback_post {
+                return self.apply_post_target_scroll_with_snapshot(
+                    active_tid,
+                    target_no,
+                    max_y,
+                    &snap,
+                );
+            }
+            if max_y <= 1.0 {
+                self.detail_scroll_handle.set_offset(point(px(0.), px(0.)));
+                self.last_detail_scroll_y = 0.0;
+                self.clear_scroll_anchor();
+                return true;
+            }
+            let clamped = target_y.clamp(-max_y, 0.0);
+            self.detail_scroll_handle
+                .set_offset(point(px(0.), px(clamped)));
+            self.last_detail_scroll_y = clamped;
+            self.clear_scroll_anchor();
+            return true;
         }
-        let Some(target_no) = self.pending_scroll_post.take() else {
+
+        let Some(target_no) = self.pending_scroll_post else {
             return false;
         };
-        let Some(active) = &self.detail else {
-            return false;
-        };
-        if active.rendered_posts.is_empty() || max_offset_y <= 1.0 {
-            return false;
-        }
-        let y = self.scroll_offset_for_post_number(active, target_no, max_offset_y);
-        self.detail_scroll_handle.set_offset(point(px(0.), px(-y)));
-        true
+        self.apply_post_target_scroll_with_snapshot(active_tid, target_no, max_y, &snap)
     }
 
     // ---------- Stage 4：全局快捷键、命令面板、个人与私信、设置、多标签与多账号 ----------
@@ -5946,20 +6338,27 @@ impl WorkspaceView {
         let Some(prev_kind) = self.active_tab.clone() else {
             return;
         };
-        if let Some(prev_tab) = self.open_tabs.iter_mut().find(|t| t.kind == prev_kind) {
-            match prev_kind {
-                WorkspaceTabKind::Topic(_) => {
-                    prev_tab.scroll_y = f32::from(self.detail_scroll_handle.offset().y);
-                }
-                WorkspaceTabKind::Profile(_)
-                | WorkspaceTabKind::Settings
-                | WorkspaceTabKind::LdStore => {}
-            }
-        }
         if let WorkspaceTabKind::Topic(prev_tid) = prev_kind
-            && let Some(active) = self.detail.as_ref()
-            && active.data.id == prev_tid
+            && !self.detail_loading
+            && let Some(active) = self.detail.as_ref().filter(|d| d.data.id == prev_tid)
         {
+            let offset_y = f32::from(self.detail_scroll_handle.offset().y);
+            let max_offset_y = f32::from(self.detail_scroll_handle.max_offset().y).max(0.0);
+            let scrolled_y = (-offset_y).max(0.0);
+            let snap = self.rendered_post_layout.borrow();
+            let inferred_post_no = infer_current_post_number_from_snapshot(
+                &active.rendered_posts,
+                &snap,
+                prev_tid,
+                scrolled_y,
+                max_offset_y,
+            );
+            drop(snap);
+
+            if let Some(prev_tab) = self.open_tabs.iter_mut().find(|t| t.kind == prev_kind) {
+                prev_tab.scroll_y = offset_y;
+                prev_tab.last_post_number = inferred_post_no;
+            }
             let snapshot = active.clone();
             self.cache_topic_detail(&snapshot);
         }
@@ -6070,40 +6469,39 @@ impl WorkspaceView {
 
         match kind {
             WorkspaceTabKind::Topic(topic_id) => {
-                let saved_y = self
+                let (saved_y, saved_post) = self
                     .open_tabs
                     .iter()
                     .find(|t| t.kind == WorkspaceTabKind::Topic(topic_id))
-                    .map(|t| t.scroll_y)
-                    .filter(|&y| y < -1.0);
+                    .map(|t| (Some(t.scroll_y).filter(|&y| y < -1.0), t.last_post_number))
+                    .unwrap_or((None, None));
                 if let Some(cached) = self.topic_detail_cache.get(&topic_id).cloned() {
                     self.flush_reading_timings();
                     self.detail_req_gen = self.detail_req_gen.wrapping_add(1);
                     self.active_tab = Some(WorkspaceTabKind::Topic(topic_id));
                     self.selected_topic_id = Some(topic_id);
                     self.message_bus.set_topic(Some(topic_id));
-                    if self.ai_summary_topic_id != Some(topic_id) {
-                        self.topic_ai_summary = None;
-                        self.ai_summary_topic_id = None;
-                        self.ai_summary_loading = false;
-                        self.ai_summary_expanded = false;
-                        self.ai_summary_error = None;
-                        self.message_bus.set_ai_summary_topic(None);
-                    }
                     self.detail_loading = false;
                     self.loading_earlier_posts = false;
                     self.loading_more_posts = false;
                     self.posts_load_more_failed = false;
                     self.posts_auto_load_queued = false;
+                    self.pending_bottom_sync_topic = None;
                     self.only_op_filter = false;
                     self.highlighted_post_number = None;
-                    self.pending_scroll_post = None;
-                    self.pending_scroll_y = saved_y;
+                    self.clear_scroll_anchor();
+                    self.rendered_post_layout.borrow_mut().reset_for_topic(None);
+                    if saved_y.is_some() {
+                        self.pending_scroll_y = saved_y;
+                        self.pending_scroll_post = saved_post;
+                    } else {
+                        self.pending_scroll_y = None;
+                        self.pending_scroll_post = None;
+                        self.detail_scroll_handle.set_offset(point(px(0.), px(0.)));
+                        self.last_detail_scroll_y = 0.0;
+                    }
                     self.post_scroll_queued = false;
                     self.clear_error_toast();
-                    if saved_y.is_none() {
-                        self.detail_scroll_handle.set_offset(point(px(0.), px(0.)));
-                    }
                     let post_numbers: Vec<u32> = cached
                         .rendered_posts
                         .iter()
@@ -6114,7 +6512,8 @@ impl WorkspaceView {
                     self.sync_active_topic_new_posts(topic_id, cx);
                     cx.notify();
                 } else {
-                    self.select_topic(topic_id, None, cx);
+                    let resume_post = if saved_y.is_some() { saved_post } else { None };
+                    self.select_topic(topic_id, resume_post, cx);
                     if saved_y.is_some() {
                         self.pending_scroll_y = saved_y;
                     }
@@ -6237,6 +6636,11 @@ impl WorkspaceView {
         self.selected_topic_id = None;
         self.detail = None;
         self.highlighted_post_number = None;
+        self.pending_scroll_post = None;
+        self.pending_scroll_y = None;
+        self.pending_bottom_sync_topic = None;
+        self.clear_scroll_anchor();
+        self.rendered_post_layout.borrow_mut().reset_for_topic(None);
         self.message_bus.set_topic(None);
         self.close_orphaned_topic_composer(None, cx);
         cx.notify();
@@ -6546,23 +6950,28 @@ impl WorkspaceView {
 
     fn handle_message_bus_event(&mut self, ev: MessageBusEvent, cx: &mut Context<Self>) {
         if ev.channel.starts_with("/notification/") {
-            let new_unread = ev
-                .data
-                .get("unread_notifications")
-                .and_then(|v| v.as_u64())
-                .map(|v| v as u32);
-            let new_hp = ev
-                .data
-                .get("unread_high_priority_notifications")
-                .and_then(|v| v.as_u64())
-                .map(|v| v as u32);
-
             let prev = self.unread_notifications_count;
-            self.unread_notifications_count = match (new_unread, new_hp) {
-                (Some(a), Some(b)) => a.saturating_add(b),
-                (Some(a), None) => a,
-                _ => prev.saturating_add(1),
-            };
+            let next_unread = compute_unread_notifications_from_bus(&ev.data, prev);
+            self.unread_notifications_count = next_unread;
+            if let Some(user) = self.current_user.as_mut() {
+                if let Some(u) = ev
+                    .data
+                    .get("unread_notifications")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as u32)
+                {
+                    user.unread_notifications = u;
+                }
+                if let Some(hp) = ev
+                    .data
+                    .get("unread_high_priority_notifications")
+                    .or_else(|| ev.data.get("unread_high_priority"))
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as u32)
+                {
+                    user.unread_high_priority_notifications = hp;
+                }
+            }
             if self.unread_notifications_count > prev {
                 self.show_notice("收到新的社区通知，点击左侧铃铛图标查看", cx);
                 let delta = self.unread_notifications_count - prev;
@@ -6583,6 +6992,9 @@ impl WorkspaceView {
             if self.notifications_panel.open {
                 self.load_notifications(cx);
             } else {
+                if next_unread != prev {
+                    self.schedule_silent_notifications_refresh(cx);
+                }
                 cx.notify();
             }
             return;
@@ -6592,39 +7004,6 @@ impl WorkspaceView {
             && let Ok(cid) = tid_str.parse::<u64>()
         {
             self.handle_chat_message_bus_event(cid, &ev.data, cx);
-            return;
-        }
-
-        if let Some(tid_str) = ev.channel.strip_prefix("/discourse-ai/summaries/topic/")
-            && let Ok(tid) = tid_str.parse::<u64>()
-            && self.selected_topic_id == Some(tid)
-        {
-            if ev.data.get("error").and_then(|v| v.as_bool()) == Some(true) {
-                let msg = ev
-                    .data
-                    .get("message")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("话题 AI 摘要生成失败")
-                    .to_string();
-                self.ai_summary_loading = false;
-                self.ai_summary_error = Some(msg);
-                self.ai_summary_expanded = true;
-                cx.notify();
-            } else if let Some(summary) = parse_topic_ai_summary_value(&ev.data) {
-                let is_done = ev
-                    .data
-                    .get("done")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(summary.done);
-                self.ai_summary_topic_id = Some(tid);
-                self.topic_ai_summary = Some(summary);
-                self.ai_summary_expanded = true;
-                self.ai_summary_error = None;
-                if is_done {
-                    self.ai_summary_loading = false;
-                }
-                cx.notify();
-            }
             return;
         }
 
@@ -8456,7 +8835,9 @@ impl WorkspaceView {
                                 view.cache_topic_detail(&snapshot);
                                 apply_topic_read_progress(&mut view.topics, tid, new_no);
                                 view.highlighted_post_number = Some(new_no);
+                                view.pending_scroll_y = None;
                                 view.pending_scroll_post = Some(new_no);
+                                view.clear_scroll_anchor();
                                 view.show_notice(format!("回复成功（#{new_no} 楼）"), cx);
                             } else if let Some(tid) = target_tid {
                                 view.reload_topics(cx);
@@ -10103,10 +10484,68 @@ impl WorkspaceView {
         .detach();
     }
 
+    /// 面板未打开时收到新通知推送，按 >= 3 秒节流后台静默刷新通知缓存与角标。
+    fn schedule_silent_notifications_refresh(&mut self, cx: &mut Context<Self>) {
+        if self.current_user.is_none()
+            || !self.client.has_auth_token()
+            || self.auth_in_flight
+            || self.cf_challenge_url.is_some()
+            || matches!(
+                self.cf_verify_phase,
+                CfVerifyPhase::AutoVerifying | CfVerifyPhase::ManualRequired
+            )
+            || self.client.is_cf_or_rate_limited()
+        {
+            return;
+        }
+        if self
+            .last_silent_notif_refresh_at
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
+        {
+            return;
+        }
+        self.last_silent_notif_refresh_at = Some(Instant::now());
+        self.notifications_panel.req_gen = self.notifications_panel.req_gen.wrapping_add(1);
+        let req_gen = self.notifications_panel.req_gen;
+        let unread_only = self.notifications_panel.unread_only;
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move {
+                client.fetch_notifications(unread_only, 0).await
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| {
+                if view.notifications_panel.req_gen != req_gen {
+                    return;
+                }
+                if let Ok(data) = res {
+                    let unread_in_page =
+                        data.notifications.iter().filter(|n| !n.read).count() as u32;
+                    if data.notifications.len() < 40 || unread_in_page < 40 {
+                        if unread_only || unread_in_page > 0 || view.unread_notifications_count > 0
+                        {
+                            view.unread_notifications_count = unread_in_page;
+                        }
+                    } else if unread_in_page > view.unread_notifications_count {
+                        view.unread_notifications_count = unread_in_page;
+                    }
+                    view.notifications_panel.items = data.notifications;
+                    view.notifications_panel.total_rows = data.total_rows;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn mark_all_notifications_read(&mut self, cx: &mut Context<Self>) {
         if !self.require_login("标记通知已读", cx) {
             return;
         }
+        self.notifications_panel.req_gen = self.notifications_panel.req_gen.wrapping_add(1);
         for item in &mut self.notifications_panel.items {
             item.read = true;
         }
@@ -10135,6 +10574,7 @@ impl WorkspaceView {
         item: NotificationItem,
         cx: &mut Context<Self>,
     ) {
+        self.notifications_panel.req_gen = self.notifications_panel.req_gen.wrapping_add(1);
         let was_unread = !item.read;
         let (newly_read, extra_ids) = mark_linked_notifications_read(
             &mut self.notifications_panel.items,
@@ -10410,6 +10850,12 @@ impl WorkspaceView {
         self.loading_more_posts = false;
         self.posts_load_more_failed = false;
         self.posts_auto_load_queued = false;
+        self.pending_scroll_post = None;
+        self.pending_scroll_y = None;
+        self.pending_bottom_sync_topic = None;
+        self.last_silent_notif_refresh_at = None;
+        self.clear_scroll_anchor();
+        self.rendered_post_layout.borrow_mut().reset_for_topic(None);
         self.topic_detail_cache.clear();
         self.open_tabs.clear();
         self.active_tab = None;
@@ -11703,14 +12149,6 @@ impl WorkspaceView {
         self.active_tab = Some(WorkspaceTabKind::Topic(topic_id));
         self.selected_topic_id = Some(topic_id);
         self.message_bus.set_topic(Some(topic_id));
-        if self.ai_summary_topic_id != Some(topic_id) {
-            self.topic_ai_summary = None;
-            self.ai_summary_topic_id = None;
-            self.ai_summary_loading = false;
-            self.ai_summary_expanded = false;
-            self.ai_summary_error = None;
-            self.message_bus.set_ai_summary_topic(None);
-        }
         self.clear_hover_overlays();
         self.post_more_menu = None;
         self.post_context_menu = None;
@@ -11729,6 +12167,9 @@ impl WorkspaceView {
         self.jump_req_gen = self.jump_req_gen.wrapping_add(1);
         self.last_detail_scroll_y = 0.0;
         self.pending_scroll_y = None;
+        self.pending_bottom_sync_topic = None;
+        self.clear_scroll_anchor();
+        self.rendered_post_layout.borrow_mut().reset_for_topic(None);
         if let Some(topic) = self.topics.iter_mut().find(|t| t.id == topic_id) {
             topic.unseen = false;
             topic.new_posts = 0;
@@ -12019,6 +12460,8 @@ impl WorkspaceView {
     ) -> (Vec<u32>, bool) {
         let mut to_report = Vec::new();
         let mut max_read = fallback_posts.iter().copied().max().unwrap_or(0);
+        let mut synced_detail_posts_count: Option<u32> = None;
+        let mut synced_all_loaded = false;
 
         if let Some(active) = self.detail.as_mut().filter(|d| d.data.id == topic_id) {
             for rp in &active.rendered_posts {
@@ -12031,6 +12474,15 @@ impl WorkspaceView {
             for &no in fallback_posts {
                 if active.reported_read_posts.insert(no) {
                     to_report.push(no);
+                }
+            }
+            if active.later_remaining_count() == 0 && !active.rendered_posts.is_empty() {
+                synced_all_loaded = true;
+                max_read = max_read
+                    .max(active.data.highest_post_number)
+                    .max(active.data.posts_count);
+                if active.data.posts_count > 0 {
+                    synced_detail_posts_count = Some(active.data.posts_count);
                 }
             }
             if max_read > 0 {
@@ -12053,6 +12505,15 @@ impl WorkspaceView {
                     to_report.push(no);
                 }
             }
+            if cached.later_remaining_count() == 0 && !cached.rendered_posts.is_empty() {
+                synced_all_loaded = true;
+                max_read = max_read
+                    .max(cached.data.highest_post_number)
+                    .max(cached.data.posts_count);
+                if cached.data.posts_count > 0 {
+                    synced_detail_posts_count = Some(cached.data.posts_count);
+                }
+            }
             if max_read > 0 {
                 let next_lr = cached.data.last_read_post_number.unwrap_or(0).max(max_read);
                 cached.data.last_read_post_number = Some(next_lr);
@@ -12060,8 +12521,25 @@ impl WorkspaceView {
             }
         }
 
+        let mut list_meta_changed = false;
+        if synced_all_loaded {
+            for topic in &mut self.topics {
+                if topic.id != topic_id {
+                    continue;
+                }
+                if let Some(detail_cnt) = synced_detail_posts_count
+                    && topic.posts_count > max_read
+                    && detail_cnt <= max_read
+                {
+                    topic.posts_count = detail_cnt;
+                    list_meta_changed = true;
+                }
+                max_read = max_read.max(topic.posts_count);
+            }
+        }
+
         let changed = apply_topic_read_progress(&mut self.topics, topic_id, max_read);
-        (to_report, changed)
+        (to_report, changed || list_meta_changed)
     }
 
     pub(crate) fn has_unsynced_loaded_read_progress(&self) -> bool {
@@ -12081,12 +12559,16 @@ impl WorkspaceView {
             return false;
         }
         let tid = active.data.id;
+        if self.pending_bottom_sync_topic == Some(tid) {
+            return false;
+        }
         if let Some((last_tid, last_at)) = self.last_bottom_sync_at
             && last_tid == tid
             && last_at.elapsed() < Duration::from_secs(2)
         {
             return false;
         }
+        let target_read = max_loaded.max(active.data.highest_post_number);
         let has_unreported = active
             .rendered_posts
             .iter()
@@ -12096,7 +12578,7 @@ impl WorkspaceView {
                 && (t.unseen
                     || t.unread_posts > 0
                     || t.new_posts > 0
-                    || t.last_read_post_number.unwrap_or(0) < max_loaded.min(t.posts_count.max(1)))
+                    || t.last_read_post_number.unwrap_or(0) < target_read.max(t.posts_count.max(1)))
         });
         has_unreported || list_needs_update
     }
@@ -12105,48 +12587,62 @@ impl WorkspaceView {
         let Some(active) = self.detail.as_ref() else {
             return;
         };
-        if active.later_remaining_count() > 0 {
-            return;
-        }
         let tid = active.data.id;
-        if let Some((last_tid, last_at)) = self.last_bottom_sync_at
-            && last_tid == tid
-            && last_at.elapsed() < Duration::from_secs(2)
-        {
-            return;
-        }
+        let later_remaining = active.later_remaining_count();
         let Some((opened_tid, opened_at, _)) = &self.topic_opened_at else {
             return;
         };
         if *opened_tid != tid {
             return;
         }
-        let elapsed = opened_at.elapsed();
-        if elapsed < Duration::from_secs(2) {
-            self.last_bottom_sync_at = Some((tid, Instant::now()));
-            let wait_ms = (2100_u128.saturating_sub(elapsed.as_millis())).max(100) as u64;
-            cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(wait_ms))
-                    .await;
-                let _ = this.update(cx, |view, cx| {
-                    if view.selected_topic_id == Some(tid)
-                        && view.has_unsynced_loaded_read_progress()
-                    {
-                        view.sync_loaded_bottom_read_progress(cx);
-                    }
-                });
-            })
-            .detach();
-            return;
-        }
-
-        self.last_bottom_sync_at = Some((tid, Instant::now()));
-        let elapsed_ms = (elapsed.as_millis() as u64).clamp(1000, 300_000);
-        let (unreported, changed) = self.collect_and_writeback_read_progress(tid, &[]);
-        self.dispatch_reading_timings_batches(tid, elapsed_ms, &unreported);
-        if changed {
-            cx.notify();
+        let expected_opened_at = *opened_at;
+        let elapsed = expected_opened_at.elapsed();
+        match evaluate_bottom_sync_step(
+            tid,
+            later_remaining,
+            elapsed,
+            self.last_bottom_sync_at,
+            self.pending_bottom_sync_topic,
+        ) {
+            BottomSyncDecision::SkipCooldownOrPending => {}
+            BottomSyncDecision::ScheduleTimer { wait_ms } => {
+                self.pending_bottom_sync_topic = Some(tid);
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(wait_ms))
+                        .await;
+                    let _ = this.update(cx, |view, cx| {
+                        let same_session = view.topic_opened_at.as_ref().is_some_and(
+                            |(open_tid, open_at, _)| {
+                                *open_tid == tid && *open_at == expected_opened_at
+                            },
+                        );
+                        if !same_session {
+                            return;
+                        }
+                        if view.pending_bottom_sync_topic == Some(tid) {
+                            view.pending_bottom_sync_topic = None;
+                        }
+                        if view.selected_topic_id == Some(tid)
+                            && view.has_unsynced_loaded_read_progress()
+                        {
+                            view.sync_loaded_bottom_read_progress(cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+            BottomSyncDecision::ExecuteSync { elapsed_ms } => {
+                if self.pending_bottom_sync_topic == Some(tid) {
+                    self.pending_bottom_sync_topic = None;
+                }
+                self.last_bottom_sync_at = Some((tid, Instant::now()));
+                let (unreported, changed) = self.collect_and_writeback_read_progress(tid, &[]);
+                self.dispatch_reading_timings_batches(tid, elapsed_ms, &unreported);
+                if changed || !unreported.is_empty() {
+                    cx.notify();
+                }
+            }
         }
     }
 
@@ -13083,90 +13579,6 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    pub(crate) fn toggle_ai_summary_expanded(&mut self, cx: &mut Context<Self>) {
-        self.ai_summary_expanded = !self.ai_summary_expanded;
-        cx.notify();
-    }
-
-    pub(crate) fn request_topic_ai_summary(&mut self, regenerate: bool, cx: &mut Context<Self>) {
-        let Some(topic_id) = self.selected_topic_id else {
-            self.show_notice("请先选择一个话题后再生成 AI 摘要", cx);
-            return;
-        };
-        if !regenerate
-            && self.ai_summary_topic_id == Some(topic_id)
-            && self.topic_ai_summary.is_some()
-            && !self.ai_summary_loading
-        {
-            self.ai_summary_expanded = !self.ai_summary_expanded;
-            cx.notify();
-            return;
-        }
-        if self.ai_summary_loading && self.ai_summary_topic_id == Some(topic_id) && !regenerate {
-            self.ai_summary_expanded = true;
-            cx.notify();
-            return;
-        }
-
-        // 在发 HTTP 请求之前先订阅 MessageBus，避免流式首包分片丢失
-        self.message_bus.set_ai_summary_topic(Some(topic_id));
-        self.ai_summary_topic_id = Some(topic_id);
-        self.ai_summary_loading = true;
-        self.ai_summary_expanded = true;
-        self.ai_summary_error = None;
-        if regenerate {
-            self.topic_ai_summary = None;
-        }
-        cx.notify();
-
-        let client = self.client.clone();
-        let tokio_rt = self.tokio_rt.clone();
-        cx.spawn(async move |this, cx| {
-            let res = spawn_tokio(&tokio_rt, async move {
-                client.fetch_topic_ai_summary(topic_id, regenerate).await
-            })
-            .await
-            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
-
-            let _ = this.update(cx, |view, cx| {
-                if view.selected_topic_id != Some(topic_id) {
-                    return;
-                }
-                match res {
-                    Ok(Some(summary)) => {
-                        view.ai_summary_loading = !summary.done;
-                        view.ai_summary_error = None;
-                        view.topic_ai_summary = Some(summary);
-                    }
-                    Ok(None) => {
-                        // 等待 MessageBus `/discourse-ai/summaries/topic/{topic_id}` 分片抵达
-                    }
-                    Err(err) => {
-                        view.ai_summary_loading = false;
-                        let msg = match &err {
-                            DiscourseError::HttpStatus { status: 403, .. } => {
-                                "当前账号或话题暂未开放 AI 摘要权限 (HTTP 403)".to_string()
-                            }
-                            DiscourseError::HttpStatus { status: 404, .. } => {
-                                "站点未针对该话题提供 AI 摘要接口 (HTTP 404)".to_string()
-                            }
-                            DiscourseError::Unauthorized => {
-                                "请先登录后再使用话题 AI 摘要功能".to_string()
-                            }
-                            _ => err.to_string(),
-                        };
-                        view.ai_summary_error = Some(msg);
-                        if matches!(err, DiscourseError::CfChallenge { .. }) {
-                            view.handle_discourse_error(&err, cx);
-                        }
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     pub(crate) fn copy_code_block(
         &mut self,
         code: String,
@@ -13941,6 +14353,7 @@ mod tests {
             title: "帖 200".into(),
             slug: "t200".into(),
             scroll_y: 0.0,
+            last_post_number: None,
             pinned: false,
         };
         let mut pinned_200 = unpinned_200.clone();
@@ -14349,5 +14762,235 @@ mod tests {
         assert!(default_dir.join("Cookies").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bottom_read_sync_avoids_2s_self_lock_and_writes_back_after_delay() {
+        use std::time::{Duration, Instant};
+
+        let tid = 901u64;
+        let mut last_bottom_sync_at: Option<(u64, Instant)> = None;
+        let mut pending_bottom_sync_topic: Option<u64> = None;
+
+        // 1. 尚有后续未加载楼层时不触发
+        assert_eq!(
+            super::evaluate_bottom_sync_step(
+                tid,
+                5,
+                Duration::from_secs(3),
+                last_bottom_sync_at,
+                pending_bottom_sync_topic,
+            ),
+            super::BottomSyncDecision::SkipCooldownOrPending
+        );
+
+        // 2. 刚打开短帖（elapsed = 300ms < 2s）：仅预约定时器并设 pending，不写入 last_bottom_sync_at
+        let step1 = super::evaluate_bottom_sync_step(
+            tid,
+            0,
+            Duration::from_millis(300),
+            last_bottom_sync_at,
+            pending_bottom_sync_topic,
+        );
+        assert_eq!(
+            step1,
+            super::BottomSyncDecision::ScheduleTimer { wait_ms: 1800 }
+        );
+        pending_bottom_sync_topic = Some(tid);
+
+        // 3. 定时器等待期间重复触发不重复预约
+        assert_eq!(
+            super::evaluate_bottom_sync_step(
+                tid,
+                0,
+                Duration::from_millis(900),
+                last_bottom_sync_at,
+                pending_bottom_sync_topic,
+            ),
+            super::BottomSyncDecision::SkipCooldownOrPending
+        );
+
+        // 4. 2.1s 后定时器醒来清除 pending 标记，因未提前污染 last_bottom_sync_at，直接放行执行写回
+        pending_bottom_sync_topic = None;
+        assert_eq!(
+            super::evaluate_bottom_sync_step(
+                tid,
+                0,
+                Duration::from_millis(2100),
+                last_bottom_sync_at,
+                pending_bottom_sync_topic,
+            ),
+            super::BottomSyncDecision::ExecuteSync { elapsed_ms: 2100 }
+        );
+
+        // 5. 执行完一次后才记录 last_bottom_sync_at，2s 内防抖生效
+        last_bottom_sync_at = Some((tid, Instant::now()));
+        assert_eq!(
+            super::evaluate_bottom_sync_step(
+                tid,
+                0,
+                Duration::from_millis(2200),
+                last_bottom_sync_at,
+                pending_bottom_sync_topic,
+            ),
+            super::BottomSyncDecision::SkipCooldownOrPending
+        );
+
+        // 6. 验证读完最后一楼后立即写回列表为全已读且清零未读数
+        let mut list = vec![sample_topic(tid, "2秒读完变灰验证", "alice", &[])];
+        list[0].posts_count = 6;
+        list[0].unread_posts = 6;
+        list[0].new_posts = 2;
+        list[0].unseen = true;
+        assert!(super::apply_topic_read_progress(&mut list, tid, 6));
+        assert_eq!(list[0].last_read_post_number, Some(6));
+        assert_eq!(list[0].unread_posts, 0);
+        assert_eq!(list[0].new_posts, 0);
+        assert!(!list[0].unseen);
+        assert!(crate::views::topic_list::is_topic_fully_read(&list[0]));
+    }
+
+    #[test]
+    fn post_scroll_snapshot_resolves_exact_offset_and_infers_current_post() {
+        use linuxdo_discourse::TopicPost;
+
+        let make_rendered = |id: u64, post_number: u32| {
+            super::build_rendered_post(
+                TopicPost {
+                    id,
+                    post_number,
+                    post_type: 1,
+                    username: "u".into(),
+                    name: None,
+                    avatar_url: None,
+                    cooked: "<p>body</p>".into(),
+                    created_at: "2026-01-01T00:00:00Z".into(),
+                    updated_at: "2026-01-01T00:00:00Z".into(),
+                    like_count: 0,
+                    liked: false,
+                    bookmarked: false,
+                    bookmark_id: None,
+                    reactions: vec![],
+                    current_user_reaction: None,
+                    can_edit: false,
+                    version: 1,
+                    raw: None,
+                    reply_count: 0,
+                    reply_to_post_number: None,
+                    reply_to_user: None,
+                    moderator: false,
+                    admin: false,
+                    accepted_answer: false,
+                    read: true,
+                    ios_device_name: None,
+                    boosts: vec![],
+                    can_boost: false,
+                    polls: vec![],
+                    polls_votes: std::collections::HashMap::new(),
+                },
+                super::SITE_ORIGIN,
+            )
+        };
+
+        let rendered = vec![
+            make_rendered(1, 1),
+            make_rendered(2, 2),
+            make_rendered(3, 5),
+            make_rendered(4, 6),
+        ];
+
+        let mut snap = super::RenderedPostLayoutSnapshot::default();
+        snap.record_raw_posts(42, vec![(1, 108.0), (2, 520.0), (5, 1600.0), (6, 2100.0)]);
+        snap.finalize_frame(42, 100.0);
+        assert!(snap.measured);
+        assert_eq!(
+            snap.post_tops,
+            vec![(1, 8.0), (2, 420.0), (5, 1500.0), (6, 2000.0)]
+        );
+
+        // 1. 精确命中目标楼层 #5 并预留 12px 顶部呼吸边距
+        assert_eq!(
+            super::resolve_post_scroll_y_from_snapshot(&snap, 42, 5, 1900.0),
+            Some((5, 1488.0, 1500.0))
+        );
+        // 2. 命中首个 >= target_no 的楼层（#3 被删时跳向 #5）
+        assert_eq!(
+            super::resolve_post_scroll_y_from_snapshot(&snap, 42, 3, 1900.0),
+            Some((5, 1488.0, 1500.0))
+        );
+        // 3. 边界 clamp：#1 楼边距 clamp 到 0，末尾楼层 clamp 到 max_offset_y
+        assert_eq!(
+            super::resolve_post_scroll_y_from_snapshot(&snap, 42, 1, 1900.0),
+            Some((1, 0.0, 8.0))
+        );
+        assert_eq!(
+            super::resolve_post_scroll_y_from_snapshot(&snap, 42, 6, 1800.0),
+            Some((6, 1800.0, 2000.0))
+        );
+        // 4. 非当前话题快照绝不误消费
+        assert_eq!(
+            super::resolve_post_scroll_y_from_snapshot(&snap, 99, 5, 1900.0),
+            None
+        );
+
+        // 5. 图片加载导致楼层位置漂移触发锚定重对齐检测
+        snap.anchor_target = Some((42, 5, 1500.0));
+        assert!(!snap.anchor_drifted(42));
+        snap.record_raw_posts(42, vec![(1, 108.0), (2, 520.0), (5, 1720.0), (6, 2220.0)]);
+        snap.finalize_frame(42, 100.0);
+        assert!(snap.anchor_drifted(42));
+
+        // 6. 结合快照与滚动位置推断当前所在楼层（含接近底部 <= 60px 取最后一楼）
+        assert_eq!(
+            super::infer_current_post_number_from_snapshot(&rendered, &snap, 42, 0.0, 1900.0),
+            Some(1)
+        );
+        assert_eq!(
+            super::infer_current_post_number_from_snapshot(&rendered, &snap, 42, 410.0, 1900.0),
+            Some(2)
+        );
+        assert_eq!(
+            super::infer_current_post_number_from_snapshot(&rendered, &snap, 42, 1850.0, 1900.0),
+            Some(6)
+        );
+    }
+
+    #[test]
+    fn notification_unread_count_handles_high_priority_only_payload() {
+        assert_eq!(
+            super::compute_unread_notifications_from_bus(
+                &serde_json::json!({
+                    "unread_notifications": 3,
+                    "unread_high_priority_notifications": 2
+                }),
+                0,
+            ),
+            5
+        );
+        assert_eq!(
+            super::compute_unread_notifications_from_bus(
+                &serde_json::json!({ "unread_notifications": 4 }),
+                1,
+            ),
+            4
+        );
+        assert_eq!(
+            super::compute_unread_notifications_from_bus(
+                &serde_json::json!({ "unread_high_priority_notifications": 2 }),
+                7,
+            ),
+            2
+        );
+        assert_eq!(
+            super::compute_unread_notifications_from_bus(
+                &serde_json::json!({ "unread_high_priority_notifications": 0 }),
+                3,
+            ),
+            0
+        );
+        assert_eq!(
+            super::compute_unread_notifications_from_bus(&serde_json::json!({}), 3),
+            4
+        );
     }
 }
