@@ -14103,6 +14103,7 @@ mod tests {
                 path: "/".into(),
                 http_only: true,
                 secure: true,
+                expires_at_unix: None,
             },
             StoredCookie {
                 name: "cf_clearance".into(),
@@ -14111,6 +14112,7 @@ mod tests {
                 path: "/".into(),
                 http_only: true,
                 secure: true,
+                expires_at_unix: None,
             },
         ];
         let new = vec![StoredCookie {
@@ -14120,6 +14122,7 @@ mod tests {
             path: "/".into(),
             http_only: true,
             secure: true,
+            expires_at_unix: None,
         }];
         let merged = merge_cookies_by_name(old, new);
         assert_eq!(merged.len(), 2);
@@ -14137,6 +14140,7 @@ mod tests {
                 path: "/".into(),
                 http_only: true,
                 secure: true,
+                expires_at_unix: None,
             },
             StoredCookie {
                 name: "cf_clearance".into(),
@@ -14145,6 +14149,7 @@ mod tests {
                 path: "/".into(),
                 http_only: true,
                 secure: true,
+                expires_at_unix: None,
             },
         ];
         let sub_incoming = vec![StoredCookie {
@@ -14154,6 +14159,7 @@ mod tests {
             path: "/".into(),
             http_only: true,
             secure: true,
+            expires_at_unix: None,
         }];
         let merged_sub = merge_cookies_by_name(parent_and_sub, sub_incoming);
         assert_eq!(merged_sub.len(), 2);

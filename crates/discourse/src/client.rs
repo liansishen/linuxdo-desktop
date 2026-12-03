@@ -27,21 +27,20 @@ use crate::{
         HashtagCandidate, MentionGroupCandidate, MentionUserCandidate, MessageBusEvent,
         MyChatChannels, NotificationListData, PostBoost, PostPoll, PostRevisionDetail,
         PreloadedHomeSnapshot, PreloadedSiteConfig, ReactionToggleResult, SiteInfo, TopPeriod,
-        TopicAiSummary, TopicDetailData, TopicFeedFilter, TopicListPage, TopicPost,
-        TrustLevelProgress, UploadResult, UserActionItem, UserBadgeItem, UserCardInfo,
-        UserProfile, UserSummaryStats, parse_browse_chat_channels_json, parse_chat_messages_json,
-        parse_chat_search_json, parse_connect_trust_level_html, parse_create_chat_thread_json,
-        parse_create_post_response, parse_current_session_json, parse_following_feed_json,
-        parse_global_search_json, parse_groups_json, parse_hashtags_search_json,
-        parse_mention_search_json, parse_message_bus_events, parse_my_chat_channels_json,
-        parse_notifications_json, parse_poll_only_response_json, parse_poll_vote_response_json,
-        parse_post_boost_json, parse_post_replies_json, parse_post_revision_json,
-        parse_post_stream_json, parse_preloaded_home_html, parse_preloaded_site_config_html,
-        parse_reaction_toggle_json, parse_single_post_json, parse_site_info_json,
-        parse_topic_ai_summary_value, parse_topic_detail_json, parse_topic_list_json,
-        parse_upload_result_json, parse_user_actions_json, parse_user_badges_json,
-        parse_user_bookmarks_json, parse_user_card_json, parse_user_profile_json,
-        parse_user_summary_json,
+        TopicDetailData, TopicFeedFilter, TopicListPage, TopicPost, TrustLevelProgress,
+        UploadResult, UserActionItem, UserBadgeItem, UserCardInfo, UserProfile, UserSummaryStats,
+        parse_browse_chat_channels_json, parse_chat_messages_json, parse_chat_search_json,
+        parse_connect_trust_level_html, parse_create_chat_thread_json, parse_create_post_response,
+        parse_current_session_json, parse_following_feed_json, parse_global_search_json,
+        parse_groups_json, parse_hashtags_search_json, parse_mention_search_json,
+        parse_message_bus_events, parse_my_chat_channels_json, parse_notifications_json,
+        parse_poll_only_response_json, parse_poll_vote_response_json, parse_post_boost_json,
+        parse_post_replies_json, parse_post_revision_json, parse_post_stream_json,
+        parse_preloaded_home_html, parse_preloaded_site_config_html, parse_reaction_toggle_json,
+        parse_single_post_json, parse_site_info_json, parse_topic_detail_json,
+        parse_topic_list_json, parse_upload_result_json, parse_user_actions_json,
+        parse_user_badges_json, parse_user_bookmarks_json, parse_user_card_json,
+        parse_user_profile_json, parse_user_summary_json,
     },
     cf::is_cf_challenge,
     cookie_store::SharedCookieStore,
@@ -2422,65 +2421,6 @@ impl DiscourseClient {
             .await?;
         parse_chat_search_json(&text, &self.base_url())
             .map_err(|e| DiscourseError::Parse(e.to_string()))
-    }
-
-    /// 探测并触发话题 AI 摘要（支持缓存直出与 MessageBus 流式增量推送）。
-    pub async fn fetch_topic_ai_summary(
-        &self,
-        topic_id: u64,
-        skip_age_check: bool,
-    ) -> Result<Option<TopicAiSummary>, DiscourseError> {
-        let endpoint = format!("{}/discourse-ai/summarization/t/{topic_id}", self.base_url());
-        let mut get_url = Url::parse(&endpoint).map_err(|e| DiscourseError::Parse(e.to_string()))?;
-        {
-            let mut pairs = get_url.query_pairs_mut();
-            pairs.append_pair("stream", "true");
-            if skip_age_check {
-                pairs.append_pair("skip_age_check", "true");
-            }
-        }
-
-        if !skip_age_check {
-            let (status, text) = self
-                .send_text_allow_statuses(Method::GET, get_url.as_str(), None, None, &[404, 405])
-                .await?;
-            if (200..300).contains(&status) {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
-                    && let Some(summary) = parse_topic_ai_summary_value(&val)
-                {
-                    return Ok(Some(summary));
-                }
-                return Ok(None);
-            }
-        }
-
-        self.ensure_csrf_for_write().await?;
-        let mut form = vec![("stream".to_string(), "true".to_string())];
-        if skip_age_check {
-            form.push(("skip_age_check".to_string(), "true".to_string()));
-        }
-        let (post_status, post_text) = self
-            .send_text_allow_statuses(Method::POST, &endpoint, None, Some(form), &[404, 405])
-            .await?;
-        if (200..300).contains(&post_status) {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&post_text)
-                && let Some(summary) = parse_topic_ai_summary_value(&val)
-            {
-                return Ok(Some(summary));
-            }
-            return Ok(None);
-        }
-
-        let (fallback_status, fallback_text) = self
-            .send_text_allow_statuses(Method::GET, get_url.as_str(), None, None, &[])
-            .await?;
-        if (200..300).contains(&fallback_status)
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&fallback_text)
-            && let Some(summary) = parse_topic_ai_summary_value(&val)
-        {
-            return Ok(Some(summary));
-        }
-        Ok(None)
     }
 
     /// 拉取首页 HTML 并提取 `data-preloaded` 站点限制与 MessageBus 配置。

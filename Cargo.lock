@@ -4314,6 +4314,7 @@ name = "linuxdo-discourse"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "futures",
  "linuxdo-core",
  "serde",

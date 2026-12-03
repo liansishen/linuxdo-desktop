@@ -29,8 +29,6 @@ pub enum MessageBusCommand {
     SetTopic(Option<u64>),
     /// 切换当前活跃 Chat 频道（`Some(channel_id)` 订阅 `/chat/{channel_id}`，`None` 退订）。
     SetChatChannel(Option<u64>),
-    /// 切换正在生成 AI 摘要的话题（`Some(topic_id)` 订阅 `/discourse-ai/summaries/topic/{topic_id}`，`None` 退订）。
-    SetAiSummaryTopic(Option<u64>),
     /// 过盾或刷新会话后恢复被 CF 挑战暂停的轮询。
     ResumeAfterCf,
     /// 更新 MessageBus 长轮询基础地址与跨域 `shared_session_key`。
@@ -66,13 +64,6 @@ impl MessageBusHandle {
         let _ = self
             .cmd_tx
             .send(MessageBusCommand::SetChatChannel(channel_id));
-    }
-
-    /// 更新正在监听流式生成的 AI 摘要话题 ID。
-    pub fn set_ai_summary_topic(&self, topic_id: Option<u64>) {
-        let _ = self
-            .cmd_tx
-            .send(MessageBusCommand::SetAiSummaryTopic(topic_id));
     }
 
     /// WebView2 过盾完成后恢复实时推送。
@@ -203,11 +194,6 @@ fn apply_command_internal(
         MessageBusCommand::SetChatChannel(channel_id) => {
             replace_prefixed_channel(channels, "/chat/", channel_id.map(|cid| format!("/chat/{cid}")))
         }
-        MessageBusCommand::SetAiSummaryTopic(topic_id) => replace_prefixed_channel(
-            channels,
-            "/discourse-ai/summaries/topic/",
-            topic_id.map(|tid| format!("/discourse-ai/summaries/topic/{tid}")),
-        ),
         MessageBusCommand::ResumeAfterCf => {
             if *paused_by_cf {
                 *paused_by_cf = false;
@@ -290,8 +276,7 @@ fn apply_command_with_delay_and_config(
         MessageBusCommand::ResumeAfterCf => Some(RESUME_AFTER_CF_DELAY),
         MessageBusCommand::SetUser(_)
         | MessageBusCommand::SetTopic(_)
-        | MessageBusCommand::SetChatChannel(_)
-        | MessageBusCommand::SetAiSummaryTopic(_) => Some(CHANNEL_CHANGE_DEBOUNCE),
+        | MessageBusCommand::SetChatChannel(_) => Some(CHANNEL_CHANGE_DEBOUNCE),
         MessageBusCommand::Configure { .. }
         | MessageBusCommand::Stop
         | MessageBusCommand::ResetForSiteSwitch => None,
@@ -648,14 +633,7 @@ mod tests {
             &mut paused,
             &mut stopped,
         );
-        apply_command(
-            MessageBusCommand::SetAiSummaryTopic(Some(888)),
-            &mut channels,
-            &mut paused,
-            &mut stopped,
-        );
         assert_eq!(channels.get("/chat/77"), Some(&-1));
-        assert_eq!(channels.get("/discourse-ai/summaries/topic/888"), Some(&-1));
 
         apply_command(
             MessageBusCommand::SetChatChannel(Some(99)),
@@ -663,15 +641,8 @@ mod tests {
             &mut paused,
             &mut stopped,
         );
-        apply_command(
-            MessageBusCommand::SetAiSummaryTopic(None),
-            &mut channels,
-            &mut paused,
-            &mut stopped,
-        );
         assert!(!channels.contains_key("/chat/77"));
         assert_eq!(channels.get("/chat/99"), Some(&-1));
-        assert!(!channels.contains_key("/discourse-ai/summaries/topic/888"));
 
         apply_command(
             MessageBusCommand::ResumeAfterCf,

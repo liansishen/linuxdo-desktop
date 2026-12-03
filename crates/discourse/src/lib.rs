@@ -19,7 +19,7 @@ pub use api_models::{
     MyChatChannels, NotificationItem, NotificationListData, PostBoost, PostPoll, PostPollOption,
     PostReaction, PostRevisionDetail, PreloadedHomeSnapshot, PreloadedSiteConfig,
     ReactionToggleResult, ReplyToUser,
-    SearchPostHit, SearchUserHit, SiteCategory, SiteInfo, SitePostLimits, TopPeriod, TopicAiSummary,
+    SearchPostHit, SearchUserHit, SiteCategory, SiteInfo, SitePostLimits, TopPeriod,
     TopicDetailData, TopicFeedFilter, TopicListItem, TopicListPage, TopicParticipant, TopicPost,
     TrustLevelMetric, TrustLevelProgress, TrustLevelQuota, TrustLevelVeto, UploadResult,
     UserActionItem, UserBadgeItem,
@@ -29,8 +29,7 @@ pub use api_models::{
     parse_groups_json, parse_hashtags_search_json, parse_mention_search_json,
     parse_poll_only_response_json, parse_poll_vote_response_json, parse_post_boost_json,
     parse_post_replies_json, parse_post_revision_json, parse_preloaded_home_html,
-    parse_preloaded_site_config_html,
-    parse_topic_ai_summary_value, parse_upload_result_json, parse_user_actions_json,
+    parse_preloaded_site_config_html, parse_upload_result_json, parse_user_actions_json,
     parse_user_badges_json, parse_user_card_json, resolve_avatar_url,
     resolve_composer_min_length, resolve_site_url, resolve_topic_title_limits,
 };

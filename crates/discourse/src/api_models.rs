@@ -855,18 +855,6 @@ pub struct ChatMessagesPage {
     pub can_load_more_past: bool,
 }
 
-/// 话题 AI 摘要数据（来自 `/discourse-ai/summarization/t/{id}` 或 MessageBus 增量广播）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TopicAiSummary {
-    pub summarized_text: String,
-    pub algorithm: Option<String>,
-    pub outdated: bool,
-    pub can_regenerate: bool,
-    pub new_posts_since_summary: u32,
-    pub updated_at: Option<String>,
-    pub done: bool,
-}
-
 /// MessageBus 实时消息条目。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MessageBusEvent {
@@ -2581,49 +2569,6 @@ pub fn parse_chat_messages_json(
     Ok(ChatMessagesPage {
         messages,
         can_load_more_past,
-    })
-}
-
-/// 解析 Discourse AI 话题摘要 JSON 值（兼容顶层包 `ai_topic_summary` 与流式分片格式）。
-pub fn parse_topic_ai_summary_value(val: &serde_json::Value) -> Option<TopicAiSummary> {
-    let top_done = val.get("done").and_then(|v| v.as_bool());
-    let summary_obj = val.get("ai_topic_summary").filter(|v| v.is_object())?;
-    let summarized_text = summary_obj
-        .get("summarized_text")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let algorithm = summary_obj
-        .get("algorithm")
-        .and_then(|v| v.as_str())
-        .and_then(|s| clean_optional_str(Some(s.to_string())));
-    let outdated = summary_obj
-        .get("outdated")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let can_regenerate = summary_obj
-        .get("can_regenerate")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let new_posts_since_summary = summary_obj
-        .get("new_posts_since_summary")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as u32;
-    let updated_at = summary_obj
-        .get("updated_at")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    let obj_done = summary_obj.get("done").and_then(|v| v.as_bool());
-    let done = top_done.or(obj_done).unwrap_or(true);
-
-    Some(TopicAiSummary {
-        summarized_text,
-        algorithm,
-        outdated,
-        can_regenerate,
-        new_posts_since_summary,
-        updated_at,
-        done,
     })
 }
 
@@ -5112,7 +5057,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_chat_channels_messages_and_ai_summary_payloads() {
+    fn parses_chat_channels_and_messages_payloads() {
         let channels_json = r##"{
             "public_channels": [{
                 "id": 10,
@@ -5167,24 +5112,6 @@ mod tests {
         assert_eq!(page.messages[0].in_reply_to_user.as_deref(), Some("alice"));
         assert_eq!(page.messages[0].reactions.len(), 1);
         assert!(page.messages[0].reactions[0].reacted);
-
-        let sum_val: serde_json::Value = serde_json::from_str(
-            r#"{
-                "done": false,
-                "ai_topic_summary": {
-                    "summarized_text": "要点一：Rust + GPUI。",
-                    "algorithm": "gpt-4o",
-                    "outdated": false,
-                    "can_regenerate": true,
-                    "new_posts_since_summary": 0
-                }
-            }"#,
-        )
-        .unwrap();
-        let summary = parse_topic_ai_summary_value(&sum_val).unwrap();
-        assert!(!summary.done);
-        assert_eq!(summary.summarized_text, "要点一：Rust + GPUI。");
-        assert!(summary.can_regenerate);
     }
 
     #[test]
