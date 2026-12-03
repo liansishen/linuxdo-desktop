@@ -50,6 +50,7 @@ const IPC_READ_POLL_STEP: Duration = Duration::from_millis(15);
 const IPC_SHUTDOWN_BUDGET: Duration = Duration::from_millis(250);
 const IPC_STOP_CONN_HANDSHAKE_GRACE: Duration = Duration::from_millis(50);
 const IPC_UI_READY_WAIT_GRACE: Duration = Duration::from_millis(100);
+const IPC_LEGACY_UI_READY_WAIT_GRACE: Duration = Duration::from_millis(850);
 const IPC_WAKE_CONNECT_TIMEOUT: Duration = Duration::from_millis(40);
 const IPC_MAX_PENDING_DRAIN: usize = 64;
 const IPC_MAX_TOTAL_DRAIN: usize = 256;
@@ -59,7 +60,7 @@ const IPC_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(40);
 const IPC_RETRY_MAX_BACKOFF: Duration = Duration::from_millis(160);
 const IPC_DEDUP_CACHE_CAPACITY: usize = 256;
 #[cfg(target_os = "windows")]
-const REGISTRY_COORD_WAIT_TIMEOUT_MS: u32 = 5000;
+const REGISTRY_COORD_WAIT_TIMEOUT_MS: u32 = 15_000;
 
 #[cfg(test)]
 thread_local! {
@@ -170,6 +171,8 @@ struct IpcHandshakeRequest {
     token: String,
     request_id: String,
     uri: String,
+    #[serde(default)]
+    supports_not_ready: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -546,16 +549,27 @@ impl Drop for RegistryCoordGuard {
 pub(crate) struct RegistryCoordGuard;
 
 pub(crate) fn acquire_registry_coord_guard() -> Result<RegistryCoordGuard> {
+    acquire_registry_coord_guard_with(
+        REGISTRY_COORD_MUTEX_NAME,
+        #[cfg(target_os = "windows")]
+        REGISTRY_COORD_WAIT_TIMEOUT_MS,
+        #[cfg(not(target_os = "windows"))]
+        0,
+    )
+}
+
+pub(crate) fn acquire_registry_coord_guard_with(
+    mutex_name: &str,
+    timeout_ms: u32,
+) -> Result<RegistryCoordGuard> {
     #[cfg(target_os = "windows")]
     {
-        windows_reg::acquire_coord_mutex(
-            REGISTRY_COORD_MUTEX_NAME,
-            REGISTRY_COORD_WAIT_TIMEOUT_MS,
-        )
+        windows_reg::acquire_coord_mutex(mutex_name, timeout_ms)
     }
 
     #[cfg(not(target_os = "windows"))]
     {
+        let _ = (mutex_name, timeout_ms);
         Ok(RegistryCoordGuard)
     }
 }
@@ -748,7 +762,19 @@ mod windows_reg {
     }
 
     pub(super) fn register_hkcu_protocol(exe_path: &Path) -> Result<()> {
-        let _coord_guard = super::acquire_registry_coord_guard()
+        register_hkcu_protocol_with_coord(
+            exe_path,
+            super::REGISTRY_COORD_MUTEX_NAME,
+            super::REGISTRY_COORD_WAIT_TIMEOUT_MS,
+        )
+    }
+
+    pub(super) fn register_hkcu_protocol_with_coord(
+        exe_path: &Path,
+        mutex_name: &str,
+        timeout_ms: u32,
+    ) -> Result<()> {
+        let _coord_guard = acquire_coord_mutex(mutex_name, timeout_ms)
             .context("写入 HKCU 协议注册表前获取跨进程协调互斥锁失败")?;
         register_single_protocol(DISCOURSE_AUTH_SCHEME, "URL:Discourse Protocol", exe_path)?;
         register_single_protocol(
@@ -1476,10 +1502,191 @@ fn read_stop_deadline(slot: &Mutex<Option<Instant>>) -> Instant {
         .unwrap_or_else(|| Instant::now() + IPC_SHUTDOWN_BUDGET)
 }
 
-struct PendingIpcConnection {
-    stream: TcpStream,
-    buf: Vec<u8>,
-    conn_deadline: Instant,
+struct PendingIpcConnection<S = TcpStream> {
+    stream: S,
+    read_buf: Vec<u8>,
+    write_buf: Vec<u8>,
+    written_pos: usize,
+    read_deadline: Instant,
+}
+
+impl<S> PendingIpcConnection<S> {
+    fn new(stream: S, read_buf: Vec<u8>, read_deadline: Instant) -> Self {
+        Self {
+            stream,
+            read_buf,
+            write_buf: Vec::new(),
+            written_pos: 0,
+            read_deadline,
+        }
+    }
+}
+
+enum NonblockingWriteStatus {
+    Completed,
+    WouldBlock,
+    Failed,
+}
+
+fn advance_nonblocking_write<W: Write>(
+    writer: &mut W,
+    write_buf: &[u8],
+    written_pos: &mut usize,
+    deadline: Instant,
+    progressed: &mut bool,
+) -> NonblockingWriteStatus {
+    while *written_pos < write_buf.len() {
+        if Instant::now() >= deadline {
+            return NonblockingWriteStatus::WouldBlock;
+        }
+        match writer.write(&write_buf[*written_pos..]) {
+            Ok(0) => return NonblockingWriteStatus::Failed,
+            Ok(n) => {
+                *written_pos += n;
+                *progressed = true;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                return NonblockingWriteStatus::WouldBlock;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WriteZero => {
+                return NonblockingWriteStatus::Failed;
+            }
+            Err(_) => return NonblockingWriteStatus::Failed,
+        }
+    }
+    NonblockingWriteStatus::Completed
+}
+
+fn serialize_handshake_response_line(resp: &IpcHandshakeResponse) -> Option<Vec<u8>> {
+    serde_json::to_string(resp).ok().map(|mut s| {
+        s.push('\n');
+        s.into_bytes()
+    })
+}
+
+fn step_pending_ipc_connections<S, F>(
+    pending: &mut Vec<PendingIpcConnection<S>>,
+    ctx: &ServerConnectionContext<'_, F>,
+    effective_deadline: Instant,
+    max_bytes: usize,
+) -> bool
+where
+    S: Read + Write,
+    F: Fn(String) -> bool,
+{
+    let mut progressed = false;
+    let mut chunk = [0u8; 1024];
+    let mut next_pending = Vec::with_capacity(pending.len());
+
+    for mut conn in pending.drain(..) {
+        if Instant::now() >= effective_deadline {
+            break;
+        }
+
+        if conn.write_buf.is_empty() {
+            let mut eof = false;
+            let mut io_err = false;
+
+            if !conn.read_buf.contains(&b'\n') && conn.read_buf.len() < max_bytes {
+                loop {
+                    if Instant::now() >= effective_deadline {
+                        break;
+                    }
+                    match conn.stream.read(&mut chunk) {
+                        Ok(0) => {
+                            eof = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            progressed = true;
+                            let take = n.min(max_bytes - conn.read_buf.len());
+                            conn.read_buf.extend_from_slice(&chunk[..take]);
+                            if conn.read_buf.contains(&b'\n') || conn.read_buf.len() >= max_bytes {
+                                break;
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => {
+                            io_err = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if let Some(newline_pos) = conn.read_buf.iter().position(|&b| b == b'\n') {
+                conn.read_buf.truncate(newline_pos + 1);
+                let resp = match String::from_utf8(std::mem::take(&mut conn.read_buf)) {
+                    Ok(line) => build_response_for_request_line(&line, ctx, true),
+                    Err(_) => build_rejected_response(
+                        ctx.session_id,
+                        ctx.instance_id,
+                        String::new(),
+                        "incomplete_handshake",
+                    ),
+                };
+                if let Some(bytes) = serialize_handshake_response_line(&resp) {
+                    conn.write_buf = bytes;
+                    conn.written_pos = 0;
+                    progressed = true;
+                } else {
+                    progressed = true;
+                    continue;
+                }
+            } else if conn.read_buf.len() >= max_bytes
+                || ((eof || io_err) && !conn.read_buf.is_empty())
+            {
+                let resp = build_rejected_response(
+                    ctx.session_id,
+                    ctx.instance_id,
+                    String::new(),
+                    "incomplete_handshake",
+                );
+                if let Some(bytes) = serialize_handshake_response_line(&resp) {
+                    conn.write_buf = bytes;
+                    conn.written_pos = 0;
+                    progressed = true;
+                } else {
+                    progressed = true;
+                    continue;
+                }
+            } else if eof || io_err {
+                progressed = true;
+                continue;
+            } else {
+                let now = Instant::now();
+                if now >= conn.read_deadline || now >= effective_deadline {
+                    continue;
+                }
+                next_pending.push(conn);
+                continue;
+            }
+        }
+
+        if !conn.write_buf.is_empty() {
+            match advance_nonblocking_write(
+                &mut conn.stream,
+                &conn.write_buf,
+                &mut conn.written_pos,
+                effective_deadline,
+                &mut progressed,
+            ) {
+                NonblockingWriteStatus::Completed | NonblockingWriteStatus::Failed => {
+                    continue;
+                }
+                NonblockingWriteStatus::WouldBlock => {
+                    if Instant::now() < effective_deadline {
+                        next_pending.push(conn);
+                    }
+                }
+            }
+        }
+    }
+
+    *pending = next_pending;
+    progressed
 }
 
 fn drain_pending_ipc_connections<F>(
@@ -1504,28 +1711,30 @@ fn drain_pending_ipc_connections<F>(
     }
 
     let max_bytes = (IPC_MAX_LINE_BYTES as usize) * 2;
-    let mut pending: Vec<PendingIpcConnection> = Vec::new();
+    let mut pending: Vec<PendingIpcConnection<TcpStream>> = Vec::new();
     if let Some((stream, buf)) = initial_conn {
         let _ = stream.set_nonblocking(true);
         let now = Instant::now();
-        pending.push(PendingIpcConnection {
+        pending.push(PendingIpcConnection::new(
             stream,
             buf,
-            conn_deadline: effective_deadline.min(now + IPC_STOP_CONN_HANDSHAKE_GRACE),
-        });
+            effective_deadline.min(now + IPC_STOP_CONN_HANDSHAKE_GRACE),
+        ));
     }
 
     let mut total_accepted = 0usize;
-    let mut chunk = [0u8; 1024];
 
     loop {
         if ctx.stop_flag.load(Ordering::Acquire) {
             effective_deadline = read_stop_deadline(ctx.stop_deadline);
         }
+        if Instant::now() >= effective_deadline {
+            break;
+        }
 
         let mut progressed = false;
 
-        // 1. 非阻塞排干当前积压连接队列（直到配额或 WouldBlock）
+        // 1. 非阻塞排干当前积压连接队列（直到配额、截止时间或 WouldBlock），全程保持连接为非阻塞模式
         while pending.len() < IPC_MAX_PENDING_DRAIN && total_accepted < IPC_MAX_TOTAL_DRAIN {
             if Instant::now() >= effective_deadline {
                 break;
@@ -1535,11 +1744,11 @@ fn drain_pending_ipc_connections<F>(
                     total_accepted += 1;
                     let _ = stream.set_nonblocking(true);
                     let now = Instant::now();
-                    pending.push(PendingIpcConnection {
+                    pending.push(PendingIpcConnection::new(
                         stream,
-                        buf: Vec::with_capacity(512),
-                        conn_deadline: effective_deadline.min(now + IPC_STOP_CONN_HANDSHAKE_GRACE),
-                    });
+                        Vec::with_capacity(512),
+                        effective_deadline.min(now + IPC_STOP_CONN_HANDSHAKE_GRACE),
+                    ));
                     progressed = true;
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -1547,90 +1756,10 @@ fn drain_pending_ipc_connections<F>(
             }
         }
 
-        // 2. 非阻塞扫描所有已接收连接缓冲区：优先立即向已收到完整请求行的连接写出回执
-        let mut next_pending = Vec::with_capacity(pending.len());
-        for mut conn in pending.drain(..) {
-            let mut eof = false;
-            let mut io_err = false;
-
-            if !conn.buf.contains(&b'\n') && conn.buf.len() < max_bytes {
-                loop {
-                    match conn.stream.read(&mut chunk) {
-                        Ok(0) => {
-                            eof = true;
-                            break;
-                        }
-                        Ok(n) => {
-                            progressed = true;
-                            let take = n.min(max_bytes - conn.buf.len());
-                            conn.buf.extend_from_slice(&chunk[..take]);
-                            if conn.buf.contains(&b'\n') || conn.buf.len() >= max_bytes {
-                                break;
-                            }
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
-                        Err(_) => {
-                            io_err = true;
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if let Some(newline_pos) = conn.buf.iter().position(|&b| b == b'\n') {
-                conn.buf.truncate(newline_pos + 1);
-                let _ = conn.stream.set_nonblocking(false);
-                let wt = effective_deadline
-                    .saturating_duration_since(Instant::now())
-                    .clamp(Duration::from_millis(5), IPC_STOP_CONN_HANDSHAKE_GRACE);
-                match String::from_utf8(conn.buf) {
-                    Ok(line) => {
-                        respond_to_request_line(&mut conn.stream, &line, ctx, wt, true);
-                    }
-                    Err(_) => {
-                        let resp = build_rejected_response(
-                            ctx.session_id,
-                            ctx.instance_id,
-                            String::new(),
-                            "incomplete_handshake",
-                        );
-                        send_handshake_response(&mut conn.stream, &resp, wt);
-                    }
-                }
-                progressed = true;
-                continue;
-            }
-
-            if conn.buf.len() >= max_bytes || ((eof || io_err) && !conn.buf.is_empty()) {
-                let _ = conn.stream.set_nonblocking(false);
-                let wt = effective_deadline
-                    .saturating_duration_since(Instant::now())
-                    .clamp(Duration::from_millis(5), IPC_STOP_CONN_HANDSHAKE_GRACE);
-                let resp = build_rejected_response(
-                    ctx.session_id,
-                    ctx.instance_id,
-                    String::new(),
-                    "incomplete_handshake",
-                );
-                send_handshake_response(&mut conn.stream, &resp, wt);
-                progressed = true;
-                continue;
-            }
-
-            if eof || io_err {
-                progressed = true;
-                continue;
-            }
-
-            let now = Instant::now();
-            if now >= conn.conn_deadline || now >= effective_deadline {
-                continue;
-            }
-
-            next_pending.push(conn);
+        // 2. 同一轮询循环内对全部候选连接一并发起非阻塞读与分段非阻塞写，共用单一全局截止时间
+        if step_pending_ipc_connections(&mut pending, ctx, effective_deadline, max_bytes) {
+            progressed = true;
         }
-        pending = next_pending;
 
         let now = Instant::now();
         if now >= effective_deadline {
@@ -1642,7 +1771,13 @@ fn drain_pending_ipc_connections<F>(
         if !pending.is_empty() && !progressed {
             let earliest_conn_dl = pending
                 .iter()
-                .map(|c| c.conn_deadline)
+                .map(|c| {
+                    if c.write_buf.is_empty() {
+                        c.read_deadline
+                    } else {
+                        effective_deadline
+                    }
+                })
                 .min()
                 .unwrap_or(effective_deadline);
             let wait_until = earliest_conn_dl.min(effective_deadline);
@@ -1692,7 +1827,7 @@ fn effective_write_timeout(
     match dl {
         Some(deadline) => deadline
             .saturating_duration_since(Instant::now())
-            .clamp(Duration::from_millis(5), IPC_TIMEOUT),
+            .clamp(Duration::from_millis(1), IPC_TIMEOUT),
         None => IPC_TIMEOUT,
     }
 }
@@ -1858,26 +1993,23 @@ fn read_request_line_with_deadline(
     }
 }
 
-fn respond_to_request_line<F>(
-    stream: &mut TcpStream,
+fn build_response_for_request_line<F>(
     payload_line: &str,
     ctx: &ServerConnectionContext<'_, F>,
-    write_timeout: Duration,
     force_shutdown: bool,
-) where
+) -> IpcHandshakeResponse
+where
     F: Fn(String) -> bool,
 {
     let trimmed_line = strip_line_ending(payload_line).trim();
     let Ok(req) = serde_json::from_str::<IpcHandshakeRequest>(trimmed_line) else {
         warn!("拒绝非 v2 握手格式的本地深链 IPC 请求");
-        let resp = build_rejected_response(
+        return build_rejected_response(
             ctx.session_id,
             ctx.instance_id,
             String::new(),
             "invalid_handshake",
         );
-        send_handshake_response(stream, &resp, write_timeout);
-        return;
     };
 
     let reject_reason = if req.protocol_version != IPC_PROTOCOL_VERSION {
@@ -1898,14 +2030,12 @@ fn respond_to_request_line<F>(
 
     if let Some(reason) = reject_reason {
         warn!(reason, "拒绝身份或参数校验失败的本地深链 IPC 请求");
-        let resp = build_rejected_response(
+        return build_rejected_response(
             ctx.session_id,
             ctx.instance_id,
             req.request_id,
             reason,
         );
-        send_handshake_response(stream, &resp, write_timeout);
-        return;
     }
 
     let normalized_uri = req.uri.trim().to_string();
@@ -1913,12 +2043,14 @@ fn respond_to_request_line<F>(
     enum GateDecision {
         DedupHit(bool),
         ShuttingDown,
-        NotReady,
+        NotReady { client_supports_not_ready: bool },
         Processed(bool),
     }
 
     // 在同一互斥闸门与条件变量内原子完成去重判定、停机/UI就绪闸门检查与 `on_uri` 入队，
     // 消除“未创建主窗口前提前回 OK”或“检查未停机 -> 窗口销毁 -> 回 OK”竞态。
+    // 对不支持 `NOT_READY` 的旧版 v2 副进程（`supports_not_ready == false`），
+    // 在不超出其单次连接超时预算内推迟终态回执直至 `ui_ready` 或停机；超时仍未就绪则回传旧端可识别的 `ERR`。
     let decision = {
         let mut gate = lock_gate(ctx.gate);
         if let Some((_, prev_accepted)) =
@@ -1929,7 +2061,12 @@ fn respond_to_request_line<F>(
             GateDecision::ShuttingDown
         } else {
             if !gate.ui_ready {
-                let wait_deadline = Instant::now() + IPC_UI_READY_WAIT_GRACE;
+                let wait_grace = if req.supports_not_ready {
+                    IPC_UI_READY_WAIT_GRACE
+                } else {
+                    IPC_LEGACY_UI_READY_WAIT_GRACE
+                };
+                let wait_deadline = Instant::now() + wait_grace;
                 while !gate.ui_ready
                     && !gate.shutting_down
                     && !ctx.stop_flag.load(Ordering::Acquire)
@@ -1956,7 +2093,9 @@ fn respond_to_request_line<F>(
             } else if gate.shutting_down || ctx.stop_flag.load(Ordering::Acquire) {
                 GateDecision::ShuttingDown
             } else if !gate.ui_ready {
-                GateDecision::NotReady
+                GateDecision::NotReady {
+                    client_supports_not_ready: req.supports_not_ready,
+                }
             } else {
                 let accepted = (ctx.on_uri)(normalized_uri);
                 if accepted || !gate.shutting_down {
@@ -1973,7 +2112,7 @@ fn respond_to_request_line<F>(
         }
     };
 
-    let resp = match decision {
+    match decision {
         GateDecision::DedupHit(true) => {
             build_ok_response(ctx.session_id, ctx.instance_id, req.request_id)
         }
@@ -1989,7 +2128,17 @@ fn respond_to_request_line<F>(
             req.request_id,
             "server_stopping",
         ),
-        GateDecision::NotReady => build_not_ready_response(
+        GateDecision::NotReady {
+            client_supports_not_ready: true,
+        } => build_not_ready_response(
+            ctx.session_id,
+            ctx.instance_id,
+            req.request_id,
+            "server_not_ready",
+        ),
+        GateDecision::NotReady {
+            client_supports_not_ready: false,
+        } => build_rejected_response(
             ctx.session_id,
             ctx.instance_id,
             req.request_id,
@@ -2008,8 +2157,19 @@ fn respond_to_request_line<F>(
                 "enqueue_rejected",
             )
         }
-    };
+    }
+}
 
+fn respond_to_request_line<F>(
+    stream: &mut TcpStream,
+    payload_line: &str,
+    ctx: &ServerConnectionContext<'_, F>,
+    write_timeout: Duration,
+    force_shutdown: bool,
+) where
+    F: Fn(String) -> bool,
+{
+    let resp = build_response_for_request_line(payload_line, ctx, force_shutdown);
     send_handshake_response(stream, &resp, write_timeout);
 }
 
@@ -2026,6 +2186,10 @@ where
             ReadLineOutcome::EofEmpty => return None,
             ReadLineOutcome::HandoverToDrain(buf) => return Some((stream, buf)),
             ReadLineOutcome::Incomplete => {
+                if ctx.stop_flag.load(Ordering::Acquire) || ctx.shutting_down.load(Ordering::Acquire)
+                {
+                    return Some((stream, vec![0xFF]));
+                }
                 let resp = build_rejected_response(
                     ctx.session_id,
                     ctx.instance_id,
@@ -2037,6 +2201,10 @@ where
                 return None;
             }
         };
+
+    if ctx.stop_flag.load(Ordering::Acquire) || ctx.shutting_down.load(Ordering::Acquire) {
+        return Some((stream, payload_line.into_bytes()));
+    }
 
     let wt = effective_write_timeout(ctx.stop_flag, ctx.stop_deadline, None);
     respond_to_request_line(&mut stream, &payload_line, ctx, wt, false);
@@ -2194,6 +2362,7 @@ fn try_forward_once(
         token: state.token,
         request_id: request_id.to_string(),
         uri: normalized_uri.to_string(),
+        supports_not_ready: true,
     };
     let Ok(mut payload) = serde_json::to_string(&req) else {
         return ForwardAttempt::ExplicitRejected {
@@ -2584,6 +2753,7 @@ mod tests {
             token: "wrong-token".to_string(),
             request_id: uuid::Uuid::new_v4().to_string(),
             uri: auth_cb.to_string(),
+            supports_not_ready: true,
         };
         let mut rogue = TcpStream::connect_timeout(&addr, IPC_TIMEOUT).unwrap();
         rogue
@@ -2609,6 +2779,7 @@ mod tests {
             token: guard.token.clone(),
             request_id: dup_req_id.clone(),
             uri: notif_uri.clone(),
+            supports_not_ready: true,
         };
         for _ in 0..2 {
             let mut s = TcpStream::connect_timeout(&addr, IPC_TIMEOUT).unwrap();
@@ -2912,6 +3083,7 @@ mod tests {
             token: "invalid-token".to_string(),
             request_id: uuid::Uuid::new_v4().to_string(),
             uri: notif_uri,
+            supports_not_ready: true,
         };
         let mut s = TcpStream::connect_timeout(&addr, IPC_TIMEOUT).unwrap();
         s.write_all(format!("{}\n", serde_json::to_string(&bad_token_req).unwrap()).as_bytes())
@@ -3470,6 +3642,7 @@ mod tests {
             token,
             request_id: req_id.clone(),
             uri: build_notifications_panel_deeplink(ForumSite::LinuxDo, Some(1)).unwrap(),
+            supports_not_ready: true,
         };
         valid_queued
             .write_all(format!("{}\n", serde_json::to_string(&req).unwrap()).as_bytes())
@@ -3556,6 +3729,7 @@ mod tests {
                             token: tok_c.clone(),
                             request_id: req_id.clone(),
                             uri: uri.clone(),
+                            supports_not_ready: true,
                         };
                         let Ok(mut s) = TcpStream::connect_timeout(&addr_c, IPC_TIMEOUT) else {
                             continue;
@@ -3656,6 +3830,7 @@ mod tests {
                 request_id: req_id.clone(),
                 uri: build_notifications_panel_deeplink(ForumSite::LinuxDo, Some(idx + 1))
                     .unwrap(),
+                supports_not_ready: true,
             };
             stream
                 .write_all(format!("{}\n", serde_json::to_string(&req).unwrap()).as_bytes())
@@ -3825,6 +4000,29 @@ mod tests {
             !iss_content.contains("HasAnyNewExternalTakeover"),
             "Inno Setup 脚本必须移除全局一刀切 HasAnyNewExternalTakeover 跳过逻辑"
         );
+        assert!(
+            iss_content.contains("RegistryCoordMutexHandle: THandle")
+                && iss_content.contains("MutexHeld: Boolean")
+                && iss_content.contains("DeinitializeUninstall")
+                && iss_content.contains("DeinitializeSetup")
+                && iss_content.contains("CurStepChanged")
+                && iss_content.contains("ssInstall")
+                && iss_content.contains("ssPostInstall")
+                && iss_content.contains("Abort"),
+            "Inno Setup 脚本必须跨安装/原生删键全周期持有全局互斥锁并在取锁失败时 Abort"
+        );
+        let us_uninstall_idx = iss_content
+            .find("if CurUninstallStep = usUninstall then")
+            .expect("必须存在 usUninstall 分支");
+        let us_post_idx = iss_content
+            .find("else if CurUninstallStep = usPostUninstall then")
+            .expect("必须存在 usPostUninstall 分支");
+        let us_uninstall_block = &iss_content[us_uninstall_idx..us_post_idx];
+        assert!(
+            !us_uninstall_block.contains("ReleaseGlobalRegistryCoordMutex")
+                && !us_uninstall_block.contains("ReleaseRegistryCoordMutex"),
+            "usUninstall 分支严禁在末尾释放协调锁，必须跨原生删键持有至 usPostUninstall"
+        );
 
         let test_mutex = format!("Local\\LinuxDo.Desktop.RegCoordTest.{}", uuid::Uuid::new_v4());
         let g1 = windows_reg::acquire_coord_mutex(&test_mutex, 2000)
@@ -3836,6 +4034,20 @@ mod tests {
         assert!(
             t_timeout.join().unwrap().is_err(),
             "持锁期间另一线程短超时等待必须返回超时错误"
+        );
+
+        // 持锁期间写入 HKCU 协议入口若超时必须明确返回 Err 而不是无锁强写
+        let m_reg_fail = test_mutex.clone();
+        let t_reg_fail = std::thread::spawn(move || {
+            windows_reg::register_hkcu_protocol_with_coord(
+                Path::new(r"C:\NonExistent\linuxdo-desktop.exe"),
+                &m_reg_fail,
+                40,
+            )
+        });
+        assert!(
+            t_reg_fail.join().unwrap().is_err(),
+            "获取协调互斥锁超时失败时 register_hkcu_protocol 必须返回 Err"
         );
 
         // 另一线程长超时等待，并在持锁者释放后接续拿到锁
@@ -3858,5 +4070,390 @@ mod tests {
         *released_at.lock().unwrap() = Some(Instant::now());
         drop(g1);
         t_wait.join().unwrap();
+    }
+
+    #[test]
+    fn nonblocking_drain_handles_concurrent_wouldblock_writes_and_slow_front_reader_within_deadline() {
+        struct MockDrainStream {
+            read_chunks: VecDeque<std::io::Result<Vec<u8>>>,
+            write_plan: VecDeque<std::io::Result<usize>>,
+            written: Vec<u8>,
+        }
+
+        impl Read for MockDrainStream {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.read_chunks.pop_front() {
+                    Some(Ok(data)) => {
+                        let n = data.len().min(buf.len());
+                        buf[..n].copy_from_slice(&data[..n]);
+                        if n < data.len() {
+                            self.read_chunks.push_front(Ok(data[n..].to_vec()));
+                        }
+                        Ok(n)
+                    }
+                    Some(Err(err)) => Err(err),
+                    None => Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "no more data yet",
+                    )),
+                }
+            }
+        }
+
+        impl Write for MockDrainStream {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                match self.write_plan.pop_front() {
+                    Some(Ok(limit)) => {
+                        let n = limit.min(buf.len());
+                        self.written.extend_from_slice(&buf[..n]);
+                        Ok(n)
+                    }
+                    Some(Err(err)) => Err(err),
+                    None => {
+                        self.written.extend_from_slice(buf);
+                        Ok(buf.len())
+                    }
+                }
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let shutting_down = AtomicBool::new(true);
+        let stop_flag = AtomicBool::new(true);
+        let stop_deadline = Mutex::new(None);
+        let gate = Mutex::new(ServerGateState::new(true));
+        gate.lock().unwrap().shutting_down = true;
+        let gate_cv = Condvar::new();
+        let on_uri = |_: String| -> bool {
+            panic!("停机 drain 阶段绝不能再调用 on_uri");
+        };
+        let ctx = ServerConnectionContext {
+            session_id: 95,
+            instance_id: "inst-nonblock-drain",
+            token: "tok-nb",
+            shutting_down: &shutting_down,
+            stop_flag: &stop_flag,
+            stop_deadline: &stop_deadline,
+            gate: &gate,
+            gate_cv: &gate_cv,
+            on_uri: &on_uri,
+        };
+
+        let make_req_line = |req_id: &str| -> Vec<u8> {
+            let req = IpcHandshakeRequest {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                session_id: 95,
+                target_instance_id: "inst-nonblock-drain".to_string(),
+                token: "tok-nb".to_string(),
+                request_id: req_id.to_string(),
+                uri: build_notifications_panel_deeplink(ForumSite::LinuxDo, Some(1)).unwrap(),
+                supports_not_ready: true,
+            };
+            format!("{}\n", serde_json::to_string(&req).unwrap()).into_bytes()
+        };
+
+        let deadline = Instant::now() + IPC_SHUTDOWN_BUDGET;
+        let max_bytes = (IPC_MAX_LINE_BYTES as usize) * 2;
+
+        // 连接 0：前排慢读连接，永远返回 WouldBlock
+        let slow_front = PendingIpcConnection::new(
+            MockDrainStream {
+                read_chunks: VecDeque::new(),
+                write_plan: VecDeque::new(),
+                written: Vec::new(),
+            },
+            Vec::new(),
+            deadline,
+        );
+
+        // 连接 1：先读入完整请求，再在写入时经历多次 WouldBlock、Interrupted、部分写与续写
+        let req_id_1 = "req-wouldblock-1".to_string();
+        let wb_conn = PendingIpcConnection::new(
+            MockDrainStream {
+                read_chunks: VecDeque::from([Ok(make_req_line(&req_id_1))]),
+                write_plan: VecDeque::from([
+                    Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "wb1")),
+                    Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "wb2")),
+                    Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "intr")),
+                    Ok(17),
+                    Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "wb3")),
+                    Ok(19),
+                ]),
+                written: Vec::new(),
+            },
+            Vec::new(),
+            deadline,
+        );
+
+        // 连接 2：后排完整请求，一次立即写完
+        let req_id_2 = "req-trailing-2".to_string();
+        let trailing_conn = PendingIpcConnection::new(
+            MockDrainStream {
+                read_chunks: VecDeque::from([Ok(make_req_line(&req_id_2))]),
+                write_plan: VecDeque::new(),
+                written: Vec::new(),
+            },
+            Vec::new(),
+            deadline,
+        );
+
+        // 连接 3：遇到 WriteZero / Ok(0) 的异常连接，应立即失败终止不死循环
+        let write_zero_conn = PendingIpcConnection::new(
+            MockDrainStream {
+                read_chunks: VecDeque::from([Ok(make_req_line("req-wz-3"))]),
+                write_plan: VecDeque::from([Ok(0)]),
+                written: Vec::new(),
+            },
+            Vec::new(),
+            deadline,
+        );
+
+        // 先通过直接调用验证 `advance_nonblocking_write` 完整续写连接 1 的逻辑并能收集输出
+        let mut pending = vec![slow_front, wb_conn, trailing_conn, write_zero_conn];
+        // 第 1 轮：连接 0 保持 pending(读)，连接 1 进入写阶段并遇到 wb1 留在 pending，连接 2 写完退出，连接 3 WriteZero 退出
+        let progressed_1 = step_pending_ipc_connections(&mut pending, &ctx, deadline, max_bytes);
+        assert!(progressed_1);
+        assert_eq!(pending.len(), 2, "第 1 轮后仅慢读连接 0 与未写完的连接 1 留待续轮");
+        assert!(pending[0].write_buf.is_empty());
+        assert!(!pending[1].write_buf.is_empty());
+        let expected_resp_1 = String::from_utf8(pending[1].write_buf.clone()).unwrap();
+        let parsed_1: IpcHandshakeResponse =
+            serde_json::from_str(strip_line_ending(&expected_resp_1)).unwrap();
+        assert_eq!(parsed_1.status, IpcResponseStatus::ShuttingDown);
+        assert_eq!(parsed_1.protocol_version, IPC_PROTOCOL_VERSION);
+        assert_eq!(parsed_1.session_id, 95);
+        assert_eq!(parsed_1.instance_id, "inst-nonblock-drain");
+        assert_eq!(parsed_1.request_id, req_id_1);
+
+        // 第 2 轮：连接 1 遇 wb2 继续保留；第 3 轮：连接 1 经过 Interrupted + 17 字节部分写 + wb3 仍保留；第 4 轮：续写余下全部字节完成！
+        assert!(!step_pending_ipc_connections(&mut pending, &ctx, deadline, max_bytes));
+        assert_eq!(pending.len(), 2);
+        assert!(step_pending_ipc_connections(&mut pending, &ctx, deadline, max_bytes));
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[1].written_pos, 17);
+        assert!(step_pending_ipc_connections(&mut pending, &ctx, deadline, max_bytes));
+        assert_eq!(pending.len(), 1, "连接 1 在第 4 轮应全部续写完毕并出队");
+        assert!(Instant::now() <= deadline);
+
+        // 验证如果到达全局截止时间，即使还有未写完的 WouldBlock 连接也会立即退出不再等待或累加阻塞
+        let expired_deadline = Instant::now() - Duration::from_millis(1);
+        let mut stuck_write_only = vec![PendingIpcConnection {
+            stream: MockDrainStream {
+                read_chunks: VecDeque::new(),
+                write_plan: VecDeque::from([Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "never ready",
+                ))]),
+                written: Vec::new(),
+            },
+            read_buf: Vec::new(),
+            write_buf: b"{\"status\":\"SHUTTING_DOWN\"}\n".to_vec(),
+            written_pos: 0,
+            read_deadline: expired_deadline,
+        }];
+        let t0 = Instant::now();
+        let _ = step_pending_ipc_connections(&mut stuck_write_only, &ctx, expired_deadline, max_bytes);
+        assert!(stuck_write_only.is_empty(), "超出全局截止时间后不得继续滞留等待");
+        assert!(t0.elapsed() < Duration::from_millis(20));
+
+        // 验证 advance_nonblocking_write 对分段写入与中断的精确字节拼接
+        let mut sink_buf_writer = MockDrainStream {
+            read_chunks: VecDeque::new(),
+            write_plan: VecDeque::from([
+                Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "wb")),
+                Ok(5),
+                Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "intr")),
+                Ok(7),
+            ]),
+            written: Vec::new(),
+        };
+        let mut pos = 0usize;
+        let mut prog = false;
+        let payload = expected_resp_1.as_bytes();
+        let dl = Instant::now() + Duration::from_millis(200);
+        assert!(matches!(
+            advance_nonblocking_write(&mut sink_buf_writer, payload, &mut pos, dl, &mut prog),
+            NonblockingWriteStatus::WouldBlock
+        ));
+        assert!(matches!(
+            advance_nonblocking_write(&mut sink_buf_writer, payload, &mut pos, dl, &mut prog),
+            NonblockingWriteStatus::Completed
+        ));
+        assert_eq!(sink_buf_writer.written, payload);
+    }
+
+    #[test]
+    fn ui_gate_v2_handshake_compat_handles_legacy_and_modern_clients() {
+        let temp_dir =
+            app_data_dir().join(format!("test-ipc-n08-compat-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let send_raw_json_once = |port: u16, json_line: &str| -> String {
+            let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+            let mut s = TcpStream::connect_timeout(&addr, IPC_TIMEOUT).unwrap();
+            let _ = s.set_read_timeout(Some(IPC_TIMEOUT));
+            s.write_all(json_line.as_bytes()).unwrap();
+            s.flush().unwrap();
+            let mut reply = String::new();
+            BufReader::new(s).read_line(&mut reply).unwrap();
+            reply
+        };
+
+        // 场景 A：旧版 v2 副进程（请求 JSON 缺 `supports_not_ready` 字段，默认 false），
+        // 主实例初始未就绪并在 220ms（超过 100ms 新端宽限，但低于 850ms 旧端推迟窗口）后 mark_ui_ready()
+        {
+            let state_path = temp_dir.join("ipc-v2-s101.json");
+            let received = Arc::new(Mutex::new(Vec::<String>::new()));
+            let received_cb = received.clone();
+            let guard = Arc::new(
+                start_deeplink_listener_for_session_at_with_ui_gate(
+                    state_path,
+                    101,
+                    move |uri| {
+                        received_cb.lock().unwrap().push(uri);
+                        true
+                    },
+                )
+                .unwrap(),
+            );
+
+            let notif_uri =
+                build_notifications_panel_deeplink(ForumSite::LinuxDo, Some(10)).unwrap();
+            let legacy_req_id = uuid::Uuid::new_v4().to_string();
+            let legacy_json = format!(
+                "{{\"protocol_version\":2,\"session_id\":101,\"target_instance_id\":\"{}\",\"token\":\"{}\",\"request_id\":\"{}\",\"uri\":\"{}\"}}\n",
+                guard.instance_id(),
+                guard.token,
+                legacy_req_id,
+                notif_uri
+            );
+
+            let marker_guard = guard.clone();
+            let marker = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(220));
+                marker_guard.mark_ui_ready();
+            });
+
+            let reply = send_raw_json_once(guard.port(), &legacy_json);
+            marker.join().unwrap();
+
+            let parsed: IpcHandshakeResponse =
+                serde_json::from_str(strip_line_ending(&reply)).unwrap();
+            assert_eq!(parsed.status, IpcResponseStatus::Ok);
+            assert!(parsed.accepted);
+            assert_eq!(parsed.request_id, legacy_req_id);
+            assert_eq!(received.lock().unwrap().as_slice(), &[notif_uri]);
+            drop(guard);
+        }
+
+        // 场景 B：旧版 v2 副进程等待期间主实例真停机（begin_shutdown），应立即唤醒返回 SHUTTING_DOWN
+        {
+            let state_path = temp_dir.join("ipc-v2-s102.json");
+            let guard = Arc::new(
+                start_deeplink_listener_for_session_at_with_ui_gate(state_path, 102, |_| true)
+                    .unwrap(),
+            );
+            let notif_uri =
+                build_notifications_panel_deeplink(ForumSite::LinuxDo, Some(11)).unwrap();
+            let legacy_req_id = uuid::Uuid::new_v4().to_string();
+            let legacy_json = format!(
+                "{{\"protocol_version\":2,\"session_id\":102,\"target_instance_id\":\"{}\",\"token\":\"{}\",\"request_id\":\"{}\",\"uri\":\"{}\"}}\n",
+                guard.instance_id(),
+                guard.token,
+                legacy_req_id,
+                notif_uri
+            );
+
+            let killer_guard = guard.clone();
+            let killer = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(120));
+                killer_guard.begin_shutdown();
+            });
+            let t0 = Instant::now();
+            let reply = send_raw_json_once(guard.port(), &legacy_json);
+            let elapsed = t0.elapsed();
+            killer.join().unwrap();
+
+            assert!(
+                elapsed < Duration::from_millis(450),
+                "begin_shutdown 应立即唤醒阻塞等待的旧端请求，实际耗时: {elapsed:?}"
+            );
+            let parsed: IpcHandshakeResponse =
+                serde_json::from_str(strip_line_ending(&reply)).unwrap();
+            assert_eq!(parsed.status, IpcResponseStatus::ShuttingDown);
+            assert!(!parsed.accepted);
+            assert_eq!(parsed.reason.as_deref(), Some("server_stopping"));
+            drop(guard);
+        }
+
+        // 场景 C：旧版 v2 副进程在主实例始终未就绪超时后，必须收到旧端可解析的 ERR 而非 NOT_READY
+        {
+            let state_path = temp_dir.join("ipc-v2-s103.json");
+            let guard =
+                start_deeplink_listener_for_session_at_with_ui_gate(state_path, 103, |_| true)
+                    .unwrap();
+            let notif_uri =
+                build_notifications_panel_deeplink(ForumSite::LinuxDo, Some(12)).unwrap();
+            let legacy_req_id = uuid::Uuid::new_v4().to_string();
+            let legacy_json = format!(
+                "{{\"protocol_version\":2,\"session_id\":103,\"target_instance_id\":\"{}\",\"token\":\"{}\",\"request_id\":\"{}\",\"uri\":\"{}\"}}\n",
+                guard.instance_id(),
+                guard.token,
+                legacy_req_id,
+                notif_uri
+            );
+
+            let reply = send_raw_json_once(guard.port(), &legacy_json);
+            let parsed: IpcHandshakeResponse =
+                serde_json::from_str(strip_line_ending(&reply)).unwrap();
+            assert_eq!(
+                parsed.status,
+                IpcResponseStatus::Err,
+                "旧端超时未就绪绝不能回传旧端不认识的 NOT_READY"
+            );
+            assert!(!parsed.accepted);
+            assert_eq!(parsed.reason.as_deref(), Some("server_not_ready"));
+            drop(guard);
+        }
+
+        // 场景 D：新版 v2 副进程（supports_not_ready: true）未就绪时在 100ms 宽限期后快速返回 NOT_READY
+        {
+            let state_path = temp_dir.join("ipc-v2-s104.json");
+            let guard =
+                start_deeplink_listener_for_session_at_with_ui_gate(state_path, 104, |_| true)
+                    .unwrap();
+            let notif_uri =
+                build_notifications_panel_deeplink(ForumSite::LinuxDo, Some(13)).unwrap();
+            let modern_req = IpcHandshakeRequest {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                session_id: 104,
+                target_instance_id: guard.instance_id().to_string(),
+                token: guard.token.clone(),
+                request_id: uuid::Uuid::new_v4().to_string(),
+                uri: notif_uri,
+                supports_not_ready: true,
+            };
+            let t0 = Instant::now();
+            let reply = send_raw_json_once(
+                guard.port(),
+                &format!("{}\n", serde_json::to_string(&modern_req).unwrap()),
+            );
+            let elapsed = t0.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(450),
+                "新版客户端应快速收到 NOT_READY 并立即退避重连，实际耗时: {elapsed:?}"
+            );
+            let parsed: IpcHandshakeResponse =
+                serde_json::from_str(strip_line_ending(&reply)).unwrap();
+            assert_eq!(parsed.status, IpcResponseStatus::NotReady);
+            assert!(!parsed.accepted);
+            assert_eq!(parsed.reason.as_deref(), Some("server_not_ready"));
+            drop(guard);
+        }
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

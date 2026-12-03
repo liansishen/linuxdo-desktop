@@ -84,7 +84,7 @@ const
 
   { 须与 crates/core/src/deeplink.rs 中的 REGISTRY_COORD_MUTEX_NAME 严格一致 }
   REGISTRY_COORD_MUTEX_NAME = 'Local\LinuxDo.Desktop.RegistryCoord.v1';
-  REGISTRY_COORD_WAIT_TIMEOUT_MS = 5000;
+  REGISTRY_COORD_WAIT_TIMEOUT_MS = 15000;
   WAIT_OBJECT_0 = $00000000;
   WAIT_ABANDONED = $00000080;
 
@@ -114,6 +114,8 @@ var
   SnapshotDiscourseExe: String;
   SnapshotLinuxDoExe: String;
   SnapshotAumidExe: String;
+  RegistryCoordMutexHandle: THandle;
+  MutexHeld: Boolean;
 
 function AcquireRegistryCoordMutex(var OutHandle: THandle): Boolean;
 var
@@ -143,6 +145,28 @@ begin
     if Owned then
       ReleaseMutex(MutexHandle);
     CloseHandle(MutexHandle);
+  end;
+end;
+
+function AcquireGlobalRegistryCoordMutex(): Boolean;
+begin
+  if MutexHeld and (RegistryCoordMutexHandle <> 0) then
+  begin
+    Result := True;
+    Exit;
+  end;
+  RegistryCoordMutexHandle := 0;
+  MutexHeld := AcquireRegistryCoordMutex(RegistryCoordMutexHandle);
+  Result := MutexHeld;
+end;
+
+procedure ReleaseGlobalRegistryCoordMutex();
+begin
+  if (RegistryCoordMutexHandle <> 0) or MutexHeld then
+  begin
+    ReleaseRegistryCoordMutex(RegistryCoordMutexHandle, MutexHeld);
+    RegistryCoordMutexHandle := 0;
+    MutexHeld := False;
   end;
 end;
 
@@ -492,51 +516,91 @@ begin
   RestorePreservedEntryIfSafe(SHARED_ENTRY_AUMID, InstalledExe, SnapshotAumidExe);
 end;
 
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssInstall then
+  begin
+    if not AcquireGlobalRegistryCoordMutex() then
+    begin
+      Log('Failed to acquire registry coordination mutex before install; aborting setup.');
+      if not WizardSilent then
+        MsgBox(
+          '无法获取注册表协调锁（可能有另一份 Linux.do Desktop 实例正在更新快捷方式或协议注册）。请关闭相关进程后重试安装。',
+          mbError,
+          MB_OK
+        );
+      Abort;
+    end;
+  end
+  else if CurStep = ssPostInstall then
+  begin
+    ReleaseGlobalRegistryCoordMutex();
+  end;
+end;
+
+procedure DeinitializeSetup();
+begin
+  ReleaseGlobalRegistryCoordMutex();
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   InstalledExe: String;
-  CoordMutex: THandle;
-  CoordOwned: Boolean;
   CurDiscourseExe, CurLinuxDoExe, CurAumidExe: String;
 begin
   InstalledExe := NormalizeWinPath(ExpandConstant('{app}\{#MyAppExeName}'));
 
   if CurUninstallStep = usUninstall then
   begin
-    CoordMutex := 0;
-    CoordOwned := AcquireRegistryCoordMutex(CoordMutex);
-    try
-      ClearPreservedRegistryState();
-      if Length(InstalledExe) > 0 then
-      begin
-        CurDiscourseExe := ResolveProtocolKeyTargetExe('discourse');
-        CurLinuxDoExe := ResolveProtocolKeyTargetExe('linuxdo-desktop');
-        CurAumidExe := ResolveAumidKeyTargetExe();
-
-        if IsExternalExistingExe(CurDiscourseExe, InstalledExe) then
-        begin
-          SnapshotDiscourseExe := CurDiscourseExe;
-          SnapshotRegistryTree(SHARED_ENTRY_DISCOURSE, 'Software\Classes\discourse');
-        end;
-        if IsExternalExistingExe(CurLinuxDoExe, InstalledExe) then
-        begin
-          SnapshotLinuxDoExe := CurLinuxDoExe;
-          SnapshotRegistryTree(SHARED_ENTRY_LINUXDO, 'Software\Classes\linuxdo-desktop');
-        end;
-        if IsExternalExistingExe(CurAumidExe, InstalledExe) then
-        begin
-          SnapshotAumidExe := CurAumidExe;
-          SnapshotRegistryTree(SHARED_ENTRY_AUMID, 'Software\Classes\AppUserModelId\LinuxDo.Desktop');
-        end;
-      end;
-    finally
-      ReleaseRegistryCoordMutex(CoordMutex, CoordOwned);
+    if not AcquireGlobalRegistryCoordMutex() then
+    begin
+      Log('Failed to acquire registry coordination mutex before uninstall; aborting uninstall.');
+      if not UninstallSilent then
+        MsgBox(
+          '无法获取注册表协调锁（可能有另一份 Linux.do Desktop 实例正在更新快捷方式或协议注册）。请关闭相关进程后重试卸载。',
+          mbError,
+          MB_OK
+        );
+      Abort;
     end;
+
+    ClearPreservedRegistryState();
+    if Length(InstalledExe) > 0 then
+    begin
+      CurDiscourseExe := ResolveProtocolKeyTargetExe('discourse');
+      CurLinuxDoExe := ResolveProtocolKeyTargetExe('linuxdo-desktop');
+      CurAumidExe := ResolveAumidKeyTargetExe();
+
+      if IsExternalExistingExe(CurDiscourseExe, InstalledExe) then
+      begin
+        SnapshotDiscourseExe := CurDiscourseExe;
+        SnapshotRegistryTree(SHARED_ENTRY_DISCOURSE, 'Software\Classes\discourse');
+      end;
+      if IsExternalExistingExe(CurLinuxDoExe, InstalledExe) then
+      begin
+        SnapshotLinuxDoExe := CurLinuxDoExe;
+        SnapshotRegistryTree(SHARED_ENTRY_LINUXDO, 'Software\Classes\linuxdo-desktop');
+      end;
+      if IsExternalExistingExe(CurAumidExe, InstalledExe) then
+      begin
+        SnapshotAumidExe := CurAumidExe;
+        SnapshotRegistryTree(SHARED_ENTRY_AUMID, 'Software\Classes\AppUserModelId\LinuxDo.Desktop');
+      end;
+    end;
+    { 注意：此处严禁释放协调锁；须跨 Inno 原生日志删键阶段一直持有至 usPostUninstall 恢复完毕 }
   end
   else if CurUninstallStep = usPostUninstall then
   begin
-    CoordMutex := 0;
-    CoordOwned := AcquireRegistryCoordMutex(CoordMutex);
+    if not MutexHeld then
+    begin
+      if not AcquireGlobalRegistryCoordMutex() then
+      begin
+        Log('Failed to hold/acquire registry coordination mutex in usPostUninstall; skipping registry mutations.');
+        ClearPreservedRegistryState();
+        Exit;
+      end;
+    end;
+
     try
       if Length(InstalledExe) > 0 then
       begin
@@ -547,7 +611,12 @@ begin
       end;
       ClearPreservedRegistryState();
     finally
-      ReleaseRegistryCoordMutex(CoordMutex, CoordOwned);
+      ReleaseGlobalRegistryCoordMutex();
     end;
   end;
+end;
+
+procedure DeinitializeUninstall();
+begin
+  ReleaseGlobalRegistryCoordMutex();
 end;
