@@ -16,21 +16,21 @@ pub use api_models::{
     ChatReactionItem, ChatSearchPage, ComposerLengthKind, CreatePostOutcome, CurrentUser,
     DEFAULT_FLAG_REASONS, FlagReasonOption, FollowingFeedPage, GlobalSearchResult, GroupDirectoryPage,
     GroupItem, HashtagCandidate, MentionGroupCandidate, MentionUserCandidate, MessageBusEvent,
-    MyChatChannels, NotificationItem, NotificationListData, PostBoost, PostPoll, PostPollOption,
-    PostReaction, PostRevisionDetail, PreloadedHomeSnapshot, PreloadedSiteConfig,
-    ReactionToggleResult, ReplyToUser,
-    SearchPostHit, SearchUserHit, SiteCategory, SiteInfo, SitePostLimits, TopPeriod,
+    MyChatChannels, NotificationAlertPayload, NotificationItem, NotificationListData, PostBoost,
+    PostPoll, PostPollOption, PostReaction, PostRevisionDetail, PreloadedHomeSnapshot,
+    PreloadedSiteConfig, ReactionToggleResult, ReadonlyPostSnapshot, ReadonlyTopicStreamSnapshot,
+    ReplyToUser, SearchPostHit, SearchUserHit, SiteCategory, SiteInfo, SitePostLimits, TopPeriod,
     TopicDetailData, TopicFeedFilter, TopicListItem, TopicListPage, TopicParticipant, TopicPost,
     TrustLevelMetric, TrustLevelProgress, TrustLevelQuota, TrustLevelVeto, UploadResult,
-    UserActionItem, UserBadgeItem,
-    UserCardInfo, UserProfile, UserSummaryStats, build_fallback_trust_level_progress,
-    parse_browse_chat_channels_json, parse_chat_message_value, parse_chat_search_json,
-    parse_connect_trust_level_html, parse_create_chat_thread_json, parse_following_feed_json,
-    parse_groups_json, parse_hashtags_search_json, parse_mention_search_json,
-    parse_poll_only_response_json, parse_poll_vote_response_json, parse_post_boost_json,
-    parse_post_replies_json, parse_post_revision_json, parse_preloaded_home_html,
-    parse_preloaded_site_config_html, parse_upload_result_json, parse_user_actions_json,
-    parse_user_badges_json, parse_user_card_json, resolve_avatar_url,
+    UserActionItem, UserBadgeItem, UserCardInfo, UserProfile, UserSummaryStats,
+    build_fallback_trust_level_progress, parse_browse_chat_channels_json, parse_chat_message_value,
+    parse_chat_search_json, parse_connect_trust_level_html, parse_create_chat_thread_json,
+    parse_following_feed_json, parse_groups_json, parse_hashtags_search_json,
+    parse_mention_search_json, parse_notification_alert_payload, parse_poll_only_response_json,
+    parse_poll_vote_response_json, parse_post_boost_json, parse_post_replies_json,
+    parse_post_revision_json, parse_preloaded_home_html, parse_preloaded_site_config_html,
+    parse_readonly_post_json, parse_readonly_topic_stream_json, parse_upload_result_json,
+    parse_user_actions_json, parse_user_badges_json, parse_user_card_json, resolve_avatar_url,
     resolve_composer_min_length, resolve_site_url, resolve_topic_title_limits,
 };
 pub use cf::is_cf_challenge;
@@ -38,7 +38,7 @@ pub use client::{
     DiscourseClient, normalize_route_template, parse_retry_after_secs, sanitize_url_for_log,
 };
 pub use cookie_store::SharedCookieStore;
-pub use error::DiscourseError;
+pub use error::{DiscourseError, TransportStage};
 pub use message_bus::{MessageBusCommand, MessageBusHandle, spawn_message_bus};
 pub use mock::{filter_topics, generate_mock_dataset};
 pub use models::{CategoryDef, PostReply, TopicSummary};

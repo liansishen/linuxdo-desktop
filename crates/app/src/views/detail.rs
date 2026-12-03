@@ -142,22 +142,69 @@ pub(crate) fn resolve_rail_top_date_label(
 }
 
 /// 推断当前话题真实题主用户名：
-/// 1. `// HOOK_FOR_WAVE2`: 优先取 `detail.created_by_username` / `created_by_user_id`（Wave 2 合入 discourse-api 后直连）
-/// 2. 其次取已加载楼层中确切 `#1` 楼作者
-/// 3. 再次取当前话题列表对应项 `author_username`
-/// 4. 均不可得时返回 `None`（绝不使用 `rendered_posts.first()` 冒充题主）
+/// 1. 优先取 `detail.created_by_username`
+/// 2. 其次由 `detail.created_by_user_id` 从已加载楼层或话题参与者中反查用户名
+/// 3. 再次取已加载楼层（或 `detail.posts`）中确切 `#1` 楼作者
+/// 4. 再次取当前话题列表对应项 `author_username`
+/// 5. 均不可得时返回 `None`（绝不使用 `rendered_posts.first()` 冒充题主）
 pub(crate) fn resolve_topic_op_username(
     detail: &TopicDetailData,
     rendered_posts: &[RenderedPost],
     topics: &[TopicListItem],
 ) -> Option<String> {
-    // HOOK_FOR_WAVE2: 优先取 detail.created_by_username / created_by_user_id（Wave 2 将在 discourse-api 合入后直接接上）
+    if let Some(created_by) = detail
+        .created_by_username
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(created_by.to_string());
+    }
+
+    if let Some(op_uid) = detail.created_by_user_id {
+        if let Some(username) = rendered_posts
+            .iter()
+            .find(|rp| rp.post.user_id == Some(op_uid))
+            .map(|rp| rp.post.username.trim())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(username.to_string());
+        }
+        if let Some(username) = detail
+            .posts
+            .iter()
+            .find(|p| p.user_id == Some(op_uid))
+            .map(|p| p.username.trim())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(username.to_string());
+        }
+        if let Some(username) = detail
+            .participants
+            .iter()
+            .find(|p| p.id >= 0 && (p.id as u64) == op_uid)
+            .map(|p| p.username.trim())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(username.to_string());
+        }
+    }
+
     rendered_posts
         .iter()
         .find(|rp| rp.post.post_number == 1)
         .map(|rp| rp.post.username.trim())
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+        .or_else(|| {
+            detail
+                .posts
+                .iter()
+                .find(|p| p.post_number == 1)
+                .map(|p| p.username.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
         .or_else(|| {
             topics
                 .iter()
@@ -328,6 +375,7 @@ struct ResponsiveReadingRailRegion {
     rail_model: Option<ReadingRailPanelModel>,
     rail_feature_enabled: bool,
     est_detail_width: f32,
+    measured_detail_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     palette: ClaudePalette,
 }
 
@@ -335,7 +383,6 @@ impl RenderOnce for ResponsiveReadingRailRegion {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let viewport_size = window.viewport_size();
         let viewport_h = f32::from(viewport_size.height).max(200.0);
-        // HOOK_FOR_WAVE2: 若需记忆窄窗临时浮层状态或用户自定义右栏宽度，可对接 WorkspaceView / LocalAppState 字段
         let measured_bounds =
             window.use_keyed_state("detail-split-region-bounds", cx, |_, _| {
                 Option::<Bounds<Pixels>>::None
@@ -343,11 +390,14 @@ impl RenderOnce for ResponsiveReadingRailRegion {
         let track_height_state =
             window.use_keyed_state("reading-rail-track-height", cx, |_, _| Option::<f32>::None);
 
-        let cached_bounds = *measured_bounds.read(cx);
+        let cached_bounds = self
+            .measured_detail_bounds
+            .get()
+            .or_else(|| *measured_bounds.read(cx));
         let est_w = self.est_detail_width.max(320.0);
         let avail_w = cached_bounds
             .map(|b| f32::from(b.size.width))
-            .filter(|&w| w > 120.0 && (w - est_w).abs() <= 80.0)
+            .filter(|&w| w > 120.0)
             .unwrap_or(est_w);
         let avail_h = cached_bounds
             .map(|b| f32::from(b.size.height))
@@ -424,6 +474,7 @@ impl RenderOnce for ResponsiveReadingRailRegion {
         };
 
         let bounds_state_for_paint = measured_bounds.clone();
+        let workspace_bounds_cell = self.measured_detail_bounds.clone();
         div()
             .flex_1()
             .w_full()
@@ -432,6 +483,7 @@ impl RenderOnce for ResponsiveReadingRailRegion {
             .overflow_hidden()
             .on_children_prepainted(move |children_bounds, _, app| {
                 if let Some(new_bounds) = children_bounds.first().copied() {
+                    workspace_bounds_cell.set(Some(new_bounds));
                     let changed = cached_bounds.is_none_or(|prev| {
                         (f32::from(prev.size.width) - f32::from(new_bounds.size.width)).abs() > 1.5
                             || (f32::from(prev.size.height) - f32::from(new_bounds.size.height))
@@ -991,6 +1043,7 @@ impl WorkspaceView {
                         rail_model,
                         rail_feature_enabled,
                         est_detail_width: est_detail_w,
+                        measured_detail_bounds: self.detail_panel_bounds.clone(),
                         palette,
                     }
                     .into_any_element()
@@ -5788,6 +5841,7 @@ mod tests {
                 id,
                 post_number,
                 post_type: 1,
+                user_id: None,
                 username: username.to_string(),
                 name: None,
                 avatar_url: None,
@@ -5837,6 +5891,9 @@ mod tests {
             like_count: 5,
             participant_count: 2,
             participants: vec![],
+            created_by_user_id: None,
+            created_by_username: None,
+            created_by_name: None,
             notification_level: 1,
             bookmarked: false,
             bookmark_id: None,
@@ -5947,8 +6004,25 @@ mod tests {
 
         // 存在确切 #1 时以 #1 作者为准
         assert_eq!(
-            resolve_topic_op_username(&detail, &[post_50, post_1], &list),
+            resolve_topic_op_username(&detail, &[post_50.clone(), post_1.clone()], &list),
             Some("real_op".to_string())
+        );
+
+        // created_by_user_id 兜底：通过已加载楼层或参与者反查真实题主
+        let mut detail_uid = make_test_topic_detail(42, "2026-01-01T00:00:00Z");
+        detail_uid.created_by_user_id = Some(777);
+        let mut post_by_uid = make_test_rendered_post(501, 51, "uid_op", "2026-02-01T00:00:00Z");
+        post_by_uid.post.user_id = Some(777);
+        assert_eq!(
+            resolve_topic_op_username(&detail_uid, &[post_50.clone(), post_by_uid], &[]),
+            Some("uid_op".to_string())
+        );
+
+        // 首位接入 detail.created_by_username（即使未加载 #1 且列表存在旧值，也优先采用）
+        detail_uid.created_by_username = Some("api_created_by_op".to_string());
+        assert_eq!(
+            resolve_topic_op_username(&detail_uid, &[post_50, post_1], &list),
+            Some("api_created_by_op".to_string())
         );
     }
 

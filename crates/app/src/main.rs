@@ -17,8 +17,12 @@ use gpui_kit::{
     px, size,
 };
 use linuxdo_core::{
-    deeplink::{is_discourse_auth_callback, start_deeplink_listener, try_forward_deeplink},
+    deeplink::{
+        SingleInstanceGuard, is_supported_deeplink, register_hkcu_protocol,
+        start_deeplink_listener, try_forward_deeplink,
+    },
     local_state::{WindowLayoutState, WindowStateMode, load_local_state_for_site},
+    notifications::init_process_app_user_model_id,
     paths::media_cache_dir,
     settings::{ThemeModePreference, load_settings},
 };
@@ -78,16 +82,42 @@ fn resolve_initial_window_bounds(layout: &WindowLayoutState, cx: &App) -> Window
 
 fn main() {
     linuxdo_core::logging::init();
+    if let Err(err) = init_process_app_user_model_id() {
+        tracing::warn!("初始化进程 AppUserModelID 失败: {err:#}");
+    }
 
-    // 若由浏览器通过 `discourse://auth_redirect?...` 协议拉起：优先透传给运行中的主实例并静默退出。
-    if let Some(callback_uri) = std::env::args()
+    // 扫描全部命令行参数中受支持的深链（覆盖 discourse:// 与 linuxdo-desktop://）。
+    let cli_deeplinks: Vec<String> = std::env::args()
         .skip(1)
-        .find(|arg| is_discourse_auth_callback(arg))
-    {
-        if try_forward_deeplink(&callback_uri) {
+        .filter(|arg| is_supported_deeplink(arg))
+        .collect();
+
+    // 单实例互斥锁：若已有主实例运行，将全部深链通过 IPC 转发并确认 OK ACK 后退出。
+    let _single_instance_guard = match SingleInstanceGuard::try_acquire() {
+        Ok(Some(guard)) => Some(guard),
+        Ok(None) => {
+            if !cli_deeplinks.is_empty() {
+                for uri in &cli_deeplinks {
+                    if !try_forward_deeplink(uri) {
+                        tracing::warn!("未能将深链转发至运行中的主实例（未收到 OK ACK）: {uri}");
+                    }
+                }
+            } else {
+                tracing::info!("检测到主实例已在运行，退出重复启动进程");
+            }
             return;
         }
-        tracing::warn!("未检测到运行中的主实例，无法自动接续本次深链授权回调");
+        Err(err) => {
+            tracing::warn!("获取单实例互斥锁失败，降级继续启动: {err:#}");
+            None
+        }
+    };
+
+    // 主实例启动时主动注册 discourse:// 与 linuxdo-desktop:// 协议，确保冷启动与桌面 Toast 跳转可用。
+    if let Ok(exe_path) = std::env::current_exe()
+        && let Err(err) = register_hkcu_protocol(&exe_path)
+    {
+        tracing::warn!("注册 HKCU URL 协议失败: {err:#}");
     }
 
     let initial_settings = load_settings().unwrap_or_default().normalized();
@@ -104,12 +134,16 @@ fn main() {
     );
 
     let (deeplink_tx, deeplink_rx) = mpsc::unbounded::<String>();
-    let _deeplink_guard = match start_deeplink_listener(move |uri| {
+    for uri in cli_deeplinks {
         let _ = deeplink_tx.unbounded_send(uri);
+    }
+    let listener_tx = deeplink_tx.clone();
+    let _deeplink_guard = match start_deeplink_listener(move |uri| {
+        listener_tx.unbounded_send(uri).is_ok()
     }) {
         Ok(guard) => Some(guard),
         Err(err) => {
-            tracing::warn!("启动本地深链监听服务失败（浏览器 OAuth 回调不可用）: {err:#}");
+            tracing::warn!("启动本地深链监听服务失败（深链 IPC 不可用）: {err:#}");
             None
         }
     };

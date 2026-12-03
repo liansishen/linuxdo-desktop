@@ -4102,6 +4102,7 @@ mod tests {
             id,
             post_number,
             post_type: 1,
+            user_id: None,
             username: username.to_string(),
             name: None,
             avatar_url: None,
