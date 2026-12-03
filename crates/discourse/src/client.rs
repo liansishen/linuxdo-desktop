@@ -1063,7 +1063,30 @@ impl DiscourseClient {
                 {
                     *guard = Some(Instant::now());
                 }
-                return Err(err);
+                // 拉取 CSRF 属于写前预检请求：即使收到 5xx 或读体中断，也不属于写操作发出后结果未知。
+                return Err(match err {
+                    DiscourseError::Transport {
+                        timed_out,
+                        message,
+                        ..
+                    } => DiscourseError::Transport {
+                        stage: TransportStage::PreSend,
+                        timed_out,
+                        message,
+                    },
+                    DiscourseError::HttpStatus {
+                        status: status @ 500..=599,
+                        body_preview,
+                    } => DiscourseError::Transport {
+                        stage: TransportStage::PreSend,
+                        timed_out: false,
+                        message: format!("获取 CSRF 返回 HTTP {status}: {body_preview}"),
+                    },
+                    DiscourseError::ResponseParse { status, message } => DiscourseError::Parse(
+                        format!("获取 CSRF 响应解析失败（HTTP {status}）: {message}"),
+                    ),
+                    other => other,
+                });
             }
         };
 
@@ -1356,12 +1379,12 @@ impl DiscourseClient {
         })
     }
 
-    /// 无 `track_visit` 副作用地只读拉取话题楼层流快照（`/t/{id}.json?track_visit=false`，不发送 `Discourse-Track-View` 请求头）。
+    /// 无 `track_visit` 副作用地只读拉取话题楼层流快照（`/t/{id}.json`，省略 `track_visit` 参数且不发送 `Discourse-Track-View` 请求头）。
     pub async fn fetch_topic_stream_readonly(
         &self,
         topic_id: u64,
     ) -> Result<ReadonlyTopicStreamSnapshot, DiscourseError> {
-        let url = format!("{}/t/{topic_id}.json?track_visit=false", self.base_url());
+        let url = format!("{}/t/{topic_id}.json", self.base_url());
         let (_status, text) = self
             .send_text_allow_statuses(Method::GET, &url, None, None, &[])
             .await?;
@@ -3368,7 +3391,7 @@ impl DiscourseClient {
         if missing
             && let Err(err) = self.refresh_csrf_token().await
         {
-            // 写操作本身尚未发出；若前置拉取 CSRF 发生传输/网关/解析类异常，降级为发送前失败避免误触发对账
+            // 写操作本身尚未发出；若前置拉取 CSRF 发生传输/5xx/解析类异常，降级为发送前失败避免误触发对账
             return Err(match err {
                 DiscourseError::Transport {
                     timed_out,
@@ -3377,10 +3400,14 @@ impl DiscourseClient {
                 } => DiscourseError::Transport {
                     stage: TransportStage::PreSend,
                     timed_out,
-                    message: format!("写前获取 CSRF 失败: {message}"),
+                    message: if message.starts_with("获取 CSRF") {
+                        format!("写前{message}")
+                    } else {
+                        format!("写前获取 CSRF 失败: {message}")
+                    },
                 },
                 DiscourseError::HttpStatus {
-                    status: status @ 502..=504,
+                    status: status @ 500..=599,
                     body_preview,
                 } => DiscourseError::Transport {
                     stage: TransportStage::PreSend,
@@ -5785,6 +5812,13 @@ mod tests {
                             return;
                         }
 
+                        if req_line.starts_with("GET /session/csrf") {
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 10\r\nConnection: close\r\n\r\ncsrf-error")
+                                .await;
+                            return;
+                        }
+
                         if req_line.starts_with("POST /posts.json") {
                             if req_text.contains("case_422") {
                                 let body = r#"{"errors":["正文太短"]}"#;
@@ -5814,6 +5848,12 @@ mod tests {
                                     body
                                 );
                                 let _ = stream.write_all(raw.as_bytes()).await;
+                                return;
+                            }
+                            if req_text.contains("case_500") {
+                                let _ = stream
+                                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 8\r\nConnection: close\r\n\r\ninternal")
+                                    .await;
                                 return;
                             }
                             if req_text.contains("case_502") {
@@ -5892,9 +5932,14 @@ mod tests {
                 DiscourseError::HttpStatus { status: 302, ref body_preview } if body_preview.contains("/redirect-target")
             ));
 
-            // 3. 502/503/504 与 2xx 坏 JSON：全部判定为结果未知，且绝不自动重放（每次仅 1 hit）
+            // 3. 500/502/503/504 与 2xx 坏 JSON：全部判定为结果未知，且绝不自动重放（每次仅 1 hit）
             let before_uncertain = hits.load(std::sync::atomic::Ordering::SeqCst);
-            for (payload, expected_status) in [("case_502", 502_u16), ("case_503", 503), ("case_504", 504)] {
+            for (payload, expected_status) in [
+                ("case_500", 500_u16),
+                ("case_502", 502),
+                ("case_503", 503),
+                ("case_504", 504),
+            ] {
                 let err = client.create_reply(1, payload, None, None).await.unwrap_err();
                 assert!(err.is_write_outcome_uncertain(), "HTTP {expected_status} 应判定为结果未知");
                 assert!(!err.is_timeout());
@@ -5906,9 +5951,51 @@ mod tests {
             assert!(matches!(err_broken_json, DiscourseError::ResponseParse { status: 200, .. }));
             assert_eq!(
                 hits.load(std::sync::atomic::Ordering::SeqCst) - before_uncertain,
-                4,
-                "502/503/504 与 200 解析失败绝不能自动重放"
+                5,
+                "500/502/503/504 与 200 解析失败绝不能自动重放"
             );
+
+            // 3b. 写前 CSRF 预检返回 HTTP 500 必须保持 PreSend / 非结果未知，且不发出 POST 写请求
+            let no_csrf_client = DiscourseClient::new(&base).unwrap();
+            no_csrf_client.apply_session(&PersistedSession {
+                site_origin: base.clone(),
+                username: Some("alice".to_string()),
+                user_agent: DEFAULT_USER_AGENT.to_string(),
+                csrf_token: None,
+                accept_language: None,
+                cookies: vec![],
+            });
+            let before_preflight = hits.load(std::sync::atomic::Ordering::SeqCst);
+            let preflight_500 = no_csrf_client
+                .create_reply(1, "should_not_send_post", None, None)
+                .await
+                .unwrap_err();
+            assert!(!preflight_500.is_write_outcome_uncertain());
+            assert!(!preflight_500.is_timeout());
+            assert!(matches!(
+                preflight_500,
+                DiscourseError::Transport {
+                    stage: TransportStage::PreSend,
+                    timed_out: false,
+                    ..
+                }
+            ));
+            assert_eq!(
+                hits.load(std::sync::atomic::Ordering::SeqCst) - before_preflight,
+                1,
+                "写前 CSRF 预检 500 只应命中一次 GET /session/csrf"
+            );
+
+            let direct_csrf_500 = no_csrf_client.refresh_csrf_token().await.unwrap_err();
+            assert!(!direct_csrf_500.is_write_outcome_uncertain());
+            assert!(matches!(
+                direct_csrf_500,
+                DiscourseError::Transport {
+                    stage: TransportStage::PreSend,
+                    timed_out: false,
+                    ..
+                }
+            ));
 
             // upload_composer_bytes 200 坏 JSON 也判定为结果未知
             let err_upload = client
@@ -6019,7 +6106,7 @@ mod tests {
                             g.push(req.clone());
                         }
                         let req_line = req.lines().next().unwrap_or("");
-                        let body = if req_line.starts_with("GET /t/100.json?track_visit=false") {
+                        let body = if req_line.starts_with("GET /t/100.json ") || req_line == "GET /t/100.json" {
                             r#"{
                                 "id": 100,
                                 "posts_count": 2,
@@ -6153,6 +6240,8 @@ mod tests {
             let captured_a = reqs_a.lock().unwrap().clone();
             assert_eq!(captured_a.len(), 2);
             let req_stream_lower = captured_a[0].to_ascii_lowercase();
+            assert!(captured_a[0].starts_with("GET /t/100.json "));
+            assert!(!req_stream_lower.contains("track_visit"));
             assert!(!req_stream_lower.contains("discourse-track-view"));
             assert!(captured_a[0].contains("_t=tok_a"));
             assert!(!captured_a[0].contains("tok_b"));

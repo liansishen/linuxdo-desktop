@@ -20,11 +20,34 @@ const MIN_RATE_LIMIT_DELAY: Duration = Duration::from_secs(15);
 const MAX_BACKOFF_DELAY: Duration = Duration::from_secs(180);
 const NOT_FOUND_DISABLE_COOLDOWN: Duration = Duration::from_secs(1800);
 
+/// 后台 MessageBus 轮询与事件携带的不可变来源站点与账户世代快照。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MessageBusContextSnapshot {
+    pub site_origin: String,
+    pub user_id: Option<u64>,
+    pub session_epoch: u64,
+}
+
+impl MessageBusContextSnapshot {
+    /// 判断本次轮询快照是否与当前活跃上下文完全一致（站点、用户与世代号均未漂移）。
+    pub fn matches_current(&self, current: &Self) -> bool {
+        self.site_origin == current.site_origin
+            && self.user_id == current.user_id
+            && self.session_epoch == current.session_epoch
+    }
+}
+
 /// 控制后台 MessageBus 订阅集合的指令。
 #[derive(Debug, Clone)]
 pub enum MessageBusCommand {
     /// 切换当前登录用户频道（`Some(user_id)` 成对订阅 `/notification/{user_id}` 与 `/notification-alert/{user_id}`，`None` 成对退订）。
     SetUser(Option<u64>),
+    /// 切换当前登录用户并显式绑定来源站点与会话世代（严防跨站同 UID 或旧账号延迟推送串台）。
+    SetUserWithEpoch {
+        user_id: Option<u64>,
+        site_origin: String,
+        session_epoch: u64,
+    },
     /// 切换当前阅读话题频道（`Some(topic_id)` 订阅 `/topic/{topic_id}`，`None` 退订）。
     SetTopic(Option<u64>),
     /// 切换当前活跃 Chat 频道（`Some(channel_id)` 订阅 `/chat/{channel_id}`，`None` 退订）。
@@ -38,6 +61,11 @@ pub enum MessageBusCommand {
     },
     /// 切换社区站点时清空全部订阅、轮询光标与退避状态。
     ResetForSiteSwitch,
+    /// 切换社区站点上下文：清空全部订阅、轮询光标与退避状态，并原子更新目标站点 origin 与会话世代。
+    SwitchSiteContext {
+        site_origin: String,
+        session_epoch: u64,
+    },
     /// 停止后台轮询循环。
     Stop,
 }
@@ -52,6 +80,20 @@ impl MessageBusHandle {
     /// 更新当前已登录用户 ID 以接收通知实时推送。
     pub fn set_user(&self, user_id: Option<u64>) {
         let _ = self.cmd_tx.send(MessageBusCommand::SetUser(user_id));
+    }
+
+    /// 更新当前已登录用户 ID，并原子绑定来源站点 origin 与会话世代号。
+    pub fn set_user_with_epoch(
+        &self,
+        user_id: Option<u64>,
+        site_origin: impl Into<String>,
+        session_epoch: u64,
+    ) {
+        let _ = self.cmd_tx.send(MessageBusCommand::SetUserWithEpoch {
+            user_id,
+            site_origin: site_origin.into(),
+            session_epoch,
+        });
     }
 
     /// 更新当前打开阅读的话题 ID 以感知新楼层实时更新。
@@ -86,6 +128,18 @@ impl MessageBusHandle {
     /// 请求重置所有订阅频道、轮询配置与游标，供无重启切换社区站点使用。
     pub fn reset_for_site_switch(&self) {
         let _ = self.cmd_tx.send(MessageBusCommand::ResetForSiteSwitch);
+    }
+
+    /// 切换社区站点时重置全部订阅、轮询配置与游标，并原子绑定目标站点 origin 与世代号。
+    pub fn switch_site_context(
+        &self,
+        site_origin: impl Into<String>,
+        session_epoch: u64,
+    ) {
+        let _ = self.cmd_tx.send(MessageBusCommand::SwitchSiteContext {
+            site_origin: site_origin.into(),
+            session_epoch,
+        });
     }
 
     /// 请求安全退出后台推送循环。
@@ -165,6 +219,51 @@ struct MessageBusRuntimeConfig {
     shared_session_key: Option<String>,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct MessageBusLoopContext {
+    site_origin: String,
+    user_id: Option<u64>,
+    session_epoch: u64,
+    site_epoch: u64,
+    user_epoch: u64,
+    explicit_origin_managed: bool,
+    pending_origin_sync: bool,
+}
+
+impl MessageBusLoopContext {
+    fn new(initial_origin: &str) -> Self {
+        Self {
+            site_origin: normalize_site_origin(initial_origin),
+            user_id: None,
+            session_epoch: 0,
+            site_epoch: 0,
+            user_epoch: 0,
+            explicit_origin_managed: false,
+            pending_origin_sync: false,
+        }
+    }
+
+    fn snapshot(&self) -> MessageBusContextSnapshot {
+        MessageBusContextSnapshot {
+            site_origin: self.site_origin.clone(),
+            user_id: self.user_id,
+            session_epoch: self.session_epoch,
+        }
+    }
+
+    fn matches_exact(&self, other: &Self) -> bool {
+        self.site_origin == other.site_origin
+            && self.user_id == other.user_id
+            && self.session_epoch == other.session_epoch
+            && self.site_epoch == other.site_epoch
+            && self.user_epoch == other.user_epoch
+    }
+}
+
+fn normalize_site_origin(raw: &str) -> String {
+    raw.trim().trim_end_matches('/').to_string()
+}
+
 fn normalize_non_empty_trimmed(raw: Option<String>, trim_slash: bool) -> Option<String> {
     raw.map(|s| {
         let trimmed = s.trim();
@@ -177,6 +276,20 @@ fn normalize_non_empty_trimmed(raw: Option<String>, trim_slash: bool) -> Option<
     .filter(|s| !s.is_empty())
 }
 
+fn update_user_channels(channels: &mut HashMap<String, i64>, user_id: Option<u64>) -> bool {
+    let notif_changed = replace_prefixed_channel(
+        channels,
+        "/notification/",
+        user_id.map(|uid| format!("/notification/{uid}")),
+    );
+    let alert_changed = replace_prefixed_channel(
+        channels,
+        "/notification-alert/",
+        user_id.map(|uid| format!("/notification-alert/{uid}")),
+    );
+    notif_changed || alert_changed
+}
+
 fn apply_command_internal(
     cmd: MessageBusCommand,
     channels: &mut HashMap<String, i64>,
@@ -185,18 +298,9 @@ fn apply_command_internal(
     runtime_config: &mut MessageBusRuntimeConfig,
 ) -> bool {
     match cmd {
-        MessageBusCommand::SetUser(user_id) => {
-            let notif_changed = replace_prefixed_channel(
-                channels,
-                "/notification/",
-                user_id.map(|uid| format!("/notification/{uid}")),
-            );
-            let alert_changed = replace_prefixed_channel(
-                channels,
-                "/notification-alert/",
-                user_id.map(|uid| format!("/notification-alert/{uid}")),
-            );
-            notif_changed || alert_changed
+        MessageBusCommand::SetUser(user_id)
+        | MessageBusCommand::SetUserWithEpoch { user_id, .. } => {
+            update_user_channels(channels, user_id)
         }
         MessageBusCommand::SetTopic(topic_id) => {
             replace_prefixed_channel(channels, "/topic/", topic_id.map(|tid| format!("/topic/{tid}")))
@@ -222,7 +326,8 @@ fn apply_command_internal(
                 normalize_non_empty_trimmed(shared_session_key, false);
             false
         }
-        MessageBusCommand::ResetForSiteSwitch => {
+        MessageBusCommand::ResetForSiteSwitch
+        | MessageBusCommand::SwitchSiteContext { .. } => {
             channels.clear();
             *paused_by_cf = false;
             *runtime_config = MessageBusRuntimeConfig::default();
@@ -277,7 +382,10 @@ fn apply_command_with_delay_and_config(
     wait_until: &mut Option<tokio::time::Instant>,
     runtime_config: &mut MessageBusRuntimeConfig,
 ) {
-    if matches!(cmd, MessageBusCommand::ResetForSiteSwitch) {
+    if matches!(
+        cmd,
+        MessageBusCommand::ResetForSiteSwitch | MessageBusCommand::SwitchSiteContext { .. }
+    ) {
         let _ = apply_command_internal(cmd, channels, paused_by_cf, stopped, runtime_config);
         *wait_until = None;
         return;
@@ -285,11 +393,13 @@ fn apply_command_with_delay_and_config(
     let extra_delay = match &cmd {
         MessageBusCommand::ResumeAfterCf => Some(RESUME_AFTER_CF_DELAY),
         MessageBusCommand::SetUser(_)
+        | MessageBusCommand::SetUserWithEpoch { .. }
         | MessageBusCommand::SetTopic(_)
         | MessageBusCommand::SetChatChannel(_) => Some(CHANNEL_CHANGE_DEBOUNCE),
         MessageBusCommand::Configure { .. }
         | MessageBusCommand::Stop
-        | MessageBusCommand::ResetForSiteSwitch => None,
+        | MessageBusCommand::ResetForSiteSwitch
+        | MessageBusCommand::SwitchSiteContext { .. } => None,
     };
     let changed = apply_command_internal(cmd, channels, paused_by_cf, stopped, runtime_config);
     if !changed {
@@ -350,90 +460,325 @@ pub fn apply_message_bus_events(
     (forwarded, status_advanced)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn dispatch_loop_command(
-    cmd: MessageBusCommand,
+/// 在核验轮询发起快照与当前上下文完全一致后，合并频道游标并为待转发事件写入不可变来源快照；
+/// 若来源站点、用户或世代号已过时，则直接丢弃过期响应而不污染频道游标或投递给 UI。
+pub fn apply_message_bus_events_with_context(
     channels: &mut HashMap<String, i64>,
-    paused_by_cf: &mut bool,
-    stopped: &mut bool,
-    wait_until: &mut Option<tokio::time::Instant>,
-    runtime_config: &mut MessageBusRuntimeConfig,
-    client_id: &mut String,
-    seq: &mut u64,
-    fail_count: &mut u32,
-    consecutive_404: &mut u32,
-) {
-    let is_reset = matches!(cmd, MessageBusCommand::ResetForSiteSwitch);
-    apply_command_with_delay_and_config(
-        cmd,
-        channels,
-        paused_by_cf,
-        stopped,
-        wait_until,
-        runtime_config,
-    );
-    if is_reset {
-        *client_id = generate_client_id();
-        *seq = 0;
-        *fail_count = 0;
-        *consecutive_404 = 0;
+    events: Vec<MessageBusEvent>,
+    poll_ctx: &MessageBusContextSnapshot,
+    current_ctx: &MessageBusContextSnapshot,
+) -> (Vec<MessageBusEvent>, bool) {
+    if !poll_ctx.matches_current(current_ctx) {
+        return (Vec::new(), false);
+    }
+    let (mut forwarded, status_advanced) = apply_message_bus_events(channels, events);
+    for ev in &mut forwarded {
+        ev.site_origin = poll_ctx.site_origin.clone();
+        ev.user_id = poll_ctx.user_id;
+        ev.session_epoch = poll_ctx.session_epoch;
+    }
+    (forwarded, status_advanced)
+}
+
+struct MessageBusLoopState {
+    channels: HashMap<String, i64>,
+    paused_by_cf: bool,
+    stopped: bool,
+    wait_until: Option<tokio::time::Instant>,
+    runtime_config: MessageBusRuntimeConfig,
+    client_id: String,
+    seq: u64,
+    fail_count: u32,
+    consecutive_404: u32,
+    context: MessageBusLoopContext,
+}
+
+impl MessageBusLoopState {
+    fn new(client_id: String, initial_origin: &str) -> Self {
+        Self {
+            channels: HashMap::new(),
+            paused_by_cf: false,
+            stopped: false,
+            wait_until: None,
+            runtime_config: MessageBusRuntimeConfig::default(),
+            client_id,
+            seq: 0,
+            fail_count: 0,
+            consecutive_404: 0,
+            context: MessageBusLoopContext::new(initial_origin),
+        }
+    }
+
+    fn reset_transport_state(&mut self) {
+        self.channels.clear();
+        self.paused_by_cf = false;
+        self.wait_until = None;
+        self.runtime_config = MessageBusRuntimeConfig::default();
+        self.client_id = generate_client_id();
+        self.seq = 0;
+        self.fail_count = 0;
+        self.consecutive_404 = 0;
+    }
+
+    fn sync_origin_if_needed(&mut self, client_origin: Option<&str>) {
+        if self.context.explicit_origin_managed {
+            return;
+        }
+        let Some(raw_origin) = client_origin else {
+            return;
+        };
+        let normalized = normalize_site_origin(raw_origin);
+        if normalized.is_empty() {
+            return;
+        }
+        if self.context.pending_origin_sync {
+            if normalized != self.context.site_origin {
+                self.context.site_origin = normalized;
+            }
+            self.context.pending_origin_sync = false;
+            return;
+        }
+        if normalized != self.context.site_origin {
+            self.context.site_origin = normalized;
+            self.context.site_epoch = self.context.site_epoch.wrapping_add(1);
+            self.context.user_epoch = self.context.user_epoch.wrapping_add(1);
+            self.context.session_epoch = self.context.session_epoch.wrapping_add(1);
+            self.reset_transport_state();
+        }
+    }
+
+    fn dispatch_command(&mut self, cmd: MessageBusCommand, client_origin: Option<&str>) {
+        match cmd {
+            MessageBusCommand::ResetForSiteSwitch => {
+                apply_command_with_delay_and_config(
+                    MessageBusCommand::ResetForSiteSwitch,
+                    &mut self.channels,
+                    &mut self.paused_by_cf,
+                    &mut self.stopped,
+                    &mut self.wait_until,
+                    &mut self.runtime_config,
+                );
+                self.client_id = generate_client_id();
+                self.seq = 0;
+                self.fail_count = 0;
+                self.consecutive_404 = 0;
+                self.context.user_id = None;
+                self.context.site_epoch = self.context.site_epoch.wrapping_add(1);
+                self.context.user_epoch = self.context.user_epoch.wrapping_add(1);
+                self.context.session_epoch = self.context.session_epoch.wrapping_add(1);
+                self.context.explicit_origin_managed = false;
+                self.context.pending_origin_sync = true;
+            }
+            MessageBusCommand::SwitchSiteContext {
+                site_origin,
+                session_epoch,
+            } => {
+                let next_origin = normalize_site_origin(&site_origin);
+                apply_command_with_delay_and_config(
+                    MessageBusCommand::SwitchSiteContext {
+                        site_origin: next_origin.clone(),
+                        session_epoch,
+                    },
+                    &mut self.channels,
+                    &mut self.paused_by_cf,
+                    &mut self.stopped,
+                    &mut self.wait_until,
+                    &mut self.runtime_config,
+                );
+                self.client_id = generate_client_id();
+                self.seq = 0;
+                self.fail_count = 0;
+                self.consecutive_404 = 0;
+                if !next_origin.is_empty() {
+                    self.context.site_origin = next_origin;
+                    self.context.explicit_origin_managed = true;
+                    self.context.pending_origin_sync = false;
+                } else {
+                    self.context.explicit_origin_managed = false;
+                    self.context.pending_origin_sync = true;
+                }
+                self.context.user_id = None;
+                self.context.site_epoch = self.context.site_epoch.wrapping_add(1);
+                self.context.user_epoch = self.context.user_epoch.wrapping_add(1);
+                self.context.session_epoch = if session_epoch != self.context.session_epoch {
+                    session_epoch
+                } else {
+                    self.context.session_epoch.wrapping_add(1)
+                };
+            }
+            MessageBusCommand::SetUserWithEpoch {
+                user_id,
+                site_origin,
+                session_epoch,
+            } => {
+                let next_origin = normalize_site_origin(&site_origin);
+                let origin_changed =
+                    !next_origin.is_empty() && next_origin != self.context.site_origin;
+                if origin_changed {
+                    self.reset_transport_state();
+                    self.context.site_origin = next_origin.clone();
+                    self.context.site_epoch = self.context.site_epoch.wrapping_add(1);
+                }
+                if !next_origin.is_empty() {
+                    self.context.explicit_origin_managed = true;
+                    self.context.pending_origin_sync = false;
+                }
+                if origin_changed
+                    || user_id != self.context.user_id
+                    || session_epoch != self.context.session_epoch
+                {
+                    self.context.user_id = user_id;
+                    self.context.user_epoch = self.context.user_epoch.wrapping_add(1);
+                    self.context.session_epoch = session_epoch;
+                }
+                apply_command_with_delay_and_config(
+                    MessageBusCommand::SetUserWithEpoch {
+                        user_id,
+                        site_origin: next_origin,
+                        session_epoch,
+                    },
+                    &mut self.channels,
+                    &mut self.paused_by_cf,
+                    &mut self.stopped,
+                    &mut self.wait_until,
+                    &mut self.runtime_config,
+                );
+            }
+            MessageBusCommand::SetUser(user_id) => {
+                self.sync_origin_if_needed(client_origin);
+                if user_id != self.context.user_id {
+                    self.context.user_id = user_id;
+                    self.context.user_epoch = self.context.user_epoch.wrapping_add(1);
+                    self.context.session_epoch = self.context.session_epoch.wrapping_add(1);
+                }
+                apply_command_with_delay_and_config(
+                    MessageBusCommand::SetUser(user_id),
+                    &mut self.channels,
+                    &mut self.paused_by_cf,
+                    &mut self.stopped,
+                    &mut self.wait_until,
+                    &mut self.runtime_config,
+                );
+            }
+            other => {
+                self.sync_origin_if_needed(client_origin);
+                apply_command_with_delay_and_config(
+                    other,
+                    &mut self.channels,
+                    &mut self.paused_by_cf,
+                    &mut self.stopped,
+                    &mut self.wait_until,
+                    &mut self.runtime_config,
+                );
+            }
+        }
+    }
+
+    fn process_poll_outcome_if_current(
+        &mut self,
+        outcome: Result<Vec<MessageBusEvent>, DiscourseError>,
+        poll_ctx: &MessageBusLoopContext,
+        event_tx: &futures_mpsc::UnboundedSender<MessageBusEvent>,
+    ) -> Option<Duration> {
+        if !poll_ctx.matches_exact(&self.context) {
+            debug!(
+                poll_origin = %poll_ctx.site_origin,
+                current_origin = %self.context.site_origin,
+                poll_user_id = ?poll_ctx.user_id,
+                current_user_id = ?self.context.user_id,
+                poll_session_epoch = poll_ctx.session_epoch,
+                current_session_epoch = self.context.session_epoch,
+                poll_site_epoch = poll_ctx.site_epoch,
+                current_site_epoch = self.context.site_epoch,
+                poll_user_epoch = poll_ctx.user_epoch,
+                current_user_epoch = self.context.user_epoch,
+                "丢弃切站/切号前发出的过期 MessageBus 轮询响应"
+            );
+            return None;
+        }
+
+        let poll_snapshot = poll_ctx.snapshot();
+        let current_snapshot = self.context.snapshot();
+        match outcome {
+            Ok(events) => {
+                self.fail_count = 0;
+                self.consecutive_404 = 0;
+                let (forwarded, status_advanced) = apply_message_bus_events_with_context(
+                    &mut self.channels,
+                    events,
+                    &poll_snapshot,
+                    &current_snapshot,
+                );
+                let got_data = !forwarded.is_empty();
+                for ev in forwarded {
+                    let _ = event_tx.unbounded_send(ev);
+                }
+                // 收到业务事件或首次通过 `/__status` 推进基线游标后，2 秒内快速发起带真实游标的长轮询
+                Some(compute_poll_delay(got_data || status_advanced, 0, None))
+            }
+            Err(DiscourseError::CfChallenge { status, .. }) => {
+                warn!(status, "MessageBus 命中 Cloudflare 验证，已静默暂停等待过盾");
+                self.paused_by_cf = true;
+                None
+            }
+            Err(DiscourseError::Unauthorized) => {
+                debug!("MessageBus 收到 401，已移除通知频道订阅");
+                self.channels.retain(|ch, _| {
+                    !ch.starts_with("/notification/") && !ch.starts_with("/notification-alert/")
+                });
+                self.fail_count = 0;
+                self.consecutive_404 = 0;
+                Some(DEFAULT_POLL_INTERVAL)
+            }
+            Err(DiscourseError::RateLimited { retry_after_secs }) => {
+                self.consecutive_404 = 0;
+                self.fail_count = self.fail_count.saturating_add(1);
+                Some(compute_poll_delay(false, self.fail_count, retry_after_secs))
+            }
+            Err(DiscourseError::HttpStatus { status: 404, .. }) => Some(on_not_found_delay(
+                &mut self.fail_count,
+                &mut self.consecutive_404,
+                &self.client_id,
+            )),
+            Err(err) => {
+                debug!("MessageBus 轮询暂时失败: {err}");
+                self.consecutive_404 = 0;
+                self.fail_count = self.fail_count.saturating_add(1);
+                Some(compute_poll_delay(false, self.fail_count, None))
+            }
+        }
     }
 }
 
 async fn run_loop(
-    mut client_id: String,
+    client_id: String,
     client: DiscourseClient,
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<MessageBusCommand>,
     event_tx: futures_mpsc::UnboundedSender<MessageBusEvent>,
 ) {
-    let mut channels: HashMap<String, i64> = HashMap::new();
-    let mut seq = 0u64;
-    let mut fail_count = 0u32;
-    let mut consecutive_404 = 0u32;
-    let mut paused_by_cf = false;
-    let mut stopped = false;
-    let mut wait_until: Option<tokio::time::Instant> = None;
-    let mut runtime_config = MessageBusRuntimeConfig::default();
+    let mut state = MessageBusLoopState::new(client_id, &client.current_origin());
 
-    while !stopped {
+    while !state.stopped {
         while let Ok(cmd) = cmd_rx.try_recv() {
-            dispatch_loop_command(
-                cmd,
-                &mut channels,
-                &mut paused_by_cf,
-                &mut stopped,
-                &mut wait_until,
-                &mut runtime_config,
-                &mut client_id,
-                &mut seq,
-                &mut fail_count,
-                &mut consecutive_404,
-            );
+            let origin = client.current_origin();
+            state.dispatch_command(cmd, Some(&origin));
         }
-        if stopped {
+        if state.stopped {
             break;
         }
 
-        if channels.is_empty() || paused_by_cf {
+        if state.channels.is_empty() || state.paused_by_cf {
             match cmd_rx.recv().await {
-                Some(cmd) => dispatch_loop_command(
-                    cmd,
-                    &mut channels,
-                    &mut paused_by_cf,
-                    &mut stopped,
-                    &mut wait_until,
-                    &mut runtime_config,
-                    &mut client_id,
-                    &mut seq,
-                    &mut fail_count,
-                    &mut consecutive_404,
-                ),
+                Some(cmd) => {
+                    let origin = client.current_origin();
+                    state.dispatch_command(cmd, Some(&origin));
+                }
                 None => break,
             }
             continue;
         }
 
-        if let Some(target) = wait_until {
+        if let Some(target) = state.wait_until {
             let now = tokio::time::Instant::now();
             if target > now {
                 let cmd_fut = pin!(cmd_rx.recv());
@@ -441,42 +786,43 @@ async fn run_loop(
                 match select(cmd_fut, sleep_fut).await {
                     Either::Left((cmd, _)) => {
                         match cmd {
-                            Some(c) => dispatch_loop_command(
-                                c,
-                                &mut channels,
-                                &mut paused_by_cf,
-                                &mut stopped,
-                                &mut wait_until,
-                                &mut runtime_config,
-                                &mut client_id,
-                                &mut seq,
-                                &mut fail_count,
-                                &mut consecutive_404,
-                            ),
-                            None => stopped = true,
+                            Some(c) => {
+                                let origin = client.current_origin();
+                                state.dispatch_command(c, Some(&origin));
+                            }
+                            None => state.stopped = true,
                         }
                         continue;
                     }
                     Either::Right(((), _)) => {
-                        wait_until = None;
+                        state.wait_until = None;
                     }
                 }
             } else {
-                wait_until = None;
+                state.wait_until = None;
             }
         }
 
-        seq = seq.wrapping_add(1);
-        let snapshot: Vec<(String, i64)> = channels.iter().map(|(k, v)| (k.clone(), *v)).collect();
-        let poll_base_owned = runtime_config.long_polling_base_url.clone();
-        let poll_key_owned = runtime_config.shared_session_key.clone();
+        let current_origin = client.current_origin();
+        state.sync_origin_if_needed(Some(&current_origin));
+        if state.channels.is_empty() {
+            continue;
+        }
+
+        state.seq = state.seq.wrapping_add(1);
+        let poll_ctx = state.context.clone();
+        let poll_client = client.pinned_to_current_site();
+        let snapshot: Vec<(String, i64)> =
+            state.channels.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        let poll_base_owned = state.runtime_config.long_polling_base_url.clone();
+        let poll_key_owned = state.runtime_config.shared_session_key.clone();
 
         let selected = {
             let cmd_fut = pin!(cmd_rx.recv());
-            let poll_fut = pin!(client.poll_message_bus_with_config(
-                &client_id,
+            let poll_fut = pin!(poll_client.poll_message_bus_with_config(
+                &state.client_id,
                 &snapshot,
-                seq,
+                state.seq,
                 poll_base_owned.as_deref(),
                 poll_key_owned.as_deref(),
             ));
@@ -488,70 +834,32 @@ async fn run_loop(
         let outcome = match selected {
             Err(cmd) => {
                 match cmd {
-                    Some(c) => dispatch_loop_command(
-                        c,
-                        &mut channels,
-                        &mut paused_by_cf,
-                        &mut stopped,
-                        &mut wait_until,
-                        &mut runtime_config,
-                        &mut client_id,
-                        &mut seq,
-                        &mut fail_count,
-                        &mut consecutive_404,
-                    ),
-                    None => stopped = true,
+                    Some(c) => {
+                        let origin = client.current_origin();
+                        state.dispatch_command(c, Some(&origin));
+                    }
+                    None => state.stopped = true,
                 }
                 continue;
             }
             Ok(res) => res,
         };
 
-        let delay = match outcome {
-            Ok(events) => {
-                fail_count = 0;
-                consecutive_404 = 0;
-                let (forwarded, status_advanced) =
-                    apply_message_bus_events(&mut channels, events);
-                let got_data = !forwarded.is_empty();
-                for ev in forwarded {
-                    let _ = event_tx.unbounded_send(ev);
-                }
-                // 收到业务事件或首次通过 `/__status` 推进基线游标后，2 秒内快速发起带真实游标的长轮询
-                compute_poll_delay(got_data || status_advanced, 0, None)
-            }
-            Err(DiscourseError::CfChallenge { status, .. }) => {
-                warn!(status, "MessageBus 命中 Cloudflare 验证，已静默暂停等待过盾");
-                paused_by_cf = true;
-                continue;
-            }
-            Err(DiscourseError::Unauthorized) => {
-                debug!("MessageBus 收到 401，已移除通知频道订阅");
-                channels.retain(|ch, _| {
-                    !ch.starts_with("/notification/") && !ch.starts_with("/notification-alert/")
-                });
-                fail_count = 0;
-                consecutive_404 = 0;
-                DEFAULT_POLL_INTERVAL
-            }
-            Err(DiscourseError::RateLimited { retry_after_secs }) => {
-                consecutive_404 = 0;
-                fail_count = fail_count.saturating_add(1);
-                compute_poll_delay(false, fail_count, retry_after_secs)
-            }
-            Err(DiscourseError::HttpStatus { status: 404, .. }) => {
-                on_not_found_delay(&mut fail_count, &mut consecutive_404, &client_id)
-            }
-            Err(err) => {
-                debug!("MessageBus 轮询暂时失败: {err}");
-                consecutive_404 = 0;
-                fail_count = fail_count.saturating_add(1);
-                compute_poll_delay(false, fail_count, None)
-            }
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            let origin = client.current_origin();
+            state.dispatch_command(cmd, Some(&origin));
+        }
+        if state.stopped {
+            break;
+        }
+
+        let Some(delay) = state.process_poll_outcome_if_current(outcome, &poll_ctx, &event_tx)
+        else {
+            continue;
         };
 
         let next_at = tokio::time::Instant::now() + delay;
-        wait_until = Some(match wait_until {
+        state.wait_until = Some(match state.wait_until {
             Some(prev) if prev > next_at => prev,
             _ => next_at,
         });
@@ -835,6 +1143,7 @@ mod tests {
                 "/topic/100": "not-a-number",
                 "/unrelated": 999,
             }),
+            ..Default::default()
         }];
         let (forwarded, status_advanced) =
             apply_message_bus_events(&mut channels, invalid_status);
@@ -853,6 +1162,7 @@ mod tests {
                 "/topic/100": " 77 ",
                 "/unrelated": "500",
             }),
+            ..Default::default()
         }];
         let (forwarded, status_advanced) = apply_message_bus_events(&mut channels, valid_status);
         assert!(forwarded.is_empty());
@@ -869,6 +1179,7 @@ mod tests {
                 "/notification/42": "-1",
                 "/topic/100": 88.5,
             }),
+            ..Default::default()
         }];
         let (forwarded, status_advanced) = apply_message_bus_events(&mut channels, more_invalid);
         assert!(forwarded.is_empty());
@@ -881,68 +1192,305 @@ mod tests {
     fn reset_for_site_switch_clears_paired_notification_channels_and_state() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
-            let mut channels = HashMap::new();
-            let mut paused = false;
-            let mut stopped = false;
-            let mut wait_until = Some(tokio::time::Instant::now() + Duration::from_secs(30));
-            let mut runtime_config = MessageBusRuntimeConfig {
+            let mut state = MessageBusLoopState::new(
+                "0123456789abcdef0123456789abcdef".to_string(),
+                "https://linux.do",
+            );
+            state.wait_until = Some(tokio::time::Instant::now() + Duration::from_secs(30));
+            state.runtime_config = MessageBusRuntimeConfig {
                 long_polling_base_url: Some("https://poll.linux.do".to_string()),
                 shared_session_key: Some("sess-key".to_string()),
             };
-            let mut client_id = "0123456789abcdef0123456789abcdef".to_string();
-            let mut seq = 9_u64;
-            let mut fail_count = 3_u32;
-            let mut consecutive_404 = 1_u32;
+            state.seq = 9;
+            state.fail_count = 3;
+            state.consecutive_404 = 1;
 
-            dispatch_loop_command(
-                MessageBusCommand::SetUser(Some(77)),
-                &mut channels,
-                &mut paused,
-                &mut stopped,
-                &mut wait_until,
-                &mut runtime_config,
-                &mut client_id,
-                &mut seq,
-                &mut fail_count,
-                &mut consecutive_404,
-            );
-            dispatch_loop_command(
-                MessageBusCommand::SetTopic(Some(500)),
-                &mut channels,
-                &mut paused,
-                &mut stopped,
-                &mut wait_until,
-                &mut runtime_config,
-                &mut client_id,
-                &mut seq,
-                &mut fail_count,
-                &mut consecutive_404,
-            );
-            assert_eq!(channels.get("/notification/77"), Some(&-1));
-            assert_eq!(channels.get("/notification-alert/77"), Some(&-1));
-            assert_eq!(channels.get("/topic/500"), Some(&-1));
+            state.dispatch_command(MessageBusCommand::SetUser(Some(77)), None);
+            state.dispatch_command(MessageBusCommand::SetTopic(Some(500)), None);
+            assert_eq!(state.channels.get("/notification/77"), Some(&-1));
+            assert_eq!(state.channels.get("/notification-alert/77"), Some(&-1));
+            assert_eq!(state.channels.get("/topic/500"), Some(&-1));
 
-            paused = true;
-            dispatch_loop_command(
-                MessageBusCommand::ResetForSiteSwitch,
+            state.paused_by_cf = true;
+            state.dispatch_command(MessageBusCommand::ResetForSiteSwitch, None);
+            assert!(state.channels.is_empty());
+            assert!(!state.paused_by_cf);
+            assert_eq!(state.wait_until, None);
+            assert_eq!(state.runtime_config, MessageBusRuntimeConfig::default());
+            assert_eq!(state.seq, 0);
+            assert_eq!(state.fail_count, 0);
+            assert_eq!(state.consecutive_404, 0);
+            assert_ne!(state.client_id, "0123456789abcdef0123456789abcdef");
+        });
+    }
+
+    #[test]
+    fn context_snapshot_filtering_drops_stale_cross_site_and_user_epoch_events() {
+        let mut channels = HashMap::from([("/notification/42".to_string(), 10_i64)]);
+        let live_ctx = MessageBusContextSnapshot {
+            site_origin: "https://idcflare.com".to_string(),
+            user_id: Some(42),
+            session_epoch: 2,
+        };
+        let stale_site = MessageBusContextSnapshot {
+            site_origin: "https://linux.do".to_string(),
+            user_id: Some(42),
+            session_epoch: 2,
+        };
+        let stale_user = MessageBusContextSnapshot {
+            site_origin: "https://idcflare.com".to_string(),
+            user_id: Some(84),
+            session_epoch: 2,
+        };
+        let stale_epoch = MessageBusContextSnapshot {
+            site_origin: "https://idcflare.com".to_string(),
+            user_id: Some(42),
+            session_epoch: 1,
+        };
+
+        let sample_events = vec![
+            MessageBusEvent {
+                channel: "/__status".to_string(),
+                message_id: 0,
+                data: serde_json::json!({"/notification/42": 99}),
+                ..Default::default()
+            },
+            MessageBusEvent {
+                channel: "/notification/42".to_string(),
+                message_id: 100,
+                data: serde_json::json!({"unread_notifications": 5}),
+                ..Default::default()
+            },
+        ];
+
+        for stale in [stale_site, stale_user, stale_epoch] {
+            let (forwarded, advanced) = apply_message_bus_events_with_context(
                 &mut channels,
-                &mut paused,
-                &mut stopped,
-                &mut wait_until,
-                &mut runtime_config,
-                &mut client_id,
-                &mut seq,
-                &mut fail_count,
-                &mut consecutive_404,
+                sample_events.clone(),
+                &stale,
+                &live_ctx,
             );
-            assert!(channels.is_empty());
-            assert!(!paused);
-            assert_eq!(wait_until, None);
-            assert_eq!(runtime_config, MessageBusRuntimeConfig::default());
-            assert_eq!(seq, 0);
-            assert_eq!(fail_count, 0);
-            assert_eq!(consecutive_404, 0);
-            assert_ne!(client_id, "0123456789abcdef0123456789abcdef");
+            assert!(forwarded.is_empty());
+            assert!(!advanced);
+            assert_eq!(channels.get("/notification/42"), Some(&10));
+        }
+
+        let (forwarded, advanced) = apply_message_bus_events_with_context(
+            &mut channels,
+            sample_events,
+            &live_ctx,
+            &live_ctx,
+        );
+        assert!(advanced);
+        assert_eq!(forwarded.len(), 1);
+        assert_eq!(forwarded[0].site_origin, "https://idcflare.com");
+        assert_eq!(forwarded[0].user_id, Some(42));
+        assert_eq!(forwarded[0].session_epoch, 2);
+        assert_eq!(channels.get("/notification/42"), Some(&100));
+    }
+
+    #[test]
+    fn switch_site_context_and_set_user_with_epoch_enforce_monotonic_epochs_and_drop_stale_outcomes()
+    {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let mut state = MessageBusLoopState::new(
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                "https://linux.do",
+            );
+            state.seq = 3;
+
+            // 1. 站点 A 设置用户 42，epoch=1
+            state.dispatch_command(
+                MessageBusCommand::SetUserWithEpoch {
+                    user_id: Some(42),
+                    site_origin: "https://linux.do/".to_string(),
+                    session_epoch: 1,
+                },
+                Some("https://linux.do"),
+            );
+            state.channels.insert("/notification/42".to_string(), 50);
+            let poll_ctx_site_a = state.context.clone();
+            assert_eq!(poll_ctx_site_a.site_origin, "https://linux.do");
+            assert_eq!(poll_ctx_site_a.user_id, Some(42));
+            assert_eq!(poll_ctx_site_a.session_epoch, 1);
+
+            // 2. 即使未先显式调用 SwitchSiteContext，直接切站但同 UID=42 也必须清空旧游标并推进 site_epoch/user_epoch
+            state.dispatch_command(
+                MessageBusCommand::SetUserWithEpoch {
+                    user_id: Some(42),
+                    site_origin: "https://idcflare.com".to_string(),
+                    session_epoch: 2,
+                },
+                Some("https://linux.do"),
+            );
+            assert_eq!(state.context.site_origin, "https://idcflare.com");
+            assert_eq!(state.context.session_epoch, 2);
+            assert_eq!(state.context.site_epoch, 1);
+            assert_eq!(state.context.user_epoch, 2);
+            assert_eq!(state.channels.get("/notification/42"), Some(&-1));
+
+            // 3. 站点 A 在途旧轮询返回（包括错误态如 401/CF）必须直接丢弃，不得污染当前站点 B 的状态与队列
+            let (event_tx, mut event_rx) = futures_mpsc::unbounded();
+            let stale_ok = state.process_poll_outcome_if_current(
+                Ok(vec![MessageBusEvent {
+                    channel: "/notification/42".to_string(),
+                    message_id: 51,
+                    data: serde_json::json!({"unread_notifications": 99}),
+                    ..Default::default()
+                }]),
+                &poll_ctx_site_a,
+                &event_tx,
+            );
+            assert!(stale_ok.is_none());
+            assert_eq!(state.channels.get("/notification/42"), Some(&-1));
+            assert!(event_rx.try_recv().is_err());
+
+            let stale_401 = state.process_poll_outcome_if_current(
+                Err(DiscourseError::Unauthorized),
+                &poll_ctx_site_a,
+                &event_tx,
+            );
+            assert!(stale_401.is_none());
+            assert!(state.channels.contains_key("/notification/42"));
+
+            // 4. SwitchSiteContext 原子重置并切回站点 A 时（ABA 场景），旧 poll_ctx_site_a 仍因 epoch 不同被拦截
+            state.dispatch_command(
+                MessageBusCommand::SwitchSiteContext {
+                    site_origin: "https://linux.do".to_string(),
+                    session_epoch: 1,
+                },
+                Some("https://linux.do"),
+            );
+            assert_eq!(state.context.site_epoch, 2);
+            assert_eq!(state.context.user_id, None);
+            let stale_aba = state.process_poll_outcome_if_current(
+                Ok(vec![MessageBusEvent {
+                    channel: "/notification/42".to_string(),
+                    message_id: 52,
+                    data: serde_json::json!({"unread_notifications": 88}),
+                    ..Default::default()
+                }]),
+                &poll_ctx_site_a,
+                &event_tx,
+            );
+            assert!(stale_aba.is_none());
+        });
+    }
+
+    #[test]
+    fn spawn_message_bus_stamps_events_and_filters_stale_cross_site_same_uid_polls() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use futures::StreamExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let poll_hits = Arc::new(AtomicUsize::new(0));
+            let poll_hits_c = Arc::clone(&poll_hits);
+            let (first_inflight_tx, first_inflight_rx) = tokio::sync::oneshot::channel::<()>();
+            let first_inflight_tx = Arc::new(std::sync::Mutex::new(Some(first_inflight_tx)));
+            let (second_inflight_tx, second_inflight_rx) = tokio::sync::oneshot::channel::<()>();
+            let second_inflight_tx = Arc::new(std::sync::Mutex::new(Some(second_inflight_tx)));
+
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let idx = poll_hits_c.fetch_add(1, Ordering::SeqCst);
+                    let tx1 = Arc::clone(&first_inflight_tx);
+                    let tx2 = Arc::clone(&second_inflight_tx);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf).await;
+                        let body = match idx {
+                            0 => {
+                                if let Ok(mut guard) = tx1.lock()
+                                    && let Some(tx) = guard.take()
+                                {
+                                    let _ = tx.send(());
+                                }
+                                tokio::time::sleep(Duration::from_millis(120)).await;
+                                r#"[{"channel":"/notification/42","message_id":10,"data":{"unread_notifications":99}}]"#
+                            }
+                            1 => {
+                                r#"[{"channel":"/notification/42","message_id":20,"data":{"unread_notifications":3}}]"#
+                            }
+                            2 => {
+                                if let Ok(mut guard) = tx2.lock()
+                                    && let Some(tx) = guard.take()
+                                {
+                                    let _ = tx.send(());
+                                }
+                                tokio::time::sleep(Duration::from_millis(120)).await;
+                                r#"[{"channel":"/notification/42","message_id":21,"data":{"unread_notifications":77}}]"#
+                            }
+                            _ => {
+                                r#"[{"channel":"/notification/88","message_id":30,"data":{"unread_notifications":5}}]"#
+                            }
+                        };
+                        let raw = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(raw.as_bytes()).await;
+                    });
+                }
+            });
+
+            let base = format!("http://127.0.0.1:{port}");
+            let client = DiscourseClient::new(&base).unwrap();
+            let (handle, mut event_rx) = spawn_message_bus(&rt, client);
+
+            // 1. 站点 A + UID 42（epoch=1）发起首轮轮询
+            handle.set_user_with_epoch(Some(42), "https://site-a.example", 1);
+            tokio::time::timeout(Duration::from_secs(5), first_inflight_rx)
+                .await
+                .expect("首轮轮询应启动")
+                .unwrap();
+
+            // 2. 在首轮轮询挂起期间切换到站点 B + 同数值 UID 42（epoch=2）
+            handle.switch_site_context("https://site-b.example", 2);
+            handle.set_user_with_epoch(Some(42), "https://site-b.example", 2);
+
+            let ev_site_b = tokio::time::timeout(Duration::from_secs(5), event_rx.next())
+                .await
+                .expect("应收到站点 B 事件")
+                .unwrap();
+            assert_eq!(ev_site_b.channel, "/notification/42");
+            assert_eq!(ev_site_b.message_id, 20);
+            assert_eq!(ev_site_b.data["unread_notifications"], 3);
+            assert_eq!(ev_site_b.site_origin, "https://site-b.example");
+            assert_eq!(ev_site_b.user_id, Some(42));
+            assert_eq!(ev_site_b.session_epoch, 2);
+
+            // 3. 在站点 B 下一轮（UID 42, epoch=2）在途期间同站切号至 UID 88（epoch=3）
+            tokio::time::timeout(Duration::from_secs(5), second_inflight_rx)
+                .await
+                .expect("第三轮轮询应启动")
+                .unwrap();
+            handle.set_user_with_epoch(Some(88), "https://site-b.example", 3);
+
+            let ev_user_88 = tokio::time::timeout(Duration::from_secs(6), event_rx.next())
+                .await
+                .expect("应收到新账号 UID 88 事件")
+                .unwrap();
+            assert_eq!(ev_user_88.channel, "/notification/88");
+            assert_eq!(ev_user_88.message_id, 30);
+            assert_eq!(ev_user_88.data["unread_notifications"], 5);
+            assert_eq!(ev_user_88.site_origin, "https://site-b.example");
+            assert_eq!(ev_user_88.user_id, Some(88));
+            assert_eq!(ev_user_88.session_epoch, 3);
+
+            handle.stop();
+            server.abort();
         });
     }
 }

@@ -70,8 +70,8 @@ impl DiscourseError {
 
     /// 返回该错误在写操作场景下是否属于「已发出但结果未知」。
     ///
-    /// - 发送前失败（连接/DNS/TLS/构造失败）、明确业务拒绝（4xx/3xx/429/401/CF 挑战）返回 `false`；
-    /// - 发出后结果未知（`send()`/`resp.text()` 超时或中断、`502`/`503`/`504`、`2xx` 但响应体反序列化失败）返回 `true`。
+    /// - 发送前失败（连接/DNS/TLS/构造失败、写前预检降级）、明确业务拒绝（4xx/3xx/429/401/CF 挑战）返回 `false`；
+    /// - 发出后结果未知（`send()`/`resp.text()` 超时或中断、未证明业务拒绝的 `500..=599`、`2xx` 但响应体反序列化失败）返回 `true`。
     pub fn is_write_outcome_uncertain(&self) -> bool {
         matches!(
             self,
@@ -79,7 +79,7 @@ impl DiscourseError {
                 stage: TransportStage::PostSend,
                 ..
             } | Self::HttpStatus {
-                status: 502..=504,
+                status: 500..=599,
                 ..
             } | Self::ResponseParse { .. }
         )
@@ -124,16 +124,16 @@ mod tests {
         assert!(!post_send_reset.is_timeout());
         assert!(post_send_reset.is_write_outcome_uncertain());
 
-        for status in [502_u16, 503, 504] {
+        for status in [500_u16, 501, 502, 503, 504, 599] {
             let err = DiscourseError::HttpStatus {
                 status,
-                body_preview: "gateway error".into(),
+                body_preview: "server or gateway error".into(),
             };
             assert!(!err.is_timeout());
             assert!(err.is_write_outcome_uncertain());
         }
 
-        for status in [302_u16, 400, 403, 404, 422, 500] {
+        for status in [302_u16, 400, 403, 404, 422] {
             let err = DiscourseError::HttpStatus {
                 status,
                 body_preview: "rejected".into(),
