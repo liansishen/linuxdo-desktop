@@ -40,6 +40,9 @@ pub enum StartMenuShortcutDecision {
     Create,
     /// 目标快捷方式缺失/失效/AUMID 或 stub ToastActivatorCLSID 不一致/或由可接管的便携副本切换而来，需更新。
     Update,
+    /// 现有快捷方式指向仍有效的安装版可执行文件，但仅缺少或不匹配 AUMID / ToastActivatorCLSID；
+    /// 当前运行便携版时应原地保留原目标路径，仅补写或修正属性存储。
+    UpdatePropertiesInPlace,
     /// 已指向有效可执行文件且 AUMID 与 stub CLSID 均合规（或为有效的安装版目录且当前运行便携版），保留现有不争抢。
     KeepExisting,
 }
@@ -94,7 +97,7 @@ pub fn is_expected_toast_activator_clsid(raw: &str) -> bool {
     !actual.is_empty() && actual.eq_ignore_ascii_case(expected)
 }
 
-/// 根据已有快捷方式状态与安装/便携所有权规则，决策是否需要创建、更新或保留开始菜单快捷方式。
+/// 根据已有快捷方式状态与安装/便携所有权规则，决策是否需要创建、更新、原地修补属性或保留开始菜单快捷方式。
 pub fn decide_start_menu_shortcut_action(
     existing: Option<&StartMenuShortcutMetadata>,
     current_exe: &Path,
@@ -106,6 +109,13 @@ pub fn decide_start_menu_shortcut_action(
         return StartMenuShortcutDecision::Create;
     };
 
+    let Some(existing_target) = meta.target_path.as_deref() else {
+        return StartMenuShortcutDecision::Update;
+    };
+    if !existing_target_exists {
+        return StartMenuShortcutDecision::Update;
+    }
+
     let aumid_matches = meta
         .app_user_model_id
         .as_deref()
@@ -114,25 +124,23 @@ pub fn decide_start_menu_shortcut_action(
         .toast_activator_clsid
         .as_deref()
         .is_some_and(is_expected_toast_activator_clsid);
-    if !aumid_matches || !clsid_matches {
-        return StartMenuShortcutDecision::Update;
-    }
-
-    let Some(existing_target) = meta.target_path.as_deref() else {
-        return StartMenuShortcutDecision::Update;
-    };
-    if !existing_target_exists {
-        return StartMenuShortcutDecision::Update;
-    }
 
     if paths_equivalent(existing_target, current_exe) {
-        return StartMenuShortcutDecision::KeepExisting;
+        return if aumid_matches && clsid_matches {
+            StartMenuShortcutDecision::KeepExisting
+        } else {
+            StartMenuShortcutDecision::Update
+        };
     }
 
-    // 若现有快捷方式已指向健康有效的安装版目录且 AUMID/CLSID 均合规，便携版避免无谓争抢覆盖；
-    // 若当前运行的是安装版，或现有目标只是旧便携副本，则允许规范化更新为当前可执行文件。
+    // 先判断原目标归属：若现有快捷方式指向仍有效的安装版目录且当前运行便携版，
+    // 合规时保持不争抢，缺损 AUMID/CLSID 时原地保留原安装版目标并仅修补属性，严禁改指便携路径。
     if existing_target_is_installed && !current_exe_is_installed {
-        StartMenuShortcutDecision::KeepExisting
+        if aumid_matches && clsid_matches {
+            StartMenuShortcutDecision::KeepExisting
+        } else {
+            StartMenuShortcutDecision::UpdatePropertiesInPlace
+        }
     } else {
         StartMenuShortcutDecision::Update
     }
@@ -395,7 +403,7 @@ mod windows_impl {
     use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-        CoTaskMemAlloc, CoTaskMemFree, CoUninitialize, IPersistFile, STGM_READ,
+        CoTaskMemAlloc, CoTaskMemFree, CoUninitialize, IPersistFile, STGM_READ, STGM_READWRITE,
     };
     use windows::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD,
@@ -725,6 +733,27 @@ mod windows_impl {
         }))
     }
 
+    fn set_shortcut_aumid_and_clsid(shell_link: &IShellLinkW) -> Result<()> {
+        let prop_store: IPropertyStore = shell_link
+            .cast()
+            .map_err(|e| anyhow!("获取快捷方式 IPropertyStore 接口失败: {e}"))?;
+        let aumid_prop = OwnedPropVariant::from_str(APP_USER_MODEL_ID)?;
+        let clsid_prop = OwnedPropVariant::from_guid(&TOAST_ACTIVATOR_GUID)?;
+        // SAFETY: 写入合法 `System.AppUserModel.ID` 与固定 stub `System.AppUserModel.ToastActivatorCLSID` 并提交属性存储。
+        unsafe {
+            prop_store
+                .SetValue(&PKEY_AppUserModel_ID, &aumid_prop.0)
+                .map_err(|e| anyhow!("写入快捷方式 AUMID 属性失败: {e}"))?;
+            prop_store
+                .SetValue(&PKEY_AppUserModel_ToastActivatorCLSID, &clsid_prop.0)
+                .map_err(|e| anyhow!("写入快捷方式 ToastActivatorCLSID 属性失败: {e}"))?;
+            prop_store
+                .Commit()
+                .map_err(|e| anyhow!("提交快捷方式属性存储失败: {e}"))?;
+        }
+        Ok(())
+    }
+
     fn write_shortcut_at(shortcut_path: &Path, exe_path: &Path) -> Result<()> {
         if let Some(parent) = shortcut_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -757,23 +786,7 @@ mod windows_impl {
             }
         }
 
-        let prop_store: IPropertyStore = shell_link
-            .cast()
-            .map_err(|e| anyhow!("获取快捷方式 IPropertyStore 接口失败: {e}"))?;
-        let aumid_prop = OwnedPropVariant::from_str(APP_USER_MODEL_ID)?;
-        let clsid_prop = OwnedPropVariant::from_guid(&TOAST_ACTIVATOR_GUID)?;
-        // SAFETY: 写入合法 `System.AppUserModel.ID` 与固定 stub `System.AppUserModel.ToastActivatorCLSID` 并提交属性存储。
-        unsafe {
-            prop_store
-                .SetValue(&PKEY_AppUserModel_ID, &aumid_prop.0)
-                .map_err(|e| anyhow!("写入快捷方式 AUMID 属性失败: {e}"))?;
-            prop_store
-                .SetValue(&PKEY_AppUserModel_ToastActivatorCLSID, &clsid_prop.0)
-                .map_err(|e| anyhow!("写入快捷方式 ToastActivatorCLSID 属性失败: {e}"))?;
-            prop_store
-                .Commit()
-                .map_err(|e| anyhow!("提交快捷方式属性存储失败: {e}"))?;
-        }
+        set_shortcut_aumid_and_clsid(&shell_link)?;
 
         let persist: IPersistFile = shell_link
             .cast()
@@ -783,6 +796,80 @@ mod windows_impl {
         unsafe { persist.Save(PCWSTR(lnk_w.as_ptr()), true) }
             .map_err(|e| anyhow!("保存开始菜单快捷方式失败: {e}"))?;
 
+        Ok(())
+    }
+
+    fn repair_shortcut_properties_in_place(shortcut_path: &Path) -> Result<()> {
+        let _com = ComInitGuard::init()?;
+
+        // SAFETY: `ShellLink` 为标准 Windows 外壳 COM 类；当前线程已初始化 COM。
+        let shell_link: IShellLinkW =
+            unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }
+                .map_err(|e| anyhow!("创建 ShellLink COM 实例失败: {e}"))?;
+        let persist: IPersistFile = shell_link
+            .cast()
+            .map_err(|e| anyhow!("获取 IPersistFile 接口失败: {e}"))?;
+        let lnk_w = to_wide_null(&shortcut_path.to_string_lossy());
+        // SAFETY: 以读写模式加载既有 `.lnk`，保留原有 TargetPath/图标/工作目录，仅修补属性存储。
+        unsafe { persist.Load(PCWSTR(lnk_w.as_ptr()), STGM_READWRITE) }
+            .map_err(|e| anyhow!("加载待修补属性的开始菜单快捷方式失败: {e}"))?;
+
+        set_shortcut_aumid_and_clsid(&shell_link)?;
+
+        // SAFETY: 原地保存修补后的快捷方式文件。
+        unsafe { persist.Save(PCWSTR(lnk_w.as_ptr()), true) }
+            .map_err(|e| anyhow!("保存原地修补后的开始菜单快捷方式失败: {e}"))?;
+
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn write_legacy_shortcut_for_test(
+        shortcut_path: &Path,
+        exe_path: &Path,
+        aumid: Option<&str>,
+        clsid: Option<GUID>,
+    ) -> Result<()> {
+        if let Some(parent) = shortcut_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let _com = ComInitGuard::init()?;
+        let shell_link: IShellLinkW =
+            unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }
+                .map_err(|e| anyhow!("创建测试 ShellLink COM 实例失败: {e}"))?;
+
+        let exe_w = to_wide_null(&exe_path.to_string_lossy());
+        let desc_w = to_wide_null(APP_DISPLAY_NAME);
+        unsafe {
+            shell_link.SetPath(PCWSTR(exe_w.as_ptr()))?;
+            shell_link.SetIconLocation(PCWSTR(exe_w.as_ptr()), 0)?;
+            shell_link.SetDescription(PCWSTR(desc_w.as_ptr()))?;
+            if let Some(work_dir) = exe_path.parent() {
+                let dir_w = to_wide_null(&work_dir.to_string_lossy());
+                shell_link.SetWorkingDirectory(PCWSTR(dir_w.as_ptr()))?;
+            }
+        }
+
+        let prop_store: IPropertyStore = shell_link.cast()?;
+        if let Some(id) = aumid {
+            let aumid_prop = OwnedPropVariant::from_str(id)?;
+            unsafe {
+                prop_store.SetValue(&PKEY_AppUserModel_ID, &aumid_prop.0)?;
+            }
+        }
+        if let Some(guid) = clsid {
+            let clsid_prop = OwnedPropVariant::from_guid(&guid)?;
+            unsafe {
+                prop_store.SetValue(&PKEY_AppUserModel_ToastActivatorCLSID, &clsid_prop.0)?;
+            }
+        }
+        unsafe {
+            prop_store.Commit()?;
+        }
+
+        let persist: IPersistFile = shell_link.cast()?;
+        let lnk_w = to_wide_null(&shortcut_path.to_string_lossy());
+        unsafe { persist.Save(PCWSTR(lnk_w.as_ptr()), true) }?;
         Ok(())
     }
 
@@ -817,6 +904,10 @@ mod windows_impl {
             }
             StartMenuShortcutDecision::Update => {
                 write_shortcut_at(shortcut_path, exe_path)?;
+                Ok(StartMenuShortcutAction::Updated)
+            }
+            StartMenuShortcutDecision::UpdatePropertiesInPlace => {
+                repair_shortcut_properties_in_place(shortcut_path)?;
                 Ok(StartMenuShortcutAction::Updated)
             }
             StartMenuShortcutDecision::KeepExisting => Ok(StartMenuShortcutAction::KeptExisting),
@@ -1138,6 +1229,153 @@ mod tests {
             ),
             StartMenuShortcutDecision::Update
         );
+
+        // 7. 有效安装版 .lnk 缺或不匹配 ToastActivatorCLSID/AUMID，当前运行便携版 -> 必须原地修补属性而不覆盖目标
+        let installed_missing_clsid = StartMenuShortcutMetadata {
+            target_path: Some(installed_exe.to_path_buf()),
+            app_user_model_id: Some(APP_USER_MODEL_ID.to_string()),
+            toast_activator_clsid: None,
+        };
+        assert_eq!(
+            decide_start_menu_shortcut_action(
+                Some(&installed_missing_clsid),
+                portable_exe,
+                true,
+                true,
+                false
+            ),
+            StartMenuShortcutDecision::UpdatePropertiesInPlace
+        );
+
+        let installed_wrong_clsid = StartMenuShortcutMetadata {
+            target_path: Some(installed_exe.to_path_buf()),
+            app_user_model_id: Some(APP_USER_MODEL_ID.to_string()),
+            toast_activator_clsid: Some("{11111111-1111-1111-1111-111111111111}".to_string()),
+        };
+        assert_eq!(
+            decide_start_menu_shortcut_action(
+                Some(&installed_wrong_clsid),
+                portable_exe,
+                true,
+                true,
+                false
+            ),
+            StartMenuShortcutDecision::UpdatePropertiesInPlace
+        );
+
+        // 若安装版自身升级或同目录修复缺 CLSID，则走 Update（目标仍为安装版）
+        assert_eq!(
+            decide_start_menu_shortcut_action(
+                Some(&installed_missing_clsid),
+                installed_exe,
+                true,
+                true,
+                true
+            ),
+            StartMenuShortcutDecision::Update
+        );
+
+        // 若旧安装版已失效断链且缺 CLSID，便携版接管修复为自身
+        assert_eq!(
+            decide_start_menu_shortcut_action(
+                Some(&installed_missing_clsid),
+                portable_exe,
+                false,
+                false,
+                false
+            ),
+            StartMenuShortcutDecision::Update
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_portable_repairs_clsid_in_place_without_overwriting_installed_target() {
+        let base_dir =
+            crate::paths::app_data_dir().join(format!("test-lnk-inplace-{}", uuid::Uuid::new_v4()));
+        let lnk_path = base_dir.join("Programs").join("Linux.do Desktop.lnk");
+        let installed_dir = base_dir.join("InstalledApp");
+        let portable_dir = base_dir.join("PortableApp");
+        std::fs::create_dir_all(&installed_dir).unwrap();
+        std::fs::create_dir_all(&portable_dir).unwrap();
+
+        let installed_exe = installed_dir.join("linuxdo-desktop.exe");
+        let uninstaller = installed_dir.join("unins000.exe");
+        let portable_exe = portable_dir.join("linuxdo-desktop.exe");
+        std::fs::write(&installed_exe, b"stub-installed").unwrap();
+        std::fs::write(&uninstaller, b"stub-unins").unwrap();
+        std::fs::write(&portable_exe, b"stub-portable").unwrap();
+
+        // 1. 构造只带 AUMID、缺少 ToastActivatorCLSID 的旧安装版快捷方式
+        super::windows_impl::write_legacy_shortcut_for_test(
+            &lnk_path,
+            &installed_exe,
+            Some(APP_USER_MODEL_ID),
+            None,
+        )
+        .expect("写入旧版安装快捷方式不应失败");
+
+        let before = read_start_menu_shortcut_metadata(&lnk_path).unwrap().unwrap();
+        assert!(before.toast_activator_clsid.is_none());
+        assert!(
+            before
+                .target_path
+                .as_deref()
+                .is_some_and(|p| super::paths_equivalent(p, &installed_exe))
+        );
+
+        // 2. 便携版运行并检查快捷方式：必须原地补写 CLSID 并保留安装版 TargetPath
+        let action = ensure_start_menu_shortcut_at(&lnk_path, &portable_exe)
+            .expect("便携版原地补写快捷方式 CLSID 不应失败");
+        assert_eq!(action, StartMenuShortcutAction::Updated);
+
+        let after = read_start_menu_shortcut_metadata(&lnk_path).unwrap().unwrap();
+        assert_eq!(after.app_user_model_id.as_deref(), Some(APP_USER_MODEL_ID));
+        assert_eq!(
+            after.toast_activator_clsid.as_deref(),
+            Some(TOAST_ACTIVATOR_CLSID)
+        );
+        assert!(
+            after
+                .target_path
+                .as_deref()
+                .is_some_and(|p| super::paths_equivalent(p, &installed_exe)),
+            "便携版补写 CLSID 时严禁把有效安装版目标覆写成便携 EXE，实际目标: {:?}",
+            after.target_path
+        );
+
+        // 3. 再次由便携版触发必须幂等保留
+        assert_eq!(
+            ensure_start_menu_shortcut_at(&lnk_path, &portable_exe).unwrap(),
+            StartMenuShortcutAction::KeptExisting
+        );
+
+        // 4. 若安装版快捷方式携带错误 CLSID，便携版同样仅原地修复 CLSID 而不改动目标
+        let wrong_guid = windows_core::GUID::from_u128(0x11111111_2222_3333_4444_555555555555);
+        super::windows_impl::write_legacy_shortcut_for_test(
+            &lnk_path,
+            &installed_exe,
+            Some(APP_USER_MODEL_ID),
+            Some(wrong_guid),
+        )
+        .unwrap();
+        assert_eq!(
+            ensure_start_menu_shortcut_at(&lnk_path, &portable_exe).unwrap(),
+            StartMenuShortcutAction::Updated
+        );
+        let after_fix = read_start_menu_shortcut_metadata(&lnk_path).unwrap().unwrap();
+        assert_eq!(
+            after_fix.toast_activator_clsid.as_deref(),
+            Some(TOAST_ACTIVATOR_CLSID)
+        );
+        assert!(
+            after_fix
+                .target_path
+                .as_deref()
+                .is_some_and(|p| super::paths_equivalent(p, &installed_exe))
+        );
+
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 
     #[cfg(windows)]

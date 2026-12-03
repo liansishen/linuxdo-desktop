@@ -48,8 +48,8 @@ Source: "{#DistDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs cr
 [Icons]
 ; AppUserModelToastActivatorCLSID 须与 crates/core/src/notifications.rs 中的 TOAST_ACTIVATOR_CLSID 严格一致，
 ; 用于 Windows 动作中心留存经典协议激活 Toast；实际点击仍走 XML activationType="protocol"。
-Name: "{autoprograms}\Linux.do Desktop"; Filename: "{app}\{#MyAppExeName}"; AppUserModelID: "LinuxDo.Desktop"; AppUserModelToastActivatorCLSID: "{D4A7C21E-9B45-4F8A-8E13-7B2C9A4F6D18}"
-Name: "{autodesktop}\Linux.do Desktop"; Filename: "{app}\{#MyAppExeName}"; AppUserModelID: "LinuxDo.Desktop"; AppUserModelToastActivatorCLSID: "{D4A7C21E-9B45-4F8A-8E13-7B2C9A4F6D18}"; Tasks: desktopicon
+Name: "{autoprograms}\Linux.do Desktop"; Filename: "{app}\{#MyAppExeName}"; AppUserModelID: "LinuxDo.Desktop"; AppUserModelToastActivatorCLSID: "D4A7C21E-9B45-4F8A-8E13-7B2C9A4F6D18"
+Name: "{autodesktop}\Linux.do Desktop"; Filename: "{app}\{#MyAppExeName}"; AppUserModelID: "LinuxDo.Desktop"; AppUserModelToastActivatorCLSID: "D4A7C21E-9B45-4F8A-8E13-7B2C9A4F6D18"; Tasks: desktopicon
 
 [Registry]
 ; 注意：discourse / linuxdo-desktop URL 协议与 AppUserModelId 属于安装版与便携版共享的 HKCU 入口。
@@ -78,8 +78,13 @@ const
   REG_BACKUP_MULTI_STRING = 3;
   REG_BACKUP_BINARY = 4;
 
+  SHARED_ENTRY_DISCOURSE = 0;
+  SHARED_ENTRY_LINUXDO = 1;
+  SHARED_ENTRY_AUMID = 2;
+
 type
   TRegBackupValue = record
+    EntryKind: Integer;
     Subkey: String;
     ValueName: String;
     ValueKind: Integer;
@@ -91,6 +96,12 @@ type
 
 var
   PreservedRegistryValues: TRegBackupValueArray;
+  SnapshotDiscourseExe: String;
+  SnapshotLinuxDoExe: String;
+  SnapshotAumidExe: String;
+  OrigDiscourseExe: String;
+  OrigLinuxDoExe: String;
+  OrigAumidExe: String;
 
 function NormalizeWinPath(const RawPath: String): String;
 var
@@ -168,7 +179,8 @@ begin
   if RegQueryStringValue(HKCU, RootSubkey + '\shell\open\command', '', CmdValue) then
   begin
     Result := ExtractCommandExePath(CmdValue);
-    Exit;
+    if Length(Result) > 0 then
+      Exit;
   end;
   if RegQueryStringValue(HKCU, RootSubkey + '\DefaultIcon', '', IconValue) then
     Result := ExtractDefaultIconExePath(IconValue);
@@ -208,17 +220,47 @@ begin
             FileExists(CandidateExe);
 end;
 
-function IsProtocolKeyOwnedByExternalValidExe(const Scheme, InstalledExe: String): Boolean;
+function GetEntryRootSubkey(const EntryKind: Integer): String;
 begin
-  Result := IsExternalExistingExe(ResolveProtocolKeyTargetExe(Scheme), InstalledExe);
+  case EntryKind of
+    SHARED_ENTRY_DISCOURSE:
+      Result := 'Software\Classes\discourse';
+    SHARED_ENTRY_LINUXDO:
+      Result := 'Software\Classes\linuxdo-desktop';
+    SHARED_ENTRY_AUMID:
+      Result := 'Software\Classes\AppUserModelId\LinuxDo.Desktop';
+  else
+    Result := '';
+  end;
 end;
 
-function IsAumidKeyOwnedByExternalValidExe(const InstalledExe: String): Boolean;
+function ResolveEntryTargetExe(const EntryKind: Integer): String;
 begin
-  Result := IsExternalExistingExe(ResolveAumidKeyTargetExe(), InstalledExe);
+  case EntryKind of
+    SHARED_ENTRY_DISCOURSE:
+      Result := ResolveProtocolKeyTargetExe('discourse');
+    SHARED_ENTRY_LINUXDO:
+      Result := ResolveProtocolKeyTargetExe('linuxdo-desktop');
+    SHARED_ENTRY_AUMID:
+      Result := ResolveAumidKeyTargetExe();
+  else
+    Result := '';
+  end;
+end;
+
+procedure ClearPreservedRegistryState();
+begin
+  SetArrayLength(PreservedRegistryValues, 0);
+  SnapshotDiscourseExe := '';
+  SnapshotLinuxDoExe := '';
+  SnapshotAumidExe := '';
+  OrigDiscourseExe := '';
+  OrigLinuxDoExe := '';
+  OrigAumidExe := '';
 end;
 
 procedure AppendRegBackupValue(
+  const EntryKind: Integer;
   const Subkey, ValueName: String;
   const ValueKind: Integer;
   const StrValue: String;
@@ -229,6 +271,7 @@ var
 begin
   Idx := GetArrayLength(PreservedRegistryValues);
   SetArrayLength(PreservedRegistryValues, Idx + 1);
+  PreservedRegistryValues[Idx].EntryKind := EntryKind;
   PreservedRegistryValues[Idx].Subkey := Subkey;
   PreservedRegistryValues[Idx].ValueName := ValueName;
   PreservedRegistryValues[Idx].ValueKind := ValueKind;
@@ -237,7 +280,7 @@ begin
   PreservedRegistryValues[Idx].BinValue := BinValue;
 end;
 
-procedure BackupSingleRegValue(const Subkey, ValueName: String);
+procedure BackupSingleRegValue(const EntryKind: Integer; const Subkey, ValueName: String);
 var
   StrVal: String;
   DWordVal: Cardinal;
@@ -245,27 +288,27 @@ var
 begin
   if RegQueryDWordValue(HKCU, Subkey, ValueName, DWordVal) then
   begin
-    AppendRegBackupValue(Subkey, ValueName, REG_BACKUP_DWORD, '', DWordVal, '');
+    AppendRegBackupValue(EntryKind, Subkey, ValueName, REG_BACKUP_DWORD, '', DWordVal, '');
     Exit;
   end;
 
   if RegQueryStringValue(HKCU, Subkey, ValueName, StrVal) then
   begin
-    AppendRegBackupValue(Subkey, ValueName, REG_BACKUP_STRING, StrVal, 0, '');
+    AppendRegBackupValue(EntryKind, Subkey, ValueName, REG_BACKUP_STRING, StrVal, 0, '');
     Exit;
   end;
 
   if RegQueryMultiStringValue(HKCU, Subkey, ValueName, StrVal) then
   begin
-    AppendRegBackupValue(Subkey, ValueName, REG_BACKUP_MULTI_STRING, StrVal, 0, '');
+    AppendRegBackupValue(EntryKind, Subkey, ValueName, REG_BACKUP_MULTI_STRING, StrVal, 0, '');
     Exit;
   end;
 
   if RegQueryBinaryValue(HKCU, Subkey, ValueName, BinVal) then
-    AppendRegBackupValue(Subkey, ValueName, REG_BACKUP_BINARY, '', 0, BinVal);
+    AppendRegBackupValue(EntryKind, Subkey, ValueName, REG_BACKUP_BINARY, '', 0, BinVal);
 end;
 
-procedure SnapshotRegistryTree(const Subkey: String);
+procedure SnapshotRegistryTree(const EntryKind: Integer; const Subkey: String);
 var
   ValueNames: TArrayOfString;
   SubkeyNames: TArrayOfString;
@@ -282,58 +325,158 @@ begin
     begin
       if ValueNames[I] = '' then
         HasDefaultInNames := True;
-      BackupSingleRegValue(Subkey, ValueNames[I]);
+      BackupSingleRegValue(EntryKind, Subkey, ValueNames[I]);
     end;
   end;
 
   if not HasDefaultInNames then
-    BackupSingleRegValue(Subkey, '');
+    BackupSingleRegValue(EntryKind, Subkey, '');
 
   if RegGetSubkeyNames(HKCU, Subkey, SubkeyNames) then
   begin
     for I := 0 to GetArrayLength(SubkeyNames) - 1 do
-      SnapshotRegistryTree(Subkey + '\' + SubkeyNames[I]);
+      SnapshotRegistryTree(EntryKind, Subkey + '\' + SubkeyNames[I]);
   end;
 end;
 
-procedure RestorePreservedRegistryEntries();
+function HasEntryBackupValues(const EntryKind: Integer): Boolean;
 var
   I: Integer;
 begin
+  Result := False;
   for I := 0 to GetArrayLength(PreservedRegistryValues) - 1 do
   begin
-    case PreservedRegistryValues[I].ValueKind of
-      REG_BACKUP_STRING:
-        RegWriteStringValue(
-          HKCU,
-          PreservedRegistryValues[I].Subkey,
-          PreservedRegistryValues[I].ValueName,
-          PreservedRegistryValues[I].StrValue
-        );
-      REG_BACKUP_DWORD:
-        RegWriteDWordValue(
-          HKCU,
-          PreservedRegistryValues[I].Subkey,
-          PreservedRegistryValues[I].ValueName,
-          PreservedRegistryValues[I].DWordValue
-        );
-      REG_BACKUP_MULTI_STRING:
-        RegWriteMultiStringValue(
-          HKCU,
-          PreservedRegistryValues[I].Subkey,
-          PreservedRegistryValues[I].ValueName,
-          PreservedRegistryValues[I].StrValue
-        );
-      REG_BACKUP_BINARY:
-        RegWriteBinaryValue(
-          HKCU,
-          PreservedRegistryValues[I].Subkey,
-          PreservedRegistryValues[I].ValueName,
-          PreservedRegistryValues[I].BinValue
-        );
+    if PreservedRegistryValues[I].EntryKind = EntryKind then
+    begin
+      Result := True;
+      Exit;
     end;
   end;
-  SetArrayLength(PreservedRegistryValues, 0);
+end;
+
+function IsEntryNewlyTakenOverByExternalValidExe(
+  const EntryKind: Integer;
+  const InstalledExe, OrigExe: String): Boolean;
+var
+  CurrentExe: String;
+begin
+  Result := False;
+  CurrentExe := ResolveEntryTargetExe(EntryKind);
+  if IsExternalExistingExe(CurrentExe, InstalledExe) then
+  begin
+    if (Length(OrigExe) = 0) or (CompareText(CurrentExe, OrigExe) <> 0) then
+      Result := True;
+  end;
+end;
+
+function HasAnyNewExternalTakeover(const InstalledExe: String): Boolean;
+begin
+  Result :=
+    IsEntryNewlyTakenOverByExternalValidExe(SHARED_ENTRY_DISCOURSE, InstalledExe, OrigDiscourseExe) or
+    IsEntryNewlyTakenOverByExternalValidExe(SHARED_ENTRY_LINUXDO, InstalledExe, OrigLinuxDoExe) or
+    IsEntryNewlyTakenOverByExternalValidExe(SHARED_ENTRY_AUMID, InstalledExe, OrigAumidExe);
+end;
+
+function ShouldRestorePreservedEntry(
+  const EntryKind: Integer;
+  const InstalledExe, SnapshotExe: String): Boolean;
+var
+  RootSubkey: String;
+  KeyExists: Boolean;
+  CurrentExe: String;
+  IsMissingOrStaleSelf: Boolean;
+begin
+  Result := False;
+
+  if not HasEntryBackupValues(EntryKind) then
+    Exit;
+
+  // 若卸载期间已有其它有效副本 B 刚刚接管任意共享入口，绝对保留新归属 B，防止覆盖或撕裂。
+  if HasAnyNewExternalTakeover(InstalledExe) then
+    Exit;
+
+  // 快照 A 原记录的目标可执行文件此刻必须在磁盘上仍然存在。
+  if (Length(SnapshotExe) = 0) or (not FileExists(SnapshotExe)) then
+    Exit;
+
+  RootSubkey := GetEntryRootSubkey(EntryKind);
+  if Length(RootSubkey) = 0 then
+    Exit;
+
+  CurrentExe := ResolveEntryTargetExe(EntryKind);
+  // 若该入口此刻已指向有效的外部副本，绝对保留当前有效归属。
+  if IsExternalExistingExe(CurrentExe, InstalledExe) then
+    Exit;
+
+  // 仅当对应注册表键此刻缺失，或仅残留指向本次被卸载且已被删的 {app} 时，才允许回放恢复。
+  KeyExists := RegKeyExists(HKCU, RootSubkey);
+  IsMissingOrStaleSelf := not KeyExists;
+  if KeyExists and (Length(CurrentExe) > 0) then
+  begin
+    if (CompareText(CurrentExe, InstalledExe) = 0) and (not FileExists(InstalledExe)) then
+      IsMissingOrStaleSelf := True;
+  end;
+
+  Result := IsMissingOrStaleSelf;
+end;
+
+procedure RestorePreservedEntryIfSafe(
+  const EntryKind: Integer;
+  const InstalledExe, SnapshotExe: String);
+var
+  I: Integer;
+  RootSubkey: String;
+begin
+  if not ShouldRestorePreservedEntry(EntryKind, InstalledExe, SnapshotExe) then
+    Exit;
+
+  RootSubkey := GetEntryRootSubkey(EntryKind);
+  if (Length(RootSubkey) > 0) and RegKeyExists(HKCU, RootSubkey) then
+    RegDeleteKeyIncludingSubkeys(HKCU, RootSubkey);
+
+  for I := 0 to GetArrayLength(PreservedRegistryValues) - 1 do
+  begin
+    if PreservedRegistryValues[I].EntryKind = EntryKind then
+    begin
+      case PreservedRegistryValues[I].ValueKind of
+        REG_BACKUP_STRING:
+          RegWriteStringValue(
+            HKCU,
+            PreservedRegistryValues[I].Subkey,
+            PreservedRegistryValues[I].ValueName,
+            PreservedRegistryValues[I].StrValue
+          );
+        REG_BACKUP_DWORD:
+          RegWriteDWordValue(
+            HKCU,
+            PreservedRegistryValues[I].Subkey,
+            PreservedRegistryValues[I].ValueName,
+            PreservedRegistryValues[I].DWordValue
+          );
+        REG_BACKUP_MULTI_STRING:
+          RegWriteMultiStringValue(
+            HKCU,
+            PreservedRegistryValues[I].Subkey,
+            PreservedRegistryValues[I].ValueName,
+            PreservedRegistryValues[I].StrValue
+          );
+        REG_BACKUP_BINARY:
+          RegWriteBinaryValue(
+            HKCU,
+            PreservedRegistryValues[I].Subkey,
+            PreservedRegistryValues[I].ValueName,
+            PreservedRegistryValues[I].BinValue
+          );
+      end;
+    end;
+  end;
+end;
+
+procedure RestorePreservedRegistryEntriesSafe(const InstalledExe: String);
+begin
+  RestorePreservedEntryIfSafe(SHARED_ENTRY_DISCOURSE, InstalledExe, SnapshotDiscourseExe);
+  RestorePreservedEntryIfSafe(SHARED_ENTRY_LINUXDO, InstalledExe, SnapshotLinuxDoExe);
+  RestorePreservedEntryIfSafe(SHARED_ENTRY_AUMID, InstalledExe, SnapshotAumidExe);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -344,15 +487,28 @@ begin
 
   if CurUninstallStep = usUninstall then
   begin
-    SetArrayLength(PreservedRegistryValues, 0);
+    ClearPreservedRegistryState();
     if Length(InstalledExe) > 0 then
     begin
-      if IsProtocolKeyOwnedByExternalValidExe('discourse', InstalledExe) then
-        SnapshotRegistryTree('Software\Classes\discourse');
-      if IsProtocolKeyOwnedByExternalValidExe('linuxdo-desktop', InstalledExe) then
-        SnapshotRegistryTree('Software\Classes\linuxdo-desktop');
-      if IsAumidKeyOwnedByExternalValidExe(InstalledExe) then
-        SnapshotRegistryTree('Software\Classes\AppUserModelId\LinuxDo.Desktop');
+      OrigDiscourseExe := ResolveProtocolKeyTargetExe('discourse');
+      OrigLinuxDoExe := ResolveProtocolKeyTargetExe('linuxdo-desktop');
+      OrigAumidExe := ResolveAumidKeyTargetExe();
+
+      if IsExternalExistingExe(OrigDiscourseExe, InstalledExe) then
+      begin
+        SnapshotDiscourseExe := OrigDiscourseExe;
+        SnapshotRegistryTree(SHARED_ENTRY_DISCOURSE, 'Software\Classes\discourse');
+      end;
+      if IsExternalExistingExe(OrigLinuxDoExe, InstalledExe) then
+      begin
+        SnapshotLinuxDoExe := OrigLinuxDoExe;
+        SnapshotRegistryTree(SHARED_ENTRY_LINUXDO, 'Software\Classes\linuxdo-desktop');
+      end;
+      if IsExternalExistingExe(OrigAumidExe, InstalledExe) then
+      begin
+        SnapshotAumidExe := OrigAumidExe;
+        SnapshotRegistryTree(SHARED_ENTRY_AUMID, 'Software\Classes\AppUserModelId\LinuxDo.Desktop');
+      end;
     end;
   end
   else if CurUninstallStep = usPostUninstall then
@@ -362,7 +518,8 @@ begin
       CleanupProtocolKeyIfOwned('discourse', InstalledExe);
       CleanupProtocolKeyIfOwned('linuxdo-desktop', InstalledExe);
       CleanupAumidKeyIfOwned(InstalledExe);
+      RestorePreservedRegistryEntriesSafe(InstalledExe);
     end;
-    RestorePreservedRegistryEntries();
+    ClearPreservedRegistryState();
   end;
 end;
