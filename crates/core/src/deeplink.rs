@@ -84,13 +84,23 @@ pub enum DeepLinkForwardOutcome {
         /// 本次转发请求的唯一 ID。
         request_id: String,
     },
+    /// 已与目标主实例完成全字段身份核验，明确确认其处于关窗停机状态且请求未入队。
+    /// 调用方可尝试重新抢锁接管为主实例。
+    ShuttingDown {
+        /// 确认正在停机的主实例唯一 ID。
+        instance_id: String,
+        /// 本次转发请求的唯一 ID。
+        request_id: String,
+        /// 停机原因说明。
+        reason: String,
+    },
     /// 已与目标校验/主实例明确通信（或深链本身校验非法），请求被明确拒绝且未入队。
     ExplicitRejected {
         /// 拒绝原因说明（不含敏感 URI 原文）。
         reason: String,
     },
     /// 确定未连通到有效的当前会话 v2 主实例（例如无状态文件、代际/会话不匹配或端口未监听）。
-    /// 仅在此结果下，调用方才可重新尝试 `SingleInstanceGuard::try_acquire` 接管为主实例。
+    /// 仅在 `Unreachable` 或已验明身份的 `ShuttingDown` 结果下，调用方才可重新尝试抢锁接管。
     Unreachable {
         /// 未连通原因说明。
         reason: String,
@@ -111,9 +121,9 @@ impl DeepLinkForwardOutcome {
         matches!(self, Self::Enqueued { .. })
     }
 
-    /// 是否确定未连通主实例（仅此情况允许调用方再次尝试抢锁接管）。
+    /// 是否确定未入队且允许调用方尝试重抢单实例锁接管（仅 `Unreachable` 与已验明身份的 `ShuttingDown`）。
     pub fn should_attempt_takeover(&self) -> bool {
-        matches!(self, Self::Unreachable { .. })
+        matches!(self, Self::Unreachable { .. } | Self::ShuttingDown { .. })
     }
 }
 
@@ -148,12 +158,21 @@ struct IpcHandshakeRequest {
     uri: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum IpcResponseStatus {
+    Ok,
+    Err,
+    ShuttingDown,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct IpcHandshakeResponse {
     protocol_version: u32,
     session_id: u32,
     instance_id: String,
     request_id: String,
+    status: IpcResponseStatus,
     accepted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
@@ -692,14 +711,17 @@ mod windows_reg {
     }
 }
 
-/// 主实例深链监听器守卫；离开作用域时优先删除自身状态文件并停止后台监听线程。
+/// 主实例深链监听器守卫；支持提前进入停机撤端点态，离开作用域时按序清理状态文件并停止后台监听线程。
 pub struct DeepLinkServerGuard {
     port: u16,
     session_id: u32,
     instance_id: String,
     token: String,
     state_path: PathBuf,
+    shutting_down: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
+    state_cleanup_lock: Mutex<()>,
+    thread_handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl DeepLinkServerGuard {
@@ -722,11 +744,23 @@ impl DeepLinkServerGuard {
     pub fn state_path(&self) -> &Path {
         &self.state_path
     }
-}
 
-impl Drop for DeepLinkServerGuard {
-    fn drop(&mut self) {
-        // 先清理仅归属当前实例的磁盘端点状态文件，避免并发启动的副进程继续读取即将停机的端点
+    /// 返回当前监听器是否已进入关窗停机状态。
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    /// 进入关窗停机状态并立即撤除归属当前实例的 `ipc_state_path` 状态文件。
+    ///
+    /// 停机态下监听线程仍可对已在途的旧端点握手返回带完整身份的 `SHUTTING_DOWN` 响应，
+    /// 避免并发启动的副进程误入 `enqueue_rejected` 或 `OutcomeUncertain`。
+    pub fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        self.remove_owned_state_file_if_matches();
+    }
+
+    fn remove_owned_state_file_if_matches(&self) {
+        let _guard = self.state_cleanup_lock.lock();
         if let Ok(raw) = fs::read_to_string(&self.state_path)
             && let Ok(state) = serde_json::from_str::<IpcState>(&raw)
             && state.protocol_version == IPC_PROTOCOL_VERSION
@@ -737,10 +771,98 @@ impl Drop for DeepLinkServerGuard {
         {
             let _ = fs::remove_file(&self.state_path);
         }
+    }
+}
+
+impl Drop for DeepLinkServerGuard {
+    fn drop(&mut self) {
+        // 先置于停机态并清理仅归属当前实例的磁盘端点状态文件，避免并发启动的副进程继续读取即将停机的端点
+        self.begin_shutdown();
 
         self.stop_flag.store(true, Ordering::SeqCst);
         let addr: SocketAddr = ([127, 0, 0, 1], self.port).into();
         let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+        if let Some(handle) = self.thread_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// 组合主实例守卫：封装深链监听服务守卫与单实例互斥锁守卫。
+///
+/// 显式 `Drop` 严格保证析构顺序：
+/// 1. 先设为停机状态、撤除 `ipc_state_path` 并停止且等待监听线程退出；
+/// 2. 最后才释放 `SingleInstanceGuard` 互斥锁，彻底杜绝旧主在放锁后误删新主端点文件。
+pub struct PrimaryInstanceGuard {
+    server: Option<DeepLinkServerGuard>,
+    single_instance: Option<SingleInstanceGuard>,
+}
+
+impl PrimaryInstanceGuard {
+    /// 在真关窗退出流程中提前将 IPC 置于停机态并撤除端点状态文件（最小化到托盘时不得调用）。
+    pub fn begin_shutdown(&self) {
+        if let Some(server) = &self.server {
+            server.begin_shutdown();
+        }
+    }
+
+    /// 返回当前主实例是否已进入关窗停机状态。
+    pub fn is_shutting_down(&self) -> bool {
+        self.server
+            .as_ref()
+            .is_some_and(DeepLinkServerGuard::is_shutting_down)
+    }
+
+    /// 返回本地深链监听绑定的回环端口号。
+    pub fn port(&self) -> u16 {
+        self.server
+            .as_ref()
+            .expect("PrimaryInstanceGuard 在析构前必持有 server")
+            .port()
+    }
+
+    /// 返回当前主实例所属 Windows 登录会话 ID。
+    pub fn session_id(&self) -> u32 {
+        self.server
+            .as_ref()
+            .expect("PrimaryInstanceGuard 在析构前必持有 server")
+            .session_id()
+    }
+
+    /// 返回当前主实例监听器的唯一实例 ID。
+    pub fn instance_id(&self) -> &str {
+        self.server
+            .as_ref()
+            .expect("PrimaryInstanceGuard 在析构前必持有 server")
+            .instance_id()
+    }
+
+    /// 返回当前主实例绑定的状态文件路径。
+    pub fn state_path(&self) -> &Path {
+        self.server
+            .as_ref()
+            .expect("PrimaryInstanceGuard 在析构前必持有 server")
+            .state_path()
+    }
+
+    /// 返回底层深链监听守卫只读引用。
+    pub fn server(&self) -> &DeepLinkServerGuard {
+        self.server
+            .as_ref()
+            .expect("PrimaryInstanceGuard 在析构前必持有 server")
+    }
+
+    /// 显式按严格有序路径释放组合主实例守卫。
+    pub fn release(self) {
+        drop(self);
+    }
+}
+
+impl Drop for PrimaryInstanceGuard {
+    fn drop(&mut self) {
+        // 严格顺序：先停机撤端点、停止并等待监听循环退出，再释放 OS 单实例互斥锁
+        drop(self.server.take());
+        drop(self.single_instance.take());
     }
 }
 
@@ -759,13 +881,13 @@ fn write_ipc_state_atomically(state_path: &Path, serialized: &str) -> Result<()>
     Ok(())
 }
 
-/// 尝试获取当前会话单实例锁并立刻启动本地深链监听服务。
+/// 尝试获取当前会话单实例锁并立刻启动本地深链监听服务，返回严格有序析构的组合守卫。
 ///
 /// 若 `start_deeplink_listener` 绑定或启动失败，会自动释放已获取的 `SingleInstanceGuard` 后再返回错误，
 /// 避免主实例无监听端口却继续持锁运行导致后续所有深链点击失效。
 pub fn try_acquire_primary_with_listener<F>(
     on_uri: F,
-) -> Result<Option<(SingleInstanceGuard, DeepLinkServerGuard)>>
+) -> Result<Option<PrimaryInstanceGuard>>
 where
     F: Fn(String) -> bool + Send + Sync + 'static,
 {
@@ -781,7 +903,7 @@ pub fn try_acquire_primary_with_listener_for_session_at<F>(
     state_path: PathBuf,
     session_id: u32,
     on_uri: F,
-) -> Result<Option<(SingleInstanceGuard, DeepLinkServerGuard)>>
+) -> Result<Option<PrimaryInstanceGuard>>
 where
     F: Fn(String) -> bool + Send + Sync + 'static,
 {
@@ -798,7 +920,7 @@ where
 pub fn try_acquire_primary_with_listener_retry<F>(
     max_wait: Duration,
     on_uri: F,
-) -> Result<Option<(SingleInstanceGuard, DeepLinkServerGuard)>>
+) -> Result<Option<PrimaryInstanceGuard>>
 where
     F: Fn(String) -> bool + Send + Sync + 'static,
 {
@@ -821,7 +943,7 @@ pub fn try_acquire_primary_with_listener_for_session_at_retry<F>(
     session_id: u32,
     lock_wait: Duration,
     on_uri: F,
-) -> Result<Option<(SingleInstanceGuard, DeepLinkServerGuard)>>
+) -> Result<Option<PrimaryInstanceGuard>>
 where
     F: Fn(String) -> bool + Send + Sync + 'static,
 {
@@ -834,7 +956,10 @@ where
         return Ok(None);
     };
     match start_deeplink_listener_for_session_at(state_path, session_id, on_uri) {
-        Ok(server) => Ok(Some((guard, server))),
+        Ok(server) => Ok(Some(PrimaryInstanceGuard {
+            server: Some(server),
+            single_instance: Some(guard),
+        })),
         Err(err) => {
             guard.release();
             Err(err)
@@ -900,6 +1025,8 @@ where
     let serialized = serde_json::to_string(&state).context("序列化深链 IPC 状态失败")?;
     write_ipc_state_atomically(&state_path, &serialized)?;
 
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    let thread_shutting_down = shutting_down.clone();
     let stop_flag = Arc::new(AtomicBool::new(false));
     let thread_stop = stop_flag.clone();
     let expected_instance_id = instance_id.clone();
@@ -911,31 +1038,35 @@ where
         .name("linuxdo-deeplink-ipc".to_string())
         .spawn(move || {
             for incoming in listener.incoming() {
-                if thread_stop.load(Ordering::SeqCst) {
-                    break;
-                }
                 let Ok(mut stream) = incoming else {
+                    if thread_stop.load(Ordering::SeqCst) {
+                        break;
+                    }
                     continue;
                 };
-                if thread_stop.load(Ordering::SeqCst) {
-                    break;
-                }
                 let ctx = ServerConnectionContext {
                     session_id,
                     instance_id: &expected_instance_id,
                     token: &expected_token,
-                    stop_flag: &thread_stop,
+                    shutting_down: &thread_shutting_down,
                     dedup_cache: &dedup_cache,
                     on_uri: &*callback,
                 };
                 handle_ipc_connection(&mut stream, &ctx);
+                if thread_stop.load(Ordering::SeqCst) {
+                    drain_pending_ipc_connections(&listener, &ctx);
+                    break;
+                }
             }
         });
 
-    if let Err(err) = spawn_res {
-        let _ = fs::remove_file(&state_path);
-        return Err(err).context("启动深链监听线程失败");
-    }
+    let thread_handle = match spawn_res {
+        Ok(handle) => handle,
+        Err(err) => {
+            let _ = fs::remove_file(&state_path);
+            return Err(err).context("启动深链监听线程失败");
+        }
+    };
 
     info!(
         port,
@@ -949,7 +1080,10 @@ where
         instance_id,
         token,
         state_path,
+        shutting_down,
         stop_flag,
+        state_cleanup_lock: Mutex::new(()),
+        thread_handle: Some(thread_handle),
     })
 }
 
@@ -957,9 +1091,29 @@ struct ServerConnectionContext<'a, F> {
     session_id: u32,
     instance_id: &'a str,
     token: &'a str,
-    stop_flag: &'a AtomicBool,
+    shutting_down: &'a AtomicBool,
     dedup_cache: &'a Mutex<VecDeque<(String, bool)>>,
     on_uri: &'a F,
+}
+
+fn drain_pending_ipc_connections<F>(
+    listener: &TcpListener,
+    ctx: &ServerConnectionContext<'_, F>,
+) where
+    F: Fn(String) -> bool,
+{
+    if listener.set_nonblocking(true).is_err() {
+        return;
+    }
+    for _ in 0..16 {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                handle_ipc_connection(&mut stream, ctx);
+            }
+            Err(_) => break,
+        }
+    }
 }
 
 fn strip_line_ending(line: &str) -> &str {
@@ -986,6 +1140,39 @@ fn send_handshake_response(stream: &mut TcpStream, resp: &IpcHandshakeResponse) 
     }
 }
 
+fn build_ok_response(
+    session_id: u32,
+    instance_id: &str,
+    request_id: String,
+) -> IpcHandshakeResponse {
+    IpcHandshakeResponse {
+        protocol_version: IPC_PROTOCOL_VERSION,
+        session_id,
+        instance_id: instance_id.to_string(),
+        request_id,
+        status: IpcResponseStatus::Ok,
+        accepted: true,
+        reason: None,
+    }
+}
+
+fn build_shutting_down_response(
+    session_id: u32,
+    instance_id: &str,
+    request_id: String,
+    reason: &str,
+) -> IpcHandshakeResponse {
+    IpcHandshakeResponse {
+        protocol_version: IPC_PROTOCOL_VERSION,
+        session_id,
+        instance_id: instance_id.to_string(),
+        request_id,
+        status: IpcResponseStatus::ShuttingDown,
+        accepted: false,
+        reason: Some(reason.to_string()),
+    }
+}
+
 fn build_rejected_response(
     session_id: u32,
     instance_id: &str,
@@ -997,6 +1184,7 @@ fn build_rejected_response(
         session_id,
         instance_id: instance_id.to_string(),
         request_id,
+        status: IpcResponseStatus::Err,
         accepted: false,
         reason: Some(reason.to_string()),
     }
@@ -1043,17 +1231,6 @@ where
         return;
     };
 
-    if ctx.stop_flag.load(Ordering::SeqCst) {
-        let resp = build_rejected_response(
-            ctx.session_id,
-            ctx.instance_id,
-            req.request_id,
-            "server_stopping",
-        );
-        send_handshake_response(stream, &resp);
-        return;
-    }
-
     let reject_reason = if req.protocol_version != IPC_PROTOCOL_VERSION {
         Some("protocol_mismatch")
     } else if req.session_id != ctx.session_id {
@@ -1085,24 +1262,44 @@ where
     if let Ok(cache) = ctx.dedup_cache.lock()
         && let Some((_, prev_accepted)) = cache.iter().find(|(id, _)| id == &req.request_id)
     {
-        let resp = IpcHandshakeResponse {
-            protocol_version: IPC_PROTOCOL_VERSION,
-            session_id: ctx.session_id,
-            instance_id: ctx.instance_id.to_string(),
-            request_id: req.request_id,
-            accepted: *prev_accepted,
-            reason: if *prev_accepted {
-                None
-            } else {
-                Some("enqueue_rejected".to_string())
-            },
+        let resp = if *prev_accepted {
+            build_ok_response(ctx.session_id, ctx.instance_id, req.request_id)
+        } else {
+            build_rejected_response(
+                ctx.session_id,
+                ctx.instance_id,
+                req.request_id,
+                "enqueue_rejected",
+            )
         };
+        send_handshake_response(stream, &resp);
+        return;
+    }
+
+    if ctx.shutting_down.load(Ordering::SeqCst) {
+        let resp = build_shutting_down_response(
+            ctx.session_id,
+            ctx.instance_id,
+            req.request_id,
+            "server_stopping",
+        );
         send_handshake_response(stream, &resp);
         return;
     }
 
     let normalized_uri = req.uri.trim().to_string();
     let accepted = (ctx.on_uri)(normalized_uri);
+    if !accepted && ctx.shutting_down.load(Ordering::SeqCst) {
+        let resp = build_shutting_down_response(
+            ctx.session_id,
+            ctx.instance_id,
+            req.request_id,
+            "server_stopping",
+        );
+        send_handshake_response(stream, &resp);
+        return;
+    }
+
     if let Ok(mut cache) = ctx.dedup_cache.lock() {
         if cache.len() >= IPC_DEDUP_CACHE_CAPACITY {
             cache.pop_front();
@@ -1112,14 +1309,7 @@ where
 
     if accepted {
         debug!(request_id = %req.request_id, "收到并成功入队来自副进程的深链请求");
-        let resp = IpcHandshakeResponse {
-            protocol_version: IPC_PROTOCOL_VERSION,
-            session_id: ctx.session_id,
-            instance_id: ctx.instance_id.to_string(),
-            request_id: req.request_id,
-            accepted: true,
-            reason: None,
-        };
+        let resp = build_ok_response(ctx.session_id, ctx.instance_id, req.request_id);
         send_handshake_response(stream, &resp);
     } else {
         warn!(request_id = %req.request_id, "主实例拒绝或未能入队本地深链 IPC 请求");
@@ -1138,6 +1328,11 @@ enum ForwardAttempt {
         instance_id: String,
         pid: Option<u32>,
         request_id: String,
+    },
+    ShuttingDown {
+        instance_id: String,
+        request_id: String,
+        reason: String,
     },
     ExplicitRejected {
         reason: String,
@@ -1232,33 +1427,39 @@ fn try_forward_once(
         };
     };
 
-    if resp.accepted {
-        let identity_matches = resp.protocol_version == IPC_PROTOCOL_VERSION
-            && resp.session_id == expected_session_id
-            && resp.instance_id == state.instance_id
-            && resp.request_id == request_id;
-        if identity_matches {
-            ForwardAttempt::Enqueued {
-                instance_id: resp.instance_id,
-                pid: Some(state.pid),
-                request_id: resp.request_id,
-            }
-        } else {
-            ForwardAttempt::OutcomeUncertain {
-                request_id: request_id.to_string(),
-                reason: "收到 ACK 但实例身份、会话或请求 ID 核验不一致".to_string(),
-            }
-        }
-    } else if resp.reason.as_deref() == Some("server_stopping") {
-        ForwardAttempt::RetryableUnreachable {
-            reason: "主实例正在关闭".to_string(),
-        }
-    } else {
-        ForwardAttempt::ExplicitRejected {
+    let identity_matches = resp.protocol_version == IPC_PROTOCOL_VERSION
+        && resp.session_id == expected_session_id
+        && resp.instance_id == state.instance_id
+        && resp.request_id == request_id;
+    if !identity_matches {
+        return ForwardAttempt::OutcomeUncertain {
+            request_id: request_id.to_string(),
+            reason: "收到 IPC 回执但协议版本、会话、实例或请求 ID 核验不一致".to_string(),
+        };
+    }
+
+    match (resp.status, resp.accepted) {
+        (IpcResponseStatus::Ok, true) => ForwardAttempt::Enqueued {
+            instance_id: resp.instance_id,
+            pid: Some(state.pid),
+            request_id: resp.request_id,
+        },
+        (IpcResponseStatus::ShuttingDown, false) => ForwardAttempt::ShuttingDown {
+            instance_id: resp.instance_id,
+            request_id: resp.request_id,
+            reason: resp
+                .reason
+                .unwrap_or_else(|| "主实例正在关闭停机".to_string()),
+        },
+        (IpcResponseStatus::Err, false) => ForwardAttempt::ExplicitRejected {
             reason: resp
                 .reason
                 .unwrap_or_else(|| "主实例明确拒绝入队".to_string()),
-        }
+        },
+        _ => ForwardAttempt::OutcomeUncertain {
+            request_id: request_id.to_string(),
+            reason: "主实例 IPC 回执状态与 accepted 字段语义冲突".to_string(),
+        },
     }
 }
 
@@ -1337,6 +1538,17 @@ pub fn try_forward_deeplink_outcome_for_session_at_with_retry(
                     instance_id,
                     pid,
                     request_id,
+                };
+            }
+            ForwardAttempt::ShuttingDown {
+                instance_id,
+                request_id,
+                reason,
+            } => {
+                return DeepLinkForwardOutcome::ShuttingDown {
+                    instance_id,
+                    request_id,
+                    reason,
                 };
             }
             ForwardAttempt::ExplicitRejected { reason } => {
@@ -1575,7 +1787,11 @@ mod tests {
         BufReader::new(legacy).read_line(&mut legacy_reply).unwrap();
         let legacy_resp: IpcHandshakeResponse =
             serde_json::from_str(strip_line_ending(&legacy_reply)).unwrap();
+        assert_eq!(legacy_resp.status, IpcResponseStatus::Err);
         assert!(!legacy_resp.accepted);
+        assert_eq!(legacy_resp.protocol_version, IPC_PROTOCOL_VERSION);
+        assert_eq!(legacy_resp.session_id, 1);
+        assert_eq!(legacy_resp.instance_id, guard.instance_id());
         assert_eq!(legacy_resp.reason.as_deref(), Some("invalid_handshake"));
 
         // 2. 篡改 token 的 v2 请求应被拒绝
@@ -1594,7 +1810,12 @@ mod tests {
         let mut reply = String::new();
         BufReader::new(rogue).read_line(&mut reply).unwrap();
         let resp: IpcHandshakeResponse = serde_json::from_str(strip_line_ending(&reply)).unwrap();
+        assert_eq!(resp.status, IpcResponseStatus::Err);
         assert!(!resp.accepted);
+        assert_eq!(resp.protocol_version, IPC_PROTOCOL_VERSION);
+        assert_eq!(resp.session_id, 1);
+        assert_eq!(resp.instance_id, guard.instance_id());
+        assert_eq!(resp.request_id, bad_token_req.request_id);
         assert_eq!(resp.reason.as_deref(), Some("unauthorized"));
 
         // 3. 重复相同的 request_id 应幂等返回相同 ACK 而不重复投递回调
@@ -1614,6 +1835,7 @@ mod tests {
             let mut r = String::new();
             BufReader::new(s).read_line(&mut r).unwrap();
             let parsed: IpcHandshakeResponse = serde_json::from_str(strip_line_ending(&r)).unwrap();
+            assert_eq!(parsed.status, IpcResponseStatus::Ok);
             assert!(parsed.accepted);
             assert_eq!(parsed.request_id, dup_req_id);
         }
@@ -1682,13 +1904,14 @@ mod tests {
         // 读取实际 Windows 会话 ID 在当前平台应成功（非 Windows 返 0）
         assert!(current_windows_session_id().is_ok());
 
-        // 不同会话的 v2 单实例互斥锁互相隔离，可各自持有主实例锁
+        // 非 Windows 平台互斥降级始终返回 Some，此处仅校验调用不报错；真实 OS 互斥竞争由 #[cfg(windows)] 测试覆盖
         let lock_s1 = SingleInstanceGuard::try_acquire_for_session(999_101)
             .unwrap()
             .expect("会话 999101 应可独立抢锁");
         let lock_s2 = SingleInstanceGuard::try_acquire_for_session(999_102)
             .unwrap()
             .expect("会话 999102 应与会话 999101 隔离并独立抢锁");
+        #[cfg(windows)]
         assert!(
             SingleInstanceGuard::try_acquire_for_session(999_101)
                 .unwrap()
@@ -1776,50 +1999,148 @@ mod tests {
             DeepLinkForwardOutcome::OutcomeUncertain { .. }
         ));
 
-        // 若服务端回传的 ACK 携带了不匹配的 instance_id，同样不得认作 Enqueued
-        let spoof_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let spoof_port = spoof_listener.local_addr().unwrap().port();
-        let spoof_state_path = temp_dir.join("spoof-server.json");
-        let spoof_state = IpcState {
-            protocol_version: IPC_PROTOCOL_VERSION,
-            session_id: 1,
-            instance_id: "expected-inst".to_string(),
-            port: spoof_port,
-            token: "spoof-token".to_string(),
-            pid: 9999,
-        };
-        fs::write(&spoof_state_path, serde_json::to_string(&spoof_state).unwrap()).unwrap();
-        let spoof_server = std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = spoof_listener.accept() {
-                let mut line = String::new();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let _ = reader.read_line(&mut line);
-                let req: IpcHandshakeRequest = serde_json::from_str(line.trim()).unwrap();
-                let resp = IpcHandshakeResponse {
-                    protocol_version: IPC_PROTOCOL_VERSION,
-                    session_id: 1,
-                    instance_id: "different-inst".to_string(),
-                    request_id: req.request_id,
-                    accepted: true,
-                    reason: None,
-                };
-                let _ = stream.write_all(format!("{}\n", serde_json::to_string(&resp).unwrap()).as_bytes());
-                let _ = stream.flush();
-            }
-        });
-        let spoof_outcome = try_forward_deeplink_outcome_for_session_at_with_retry(
-            &spoof_state_path,
-            &notif_uri,
-            1,
-            Duration::from_millis(50),
-        );
-        spoof_server.join().unwrap();
-        assert!(matches!(
-            spoof_outcome,
-            DeepLinkForwardOutcome::OutcomeUncertain { .. }
-        ));
+        // 若服务端回传的 ACK 或负回执（ERR / SHUTTING_DOWN）携带了不匹配的身份字段，均不得采信
+        let spoof_cases = [
+            ("wrong_instance_ok", IpcResponseStatus::Ok, true, None, "different-inst", 1u32, IPC_PROTOCOL_VERSION, false),
+            ("wrong_instance_err", IpcResponseStatus::Err, false, Some("enqueue_rejected"), "different-inst", 1u32, IPC_PROTOCOL_VERSION, false),
+            ("wrong_session_shutting_down", IpcResponseStatus::ShuttingDown, false, Some("server_stopping"), "expected-inst", 99u32, IPC_PROTOCOL_VERSION, false),
+            ("wrong_protocol_err", IpcResponseStatus::Err, false, Some("enqueue_rejected"), "expected-inst", 1u32, 1u32, false),
+            ("wrong_request_id_shutting_down", IpcResponseStatus::ShuttingDown, false, Some("server_stopping"), "expected-inst", 1u32, IPC_PROTOCOL_VERSION, true),
+            ("inconsistent_status_flag", IpcResponseStatus::Ok, false, None, "expected-inst", 1u32, IPC_PROTOCOL_VERSION, false),
+        ];
+
+        for (case_name, status, accepted, reason, resp_inst, resp_sess, resp_ver, tamper_req_id) in
+            spoof_cases
+        {
+            let spoof_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let spoof_port = spoof_listener.local_addr().unwrap().port();
+            let spoof_state_path = temp_dir.join(format!("spoof-{case_name}.json"));
+            let spoof_state = IpcState {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                session_id: 1,
+                instance_id: "expected-inst".to_string(),
+                port: spoof_port,
+                token: "spoof-token".to_string(),
+                pid: 9999,
+            };
+            fs::write(&spoof_state_path, serde_json::to_string(&spoof_state).unwrap()).unwrap();
+            let resp_inst_owned = resp_inst.to_string();
+            let reason_owned = reason.map(str::to_string);
+            let spoof_server = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = spoof_listener.accept() {
+                    let mut line = String::new();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let _ = reader.read_line(&mut line);
+                    let req: IpcHandshakeRequest = serde_json::from_str(line.trim()).unwrap();
+                    let resp = IpcHandshakeResponse {
+                        protocol_version: resp_ver,
+                        session_id: resp_sess,
+                        instance_id: resp_inst_owned,
+                        request_id: if tamper_req_id {
+                            "forged-req-id".to_string()
+                        } else {
+                            req.request_id
+                        },
+                        status,
+                        accepted,
+                        reason: reason_owned,
+                    };
+                    let _ = stream.write_all(
+                        format!("{}\n", serde_json::to_string(&resp).unwrap()).as_bytes(),
+                    );
+                    let _ = stream.flush();
+                }
+            });
+            let spoof_outcome = try_forward_deeplink_outcome_for_session_at_with_retry(
+                &spoof_state_path,
+                &notif_uri,
+                1,
+                Duration::from_millis(50),
+            );
+            spoof_server.join().unwrap();
+            assert!(
+                matches!(spoof_outcome, DeepLinkForwardOutcome::OutcomeUncertain { .. }),
+                "场景 {case_name} 必须返回 OutcomeUncertain，实际: {spoof_outcome:?}"
+            );
+            assert!(
+                !spoof_outcome.should_attempt_takeover(),
+                "场景 {case_name} 不得允许盲目接管"
+            );
+        }
 
         drop(guard_s1);
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn begin_shutdown_removes_state_and_returns_verified_shutting_down_outcome() {
+        let temp_dir = app_data_dir().join(format!("test-ipc-shutting-down-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let state_path = temp_dir.join("ipc-v2-s12.json");
+
+        let received = Arc::new(Mutex::new(Vec::<String>::new()));
+        let received_clone = received.clone();
+        let guard = start_deeplink_listener_for_session_at(state_path.clone(), 12, move |uri| {
+            received_clone.lock().unwrap().push(uri);
+            true
+        })
+        .unwrap();
+
+        // 模拟副进程在 begin_shutdown 删文件前的一瞬已经读取到了旧状态文件
+        let cached_state_raw = fs::read_to_string(&state_path).unwrap();
+        let stale_path = temp_dir.join("stale-snapshot.json");
+        fs::write(&stale_path, &cached_state_raw).unwrap();
+
+        guard.begin_shutdown();
+        assert!(guard.is_shutting_down());
+        assert!(!state_path.exists(), "begin_shutdown 必须立即撤除归属当前实例的 state_path");
+
+        let notif_uri = build_notifications_panel_deeplink(ForumSite::LinuxDo, Some(5)).unwrap();
+        let outcome = try_forward_deeplink_outcome_for_session_at_with_retry(
+            &stale_path,
+            &notif_uri,
+            12,
+            Duration::from_millis(50),
+        );
+        match &outcome {
+            DeepLinkForwardOutcome::ShuttingDown {
+                instance_id,
+                request_id,
+                reason,
+            } => {
+                assert_eq!(instance_id, guard.instance_id());
+                assert!(!request_id.is_empty());
+                assert_eq!(reason, "server_stopping");
+            }
+            other => panic!("期望 ShuttingDown，实际得到: {other:?}"),
+        }
+        assert!(outcome.should_attempt_takeover());
+        assert!(!outcome.is_enqueued());
+        assert!(
+            received.lock().unwrap().is_empty(),
+            "停机态不得再向 on_uri 入队"
+        );
+
+        // 停机期间未授权请求仍必须先按身份鉴权拒绝，不得泄露停机状态
+        let addr: SocketAddr = ([127, 0, 0, 1], guard.port()).into();
+        let bad_token_req = IpcHandshakeRequest {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            session_id: 12,
+            target_instance_id: guard.instance_id().to_string(),
+            token: "invalid-token".to_string(),
+            request_id: uuid::Uuid::new_v4().to_string(),
+            uri: notif_uri,
+        };
+        let mut s = TcpStream::connect_timeout(&addr, IPC_TIMEOUT).unwrap();
+        s.write_all(format!("{}\n", serde_json::to_string(&bad_token_req).unwrap()).as_bytes())
+            .unwrap();
+        let mut reply = String::new();
+        BufReader::new(s).read_line(&mut reply).unwrap();
+        let parsed: IpcHandshakeResponse = serde_json::from_str(strip_line_ending(&reply)).unwrap();
+        assert_eq!(parsed.status, IpcResponseStatus::Err);
+        assert_eq!(parsed.reason.as_deref(), Some("unauthorized"));
+
+        drop(guard);
         let _ = fs::remove_dir_all(&temp_dir);
     }
 
@@ -1940,24 +2261,47 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
+    fn windows_session_mutex_isolation_rejects_duplicate_and_allows_cross_session() {
+        let lock_s1 = SingleInstanceGuard::try_acquire_for_session(999_103)
+            .unwrap()
+            .expect("会话 999103 应可独立抢锁");
+        let lock_s2 = SingleInstanceGuard::try_acquire_for_session(999_104)
+            .unwrap()
+            .expect("会话 999104 应与会话 999103 隔离并独立抢锁");
+        assert!(
+            SingleInstanceGuard::try_acquire_for_session(999_103)
+                .unwrap()
+                .is_none(),
+            "同会话重复抢锁必须被拒绝"
+        );
+        lock_s2.release();
+        lock_s1.release();
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
     fn concurrent_shutdown_allows_secondary_to_detect_unreachable_and_take_over_lock() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<PrimaryInstanceGuard>();
+
         let temp_dir = app_data_dir().join(format!("test-ipc-takeover-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&temp_dir).unwrap();
         let state_path = temp_dir.join("ipc-v2-s77.json");
         let mutex_name = format!("Local\\LinuxDo.Desktop.Takeover.{}", uuid::Uuid::new_v4());
 
-        let (primary_guard, primary_server) =
-            try_acquire_primary_with_listener_for_session_at(
-                &mutex_name,
-                state_path.clone(),
-                77,
-                |_uri| true,
-            )
-            .expect("主实例启动不应出错")
-            .expect("主实例必须成功抢锁并启动监听");
+        let primary = try_acquire_primary_with_listener_for_session_at(
+            &mutex_name,
+            state_path.clone(),
+            77,
+            |_uri| true,
+        )
+        .expect("主实例启动不应出错")
+        .expect("主实例必须成功抢锁并启动监听");
 
-        // 阶段 1：主实例先停止 IPC 监听（此时仍持有单实例互斥锁，模拟正在清理退出的短暂窗口）
-        drop(primary_server);
+        // 阶段 1：主实例真关窗提前进入停机态并撤除状态文件（此时仍持有单实例互斥锁）
+        primary.begin_shutdown();
+        assert!(primary.is_shutting_down());
+        assert!(!state_path.exists());
 
         let notif_uri = build_notifications_panel_deeplink(ForumSite::LinuxDo, Some(1)).unwrap();
 
@@ -1967,7 +2311,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        // 尝试转发：监听已关闭且状态文件已清理，应确定返回 Unreachable（允许接管）
+        // 尝试转发：状态文件已清理，应确定返回 Unreachable（允许接管）
         let forward_res = try_forward_deeplink_outcome_for_session_at_with_retry(
             &state_path,
             &notif_uri,
@@ -1980,15 +2324,15 @@ mod tests {
         ));
         assert!(forward_res.should_attempt_takeover());
 
-        // 阶段 2：后台线程在 80ms 后释放旧主实例互斥锁；副进程带重试接管成为新主实例
+        // 阶段 2：后台线程在 80ms 后直接释放生产级组合守卫 PrimaryInstanceGuard；副进程带重试接管成为新主实例
         let closer = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(80));
-            primary_guard.release();
+            drop(primary);
         });
 
         let takeover_received = Arc::new(Mutex::new(Vec::<String>::new()));
         let takeover_clone = takeover_received.clone();
-        let (new_guard, new_server) = try_acquire_primary_with_listener_for_session_at_retry(
+        let new_primary = try_acquire_primary_with_listener_for_session_at_retry(
             &mutex_name,
             state_path.clone(),
             77,
@@ -2011,8 +2355,67 @@ mod tests {
         assert!(post_takeover.is_enqueued());
         assert_eq!(takeover_received.lock().unwrap().as_slice(), &[notif_uri]);
 
-        drop(new_server);
-        new_guard.release();
+        drop(new_primary);
+        assert!(!state_path.exists());
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn primary_guard_drop_order_never_deletes_new_primary_state_file() {
+        let temp_dir =
+            app_data_dir().join(format!("test-ipc-drop-order-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let state_path = temp_dir.join("ipc-v2-s78.json");
+        let mutex_name = format!("Local\\LinuxDo.Desktop.DropOrder.{}", uuid::Uuid::new_v4());
+        let notif_uri = build_notifications_panel_deeplink(ForumSite::LinuxDo, Some(9)).unwrap();
+
+        for round in 0..16 {
+            let primary = try_acquire_primary_with_listener_for_session_at(
+                &mutex_name,
+                state_path.clone(),
+                78,
+                |_uri| true,
+            )
+            .expect("主实例启动不应出错")
+            .expect("主实例必须成功抢锁");
+
+            // 不提前调用 begin_shutdown()，直接测试生产级 PrimaryInstanceGuard::drop() 顺序
+            let closer = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(10));
+                drop(primary);
+            });
+
+            let new_primary = try_acquire_primary_with_listener_for_session_at_retry(
+                &mutex_name,
+                state_path.clone(),
+                78,
+                Duration::from_millis(1200),
+                |_uri| true,
+            )
+            .expect("接管主实例不应出错")
+            .expect("旧主析构后应成功接管");
+            closer.join().unwrap();
+
+            assert!(
+                state_path.exists(),
+                "第 {round} 轮：旧主 PrimaryInstanceGuard::drop 绝不能删除新主发布的状态文件"
+            );
+            let raw = fs::read_to_string(&state_path).unwrap();
+            let parsed: IpcState = serde_json::from_str(&raw).unwrap();
+            assert_eq!(parsed.instance_id, new_primary.instance_id());
+
+            let outcome = try_forward_deeplink_outcome_for_session_at_with_retry(
+                &state_path,
+                &notif_uri,
+                78,
+                Duration::from_millis(200),
+            );
+            assert!(outcome.is_enqueued(), "第 {round} 轮接管后应能正常入队");
+
+            drop(new_primary);
+        }
+
         let _ = fs::remove_dir_all(&temp_dir);
     }
 
