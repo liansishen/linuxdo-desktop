@@ -20,6 +20,21 @@ where
     Ok(Option::<u32>::deserialize(deserializer)?.unwrap_or_else(default_post_type))
 }
 
+fn deserialize_optional_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    match v {
+        serde_json::Value::Number(n) => Ok(n.as_u64()),
+        serde_json::Value::String(s) => Ok(s.trim().parse::<u64>().ok()),
+        _ => Ok(None),
+    }
+}
+
 fn deserialize_null_cat_color<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -561,6 +576,8 @@ pub struct TopicPost {
     pub id: u64,
     pub post_number: u32,
     pub post_type: u32,
+    #[serde(default)]
+    pub user_id: Option<u64>,
     pub username: String,
     pub name: Option<String>,
     pub avatar_url: Option<String>,
@@ -636,6 +653,12 @@ pub struct TopicDetailData {
     pub participant_count: u32,
     #[serde(default)]
     pub participants: Vec<TopicParticipant>,
+    #[serde(default)]
+    pub created_by_user_id: Option<u64>,
+    #[serde(default)]
+    pub created_by_username: Option<String>,
+    #[serde(default)]
+    pub created_by_name: Option<String>,
     #[serde(default = "default_notification_level")]
     pub notification_level: u8,
     #[serde(default)]
@@ -652,6 +675,28 @@ pub struct TopicDetailData {
     pub tags: Vec<String>,
     pub stream_post_ids: Vec<u64>,
     pub posts: Vec<TopicPost>,
+}
+
+/// 无副作用只读对账用的单楼层轻量快照（来自 `/posts/{post_id}.json` 或话题流附带楼层）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ReadonlyPostSnapshot {
+    pub id: u64,
+    pub topic_id: Option<u64>,
+    pub post_number: u32,
+    pub user_id: Option<u64>,
+    pub username: String,
+    pub reply_to_post_number: Option<u32>,
+    pub raw: Option<String>,
+    pub created_at: String,
+}
+
+/// 无 `track_visit` 副作用的只读话题楼层流对账快照（来自 `/t/{id}.json?track_visit=false`）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ReadonlyTopicStreamSnapshot {
+    pub topic_id: u64,
+    pub stream_post_ids: Vec<u64>,
+    pub highest_post_number: u32,
+    pub posts: Vec<ReadonlyPostSnapshot>,
 }
 
 fn default_notification_level() -> u8 {
@@ -863,6 +908,19 @@ pub struct MessageBusEvent {
     pub message_id: i64,
     #[serde(default)]
     pub data: serde_json::Value,
+}
+
+/// MessageBus `/notification-alert/{uid}` 精准通知推送载荷。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct NotificationAlertPayload {
+    pub notification_type: Option<u32>,
+    pub topic_id: Option<u64>,
+    pub post_number: Option<u32>,
+    pub topic_title: Option<String>,
+    pub excerpt: Option<String>,
+    pub username: Option<String>,
+    pub post_url: Option<String>,
+    pub notification_id: Option<u64>,
 }
 
 /// 发帖或回帖接口响应解析结果。
@@ -1128,6 +1186,8 @@ struct RawReplyToUser {
 #[derive(Debug, Deserialize)]
 struct RawPostItem {
     id: u64,
+    #[serde(default, deserialize_with = "deserialize_optional_u64")]
+    user_id: Option<u64>,
     #[serde(default)]
     name: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -1215,11 +1275,23 @@ struct RawTopicParticipant {
 }
 
 #[derive(Debug, Deserialize)]
+struct RawTopicCreatedBy {
+    #[serde(default, deserialize_with = "deserialize_optional_u64")]
+    id: Option<u64>,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct RawTopicDetails {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     participants: Vec<RawTopicParticipant>,
     #[serde(default)]
     notification_level: Option<u8>,
+    #[serde(default)]
+    created_by: Option<RawTopicCreatedBy>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1529,11 +1601,19 @@ pub fn parse_topic_detail_json(
         .collect();
     let last_posted_at = raw.last_posted_at.unwrap_or_else(|| raw.created_at.clone());
     let mut notification_level = 1u8;
+    let mut created_by_user_id: Option<u64> = None;
+    let mut created_by_username: Option<String> = None;
+    let mut created_by_name: Option<String> = None;
     let participants: Vec<TopicParticipant> = raw
         .details
         .map(|d| {
             if let Some(level) = d.notification_level {
                 notification_level = level.min(3);
+            }
+            if let Some(creator) = d.created_by {
+                created_by_user_id = creator.id;
+                created_by_username = clean_optional_str(creator.username);
+                created_by_name = clean_optional_str(creator.name);
             }
             d.participants
                 .into_iter()
@@ -1566,6 +1646,9 @@ pub fn parse_topic_detail_json(
         like_count: raw.like_count,
         participant_count,
         participants,
+        created_by_user_id,
+        created_by_username,
+        created_by_name,
         notification_level,
         bookmarked: topic_bookmarked,
         bookmark_id: topic_bookmark_id,
@@ -1579,6 +1662,91 @@ pub fn parse_topic_detail_json(
         stream_post_ids: stream.stream,
         posts,
     })
+}
+
+#[derive(Debug, Deserialize)]
+struct RawReadonlyPostItem {
+    id: u64,
+    #[serde(default, deserialize_with = "deserialize_optional_u64")]
+    topic_id: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    post_number: u32,
+    #[serde(default, deserialize_with = "deserialize_optional_u64")]
+    user_id: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    username: String,
+    #[serde(default)]
+    reply_to_post_number: Option<u32>,
+    #[serde(default)]
+    raw: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    created_at: String,
+}
+
+impl RawReadonlyPostItem {
+    fn into_snapshot(self, fallback_topic_id: Option<u64>) -> ReadonlyPostSnapshot {
+        ReadonlyPostSnapshot {
+            id: self.id,
+            topic_id: self.topic_id.or(fallback_topic_id),
+            post_number: self.post_number,
+            user_id: self.user_id,
+            username: self.username.trim().to_string(),
+            reply_to_post_number: self.reply_to_post_number,
+            raw: clean_optional_str(self.raw),
+            created_at: self.created_at.trim().to_string(),
+        }
+    }
+}
+
+/// 解析 `/t/{id}.json?track_visit=false` 返回的无副作用只读话题流对账快照。
+pub fn parse_readonly_topic_stream_json(
+    json: &str,
+) -> Result<ReadonlyTopicStreamSnapshot, serde_json::Error> {
+    #[derive(Debug, Deserialize)]
+    struct RawReadonlyPostStream {
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        stream: Vec<u64>,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        posts: Vec<RawReadonlyPostItem>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct RawReadonlyTopicEnvelope {
+        id: u64,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        posts_count: u32,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        highest_post_number: u32,
+        #[serde(default)]
+        post_stream: Option<RawReadonlyPostStream>,
+    }
+
+    let raw: RawReadonlyTopicEnvelope = serde_json::from_str(json)?;
+    let ps = raw.post_stream.unwrap_or(RawReadonlyPostStream {
+        stream: Vec::new(),
+        posts: Vec::new(),
+    });
+    let posts = ps
+        .posts
+        .into_iter()
+        .map(|p| p.into_snapshot(Some(raw.id)))
+        .collect();
+    Ok(ReadonlyTopicStreamSnapshot {
+        topic_id: raw.id,
+        stream_post_ids: ps.stream,
+        highest_post_number: raw.highest_post_number.max(raw.posts_count),
+        posts,
+    })
+}
+
+/// 解析 `/posts/{post_id}.json`（兼容顶层或 `post` 包裹）返回的单楼层轻量对账快照。
+pub fn parse_readonly_post_json(
+    json: &str,
+) -> Result<ReadonlyPostSnapshot, serde_json::Error> {
+    let val: serde_json::Value = serde_json::from_str(json)?;
+    let post_val = val.get("post").cloned().unwrap_or(val);
+    let raw: RawReadonlyPostItem = serde_json::from_value(post_val)?;
+    Ok(raw.into_snapshot(None))
 }
 
 /// 解析 `/t/{id}/posts.json` 增量楼层响应。
@@ -2001,6 +2169,71 @@ fn strip_message_bus_separators(mut s: &str) -> &str {
             return s;
         }
     }
+}
+
+fn parse_value_u64(val: &serde_json::Value) -> Option<u64> {
+    if let Some(n) = val.as_u64() {
+        return Some(n);
+    }
+    if let Some(n) = val.as_i64() {
+        return u64::try_from(n).ok();
+    }
+    val.as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u64>().ok())
+}
+
+fn parse_value_u32(val: &serde_json::Value) -> Option<u32> {
+    parse_value_u64(val).and_then(|n| u32::try_from(n).ok())
+}
+
+fn parse_trimmed_text(val: &serde_json::Value) -> Option<String> {
+    val.as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// 解析 MessageBus `/notification-alert/{uid}` 实时精准提醒载荷（兼容 JSON 数字或数字字符串，并 trim 文本）。
+pub fn parse_notification_alert_payload(
+    val: &serde_json::Value,
+) -> Option<NotificationAlertPayload> {
+    let parsed_owned: serde_json::Value;
+    let obj = if let Some(map) = val.as_object() {
+        map
+    } else {
+        let raw_str = val.as_str().map(str::trim).filter(|s| !s.is_empty())?;
+        parsed_owned = serde_json::from_str::<serde_json::Value>(raw_str).ok()?;
+        parsed_owned.as_object()?
+    };
+
+    let payload = NotificationAlertPayload {
+        notification_type: obj.get("notification_type").and_then(parse_value_u32),
+        topic_id: obj.get("topic_id").and_then(parse_value_u64),
+        post_number: obj.get("post_number").and_then(parse_value_u32),
+        topic_title: obj.get("topic_title").and_then(parse_trimmed_text),
+        excerpt: obj.get("excerpt").and_then(parse_trimmed_text),
+        username: obj
+            .get("username")
+            .or_else(|| obj.get("display_username"))
+            .and_then(parse_trimmed_text),
+        post_url: obj.get("post_url").and_then(parse_trimmed_text),
+        notification_id: obj
+            .get("notification_id")
+            .or_else(|| obj.get("id"))
+            .and_then(parse_value_u64),
+    };
+
+    let has_any = payload.notification_type.is_some()
+        || payload.topic_id.is_some()
+        || payload.post_number.is_some()
+        || payload.topic_title.is_some()
+        || payload.excerpt.is_some()
+        || payload.username.is_some()
+        || payload.post_url.is_some()
+        || payload.notification_id.is_some();
+    has_any.then_some(payload)
 }
 
 /// 解析 `/u/{username}.json` 用户资料响应体。
@@ -2648,6 +2881,7 @@ fn convert_raw_post(raw: RawPostItem, base_url: &str) -> TopicPost {
         id: raw.id,
         post_number: raw.post_number,
         post_type: raw.post_type,
+        user_id: raw.user_id,
         username: raw.username,
         name: clean_optional_str(raw.name),
         avatar_url,
@@ -5928,5 +6162,145 @@ mod tests {
         assert!(parse_message_bus_events("|").is_err());
         assert!(parse_message_bus_events(r#"[{"channel":"/a"}]|broken"#).is_err());
         assert!(parse_message_bus_events(r#"[{"channel":"/a","data":"x|y"}] trailing"#).is_err());
+    }
+
+    #[test]
+    fn parses_topic_created_by_and_post_user_id_with_whitespace_and_negative_safety() {
+        let json = r#"{
+            "id": 9001,
+            "title": "话题作者字段解析",
+            "slug": "topic-created-by",
+            "posts_count": 2,
+            "highest_post_number": 2,
+            "details": {
+                "created_by": {
+                    "id": 77,
+                    "username": " alice_op ",
+                    "name": "   "
+                }
+            },
+            "post_stream": {
+                "stream": [101, 102],
+                "posts": [
+                    {
+                        "id": 101,
+                        "user_id": 77,
+                        "username": "alice_op",
+                        "post_number": 1,
+                        "cooked": "<p>op</p>"
+                    },
+                    {
+                        "id": 102,
+                        "user_id": -1,
+                        "username": "system",
+                        "post_number": 2,
+                        "cooked": "<p>sys</p>"
+                    }
+                ]
+            }
+        }"#;
+        let detail = parse_topic_detail_json(json, "https://linux.do").unwrap();
+        assert_eq!(detail.created_by_user_id, Some(77));
+        assert_eq!(detail.created_by_username.as_deref(), Some("alice_op"));
+        assert_eq!(detail.created_by_name, None);
+        assert_eq!(detail.posts[0].user_id, Some(77));
+        assert_eq!(detail.posts[1].user_id, None);
+    }
+
+    #[test]
+    fn parses_readonly_topic_stream_and_post_snapshots() {
+        let stream_json = r#"{
+            "id": 456,
+            "posts_count": 5,
+            "highest_post_number": 7,
+            "post_stream": {
+                "stream": [11, 12, 13],
+                "posts": [
+                    {
+                        "id": 11,
+                        "post_number": 1,
+                        "user_id": 9,
+                        "username": " neo ",
+                        "reply_to_post_number": null,
+                        "created_at": " 2026-12-01T10:00:00Z "
+                    }
+                ]
+            }
+        }"#;
+        let snap = parse_readonly_topic_stream_json(stream_json).unwrap();
+        assert_eq!(snap.topic_id, 456);
+        assert_eq!(snap.stream_post_ids, vec![11, 12, 13]);
+        assert_eq!(snap.highest_post_number, 7);
+        assert_eq!(snap.posts.len(), 1);
+        assert_eq!(snap.posts[0].topic_id, Some(456));
+        assert_eq!(snap.posts[0].user_id, Some(9));
+        assert_eq!(snap.posts[0].username, "neo");
+        assert_eq!(snap.posts[0].created_at, "2026-12-01T10:00:00Z");
+
+        let post_json = r#"{
+            "id": 888,
+            "topic_id": 456,
+            "post_number": 8,
+            "user_id": 42,
+            "username": " alice ",
+            "reply_to_post_number": 3,
+            "raw": "  正文内容  ",
+            "created_at": "2026-12-01T10:05:00Z"
+        }"#;
+        let post_snap = parse_readonly_post_json(post_json).unwrap();
+        assert_eq!(post_snap.id, 888);
+        assert_eq!(post_snap.topic_id, Some(456));
+        assert_eq!(post_snap.post_number, 8);
+        assert_eq!(post_snap.user_id, Some(42));
+        assert_eq!(post_snap.username, "alice");
+        assert_eq!(post_snap.reply_to_post_number, Some(3));
+        assert_eq!(post_snap.raw.as_deref(), Some("正文内容"));
+        assert_eq!(post_snap.created_at, "2026-12-01T10:05:00Z");
+    }
+
+    #[test]
+    fn parses_notification_alert_payload_with_numbers_strings_and_trimming() {
+        let numeric = serde_json::json!({
+            "notification_type": 2,
+            "topic_id": 3282000,
+            "post_number": 15,
+            "topic_title": "  测试主题  ",
+            "excerpt": "  回复内容摘要 ",
+            "username": "  bob ",
+            "post_url": " /t/test/3282000/15 ",
+            "notification_id": 9991
+        });
+        let p1 = parse_notification_alert_payload(&numeric).expect("应解析数字形式 alert");
+        assert_eq!(p1.notification_type, Some(2));
+        assert_eq!(p1.topic_id, Some(3282000));
+        assert_eq!(p1.post_number, Some(15));
+        assert_eq!(p1.topic_title.as_deref(), Some("测试主题"));
+        assert_eq!(p1.excerpt.as_deref(), Some("回复内容摘要"));
+        assert_eq!(p1.username.as_deref(), Some("bob"));
+        assert_eq!(p1.post_url.as_deref(), Some("/t/test/3282000/15"));
+        assert_eq!(p1.notification_id, Some(9991));
+
+        let stringy = serde_json::json!({
+            "notification_type": " 5 ",
+            "topic_id": "10086",
+            "post_number": "3",
+            "topic_title": "   ",
+            "excerpt": "",
+            "username": "alice",
+            "post_url": null,
+            "notification_id": "7788"
+        });
+        let p2 = parse_notification_alert_payload(&stringy).expect("应解析数字字符串 alert");
+        assert_eq!(p2.notification_type, Some(5));
+        assert_eq!(p2.topic_id, Some(10086));
+        assert_eq!(p2.post_number, Some(3));
+        assert_eq!(p2.topic_title, None);
+        assert_eq!(p2.excerpt, None);
+        assert_eq!(p2.username.as_deref(), Some("alice"));
+        assert_eq!(p2.post_url, None);
+        assert_eq!(p2.notification_id, Some(7788));
+
+        assert!(parse_notification_alert_payload(&serde_json::json!({})).is_none());
+        assert!(parse_notification_alert_payload(&serde_json::Value::Null).is_none());
     }
 }

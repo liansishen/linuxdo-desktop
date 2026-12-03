@@ -23,12 +23,13 @@ use wreq_util::{Emulation, Platform, Profile};
 
 use crate::{
     api_models::{
-        BookmarkEntry, ChatChannelItem, ChatMessagesPage, ChatSearchPage, CreatePostOutcome, CurrentUser, FollowingFeedPage, GlobalSearchResult, GroupDirectoryPage,
-        HashtagCandidate, MentionGroupCandidate, MentionUserCandidate, MessageBusEvent,
-        MyChatChannels, NotificationListData, PostBoost, PostPoll, PostRevisionDetail,
-        PreloadedHomeSnapshot, PreloadedSiteConfig, ReactionToggleResult, SiteInfo, TopPeriod,
-        TopicDetailData, TopicFeedFilter, TopicListPage, TopicPost, TrustLevelProgress,
-        UploadResult, UserActionItem, UserBadgeItem, UserCardInfo, UserProfile, UserSummaryStats,
+        BookmarkEntry, ChatChannelItem, ChatMessagesPage, ChatSearchPage, CreatePostOutcome,
+        CurrentUser, FollowingFeedPage, GlobalSearchResult, GroupDirectoryPage, HashtagCandidate,
+        MentionGroupCandidate, MentionUserCandidate, MessageBusEvent, MyChatChannels,
+        NotificationListData, PostBoost, PostPoll, PostRevisionDetail, PreloadedHomeSnapshot,
+        PreloadedSiteConfig, ReactionToggleResult, SiteInfo, TopPeriod, TopicDetailData,
+        TopicFeedFilter, TopicListPage, TopicPost, TrustLevelProgress, UploadResult,
+        UserActionItem, UserBadgeItem, UserCardInfo, UserProfile, UserSummaryStats,
         parse_browse_chat_channels_json, parse_chat_messages_json, parse_chat_search_json,
         parse_connect_trust_level_html, parse_create_chat_thread_json, parse_create_post_response,
         parse_current_session_json, parse_following_feed_json, parse_global_search_json,
@@ -37,10 +38,11 @@ use crate::{
         parse_poll_only_response_json, parse_poll_vote_response_json, parse_post_boost_json,
         parse_post_replies_json, parse_post_revision_json, parse_post_stream_json,
         parse_preloaded_home_html, parse_preloaded_site_config_html, parse_reaction_toggle_json,
-        parse_single_post_json, parse_site_info_json, parse_topic_detail_json,
-        parse_topic_list_json, parse_upload_result_json, parse_user_actions_json,
-        parse_user_badges_json, parse_user_bookmarks_json, parse_user_card_json,
-        parse_user_profile_json, parse_user_summary_json,
+        parse_readonly_post_json, parse_readonly_topic_stream_json, parse_single_post_json,
+        parse_site_info_json, parse_topic_detail_json, parse_topic_list_json,
+        parse_upload_result_json, parse_user_actions_json, parse_user_badges_json,
+        parse_user_bookmarks_json, parse_user_card_json, parse_user_profile_json,
+        parse_user_summary_json,
     },
     cf::is_cf_challenge,
     cookie_store::SharedCookieStore,
@@ -50,16 +52,54 @@ use crate::{
     },
 };
 
+pub use crate::api_models::{ReadonlyPostSnapshot, ReadonlyTopicStreamSnapshot};
+pub use crate::error::TransportStage;
+
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
 const DEFAULT_ACCEPT_LANGUAGE: &str = "zh-CN,zh;q=0.9,en;q=0.8";
 const BROWSER_ACCEPT_ENCODING: &str = "gzip, deflate, br, zstd";
 const CSRF_FAILURE_COOLDOWN: Duration = Duration::from_secs(15);
+const WRITE_REQUEST_TIMEOUT: Duration = Duration::from_secs(75);
+
+tokio::task_local! {
+    static COOKIE_STORE_OVERRIDE: Arc<SharedCookieStore>;
+}
+
+struct RoutingCookieStore {
+    default_store: Arc<SharedCookieStore>,
+}
+
+impl wreq::cookie::CookieStore for RoutingCookieStore {
+    fn set_cookies(&self, cookie_headers: &mut dyn Iterator<Item = &HeaderValue>, uri: &Uri) {
+        if let Ok(overridden) = COOKIE_STORE_OVERRIDE.try_with(Arc::clone) {
+            overridden.set_cookies(cookie_headers, uri);
+        } else {
+            self.default_store.set_cookies(cookie_headers, uri);
+        }
+    }
+
+    fn cookies(&self, uri: &Uri, version: wreq::Version) -> wreq::cookie::Cookies {
+        if let Ok(overridden) = COOKIE_STORE_OVERRIDE.try_with(Arc::clone) {
+            overridden.cookies(uri, version)
+        } else {
+            self.default_store.cookies(uri, version)
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct MediaCdnConfig {
     cdn_url: Option<String>,
     s3_cdn_url: Option<String>,
     s3_base_url: Option<String>,
+}
+
+struct PinnedSiteState {
+    origin: String,
+    cookie_store: Arc<SharedCookieStore>,
+    csrf_token: RwLock<Option<String>>,
+    csrf_last_failed_at: Mutex<Option<Instant>>,
+    media_cdn: RwLock<MediaCdnConfig>,
 }
 
 struct ClientInner {
@@ -95,6 +135,7 @@ enum RequestPayload {
 #[derive(Clone)]
 pub struct DiscourseClient {
     inner: Arc<ClientInner>,
+    pinned_site: Option<Arc<PinnedSiteState>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -373,7 +414,7 @@ fn build_emulation_for_profile(profile: Profile) -> Emulation {
 }
 
 fn build_single_client(
-    cookie_store: Option<Arc<SharedCookieStore>>,
+    cookie_store: Option<Arc<dyn wreq::cookie::CookieStore>>,
     timeout_secs: u64,
     disable_redirect: bool,
     proxy_url: Option<&str>,
@@ -411,11 +452,15 @@ fn build_http_clients(
     proxy_url: Option<&str>,
     profile: Profile,
 ) -> Result<(Client, Client, Client, Client), DiscourseError> {
-    let http = build_single_client(Some(cookie_store.clone()), 20, false, proxy_url, profile)?;
+    let routing_store: Arc<dyn wreq::cookie::CookieStore> = Arc::new(RoutingCookieStore {
+        default_store: Arc::clone(cookie_store),
+    });
+    let http =
+        build_single_client(Some(Arc::clone(&routing_store)), 20, false, proxy_url, profile)?;
     let http_no_redirect =
-        build_single_client(Some(cookie_store.clone()), 20, true, proxy_url, profile)?;
+        build_single_client(Some(Arc::clone(&routing_store)), 20, true, proxy_url, profile)?;
     let http_long_poll =
-        build_single_client(Some(cookie_store.clone()), 45, false, proxy_url, profile)?;
+        build_single_client(Some(routing_store), 45, false, proxy_url, profile)?;
     let http_cdn = build_single_client(None, 20, false, proxy_url, profile)?;
     Ok((http, http_no_redirect, http_long_poll, http_cdn))
 }
@@ -447,6 +492,7 @@ impl DiscourseClient {
                 media_cdn: RwLock::new(MediaCdnConfig::default()),
                 scheduler: RequestScheduler::new(RateLimitConfig::default()),
             }),
+            pinned_site: None,
         })
     }
 
@@ -508,16 +554,64 @@ impl DiscourseClient {
             .cf_rate_challenge_remaining_for_scope(&self.scope_for_url(url))
     }
 
-    /// 计算给定请求 URL 对应的限流作用域（同主站归 `Main`，跨主机按规范化 host 分桶）。
+    fn cookie_store(&self) -> &Arc<SharedCookieStore> {
+        self.pinned_site
+            .as_ref()
+            .map(|p| &p.cookie_store)
+            .unwrap_or(&self.inner.cookie_store)
+    }
+
+    fn csrf_token_lock(&self) -> &RwLock<Option<String>> {
+        self.pinned_site
+            .as_ref()
+            .map(|p| &p.csrf_token)
+            .unwrap_or(&self.inner.csrf_token)
+    }
+
+    fn csrf_last_failed_lock(&self) -> &Mutex<Option<Instant>> {
+        self.pinned_site
+            .as_ref()
+            .map(|p| &p.csrf_last_failed_at)
+            .unwrap_or(&self.inner.csrf_last_failed_at)
+    }
+
+    fn media_cdn_lock(&self) -> &RwLock<MediaCdnConfig> {
+        self.pinned_site
+            .as_ref()
+            .map(|p| &p.media_cdn)
+            .unwrap_or(&self.inner.media_cdn)
+    }
+
+    fn scheduler_main_base_url(&self) -> String {
+        self.inner
+            .base_url
+            .read()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| self.base_url())
+    }
+
+    async fn send_builder_with_cookie_scope(
+        &self,
+        builder: wreq::RequestBuilder,
+    ) -> Result<wreq::Response, wreq::Error> {
+        if let Some(ref pinned) = self.pinned_site {
+            COOKIE_STORE_OVERRIDE
+                .scope(Arc::clone(&pinned.cookie_store), builder.send())
+                .await
+        } else {
+            builder.send().await
+        }
+    }
+
+    /// 计算给定请求 URL 对应的限流作用域（同当前主站归 `Main`，跨主机按规范化 host 分桶）。
     pub fn scope_for_url(&self, url: &str) -> RateLimitScope {
-        RateLimitScope::from_url(url, &self.base_url())
+        RateLimitScope::from_url(url, &self.scheduler_main_base_url())
     }
 
     /// 计算媒体资源经过 CDN 重写后的实际目标限流作用域。
     pub fn media_scope_for_url(&self, url: &str) -> RateLimitScope {
         let cdn_cfg = self
-            .inner
-            .media_cdn
+            .media_cdn_lock()
             .read()
             .map(|g| g.clone())
             .unwrap_or_default();
@@ -532,7 +626,7 @@ impl DiscourseClient {
         s3_cdn_url: Option<String>,
         s3_base_url: Option<String>,
     ) {
-        if let Ok(mut guard) = self.inner.media_cdn.write() {
+        if let Ok(mut guard) = self.media_cdn_lock().write() {
             if let Some(cdn) = cdn_url.and_then(|s| normalize_cdn_base(&s)) {
                 guard.cdn_url = Some(cdn);
             }
@@ -561,10 +655,10 @@ impl DiscourseClient {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if let Ok(mut guard) = self.inner.csrf_token.write() {
+            if let Ok(mut guard) = self.csrf_token_lock().write() {
                 *guard = Some(csrf.to_string());
             }
-            if let Ok(mut failed) = self.inner.csrf_last_failed_at.lock() {
+            if let Ok(mut failed) = self.csrf_last_failed_lock().lock() {
                 *failed = None;
             }
         }
@@ -573,8 +667,7 @@ impl DiscourseClient {
     /// 判断给定媒体 URL 在当前 CDN 重写规则下是否仍会直连主站（从而需占用主站配额）。
     pub fn will_media_hit_main_origin(&self, url: &str) -> bool {
         let cdn_cfg = self
-            .inner
-            .media_cdn
+            .media_cdn_lock()
             .read()
             .map(|g| g.clone())
             .unwrap_or_default();
@@ -677,6 +770,9 @@ impl DiscourseClient {
     }
 
     pub fn base_url(&self) -> String {
+        if let Some(ref pinned) = self.pinned_site {
+            return pinned.origin.clone();
+        }
         self.inner
             .base_url
             .read()
@@ -684,8 +780,44 @@ impl DiscourseClient {
             .unwrap_or_else(|_| "https://linux.do".to_string())
     }
 
+    /// 返回当前客户端绑定的站点 origin（若为固定站点快照则返回快照 origin）。
+    pub fn current_origin(&self) -> String {
+        self.base_url()
+    }
+
+    /// 返回固定到当前站点 origin 与站点凭据快照的独立客户端（共用同一 HTTP 连接池与调度器，切站不漂移）。
+    pub fn pinned_to_current_site(&self) -> Self {
+        let origin = self.current_origin();
+        let pinned_store = Arc::new(SharedCookieStore::new());
+        pinned_store.replace_all(self.cookie_store().export_all());
+        let csrf_snapshot = self
+            .csrf_token_lock()
+            .read()
+            .ok()
+            .and_then(|c| c.clone());
+        let media_snapshot = self
+            .media_cdn_lock()
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        Self {
+            inner: Arc::clone(&self.inner),
+            pinned_site: Some(Arc::new(PinnedSiteState {
+                origin,
+                cookie_store: pinned_store,
+                csrf_token: RwLock::new(csrf_snapshot),
+                csrf_last_failed_at: Mutex::new(None),
+                media_cdn: RwLock::new(media_snapshot),
+            })),
+        }
+    }
+
     /// 无重启热切换当前连接的社区站点根 URL，并清空上一站点的 Cookie、CSRF、CDN 与限流状态。
     pub fn switch_site_origin(&self, new_base_url: &str) {
+        if self.pinned_site.is_some() {
+            warn!("固定站点快照客户端禁止切换站点 origin");
+            return;
+        }
         let normalized = new_base_url.trim().trim_end_matches('/').to_string();
         if normalized.is_empty() {
             return;
@@ -702,17 +834,17 @@ impl DiscourseClient {
 
     pub fn has_auth_token(&self) -> bool {
         if let Ok(uri) = format!("{}/", self.base_url()).parse::<Uri>() {
-            self.inner.cookie_store.has_auth_token_for_uri(&uri)
+            self.cookie_store().has_auth_token_for_uri(&uri)
         } else {
-            self.inner.cookie_store.has_auth_token()
+            self.cookie_store().has_auth_token()
         }
     }
 
     pub fn has_cf_clearance(&self) -> bool {
         if let Ok(uri) = format!("{}/", self.base_url()).parse::<Uri>() {
-            self.inner.cookie_store.has_cf_clearance_for_uri(&uri)
+            self.cookie_store().has_cf_clearance_for_uri(&uri)
         } else {
-            self.inner.cookie_store.has_cf_clearance()
+            self.cookie_store().has_cf_clearance()
         }
     }
 
@@ -721,19 +853,19 @@ impl DiscourseClient {
         url.trim()
             .parse::<Uri>()
             .ok()
-            .is_some_and(|uri| self.inner.cookie_store.has_cf_clearance_for_uri(&uri))
+            .is_some_and(|uri| self.cookie_store().has_cf_clearance_for_uri(&uri))
     }
 
     pub fn auth_cookie_version(&self) -> u64 {
-        self.inner.cookie_store.auth_version()
+        self.cookie_store().auth_version()
     }
 
     pub fn eco_cookie_version(&self) -> u64 {
-        self.inner.cookie_store.eco_version()
+        self.cookie_store().eco_version()
     }
 
     pub fn export_cookies_for_webview(&self) -> Vec<StoredCookie> {
-        self.inner.cookie_store.export_for_webview()
+        self.cookie_store().export_for_webview()
     }
 
     /// 将持久化会话恢复到当前客户端（覆盖 Cookie、User-Agent、Accept-Language 与 CSRF，并同步 TLS 指纹）。
@@ -745,12 +877,10 @@ impl DiscourseClient {
         let same_origin =
             !sess_base.is_empty() && sess_base.eq_ignore_ascii_case(cur_base.trim_end_matches('/'));
         if same_origin {
-            self.inner
-                .cookie_store
+            self.cookie_store()
                 .replace_main_preserving_eco(session.cookies.clone());
         } else {
-            self.inner
-                .cookie_store
+            self.cookie_store()
                 .replace_all(session.cookies.clone());
         }
         if let Some(ref lang) = session.accept_language {
@@ -827,7 +957,7 @@ impl DiscourseClient {
                 );
             }
         }
-        if let Ok(mut csrf) = self.inner.csrf_token.write() {
+        if let Ok(mut csrf) = self.csrf_token_lock().write() {
             *csrf = session.csrf_token.clone();
         }
     }
@@ -841,8 +971,7 @@ impl DiscourseClient {
             .map(|ua| ua.clone())
             .unwrap_or_else(|_| DEFAULT_USER_AGENT.to_string());
         let csrf_token = self
-            .inner
-            .csrf_token
+            .csrf_token_lock()
             .read()
             .ok()
             .and_then(|c| c.clone());
@@ -859,17 +988,17 @@ impl DiscourseClient {
             user_agent,
             csrf_token,
             accept_language,
-            cookies: self.inner.cookie_store.export_essential(),
+            cookies: self.cookie_store().export_essential(),
         }
     }
 
     /// 清空本地内存登录态与 CSRF。
     pub fn clear_session(&self) {
-        self.inner.cookie_store.clear();
-        if let Ok(mut csrf) = self.inner.csrf_token.write() {
+        self.cookie_store().clear();
+        if let Ok(mut csrf) = self.csrf_token_lock().write() {
             *csrf = None;
         }
-        if let Ok(mut failed) = self.inner.csrf_last_failed_at.lock() {
+        if let Ok(mut failed) = self.csrf_last_failed_lock().lock() {
             *failed = None;
         }
     }
@@ -886,17 +1015,18 @@ impl DiscourseClient {
         parse_current_session_json(&text).map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
-    /// 刷新并缓存 Discourse CSRF Token（发包前统一检查 `Main` 桶冷却准入与失败冷却，跳过调度队列防止写前死锁）。
+    /// 刷新并缓存 Discourse CSRF Token（发包前统一检查目标桶冷却准入与失败冷却，跳过调度队列防止写前死锁）。
     pub async fn refresh_csrf_token(&self) -> Result<String, DiscourseError> {
+        let csrf_scope = self.scope_for_url(&format!("{}/session/csrf", self.base_url()));
         self.inner
             .scheduler
-            .check_direct_admission_for_scope(&RateLimitScope::Main, RequestPriority::Normal)?;
-        if self.inner.scheduler.is_cf_verifying() {
+            .check_direct_admission_for_scope(&csrf_scope, RequestPriority::Normal)?;
+        if self.inner.scheduler.is_cf_verifying() && csrf_scope == RateLimitScope::Main {
             return Err(DiscourseError::RateLimited {
                 retry_after_secs: Some(5),
             });
         }
-        if let Ok(mut guard) = self.inner.csrf_last_failed_at.lock()
+        if let Ok(mut guard) = self.csrf_last_failed_lock().lock()
             && let Some(failed_at) = *guard
         {
             let elapsed = failed_at.elapsed();
@@ -911,11 +1041,11 @@ impl DiscourseClient {
 
         self.inner
             .scheduler
-            .record_direct_request_for_scope(&RateLimitScope::Main);
+            .record_direct_request_for_scope(&csrf_scope);
         let url = format!("{}/session/csrf", self.base_url());
         let http = self.http();
         let res = self
-            .send_request_once_with_client(&http, Method::GET, &url, None, None, &[], None)
+            .send_request_once_with_client(&http, Method::GET, &url, None, None, &[], None, None)
             .await;
 
         let (_status, text) = match res {
@@ -929,7 +1059,7 @@ impl DiscourseClient {
                             status: 403 | 429 | 503,
                             ..
                         }
-                ) && let Ok(mut guard) = self.inner.csrf_last_failed_at.lock()
+                ) && let Ok(mut guard) = self.csrf_last_failed_lock().lock()
                 {
                     *guard = Some(Instant::now());
                 }
@@ -942,10 +1072,10 @@ impl DiscourseClient {
         if parsed.csrf.trim().is_empty() {
             return Err(DiscourseError::Parse("服务端返回的 CSRF token 为空".to_string()));
         }
-        if let Ok(mut guard) = self.inner.csrf_token.write() {
+        if let Ok(mut guard) = self.csrf_token_lock().write() {
             *guard = Some(parsed.csrf.clone());
         }
-        if let Ok(mut guard) = self.inner.csrf_last_failed_at.lock() {
+        if let Ok(mut guard) = self.csrf_last_failed_lock().lock() {
             *guard = None;
         }
         Ok(parsed.csrf)
@@ -996,10 +1126,10 @@ impl DiscourseClient {
             builder = builder.header(ORIGIN, origin_val);
         }
 
-        let resp = builder
-            .send()
+        let resp = self
+            .send_builder_with_cookie_scope(builder)
             .await
-            .map_err(|e| DiscourseError::Network(e.to_string()))?;
+            .map_err(map_wreq_send_error)?;
 
         let final_url = resp.uri().to_string();
         let status = resp.status().as_u16();
@@ -1007,7 +1137,7 @@ impl DiscourseClient {
         let text = resp
             .text()
             .await
-            .map_err(|e| DiscourseError::Network(e.to_string()))?;
+            .map_err(map_wreq_body_error)?;
 
         if let Some(err) = self.classify_response_challenge_or_rate_limit(
             &Method::POST,
@@ -1226,6 +1356,22 @@ impl DiscourseClient {
         })
     }
 
+    /// 无 `track_visit` 副作用地只读拉取话题楼层流快照（`/t/{id}.json?track_visit=false`，不发送 `Discourse-Track-View` 请求头）。
+    pub async fn fetch_topic_stream_readonly(
+        &self,
+        topic_id: u64,
+    ) -> Result<ReadonlyTopicStreamSnapshot, DiscourseError> {
+        let url = format!("{}/t/{topic_id}.json?track_visit=false", self.base_url());
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::GET, &url, None, None, &[])
+            .await?;
+        parse_readonly_topic_stream_json(&text).map_err(|e| {
+            let preview: String = text.chars().take(120).collect();
+            warn!(topic_id, body_preview = %preview, "解析只读话题流快照 JSON 失败: {e}");
+            DiscourseError::Parse(e.to_string())
+        })
+    }
+
     /// 批量拉取后续楼层内容（每次最多 20 条 ID）。
     pub async fn fetch_posts_by_ids(
         &self,
@@ -1290,7 +1436,7 @@ impl DiscourseClient {
         Ok(())
     }
 
-    /// 创建回复（可选指定回复目标楼层与草稿键值）。
+    /// 创建回复（可选指定回复目标楼层与草稿键值；使用 75s 超时且不自动跟随重定向）。
     pub async fn create_reply(
         &self,
         topic_id: u64,
@@ -1310,13 +1456,21 @@ impl DiscourseClient {
             form.push(("draft_key".to_string(), dk.to_string()));
         }
         let url = format!("{}/posts.json", self.base_url());
-        let (_status, text) = self
-            .send_text_allow_statuses(Method::POST, &url, None, Some(form), &[])
+        let (status, text) = self
+            .send_text_with_priority_and_timeout(
+                Method::POST,
+                &url,
+                None,
+                Some(form),
+                &[],
+                Some(RequestPriority::High),
+                Some(WRITE_REQUEST_TIMEOUT),
+            )
             .await?;
-        parse_create_post_response(&text, &self.base_url()).map_err(DiscourseError::Parse)
+        parse_create_post_outcome_checked(status, &text, &self.base_url())
     }
 
-    /// 发布新话题。
+    /// 发布新话题（使用 75s 超时且不自动跟随重定向）。
     pub async fn create_topic(
         &self,
         title: &str,
@@ -1342,10 +1496,18 @@ impl DiscourseClient {
             form.push(("draft_key".to_string(), dk.to_string()));
         }
         let url = format!("{}/posts.json", self.base_url());
-        let (_status, text) = self
-            .send_text_allow_statuses(Method::POST, &url, None, Some(form), &[])
+        let (status, text) = self
+            .send_text_with_priority_and_timeout(
+                Method::POST,
+                &url,
+                None,
+                Some(form),
+                &[],
+                Some(RequestPriority::High),
+                Some(WRITE_REQUEST_TIMEOUT),
+            )
             .await?;
-        parse_create_post_response(&text, &self.base_url()).map_err(DiscourseError::Parse)
+        parse_create_post_outcome_checked(status, &text, &self.base_url())
     }
 
     /// 拉取单个帖子完整数据（包含 `raw` 源码与最新互动态）。
@@ -1356,6 +1518,18 @@ impl DiscourseClient {
             .await?;
         parse_single_post_json(&text, &self.base_url())
             .map_err(|e| DiscourseError::Parse(e.to_string()))
+    }
+
+    /// 无副作用地只读拉取单个帖子源码快照（`/posts/{post_id}.json`，用于写结果不确定后的对账）。
+    pub async fn fetch_post_raw_readonly(
+        &self,
+        post_id: u64,
+    ) -> Result<ReadonlyPostSnapshot, DiscourseError> {
+        let url = format!("{}/posts/{post_id}.json", self.base_url());
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::GET, &url, None, None, &[])
+            .await?;
+        parse_readonly_post_json(&text).map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
     /// 按需拉取直接回复指定楼层的子回复列表（`/posts/{post_id}/replies.json`）。
@@ -1375,7 +1549,7 @@ impl DiscourseClient {
             .ok_or_else(|| DiscourseError::Parse("服务端未返回该楼层的 raw 源码".to_string()))
     }
 
-    /// 编辑并更新已有帖子。
+    /// 编辑并更新已有帖子（使用 75s 超时且不自动跟随重定向）。
     pub async fn update_post(
         &self,
         post_id: u64,
@@ -1388,11 +1562,19 @@ impl DiscourseClient {
             form.push(("post[edit_reason]".to_string(), reason.to_string()));
         }
         let url = format!("{}/posts/{post_id}.json", self.base_url());
-        let (_status, text) = self
-            .send_text_allow_statuses(Method::PUT, &url, None, Some(form), &[])
+        let (status, text) = self
+            .send_text_with_priority_and_timeout(
+                Method::PUT,
+                &url,
+                None,
+                Some(form),
+                &[],
+                Some(RequestPriority::High),
+                Some(WRITE_REQUEST_TIMEOUT),
+            )
             .await?;
         parse_single_post_json(&text, &self.base_url())
-            .map_err(|e| DiscourseError::Parse(e.to_string()))
+            .map_err(|e| classify_write_parse_error(status, &text, e.to_string()))
     }
 
     /// 点赞楼层（`post_action_type_id = 2`）。
@@ -1463,10 +1645,11 @@ impl DiscourseClient {
             .map_err(|_| DiscourseError::Parse("构造表情回应路径失败".to_string()))?
             .push(reaction.trim())
             .push("toggle.json");
-        let (_status, text) = self
+        let (status, text) = self
             .send_text_allow_statuses(Method::PUT, url.as_str(), None, None, &[])
             .await?;
-        parse_reaction_toggle_json(&text).map_err(|e| DiscourseError::Parse(e.to_string()))
+        parse_reaction_toggle_json(&text)
+            .map_err(|e| classify_write_parse_error(status, &text, e.to_string()))
     }
 
     /// 添加书签（`Topic` 或 `Post`），返回服务端分配的 `bookmark_id`。
@@ -1488,14 +1671,16 @@ impl DiscourseClient {
             form.push(("name".to_string(), note.to_string()));
         }
         let url = format!("{}/bookmarks.json", self.base_url());
-        let (_status, text) = self
+        let (status, text) = self
             .send_text_allow_statuses(Method::POST, &url, None, Some(form), &[])
             .await?;
-        let val: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        let val: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| classify_write_parse_error(status, &text, e.to_string()))?;
         val.get("id")
             .and_then(|v| v.as_u64())
-            .ok_or_else(|| DiscourseError::Parse("书签响应缺少 id 字段".to_string()))
+            .ok_or_else(|| {
+                classify_write_parse_error(status, &text, "书签响应缺少 id 字段".to_string())
+            })
     }
 
     /// 为整个话题添加书签。
@@ -1549,14 +1734,16 @@ impl DiscourseClient {
             form.push(("reminder_at".to_string(), rem.to_string()));
         }
         let url = format!("{}/bookmarks.json", self.base_url());
-        let (_status, text) = self
+        let (status, text) = self
             .send_text_allow_statuses(Method::POST, &url, None, Some(form), &[])
             .await?;
-        let val: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        let val: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| classify_write_parse_error(status, &text, e.to_string()))?;
         val.get("id")
             .and_then(|v| v.as_u64())
-            .ok_or_else(|| DiscourseError::Parse("书签响应缺少 id 字段".to_string()))
+            .ok_or_else(|| {
+                classify_write_parse_error(status, &text, "书签响应缺少 id 字段".to_string())
+            })
     }
 
     /// 更新已有书签的备注与提醒时间（支持清空提醒）。
@@ -1584,7 +1771,7 @@ impl DiscourseClient {
             );
         }
         let url = format!("{}/bookmarks/{bookmark_id}.json", self.base_url());
-        let http = self.http();
+        let http = self.http_no_redirect();
         let (_status, _text) = self
             .send_request_with_client(
                 &http,
@@ -1594,6 +1781,7 @@ impl DiscourseClient {
                 Some(RequestPayload::Json(serde_json::Value::Object(body))),
                 &[],
                 Some(RequestPriority::High),
+                None,
             )
             .await?;
         Ok(())
@@ -1809,6 +1997,7 @@ impl DiscourseClient {
                 Some(RequestPayload::Form(form)),
                 &[],
                 Some(RequestPriority::Low),
+                None,
             )
             .await?;
         parse_message_bus_events(&text).map_err(|e| DiscourseError::Parse(e.to_string()))
@@ -2115,10 +2304,18 @@ impl DiscourseClient {
             ("target_recipients".to_string(), target_recipients),
         ];
         let url = format!("{}/posts.json", self.base_url());
-        let (_status, text) = self
-            .send_text_allow_statuses(Method::POST, &url, None, Some(form), &[])
+        let (status, text) = self
+            .send_text_with_priority_and_timeout(
+                Method::POST,
+                &url,
+                None,
+                Some(form),
+                &[],
+                Some(RequestPriority::High),
+                Some(WRITE_REQUEST_TIMEOUT),
+            )
             .await?;
-        parse_create_post_response(&text, &self.base_url()).map_err(DiscourseError::Parse)
+        parse_create_post_outcome_checked(status, &text, &self.base_url())
     }
 
     /// 拉取当前用户的 Discourse Chat 频道列表及未读统计（`/chat/api/me/channels`）。
@@ -2215,8 +2412,8 @@ impl DiscourseClient {
                 ),
             );
         }
-        let http = self.http();
-        let (_status, text) = self
+        let http = self.http_no_redirect();
+        let (status, text) = self
             .send_request_with_client(
                 &http,
                 Method::POST,
@@ -2225,10 +2422,11 @@ impl DiscourseClient {
                 Some(RequestPayload::Json(serde_json::Value::Object(body))),
                 &[],
                 Some(RequestPriority::High),
+                None,
             )
             .await?;
         let val: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+            .map_err(|e| classify_write_parse_error(status, &text, e.to_string()))?;
         Ok(val
             .get("message_id")
             .and_then(|v| v.as_u64())
@@ -2253,7 +2451,7 @@ impl DiscourseClient {
             "emoji": emoji,
             "react_action": if add { "add" } else { "remove" },
         });
-        let http = self.http();
+        let http = self.http_no_redirect();
         let (_status, _text) = self
             .send_request_with_client(
                 &http,
@@ -2263,6 +2461,7 @@ impl DiscourseClient {
                 Some(RequestPayload::Json(body)),
                 &[],
                 Some(RequestPriority::High),
+                None,
             )
             .await?;
         Ok(())
@@ -2380,8 +2579,8 @@ impl DiscourseClient {
             "{}/chat/api/channels/{channel_id}/threads",
             self.base_url()
         );
-        let http = self.http();
-        let (_status, text) = self
+        let http = self.http_no_redirect();
+        let (status, text) = self
             .send_request_with_client(
                 &http,
                 Method::POST,
@@ -2392,9 +2591,11 @@ impl DiscourseClient {
                 }))),
                 &[],
                 Some(RequestPriority::High),
+                None,
             )
             .await?;
-        parse_create_chat_thread_json(&text).map_err(DiscourseError::Parse)
+        parse_create_chat_thread_json(&text)
+            .map_err(|e| classify_write_parse_error(status, &text, e))
     }
 
     /// 搜索 Chat 消息（`channel_id` 可选指定当前频道；`GET /chat/api/search`）。
@@ -2501,11 +2702,11 @@ impl DiscourseClient {
             self.base_url()
         );
         let form = vec![("raw".to_string(), trimmed.to_string())];
-        let (_status, text) = self
+        let (status, text) = self
             .send_text_allow_statuses(Method::POST, &url, None, Some(form), &[])
             .await?;
         parse_post_boost_json(&text, &self.base_url())
-            .map_err(|e| DiscourseError::Parse(e.to_string()))
+            .map_err(|e| classify_write_parse_error(status, &text, e.to_string()))
     }
 
     /// 删除指定 Boost（`DELETE /discourse-boosts/boosts/{boost_id}.json`）。
@@ -2537,11 +2738,11 @@ impl DiscourseClient {
         for opt in options {
             form.push(("options[]".to_string(), opt.clone()));
         }
-        let (_status, text) = self
+        let (status, text) = self
             .send_text_allow_statuses(Method::PUT, &url, None, Some(form), &[])
             .await?;
         parse_poll_vote_response_json(&text, options)
-            .map_err(|e| DiscourseError::Parse(e.to_string()))
+            .map_err(|e| classify_write_parse_error(status, &text, e.to_string()))
     }
 
     /// 撤销指定楼层 Poll 的当前投票（`DELETE /polls/vote`）。
@@ -2556,10 +2757,11 @@ impl DiscourseClient {
             ("post_id".to_string(), post_id.to_string()),
             ("poll_name".to_string(), poll_name.trim().to_string()),
         ];
-        let (_status, text) = self
+        let (status, text) = self
             .send_text_allow_statuses(Method::DELETE, &url, None, Some(form), &[])
             .await?;
-        parse_poll_only_response_json(&text).map_err(|e| DiscourseError::Parse(e.to_string()))
+        parse_poll_only_response_json(&text)
+            .map_err(|e| classify_write_parse_error(status, &text, e.to_string()))
     }
 
     /// 编辑器 `@` 提及用户/群组自动补全检索（注意：不传 `category_id=0` 避免 404）。
@@ -2629,7 +2831,7 @@ impl DiscourseClient {
             self.base_url()
         );
 
-        let http = self.http();
+        let http = self.http_no_redirect();
         let standard_res = self
             .send_request_with_client(
                 &http,
@@ -2648,12 +2850,13 @@ impl DiscourseClient {
                 }),
                 &[],
                 Some(RequestPriority::Normal),
+                Some(WRITE_REQUEST_TIMEOUT),
             )
             .await;
 
         match standard_res {
-            Ok((_status, text)) => parse_upload_result_json(&text, clean_name, &self.base_url())
-                .map_err(|e| DiscourseError::Parse(e.to_string())),
+            Ok((status, text)) => parse_upload_result_json(&text, clean_name, &self.base_url())
+                .map_err(|e| classify_write_parse_error(status, &text, e.to_string())),
             Err(err @ DiscourseError::HttpStatus { status: 404 | 422, .. }) => {
                 debug!(
                     filename = %clean_name,
@@ -2665,8 +2868,12 @@ impl DiscourseClient {
                 {
                     Ok(res) => Ok(res),
                     Err(s3_err) => {
-                        warn!(error = %s3_err, "S3 直传回退失败，返回原始上传错误");
-                        Err(err)
+                        warn!(error = %s3_err, "S3 直传回退失败");
+                        if s3_err.is_write_outcome_uncertain() || s3_err.is_timeout() {
+                            Err(s3_err)
+                        } else {
+                            Err(err)
+                        }
                     }
                 }
             }
@@ -2680,8 +2887,8 @@ impl DiscourseClient {
         body: serde_json::Value,
     ) -> Result<serde_json::Value, DiscourseError> {
         let url = format!("{}/uploads/{action}.json", self.base_url());
-        let http = self.http();
-        let (_status, text) = self
+        let http = self.http_no_redirect();
+        let (status, text) = self
             .send_request_with_client(
                 &http,
                 Method::POST,
@@ -2690,10 +2897,12 @@ impl DiscourseClient {
                 Some(RequestPayload::Json(body)),
                 &[],
                 Some(RequestPriority::Normal),
+                Some(WRITE_REQUEST_TIMEOUT),
             )
             .await?;
-        serde_json::from_str::<serde_json::Value>(&text)
-            .map_err(|e| DiscourseError::Parse(format!("解析 /uploads/{action}.json 失败: {e}")))
+        serde_json::from_str::<serde_json::Value>(&text).map_err(|e| {
+            classify_write_parse_error(status, &text, format!("解析 /uploads/{action}.json 失败: {e}"))
+        })
     }
 
     fn build_storage_put_client(&self) -> Result<Client, DiscourseError> {
@@ -2743,7 +2952,7 @@ impl DiscourseClient {
             .body(bytes)
             .send()
             .await
-            .map_err(|e| DiscourseError::Network(format!("直传对象存储失败: {e}")))?;
+            .map_err(map_wreq_send_error)?;
         let status = resp.status().as_u16();
         let etag = resp
             .headers()
@@ -2803,7 +3012,7 @@ impl DiscourseClient {
             let text = serde_json::to_string(&completed)
                 .map_err(|e| DiscourseError::Parse(e.to_string()))?;
             return parse_upload_result_json(&text, filename, &self.base_url())
-                .map_err(|e| DiscourseError::Parse(e.to_string()));
+                .map_err(|e| classify_write_parse_error(200, &text, e.to_string()));
         }
 
         // 2. 分片直传（create-multipart -> batch-presign-multipart-parts -> PUT -> complete-multipart）
@@ -2829,13 +3038,19 @@ impl DiscourseClient {
             .get("external_upload_identifier")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| DiscourseError::Parse("缺少 external_upload_identifier".to_string()))?
+            .ok_or_else(|| DiscourseError::ResponseParse {
+                status: 200,
+                message: "缺少 external_upload_identifier".to_string(),
+            })?
             .to_string();
         let unique_id = created
             .get("unique_identifier")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| DiscourseError::Parse("缺少 unique_identifier".to_string()))?
+            .ok_or_else(|| DiscourseError::ResponseParse {
+                status: 200,
+                message: "缺少 unique_identifier".to_string(),
+            })?
             .to_string();
 
         let multipart_res: Result<serde_json::Value, DiscourseError> = async {
@@ -2855,13 +3070,19 @@ impl DiscourseClient {
                 let urls = signed
                     .get("presigned_urls")
                     .and_then(|v| v.as_object())
-                    .ok_or_else(|| DiscourseError::Parse("缺少分片签名 presigned_urls".to_string()))?;
+                    .ok_or_else(|| DiscourseError::ResponseParse {
+                        status: 200,
+                        message: "缺少分片签名 presigned_urls".to_string(),
+                    })?;
                 for number in part_numbers {
                     let key = number.to_string();
                     let put_url = urls
                         .get(&key)
                         .and_then(|v| v.as_str())
-                        .ok_or_else(|| DiscourseError::Parse(format!("缺少第 {number} 片签名地址")))?;
+                        .ok_or_else(|| DiscourseError::ResponseParse {
+                            status: 200,
+                            message: format!("缺少第 {number} 片签名地址"),
+                        })?;
                     let offset = (number - 1) * part_size;
                     let end = (offset + part_size).min(size);
                     let chunk = bytes.get(offset..end).unwrap_or(&[]).to_vec();
@@ -2872,7 +3093,10 @@ impl DiscourseClient {
                         chunk,
                     )
                     .await?
-                    .ok_or_else(|| DiscourseError::Parse("分片上传响应缺少 ETag".to_string()))?;
+                    .ok_or_else(|| DiscourseError::ResponseParse {
+                        status: 200,
+                        message: "分片上传响应缺少 ETag".to_string(),
+                    })?;
                     parts_payload.push(serde_json::json!({
                         "part_number": number,
                         "etag": etag,
@@ -2895,7 +3119,7 @@ impl DiscourseClient {
                 let text = serde_json::to_string(&completed)
                     .map_err(|e| DiscourseError::Parse(e.to_string()))?;
                 parse_upload_result_json(&text, filename, &self.base_url())
-                    .map_err(|e| DiscourseError::Parse(e.to_string()))
+                    .map_err(|e| classify_write_parse_error(200, &text, e.to_string()))
             }
             Err(err) => {
                 let _ = self
@@ -2917,8 +3141,7 @@ impl DiscourseClient {
         url: &str,
     ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), DiscourseError> {
         let cdn_cfg = self
-            .inner
-            .media_cdn
+            .media_cdn_lock()
             .read()
             .map(|g| g.clone())
             .unwrap_or_default();
@@ -3010,15 +3233,16 @@ impl DiscourseClient {
             req = req.header(REFERER, ref_val);
         }
 
-        let resp = match req.send().await {
+        let resp = match self.send_builder_with_cookie_scope(req).await {
             Ok(resp) => resp,
             Err(err) => {
                 warn!(
                     url = %sanitize_url_for_log(target_url),
                     scope = %req_scope.label(),
+                    timeout = err.is_timeout(),
                     "二进制资源请求失败: {err}"
                 );
-                return Err(DiscourseError::Network(err.to_string()));
+                return Err(map_wreq_send_error(err));
             }
         };
         let final_url = resp.uri().to_string();
@@ -3039,9 +3263,10 @@ impl DiscourseClient {
                 warn!(
                     url = %sanitize_url_for_log(&final_url),
                     status,
+                    timeout = err.is_timeout(),
                     "读取二进制资源失败: {err}"
                 );
-                return Err(DiscourseError::Network(err.to_string()));
+                return Err(map_wreq_body_error(err));
             }
         };
 
@@ -3136,13 +3361,37 @@ impl DiscourseClient {
 
     async fn ensure_csrf_for_write(&self) -> Result<(), DiscourseError> {
         let missing = self
-            .inner
-            .csrf_token
+            .csrf_token_lock()
             .read()
             .map(|c| c.as_deref().unwrap_or("").is_empty())
             .unwrap_or(true);
-        if missing {
-            let _ = self.refresh_csrf_token().await?;
+        if missing
+            && let Err(err) = self.refresh_csrf_token().await
+        {
+            // 写操作本身尚未发出；若前置拉取 CSRF 发生传输/网关/解析类异常，降级为发送前失败避免误触发对账
+            return Err(match err {
+                DiscourseError::Transport {
+                    timed_out,
+                    message,
+                    ..
+                } => DiscourseError::Transport {
+                    stage: TransportStage::PreSend,
+                    timed_out,
+                    message: format!("写前获取 CSRF 失败: {message}"),
+                },
+                DiscourseError::HttpStatus {
+                    status: status @ 502..=504,
+                    body_preview,
+                } => DiscourseError::Transport {
+                    stage: TransportStage::PreSend,
+                    timed_out: false,
+                    message: format!("写前获取 CSRF 返回 HTTP {status}: {body_preview}"),
+                },
+                DiscourseError::ResponseParse { status, message } => DiscourseError::Parse(
+                    format!("写前获取 CSRF 响应解析失败（HTTP {status}）: {message}"),
+                ),
+                other => other,
+            });
         }
         Ok(())
     }
@@ -3160,13 +3409,14 @@ impl DiscourseClient {
         } else {
             RequestPriority::High
         };
-        self.send_text_with_priority(
+        self.send_text_with_priority_and_timeout(
             method,
             url,
             extra_headers,
             form,
             allowed_non_2xx,
             Some(priority),
+            None,
         )
         .await
     }
@@ -3180,7 +3430,34 @@ impl DiscourseClient {
         allowed_non_2xx: &[u16],
         priority: Option<RequestPriority>,
     ) -> Result<(u16, String), DiscourseError> {
-        let http = self.http();
+        self.send_text_with_priority_and_timeout(
+            method,
+            url,
+            extra_headers,
+            form,
+            allowed_non_2xx,
+            priority,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_text_with_priority_and_timeout(
+        &self,
+        method: Method,
+        url: &str,
+        extra_headers: Option<HeaderMap>,
+        form: Option<Vec<(String, String)>>,
+        allowed_non_2xx: &[u16],
+        priority: Option<RequestPriority>,
+        request_timeout: Option<Duration>,
+    ) -> Result<(u16, String), DiscourseError> {
+        let http = if is_write_method(&method) {
+            self.http_no_redirect()
+        } else {
+            self.http()
+        };
         self.send_request_with_client(
             &http,
             method,
@@ -3189,6 +3466,7 @@ impl DiscourseClient {
             form.map(RequestPayload::Form),
             allowed_non_2xx,
             priority,
+            request_timeout,
         )
         .await
     }
@@ -3203,6 +3481,7 @@ impl DiscourseClient {
         payload: Option<RequestPayload>,
         allowed_non_2xx: &[u16],
         priority: Option<RequestPriority>,
+        request_timeout: Option<Duration>,
     ) -> Result<(u16, String), DiscourseError> {
         let req_scope = self.scope_for_url(url);
         let permit = match priority {
@@ -3216,7 +3495,7 @@ impl DiscourseClient {
         };
 
         let mut retry_payload: Option<Option<RequestPayload>> =
-            if method != Method::GET && method != Method::HEAD && !allowed_non_2xx.contains(&403) {
+            if is_write_method(&method) && !allowed_non_2xx.contains(&403) {
                 match &payload {
                     None => Some(None),
                     Some(RequestPayload::Form(f)) => Some(Some(RequestPayload::Form(f.clone()))),
@@ -3236,10 +3515,11 @@ impl DiscourseClient {
                 payload,
                 allowed_non_2xx,
                 permit.as_ref(),
+                request_timeout,
             )
             .await;
 
-        // 写操作（High）仅在非冷却/非过盾期允许对 403 BAD CSRF 重放一次，命中 RateLimited 绝不自动重放
+        // 写操作（High）仅在非冷却/非过盾期允许对 403 BAD CSRF 重放一次，严禁因超时、5xx 或 RateLimited 自动重放
         if let Err(DiscourseError::HttpStatus {
             status: 403,
             ref body_preview,
@@ -3257,10 +3537,10 @@ impl DiscourseClient {
             && !self.inner.scheduler.is_cf_verifying()
             && let Some(replay_payload) = retry_payload.take()
         {
-            if let Ok(mut guard) = self.inner.csrf_token.write() {
+            if let Ok(mut guard) = self.csrf_token_lock().write() {
                 *guard = None;
             }
-            if let Ok(mut guard) = self.inner.csrf_last_failed_at.lock() {
+            if let Ok(mut guard) = self.csrf_last_failed_lock().lock() {
                 *guard = None;
             }
             match self.refresh_csrf_token().await {
@@ -3280,6 +3560,7 @@ impl DiscourseClient {
                             replay_payload,
                             allowed_non_2xx,
                             permit.as_ref(),
+                            request_timeout,
                         )
                         .await;
                 }
@@ -3308,6 +3589,7 @@ impl DiscourseClient {
         payload: Option<RequestPayload>,
         allowed_non_2xx: &[u16],
         permit: Option<&SchedulerPermit>,
+        request_timeout: Option<Duration>,
     ) -> Result<(u16, String), DiscourseError> {
         let ua = self
             .inner
@@ -3403,7 +3685,7 @@ impl DiscourseClient {
                 builder = builder.header(ORIGIN, origin_val);
             }
             if !extra_headers.is_some_and(|h| h.contains_key("x-csrf-token"))
-                && let Ok(guard) = self.inner.csrf_token.read()
+                && let Ok(guard) = self.csrf_token_lock().read()
                 && let Some(csrf) = guard.as_deref().filter(|s| !s.is_empty())
                 && let Ok(csrf_val) = HeaderValue::from_str(csrf)
             {
@@ -3443,26 +3725,50 @@ impl DiscourseClient {
             }
             None => {}
         }
+        if let Some(timeout) = request_timeout {
+            builder = builder.timeout(timeout);
+        }
 
         let safe_req_url = sanitize_url_for_log(url);
-        let resp = match builder.send().await {
+        let resp = match self.send_builder_with_cookie_scope(builder).await {
             Ok(resp) => resp,
             Err(err) => {
-                error!(method = %method, url = %safe_req_url, timeout = err.is_timeout(), "HTTP 请求发送失败: {err}");
-                return Err(DiscourseError::Network(err.to_string()));
+                let mapped = map_wreq_send_error(err);
+                error!(
+                    method = %method,
+                    url = %safe_req_url,
+                    timeout = mapped.is_timeout(),
+                    uncertain = mapped.is_write_outcome_uncertain(),
+                    "HTTP 请求发送失败: {mapped}"
+                );
+                return Err(mapped);
             }
         };
 
         let final_url = resp.uri().to_string();
         let safe_url = sanitize_url_for_log(&final_url);
         let status = resp.status().as_u16();
+        let location = resp
+            .headers()
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let meta = extract_response_meta(&resp);
 
         let text = match resp.text().await {
             Ok(text) => text,
             Err(err) => {
-                error!(method = %method, url = %safe_url, status, "读取响应正文失败: {err}");
-                return Err(DiscourseError::Network(err.to_string()));
+                let mapped = map_wreq_body_error(err);
+                error!(
+                    method = %method,
+                    url = %safe_url,
+                    status,
+                    timeout = mapped.is_timeout(),
+                    uncertain = mapped.is_write_outcome_uncertain(),
+                    "读取响应正文失败: {mapped}"
+                );
+                return Err(mapped);
             }
         };
 
@@ -3509,6 +3815,32 @@ impl DiscourseClient {
                 "接口返回 401 Unauthorized"
             );
             return Err(DiscourseError::Unauthorized);
+        }
+
+        if (300..400).contains(&status) {
+            let safe_location = location.as_deref().map(sanitize_url_for_log);
+            let preview: String = text.chars().take(180).collect();
+            let body_preview = match safe_location.as_deref() {
+                Some(loc) if !loc.is_empty() => {
+                    format!("请求被重定向至 {loc}（HTTP {status}，未自动跟随）")
+                }
+                _ if !preview.is_empty() => preview,
+                _ => format!("服务端返回重定向状态 HTTP {status}（缺少 Location 头）"),
+            };
+            warn!(
+                method = %method,
+                url = %safe_url,
+                final_host,
+                route_template = %route_template,
+                scope = %final_scope.label(),
+                status,
+                location = ?safe_location,
+                "收到 30x 重定向响应且未自动跟随"
+            );
+            return Err(DiscourseError::HttpStatus {
+                status,
+                body_preview,
+            });
         }
 
         let preview: String = text.chars().take(180).collect();
@@ -3657,8 +3989,7 @@ impl DiscourseClient {
 
     /// 导出当前 CookieStore 中属于 Linux.do 生态关联子站及 Connect 的 Cookie（含父域 `.linux.do` 上的生态会话）。
     pub fn export_eco_cookies(&self) -> Vec<StoredCookie> {
-        self.inner
-            .cookie_store
+        self.cookie_store()
             .export_all()
             .into_iter()
             .filter(is_eco_cookie)
@@ -3668,7 +3999,7 @@ impl DiscourseClient {
     /// 检查本地 CookieStore 是否已存在指定生态子站（LDC / CDK）的非空授权 Cookie。
     pub fn has_eco_cookies(&self, kind: crate::tier3_services::EcoServiceKind) -> bool {
         let target_slot = kind.cookie_slot_key();
-        self.inner.cookie_store.export_all().into_iter().any(|c| {
+        self.cookie_store().export_all().into_iter().any(|c| {
             !c.value.trim().is_empty()
                 && eco_slot_key_for_cookie(&c.name, &c.domain) == Some(target_slot)
         })
@@ -3676,15 +4007,14 @@ impl DiscourseClient {
 
     /// 精准清除内存中指定生态服务对应的全部授权 Cookie。
     pub fn clear_eco_cookies_for_service(&self, kind: crate::tier3_services::EcoServiceKind) {
-        self.inner
-            .cookie_store
+        self.cookie_store()
             .remove_eco_cookies_for_slot(kind.cookie_slot_key());
     }
 
     /// 增量合并一组 Cookie（如内置浏览器或生态 OAuth 授权产生的子站会话）而不重置主站 Cookie。
     pub fn merge_cookies(&self, cookies: &[StoredCookie]) {
         if !cookies.is_empty() {
-            self.inner.cookie_store.upsert_many(cookies);
+            self.cookie_store().upsert_many(cookies);
         }
     }
 
@@ -3738,7 +4068,10 @@ impl DiscourseClient {
             .timeout(Duration::from_secs(timeout_secs))
             .connect_timeout(Duration::from_secs(15));
         if with_cookies {
-            builder = builder.cookie_provider(self.inner.cookie_store.clone());
+            let routing_store: Arc<dyn wreq::cookie::CookieStore> = Arc::new(RoutingCookieStore {
+                default_store: Arc::clone(self.cookie_store()),
+            });
+            builder = builder.cookie_provider(routing_store);
         }
         if let Ok(guard) = self.inner.proxy_url.read()
             && let Some(raw) = guard.as_deref()
@@ -3856,10 +4189,10 @@ impl DiscourseClient {
         let permit = self
             .acquire_scheduler_permit_for_url(raw_url, RequestPriority::Normal)
             .await?;
-        let resp = builder
-            .send()
+        let resp = self
+            .send_builder_with_cookie_scope(builder)
             .await
-            .map_err(|e| DiscourseError::Network(e.to_string()))?;
+            .map_err(map_wreq_send_error)?;
         let final_url = resp.uri().to_string();
         let status = resp.status().as_u16();
         let location = resp
@@ -3871,7 +4204,7 @@ impl DiscourseClient {
         let text = resp
             .text()
             .await
-            .map_err(|e| DiscourseError::Network(e.to_string()))?;
+            .map_err(map_wreq_body_error)?;
 
         if !(300..400).contains(&status)
             && let Some(err) = self.classify_response_challenge_or_rate_limit(
@@ -3997,6 +4330,64 @@ impl DiscourseClient {
             permit,
         )
     }
+}
+
+fn is_write_method(method: &Method) -> bool {
+    !matches!(*method, Method::GET | Method::HEAD)
+}
+
+fn map_wreq_send_error(err: wreq::Error) -> DiscourseError {
+    let timed_out = err.is_timeout();
+    let is_pre_send = err.is_builder()
+        || err.is_dns()
+        || err.is_connect()
+        || err.is_proxy_connect()
+        || err.is_tls();
+    let stage = if is_pre_send {
+        TransportStage::PreSend
+    } else {
+        TransportStage::PostSend
+    };
+    DiscourseError::Transport {
+        stage,
+        timed_out,
+        message: err.without_uri().to_string(),
+    }
+}
+
+fn map_wreq_body_error(err: wreq::Error) -> DiscourseError {
+    let timed_out = err.is_timeout();
+    DiscourseError::Transport {
+        stage: TransportStage::PostSend,
+        timed_out,
+        message: err.without_uri().to_string(),
+    }
+}
+
+fn classify_write_parse_error(status: u16, body: &str, err_msg: String) -> DiscourseError {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
+        let explicit_fail = val.get("success").and_then(|s| s.as_bool()) == Some(false)
+            || val
+                .get("errors")
+                .and_then(|e| e.as_array())
+                .is_some_and(|arr| !arr.is_empty());
+        if explicit_fail {
+            return DiscourseError::Parse(err_msg);
+        }
+    }
+    DiscourseError::ResponseParse {
+        status,
+        message: err_msg,
+    }
+}
+
+fn parse_create_post_outcome_checked(
+    status: u16,
+    text: &str,
+    base_url: &str,
+) -> Result<CreatePostOutcome, DiscourseError> {
+    parse_create_post_response(text, base_url)
+        .map_err(|err_msg| classify_write_parse_error(status, text, err_msg))
 }
 
 fn normalize_cdn_base(raw: &str) -> Option<String> {
@@ -5282,6 +5673,498 @@ mod tests {
 
             srv_main.abort();
             srv_eco.abort();
+        });
+    }
+
+    #[test]
+    fn mock_http_verifies_write_error_classification_no_replay_no_redirect_and_timeout_override() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        assert_eq!(WRITE_REQUEST_TIMEOUT, Duration::from_secs(75));
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            // 先找一个确认未监听的端口测试发送前失败（Connection Refused）
+            let unused_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let closed_port = unused_listener.local_addr().unwrap().port();
+            drop(unused_listener);
+
+            let closed_client = DiscourseClient::new(format!("http://127.0.0.1:{closed_port}")).unwrap();
+            closed_client.apply_session(&PersistedSession {
+                site_origin: format!("http://127.0.0.1:{closed_port}"),
+                username: Some("alice".to_string()),
+                user_agent: DEFAULT_USER_AGENT.to_string(),
+                csrf_token: Some("csrf-ok".to_string()),
+                accept_language: None,
+                cookies: vec![],
+            });
+            let pre_send_err = closed_client
+                .create_reply(1, "hello", None, None)
+                .await
+                .expect_err("关闭端口应返回发送前连接错误");
+            assert!(!pre_send_err.is_timeout());
+            assert!(!pre_send_err.is_write_outcome_uncertain());
+
+            // 构造可精确控制阶段时延、截断正文和状态码的本地 Mock 服务
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let hits_c = Arc::clone(&hits);
+            let saw_redirect_target = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let saw_redirect_c = Arc::clone(&saw_redirect_target);
+
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let saw_redir = Arc::clone(&saw_redirect_c);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let mut expected_total: Option<usize> = None;
+                        loop {
+                            let n = stream.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if expected_total.is_none()
+                                && let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]);
+                                let content_len = hdr_str
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (k, v) = line.split_once(':')?;
+                                        k.trim()
+                                            .eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                expected_total = Some(hdr_end + 4 + content_len);
+                            }
+                            if let Some(total) = expected_total
+                                && buf.len() >= total
+                            {
+                                break;
+                            }
+                        }
+                        let req_text = String::from_utf8_lossy(&buf).to_string();
+                        let req_line = req_text.lines().next().unwrap_or("").to_string();
+
+                        if req_line.contains("/redirect-target") {
+                            saw_redir.store(true, std::sync::atomic::Ordering::SeqCst);
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                                .await;
+                            return;
+                        }
+                        if req_line.contains("/stage1-slow") {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                                .await;
+                            return;
+                        }
+                        if req_line.contains("/stage2-eof") {
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 120\r\nConnection: close\r\n\r\n{\"post\":{\"id\":1")
+                                .await;
+                            let _ = stream.shutdown().await;
+                            return;
+                        }
+                        if req_line.contains("/stage2-slow") {
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 120\r\nConnection: close\r\n\r\n{\"post\":{\"id\":1")
+                                .await;
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            let _ = stream.shutdown().await;
+                            return;
+                        }
+
+                        if req_line.starts_with("POST /posts.json") {
+                            if req_text.contains("case_422") {
+                                let body = r#"{"errors":["正文太短"]}"#;
+                                let raw = format!(
+                                    "HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = stream.write_all(raw.as_bytes()).await;
+                                return;
+                            }
+                            if req_text.contains("case_200_reject") {
+                                let body = r#"{"success":false,"errors":["被服务端拒绝"]}"#;
+                                let raw = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = stream.write_all(raw.as_bytes()).await;
+                                return;
+                            }
+                            if req_text.contains("case_302") {
+                                let body = "redirecting";
+                                let raw = format!(
+                                    "HTTP/1.1 302 Found\r\nLocation: /redirect-target\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = stream.write_all(raw.as_bytes()).await;
+                                return;
+                            }
+                            if req_text.contains("case_502") {
+                                let _ = stream
+                                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad")
+                                    .await;
+                                return;
+                            }
+                            if req_text.contains("case_503") {
+                                let _ = stream
+                                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy")
+                                    .await;
+                                return;
+                            }
+                            if req_text.contains("case_504") {
+                                let _ = stream
+                                    .write_all(b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 7\r\nConnection: close\r\n\r\ntimeout")
+                                    .await;
+                                return;
+                            }
+                            if req_text.contains("case_200_broken_json") {
+                                let body = r#"{"post":{"id":"#;
+                                let raw = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = stream.write_all(raw.as_bytes()).await;
+                                return;
+                            }
+                        }
+
+                        if req_line.starts_with("POST /uploads.json") {
+                            let body = r#"{"upload":{"url":123"#;
+                            let raw = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(raw.as_bytes()).await;
+                            return;
+                        }
+
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                            .await;
+                    });
+                }
+            });
+
+            let base = format!("http://127.0.0.1:{port}");
+            let client = DiscourseClient::new(&base).unwrap();
+            client.apply_session(&PersistedSession {
+                site_origin: base.clone(),
+                username: Some("alice".to_string()),
+                user_agent: DEFAULT_USER_AGENT.to_string(),
+                csrf_token: Some("csrf-ok".to_string()),
+                accept_language: None,
+                cookies: vec![],
+            });
+
+            // 1. 明确业务拒绝（422 与 200 success=false）：is_write_outcome_uncertain == false
+            let err_422 = client.create_reply(1, "case_422", None, None).await.unwrap_err();
+            assert!(!err_422.is_write_outcome_uncertain());
+            assert!(matches!(err_422, DiscourseError::HttpStatus { status: 422, .. }));
+
+            let err_200_reject = client.create_reply(1, "case_200_reject", None, None).await.unwrap_err();
+            assert!(!err_200_reject.is_write_outcome_uncertain());
+
+            // 2. 写请求不跟随重定向且显式处理 30x：不触发 /redirect-target，is_write_outcome_uncertain == false
+            let err_302 = client.create_reply(1, "case_302", None, None).await.unwrap_err();
+            assert!(!saw_redirect_target.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(!err_302.is_write_outcome_uncertain());
+            assert!(matches!(
+                err_302,
+                DiscourseError::HttpStatus { status: 302, ref body_preview } if body_preview.contains("/redirect-target")
+            ));
+
+            // 3. 502/503/504 与 2xx 坏 JSON：全部判定为结果未知，且绝不自动重放（每次仅 1 hit）
+            let before_uncertain = hits.load(std::sync::atomic::Ordering::SeqCst);
+            for (payload, expected_status) in [("case_502", 502_u16), ("case_503", 503), ("case_504", 504)] {
+                let err = client.create_reply(1, payload, None, None).await.unwrap_err();
+                assert!(err.is_write_outcome_uncertain(), "HTTP {expected_status} 应判定为结果未知");
+                assert!(!err.is_timeout());
+                assert!(matches!(err, DiscourseError::HttpStatus { status, .. } if status == expected_status));
+            }
+            let err_broken_json = client.create_reply(1, "case_200_broken_json", None, None).await.unwrap_err();
+            assert!(err_broken_json.is_write_outcome_uncertain());
+            assert!(!err_broken_json.is_timeout());
+            assert!(matches!(err_broken_json, DiscourseError::ResponseParse { status: 200, .. }));
+            assert_eq!(
+                hits.load(std::sync::atomic::Ordering::SeqCst) - before_uncertain,
+                4,
+                "502/503/504 与 200 解析失败绝不能自动重放"
+            );
+
+            // upload_composer_bytes 200 坏 JSON 也判定为结果未知
+            let err_upload = client
+                .upload_composer_bytes("a.png", "image/png", vec![1, 2, 3])
+                .await
+                .unwrap_err();
+            assert!(err_upload.is_write_outcome_uncertain());
+
+            // 4. send_request_once_with_client 两阶段超时与读体中断 + 单请求超时覆盖不污染默认 20s GET
+            let http = client.http();
+            let http_no_redir = client.http_no_redirect();
+            let stage1_url = format!("{base}/stage1-slow");
+            let err_s1_timeout = client
+                .send_request_once_with_client(
+                    &http_no_redir,
+                    Method::POST,
+                    &stage1_url,
+                    None,
+                    None,
+                    &[],
+                    None,
+                    Some(Duration::from_millis(80)),
+                )
+                .await
+                .unwrap_err();
+            assert!(err_s1_timeout.is_timeout());
+            assert!(err_s1_timeout.is_write_outcome_uncertain());
+
+            // 默认 GET 无超时覆盖保持 20s，可以顺利等待 250ms 完成
+            let get_ok = client
+                .send_request_once_with_client(
+                    &http,
+                    Method::GET,
+                    &stage1_url,
+                    None,
+                    None,
+                    &[],
+                    None,
+                    None,
+                )
+                .await;
+            assert!(get_ok.is_ok(), "单请求覆盖不应篡改默认 GET 超时: {get_ok:?}");
+
+            // Stage 2 读体截断（非超时）与 Stage 2 读体超时
+            let stage2_eof_url = format!("{base}/stage2-eof");
+            let err_s2_eof = client
+                .send_request_once_with_client(
+                    &http_no_redir,
+                    Method::POST,
+                    &stage2_eof_url,
+                    None,
+                    None,
+                    &[],
+                    None,
+                    Some(Duration::from_secs(5)),
+                )
+                .await
+                .unwrap_err();
+            assert!(!err_s2_eof.is_timeout());
+            assert!(err_s2_eof.is_write_outcome_uncertain());
+
+            let stage2_slow_url = format!("{base}/stage2-slow");
+            let err_s2_timeout = client
+                .send_request_once_with_client(
+                    &http_no_redir,
+                    Method::POST,
+                    &stage2_slow_url,
+                    None,
+                    None,
+                    &[],
+                    None,
+                    Some(Duration::from_millis(80)),
+                )
+                .await
+                .unwrap_err();
+            assert!(err_s2_timeout.is_timeout());
+            assert!(err_s2_timeout.is_write_outcome_uncertain());
+
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn mock_http_verifies_pinned_site_snapshot_and_readonly_reconciliation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_inspect_server() -> (
+            u16,
+            Arc<Mutex<Vec<String>>>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let captured_c = Arc::clone(&captured);
+
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let cap = Arc::clone(&captured_c);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 8192];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        if let Ok(mut g) = cap.lock() {
+                            g.push(req.clone());
+                        }
+                        let req_line = req.lines().next().unwrap_or("");
+                        let body = if req_line.starts_with("GET /t/100.json?track_visit=false") {
+                            r#"{
+                                "id": 100,
+                                "posts_count": 2,
+                                "highest_post_number": 2,
+                                "post_stream": {
+                                    "stream": [10, 11],
+                                    "posts": [{
+                                        "id": 10,
+                                        "topic_id": 100,
+                                        "post_number": 1,
+                                        "user_id": 7,
+                                        "username": "op_user",
+                                        "created_at": "2026-12-01T09:00:00Z"
+                                    }]
+                                }
+                            }"#
+                        } else if req_line.starts_with("GET /posts/11.json") {
+                            r#"{
+                                "id": 11,
+                                "topic_id": 100,
+                                "post_number": 2,
+                                "user_id": 42,
+                                "username": "alice",
+                                "reply_to_post_number": 1,
+                                "raw": "hello raw",
+                                "created_at": "2026-12-01T10:00:00Z"
+                            }"#
+                        } else if req_line.starts_with("GET /posts/99.json") {
+                            r#"{
+                                "id": 99,
+                                "topic_id": 200,
+                                "post_number": 1,
+                                "user_id": 88,
+                                "username": "bob",
+                                "raw": "site b post",
+                                "created_at": "2026-12-02T10:00:00Z"
+                            }"#
+                        } else {
+                            "{}"
+                        };
+                        let raw = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(raw.as_bytes()).await;
+                    });
+                }
+            });
+            (port, captured, handle)
+        }
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (port_a, reqs_a, srv_a) = spawn_inspect_server().await;
+            let (port_b, reqs_b, srv_b) = spawn_inspect_server().await;
+
+            let site_a = format!("http://127.0.0.1:{port_a}");
+            let site_b = format!("http://localhost:{port_b}");
+
+            let client = DiscourseClient::new(&site_a).unwrap();
+            client.apply_session(&PersistedSession {
+                site_origin: site_a.clone(),
+                username: Some("alice".to_string()),
+                user_agent: DEFAULT_USER_AGENT.to_string(),
+                csrf_token: Some("csrf-a".to_string()),
+                accept_language: None,
+                cookies: vec![StoredCookie {
+                    name: "_t".to_string(),
+                    value: "tok_a".to_string(),
+                    domain: "127.0.0.1".to_string(),
+                    path: "/".to_string(),
+                    secure: false,
+                    http_only: true,
+                    expires_at_unix: None,
+                }],
+            });
+
+            // 固定快照：共享同一 HTTP 池，但切站不漂移且保留站点 A 凭据
+            let pinned = client.pinned_to_current_site();
+            assert!(Arc::ptr_eq(&client.inner, &pinned.inner));
+            assert_eq!(pinned.current_origin(), site_a);
+
+            client.switch_site_origin(&site_b);
+            client.apply_session(&PersistedSession {
+                site_origin: site_b.clone(),
+                username: Some("bob".to_string()),
+                user_agent: DEFAULT_USER_AGENT.to_string(),
+                csrf_token: Some("csrf-b".to_string()),
+                accept_language: None,
+                cookies: vec![StoredCookie {
+                    name: "_t".to_string(),
+                    value: "tok_b".to_string(),
+                    domain: "localhost".to_string(),
+                    path: "/".to_string(),
+                    secure: false,
+                    http_only: true,
+                    expires_at_unix: None,
+                }],
+            });
+
+            assert_eq!(client.current_origin(), site_b);
+            assert_eq!(pinned.current_origin(), site_a);
+            assert!(pinned.has_auth_token());
+
+            // 无 track_visit 副作用的话题流只读快照请求到站点 A
+            let stream_snap = pinned.fetch_topic_stream_readonly(100).await.unwrap();
+            assert_eq!(stream_snap.topic_id, 100);
+            assert_eq!(stream_snap.stream_post_ids, vec![10, 11]);
+            assert_eq!(stream_snap.highest_post_number, 2);
+            assert_eq!(stream_snap.posts.len(), 1);
+            assert_eq!(stream_snap.posts[0].username, "op_user");
+            assert_eq!(stream_snap.posts[0].user_id, Some(7));
+
+            // 单楼层只读源码快照请求到站点 A
+            let post_snap = pinned.fetch_post_raw_readonly(11).await.unwrap();
+            assert_eq!(post_snap.id, 11);
+            assert_eq!(post_snap.topic_id, Some(100));
+            assert_eq!(post_snap.post_number, 2);
+            assert_eq!(post_snap.user_id, Some(42));
+            assert_eq!(post_snap.username, "alice");
+            assert_eq!(post_snap.reply_to_post_number, Some(1));
+            assert_eq!(post_snap.raw.as_deref(), Some("hello raw"));
+            assert_eq!(post_snap.created_at, "2026-12-01T10:00:00Z");
+
+            // 原 client 已切换至站点 B，请求只发往站点 B 并携带 tok_b
+            let b_snap = client.fetch_post_raw_readonly(99).await.unwrap();
+            assert_eq!(b_snap.username, "bob");
+            assert_eq!(b_snap.raw.as_deref(), Some("site b post"));
+
+            let captured_a = reqs_a.lock().unwrap().clone();
+            assert_eq!(captured_a.len(), 2);
+            let req_stream_lower = captured_a[0].to_ascii_lowercase();
+            assert!(!req_stream_lower.contains("discourse-track-view"));
+            assert!(captured_a[0].contains("_t=tok_a"));
+            assert!(!captured_a[0].contains("tok_b"));
+            assert!(captured_a[1].contains("_t=tok_a"));
+
+            let captured_b = reqs_b.lock().unwrap().clone();
+            assert_eq!(captured_b.len(), 1);
+            assert!(captured_b[0].contains("_t=tok_b"));
+            assert!(!captured_b[0].contains("tok_a"));
+
+            srv_a.abort();
+            srv_b.abort();
         });
     }
 }

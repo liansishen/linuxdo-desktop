@@ -2,6 +2,15 @@
 
 use thiserror::Error;
 
+/// 网络传输失败所处的请求阶段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportStage {
+    /// 请求尚未发出（DNS 解析、TCP/代理建连、TLS 握手或请求构造失败）。
+    PreSend,
+    /// 请求已进入或完成发送，在等待响应或读取响应体期间失败（写结果未知）。
+    PostSend,
+}
+
 /// Discourse 网络与协议请求错误。
 #[derive(Debug, Error)]
 pub enum DiscourseError {
@@ -29,6 +38,18 @@ pub enum DiscourseError {
     #[error("服务端返回异常状态码 HTTP {status}: {body_preview}")]
     HttpStatus { status: u16, body_preview: String },
 
+    /// 分阶段网络传输错误（保留是否超时及发送前后阶段信息）。
+    #[error("网络请求失败: {message}")]
+    Transport {
+        stage: TransportStage,
+        timed_out: bool,
+        message: String,
+    },
+
+    /// 收到 2xx 响应但响应体反序列化失败（写请求可能已在服务端生效）。
+    #[error("数据解析失败（HTTP {status}）: {message}")]
+    ResponseParse { status: u16, message: String },
+
     /// 底层网络传输错误（连接、TLS、超时等）。
     #[error("网络请求失败: {0}")]
     Network(String),
@@ -36,4 +57,113 @@ pub enum DiscourseError {
     /// JSON 反序列化或响应格式错误。
     #[error("数据解析失败: {0}")]
     Parse(String),
+}
+
+impl DiscourseError {
+    /// 返回错误是否由超时引起（连接超时、发送等待超时或读取响应体超时）。
+    pub fn is_timeout(&self) -> bool {
+        match self {
+            Self::Transport { timed_out, .. } => *timed_out,
+            _ => false,
+        }
+    }
+
+    /// 返回该错误在写操作场景下是否属于「已发出但结果未知」。
+    ///
+    /// - 发送前失败（连接/DNS/TLS/构造失败）、明确业务拒绝（4xx/3xx/429/401/CF 挑战）返回 `false`；
+    /// - 发出后结果未知（`send()`/`resp.text()` 超时或中断、`502`/`503`/`504`、`2xx` 但响应体反序列化失败）返回 `true`。
+    pub fn is_write_outcome_uncertain(&self) -> bool {
+        matches!(
+            self,
+            Self::Transport {
+                stage: TransportStage::PostSend,
+                ..
+            } | Self::HttpStatus {
+                status: 502..=504,
+                ..
+            } | Self::ResponseParse { .. }
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_timeout_and_write_outcome_uncertainty() {
+        let pre_send_err = DiscourseError::Transport {
+            stage: TransportStage::PreSend,
+            timed_out: false,
+            message: "tcp connect refused".into(),
+        };
+        assert!(!pre_send_err.is_timeout());
+        assert!(!pre_send_err.is_write_outcome_uncertain());
+
+        let pre_send_timeout = DiscourseError::Transport {
+            stage: TransportStage::PreSend,
+            timed_out: true,
+            message: "connect timed out".into(),
+        };
+        assert!(pre_send_timeout.is_timeout());
+        assert!(!pre_send_timeout.is_write_outcome_uncertain());
+
+        let post_send_timeout = DiscourseError::Transport {
+            stage: TransportStage::PostSend,
+            timed_out: true,
+            message: "operation timed out".into(),
+        };
+        assert!(post_send_timeout.is_timeout());
+        assert!(post_send_timeout.is_write_outcome_uncertain());
+
+        let post_send_reset = DiscourseError::Transport {
+            stage: TransportStage::PostSend,
+            timed_out: false,
+            message: "unexpected eof while reading body".into(),
+        };
+        assert!(!post_send_reset.is_timeout());
+        assert!(post_send_reset.is_write_outcome_uncertain());
+
+        for status in [502_u16, 503, 504] {
+            let err = DiscourseError::HttpStatus {
+                status,
+                body_preview: "gateway error".into(),
+            };
+            assert!(!err.is_timeout());
+            assert!(err.is_write_outcome_uncertain());
+        }
+
+        for status in [302_u16, 400, 403, 404, 422, 500] {
+            let err = DiscourseError::HttpStatus {
+                status,
+                body_preview: "rejected".into(),
+            };
+            assert!(!err.is_timeout());
+            assert!(!err.is_write_outcome_uncertain());
+        }
+
+        let parse_after_2xx = DiscourseError::ResponseParse {
+            status: 200,
+            message: "eof while parsing value".into(),
+        };
+        assert!(!parse_after_2xx.is_timeout());
+        assert!(parse_after_2xx.is_write_outcome_uncertain());
+
+        assert!(!DiscourseError::Unauthorized.is_write_outcome_uncertain());
+        assert!(!DiscourseError::DraftConflict.is_write_outcome_uncertain());
+        assert!(
+            !DiscourseError::RateLimited {
+                retry_after_secs: Some(30),
+            }
+            .is_write_outcome_uncertain()
+        );
+        assert!(
+            !DiscourseError::CfChallenge {
+                url: "https://linux.do".into(),
+                status: 403,
+            }
+            .is_write_outcome_uncertain()
+        );
+        assert!(!DiscourseError::Parse("bad json".into()).is_write_outcome_uncertain());
+    }
 }
