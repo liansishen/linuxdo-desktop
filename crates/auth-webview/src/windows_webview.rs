@@ -49,9 +49,9 @@ use windows::{
 use windows_core::{Interface as _, PCWSTR, PWSTR, w};
 
 use crate::{
-    AuthMode, AuthResult, CF_SILENT_CANCELLED_PREFIX, CF_SILENT_TIMEOUT_PREFIX, find_cookie_value,
-    has_usable_manual_cookies, normalize_webview_proxy_arg, should_finish_cf_challenge,
-    should_finish_login, target_url_for_mode,
+    AuthMode, AuthResult, CF_SILENT_CANCELLED_PREFIX, CF_SILENT_TIMEOUT_PREFIX, extract_url_origin,
+    find_cookie_value, has_usable_manual_cookies, normalize_webview_proxy_arg,
+    should_finish_cf_challenge, should_finish_login, target_url_for_mode,
 };
 
 const WINDOW_CLASS_NAME: PCWSTR = w!("LinuxdoWebView2AuthWindow");
@@ -84,6 +84,7 @@ impl Drop for ComGuard {
 struct PopupState {
     hwnd: HWND,
     site_origin: String,
+    cookie_scope_origin: String,
     mode: AuthMode,
     controller: ICoreWebView2Controller,
     webview: ICoreWebView2,
@@ -140,7 +141,7 @@ impl PopupState {
         if Self::maybe_abort_silent(state_rc) {
             return;
         }
-        let (webview, site_origin, is_web_browser) = {
+        let (webview, cookie_scope_origin, is_web_browser) = {
             let mut s = state_rc.borrow_mut();
             let is_web_browser = matches!(s.mode, AuthMode::WebBrowser { .. });
             let is_html_viewer = matches!(s.mode, AuthMode::HtmlViewer { .. });
@@ -154,7 +155,7 @@ impl PopupState {
                 return;
             }
             s.sampling_in_flight = true;
-            (s.webview.clone(), s.site_origin.clone(), is_web_browser)
+            (s.webview.clone(), s.cookie_scope_origin.clone(), is_web_browser)
         };
 
         let Ok(webview2) = webview.cast::<ICoreWebView2_2>() else {
@@ -212,10 +213,10 @@ impl PopupState {
             // 传入 NULL URI 导出当前 WebView2 Profile 下的全部站点 Cookie（含 Connect 与子站 OAuth Cookie）
             None
         } else {
-            Some(to_wide_null(&site_origin))
+            Some(to_wide_null(&cookie_scope_origin))
         };
         let fallback_domain = {
-            let host = extract_host(&site_origin);
+            let host = extract_host(&cookie_scope_origin);
             if host.is_empty() {
                 ".linux.do".to_string()
             } else {
@@ -389,11 +390,20 @@ pub(crate) fn run_webview_auth_win32(
     });
     let accept_language = detect_system_accept_language();
 
+    let nav_target_url = target_url_for_mode(site_origin, &mode);
+    let normalized_site_origin = site_origin.trim_end_matches('/').to_string();
+    let cookie_scope_origin = if mode.is_cf_challenge() {
+        extract_url_origin(&nav_target_url).unwrap_or_else(|| normalized_site_origin.clone())
+    } else {
+        normalized_site_origin.clone()
+    };
+
     // 过盾模式下先清除 WebView2 内旧 `cf_clearance`，促使 Cloudflare 重新签发新通行凭据；
     // 随后对过盾/浏览模式预注入当前有效会话与生态 Cookie，让弹窗内天然保持已登录状态。
     if mode.is_cf_challenge() {
-        let existing = read_initial_cookies_blocking(&webview, site_origin).unwrap_or_default();
-        clear_cf_clearance_cookie(&webview, site_origin, &existing);
+        let existing =
+            read_initial_cookies_blocking(&webview, &cookie_scope_origin).unwrap_or_default();
+        clear_cf_clearance_cookie(&webview, &cookie_scope_origin, &existing);
     }
     if !injected_cookies.is_empty()
         && matches!(
@@ -414,11 +424,13 @@ pub(crate) fn run_webview_auth_win32(
             (Vec::new(), None, None)
         }
         _ => {
-            let cookies = read_initial_cookies_blocking(&webview, site_origin).unwrap_or_default();
+            let cookies =
+                read_initial_cookies_blocking(&webview, &cookie_scope_origin).unwrap_or_default();
             let init_t = find_cookie_value(&cookies, "_t").map(str::to_string);
             let init_cf = find_cookie_value(&cookies, "cf_clearance").map(str::to_string);
             if mode.is_cf_challenge() {
                 debug!(
+                    scope_origin = %cookie_scope_origin,
                     cleared_cf = init_cf.is_none(),
                     has_login_token = init_t.is_some(),
                     "过盾前 WebView2 Cookie 预置与顺序屏障完成"
@@ -436,7 +448,8 @@ pub(crate) fn run_webview_auth_win32(
 
     let state = Rc::new(RefCell::new(PopupState {
         hwnd,
-        site_origin: site_origin.trim_end_matches('/').to_string(),
+        site_origin: normalized_site_origin,
+        cookie_scope_origin,
         mode: mode.clone(),
         controller,
         webview: webview.clone(),
@@ -537,8 +550,7 @@ pub(crate) fn run_webview_auth_win32(
             }
         }
         _ => {
-            let target_url = target_url_for_mode(site_origin, &mode);
-            let url_wide = to_wide_null(&target_url);
+            let url_wide = to_wide_null(&nav_target_url);
             unsafe {
                 webview
                     .Navigate(PCWSTR::from_raw(url_wide.as_ptr()))

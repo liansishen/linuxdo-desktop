@@ -267,7 +267,7 @@ fn registrable_domain_key(host: &str) -> Option<String> {
 }
 
 /// 按 Fetch 规范推导 `Sec-Fetch-Site`（区分同源、同站子域与跨站 CDN/长轮询域名）。
-fn compute_sec_fetch_site(target_url: &str, base_url: &str) -> &'static str {
+pub(crate) fn compute_sec_fetch_site(target_url: &str, base_url: &str) -> &'static str {
     let Ok(target) = Url::parse(target_url) else {
         return "same-origin";
     };
@@ -3609,6 +3609,47 @@ impl DiscourseClient {
             if !has_dest {
                 builder = builder.header("Sec-Fetch-Dest", "empty");
             }
+        } else {
+            // 对显式请求 text/html 的文档导航请求做防御性兜底，补全未提供的 Sec-Fetch-* 与 Upgrade-Insecure-Requests 头
+            let is_html_nav = extra_headers
+                .as_ref()
+                .and_then(|h| h.get(ACCEPT))
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| s.to_ascii_lowercase().contains("text/html"));
+            if is_html_nav {
+                let has_dest = extra_headers
+                    .as_ref()
+                    .is_some_and(|h| h.contains_key("sec-fetch-dest"));
+                let has_mode = extra_headers
+                    .as_ref()
+                    .is_some_and(|h| h.contains_key("sec-fetch-mode"));
+                let has_site = extra_headers
+                    .as_ref()
+                    .is_some_and(|h| h.contains_key("sec-fetch-site"));
+                let has_upgrade = extra_headers
+                    .as_ref()
+                    .is_some_and(|h| h.contains_key("upgrade-insecure-requests"));
+                if !has_dest {
+                    builder = builder.header("Sec-Fetch-Dest", "document");
+                }
+                if !has_mode {
+                    builder = builder.header("Sec-Fetch-Mode", "navigate");
+                }
+                if !has_site {
+                    let inferred_site = extra_headers
+                        .as_ref()
+                        .and_then(|h| h.get(REFERER))
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|r| compute_sec_fetch_site(raw_url, r))
+                        .unwrap_or("none");
+                    builder = builder.header("Sec-Fetch-Site", inferred_site);
+                }
+                if !has_upgrade {
+                    builder = builder.header("Upgrade-Insecure-Requests", "1");
+                }
+            }
         }
         if let Some(headers) = extra_headers {
             builder = builder.headers(headers);
@@ -3670,25 +3711,18 @@ impl DiscourseClient {
         start_url: &str,
     ) -> Result<(String, String), DiscourseError> {
         let mut curr = start_url.trim().to_string();
-        let mut referer = curr.clone();
+        let mut referer: Option<String> = None;
         for _hop in 0..=10 {
-            let curr_host = Url::parse(&curr)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
-            let ref_host = Url::parse(&referer)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
-            let sec_fetch_site = if curr_host.is_some() && curr_host == ref_host {
-                "same-origin"
-            } else {
-                "cross-site"
-            };
+            let sec_fetch_site = referer
+                .as_deref()
+                .map(|r| compute_sec_fetch_site(&curr, r))
+                .unwrap_or("none");
 
             let mut extra = HeaderMap::new();
             extra.insert(
                 ACCEPT,
                 HeaderValue::from_static(
-                    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
                 ),
             );
             extra.insert("Sec-Fetch-Dest", HeaderValue::from_static("document"));
@@ -3696,7 +3730,9 @@ impl DiscourseClient {
             extra.insert("Sec-Fetch-User", HeaderValue::from_static("?1"));
             extra.insert("Sec-Fetch-Site", HeaderValue::from_static(sec_fetch_site));
             extra.insert("Upgrade-Insecure-Requests", HeaderValue::from_static("1"));
-            if let Ok(ref_val) = HeaderValue::from_str(&referer) {
+            if let Some(ref r) = referer
+                && let Ok(ref_val) = HeaderValue::from_str(r)
+            {
                 extra.insert(REFERER, ref_val);
             }
 
@@ -3715,7 +3751,7 @@ impl DiscourseClient {
                     .join(loc.trim())
                     .map_err(|e| DiscourseError::Parse(format!("解析重定向地址失败: {e}")))?
                     .to_string();
-                referer = curr;
+                referer = Some(curr);
                 curr = next_url;
                 continue;
             }

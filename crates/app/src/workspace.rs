@@ -28,8 +28,8 @@ use gpui_kit::{
     },
 };
 use linuxdo_auth_webview::{
-    AuthMode, AuthResult, BrowserOAuthSession, CF_SILENT_CANCELLED_PREFIX, is_cf_silent_cancelled_err,
-    run_webview_auth_with_cookies,
+    AuthMode, AuthResult, BrowserOAuthSession, CF_SILENT_CANCELLED_PREFIX, extract_url_origin,
+    is_cf_silent_cancelled_err, is_same_origin_or_subdomain, run_webview_auth_with_cookies,
 };
 use linuxdo_core::{
     ForumSite,
@@ -643,6 +643,7 @@ pub(crate) struct EcoOAuthDialogState {
     pub submitting: bool,
     pub prepared: Option<EcoOAuthPrepared>,
     pub error: Option<String>,
+    pub cf_challenge_url: Option<String>,
 }
 
 /// 顶部居中语义提示级别（对齐 CFluxDo Toast）。
@@ -1651,21 +1652,73 @@ fn filter_loaded_topics(topics: &[TopicListItem], query: &str) -> Vec<usize> {
     filter_loaded_topics_with_rules(topics, query, &[], &[])
 }
 
-/// 按 Cookie 名称合并最新抓到的 Cookie（新值覆盖同名旧值，保留其他站内凭据）。
+/// 按 `(Cookie 名, 归一化域名, 路径)` 合并最新抓到的 Cookie。
+///
+/// 同域（如 `linux.do` 与 `.linux.do`）同名同路径 Cookie 由新值覆盖旧值；
+/// 主站（`.linux.do`）与同根域子域（如 `connect.linux.do`）的 Cookie 各自保留，防止互相踩踏。
 fn merge_cookies_by_name(
     existing: Vec<StoredCookie>,
     incoming: Vec<StoredCookie>,
 ) -> Vec<StoredCookie> {
-    let mut by_name: HashMap<String, StoredCookie> = HashMap::new();
+    fn cookie_merge_key(cookie: &StoredCookie) -> (String, String, String) {
+        let name = cookie.name.to_ascii_lowercase();
+        let domain = cookie
+            .domain
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        let path = if cookie.path.trim().is_empty() {
+            "/".to_string()
+        } else {
+            cookie.path.trim().to_string()
+        };
+        (name, domain, path)
+    }
+
+    let mut by_key: HashMap<(String, String, String), StoredCookie> = HashMap::new();
     for cookie in existing {
-        by_name.insert(cookie.name.clone(), cookie);
+        by_key.insert(cookie_merge_key(&cookie), cookie);
     }
     for cookie in incoming {
-        by_name.insert(cookie.name.clone(), cookie);
+        by_key.insert(cookie_merge_key(&cookie), cookie);
     }
-    let mut merged: Vec<StoredCookie> = by_name.into_values().collect();
-    merged.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut merged: Vec<StoredCookie> = by_key.into_values().collect();
+    merged.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.domain.cmp(&b.domain))
+            .then_with(|| a.path.cmp(&b.path))
+    });
     merged
+}
+
+/// 根据已记录的撞盾 URL 智能推导手动过盾目标地址。
+///
+/// 当撞盾发生在严格同根域子域（如 `connect.linux.do`、`credit.linux.do`、`cdk.linux.do`）时，
+/// 定向返回该子域的根地址 `scheme://host[:port]/`（避免直接打开一次性 `/oauth2/approve/...`
+/// 或 `/api/...` 路径）；主站本身、空值或跨站域名一律回退主站默认过盾路径。
+pub(crate) fn resolve_manual_cf_target_url(
+    site_origin: &str,
+    default_path: &str,
+    recorded_url: Option<&str>,
+) -> String {
+    let fallback = format!("{}{}", site_origin.trim_end_matches('/'), default_path);
+    let Some(raw) = recorded_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return fallback;
+    };
+    if !is_same_origin_or_subdomain(site_origin, raw) {
+        return fallback;
+    }
+    let (Some(base_origin), Some(cand_origin)) =
+        (extract_url_origin(site_origin), extract_url_origin(raw))
+    else {
+        return fallback;
+    };
+    if cand_origin != base_origin {
+        format!("{cand_origin}/")
+    } else {
+        fallback
+    }
 }
 
 /// 对齐 CFluxDo 桌面形态的主工作区视图控制器。
@@ -12419,7 +12472,11 @@ impl WorkspaceView {
     /// 左侧盾牌按钮统一响应入口：若正在后台自动过盾则中断并转为手动可见窗口，否则直接弹出过盾窗。
     pub(crate) fn trigger_cf_shield_click(&mut self, cx: &mut Context<Self>) {
         self.close_floating_overlays_only();
-        let target = format!("{}{}", self.site_origin(), self.active_site.cf_verification_path());
+        let target = resolve_manual_cf_target_url(
+            self.site_origin(),
+            self.active_site.cf_verification_path(),
+            self.cf_challenge_url.as_deref(),
+        );
         if matches!(self.cf_verify_phase, CfVerifyPhase::AutoVerifying) {
             if let Some(flag) = &self.cf_cancel_flag {
                 flag.store(true, Ordering::Relaxed);
@@ -13658,6 +13715,100 @@ mod tests {
         let cf = merged.iter().find(|c| c.name == "cf_clearance").unwrap();
         assert_eq!(t.value, "token_old");
         assert_eq!(cf.value, "fresh_cf");
+
+        // 同域前缀点号写法 `.linux.do` 与 `linux.do` 仍相互覆盖，但子域 `connect.linux.do` 独立保留
+        let parent_and_sub = vec![
+            StoredCookie {
+                name: "cf_clearance".into(),
+                value: "parent_cf".into(),
+                domain: ".linux.do".into(),
+                path: "/".into(),
+                http_only: true,
+                secure: true,
+            },
+            StoredCookie {
+                name: "cf_clearance".into(),
+                value: "sub_old_cf".into(),
+                domain: "connect.linux.do".into(),
+                path: "/".into(),
+                http_only: true,
+                secure: true,
+            },
+        ];
+        let sub_incoming = vec![StoredCookie {
+            name: "cf_clearance".into(),
+            value: "sub_new_cf".into(),
+            domain: ".connect.linux.do".into(),
+            path: "/".into(),
+            http_only: true,
+            secure: true,
+        }];
+        let merged_sub = merge_cookies_by_name(parent_and_sub, sub_incoming);
+        assert_eq!(merged_sub.len(), 2);
+        assert_eq!(
+            merged_sub
+                .iter()
+                .find(|c| c.domain.contains("connect"))
+                .unwrap()
+                .value,
+            "sub_new_cf"
+        );
+        assert_eq!(
+            merged_sub
+                .iter()
+                .find(|c| c.domain == ".linux.do")
+                .unwrap()
+                .value,
+            "parent_cf"
+        );
+    }
+
+    #[test]
+    fn resolves_manual_cf_target_url_for_subdomains_and_main_site() {
+        assert_eq!(
+            super::resolve_manual_cf_target_url(
+                "https://linux.do",
+                "/challenge",
+                Some("https://connect.linux.do/oauth2/approve/secretToken"),
+            ),
+            "https://connect.linux.do/"
+        );
+        assert_eq!(
+            super::resolve_manual_cf_target_url(
+                "https://linux.do",
+                "/challenge",
+                Some("https://credit.linux.do/api/v1/oauth/login"),
+            ),
+            "https://credit.linux.do/"
+        );
+        assert_eq!(
+            super::resolve_manual_cf_target_url(
+                "https://linux.do",
+                "/challenge",
+                Some("https://linux.do/latest.json"),
+            ),
+            "https://linux.do/challenge"
+        );
+        assert_eq!(
+            super::resolve_manual_cf_target_url(
+                "https://linux.do",
+                "/challenge",
+                Some("https://evil-linux.do/"),
+            ),
+            "https://linux.do/challenge"
+        );
+        assert_eq!(
+            super::resolve_manual_cf_target_url(
+                "https://linux.do",
+                "/challenge",
+                Some("https://idcflare.com/"),
+            ),
+            "https://linux.do/challenge"
+        );
+        assert_eq!(
+            super::resolve_manual_cf_target_url("https://linux.do", "/challenge", None),
+            "https://linux.do/challenge"
+        );
     }
 
     #[test]

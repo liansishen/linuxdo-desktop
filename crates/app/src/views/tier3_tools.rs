@@ -1346,6 +1346,7 @@ impl WorkspaceView {
             submitting: false,
             prepared: None,
             error: None,
+            cf_challenge_url: None,
         });
         cx.notify();
 
@@ -1357,29 +1358,51 @@ impl WorkspaceView {
                 .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
-                let Some(dlg) = view.eco_oauth_dialog.as_mut() else {
-                    return;
-                };
-                if dlg.service != kind {
+                let site_origin = view.site_origin();
+                let cf_path = view.active_site.cf_verification_path();
+                if view
+                    .eco_oauth_dialog
+                    .as_ref()
+                    .is_none_or(|d| d.service != kind)
+                {
                     return;
                 }
-                dlg.preparing = false;
                 match res {
                     Ok(prep) => {
-                        dlg.prepared = Some(prep);
-                        dlg.error = None;
+                        if let Some(dlg) = view.eco_oauth_dialog.as_mut() {
+                            dlg.preparing = false;
+                            dlg.prepared = Some(prep);
+                            dlg.error = None;
+                            dlg.cf_challenge_url = None;
+                        }
                     }
                     Err(err) => {
+                        let mut pending_cf_target: Option<String> = None;
                         let friendly = match &err {
-                            DiscourseError::CfChallenge { .. } => format!(
-                                "获取一键授权页触发 Cloudflare 安全验证（{err}）。请点击下方「内置浏览器授权」直接登录完成授权，关闭窗口后会自动同步 Cookie。"
-                            ),
+                            DiscourseError::CfChallenge { url, .. } => {
+                                let cf_target = crate::workspace::resolve_manual_cf_target_url(
+                                    site_origin,
+                                    cf_path,
+                                    Some(url),
+                                );
+                                pending_cf_target = Some(cf_target);
+                                format!(
+                                    "获取一键授权页触发 Cloudflare 安全验证（{err}）。请点击下方「过验证盾」完成子域校验后重试，或点击「内置浏览器授权」直接登录完成授权。"
+                                )
+                            }
                             DiscourseError::HttpStatus { status: 403 | 429, .. } => format!(
                                 "连接站或 SSO 接口暂未放行静默授权（{err}）。推荐点击下方「内置浏览器授权」，在已带入主站登录态的浏览器内点击登录并关闭窗口即可。"
                             ),
                             _ => err.to_string(),
                         };
-                        dlg.error = Some(friendly);
+                        if let Some(cf_target) = pending_cf_target.clone() {
+                            view.cf_challenge_url = Some(cf_target);
+                        }
+                        if let Some(dlg) = view.eco_oauth_dialog.as_mut() {
+                            dlg.preparing = false;
+                            dlg.cf_challenge_url = pending_cf_target;
+                            dlg.error = Some(friendly);
+                        }
                     }
                 }
                 cx.notify();
@@ -1401,6 +1424,7 @@ impl WorkspaceView {
         let kind = dlg.service;
         dlg.submitting = true;
         dlg.error = None;
+        dlg.cf_challenge_url = None;
         cx.notify();
 
         let client = self.client.clone();
@@ -1476,11 +1500,33 @@ impl WorkspaceView {
                         }
                     }
                     Err(err) => {
+                        let site_origin = view.site_origin();
+                        let cf_path = view.active_site.cf_verification_path();
+                        let mut pending_cf_target: Option<String> = None;
+                        let friendly = match &err {
+                            DiscourseError::CfChallenge { url, .. } => {
+                                let cf_target = crate::workspace::resolve_manual_cf_target_url(
+                                    site_origin,
+                                    cf_path,
+                                    Some(url),
+                                );
+                                pending_cf_target = Some(cf_target);
+                                "确认授权触发 Cloudflare 安全验证（HTTP 403）。请点击下方「过验证盾」完成子域校验后再点「同意授权」，或直接点击「内置浏览器授权」完成登录并自动同步。".to_string()
+                            }
+                            DiscourseError::HttpStatus { status: 403 | 429, .. } => format!(
+                                "连接站或 SSO 接口暂未放行静默授权（{err}）。推荐点击下方「内置浏览器授权」，在已带入主站登录态的浏览器内点击登录并关闭窗口即可。"
+                            ),
+                            _ => err.to_string(),
+                        };
+                        if let Some(cf_target) = pending_cf_target.clone() {
+                            view.cf_challenge_url = Some(cf_target);
+                        }
                         if let Some(d) = view.eco_oauth_dialog.as_mut()
                             && d.service == kind
                         {
                             d.submitting = false;
-                            d.error = Some(err.to_string());
+                            d.cf_challenge_url = pending_cf_target;
+                            d.error = Some(friendly);
                         }
                         cx.notify();
                     }
@@ -3831,6 +3877,8 @@ impl WorkspaceView {
         let dlg = self.eco_oauth_dialog.as_ref()?;
         let service = dlg.service;
         let can_confirm = !dlg.preparing && !dlg.submitting && dlg.prepared.is_some();
+        let cf_verify_url = dlg.cf_challenge_url.clone();
+        let has_error_or_cf = dlg.error.is_some() || cf_verify_url.is_some();
 
         let body = v_flex()
             .p_5()
@@ -3902,14 +3950,39 @@ impl WorkspaceView {
                     .flex_wrap()
                     .gap_2()
                     .child(
-                        Button::new("eco-oauth-webview-fallback")
-                            .ghost()
-                            .small()
-                            .icon(IconName::ExternalLink)
-                            .label("内置浏览器授权")
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.open_eco_webview_auth(service, cx);
-                            })),
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child({
+                                let btn = Button::new("eco-oauth-webview-fallback")
+                                    .small()
+                                    .icon(IconName::ExternalLink)
+                                    .label("内置浏览器授权")
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.open_eco_webview_auth(service, cx);
+                                    }));
+                                if has_error_or_cf {
+                                    btn
+                                } else {
+                                    btn.ghost()
+                                }
+                            })
+                            .when_some(cf_verify_url, |row, cf_url| {
+                                row.child(
+                                    Button::new("eco-oauth-cf-verify-btn")
+                                        .small()
+                                        .icon(IconName::RefreshCw)
+                                        .label("过验证盾")
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.start_webview_auth(
+                                                AuthMode::CfChallenge {
+                                                    target_url: cf_url.clone(),
+                                                },
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            }),
                     )
                     .child(
                         h_flex()

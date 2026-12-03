@@ -90,6 +90,52 @@ pub fn default_cf_challenge_url(site_origin: &str) -> String {
     format!("{}/challenge", site_origin.trim_end_matches('/'))
 }
 
+/// 提取 `http`/`https` URL 的归一化 Origin（`scheme://host[:port]`）。
+pub fn extract_url_origin(raw_url: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw_url.trim()).ok()?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    match parsed.port() {
+        Some(port) => Some(format!("{scheme}://{host}:{port}")),
+        None => Some(format!("{scheme}://{host}")),
+    }
+}
+
+/// 判定候选 URL 是否与 `site_origin` 同源或属于其严格同根域子域（如 `connect.linux.do` 属于 `linux.do`）。
+pub fn is_same_origin_or_subdomain(site_origin: &str, candidate_url: &str) -> bool {
+    let Ok(base) = url::Url::parse(site_origin.trim()) else {
+        return false;
+    };
+    let Ok(cand) = url::Url::parse(candidate_url.trim()) else {
+        return false;
+    };
+    let base_scheme = base.scheme().to_ascii_lowercase();
+    if !matches!(base_scheme.as_str(), "http" | "https")
+        || !cand.scheme().eq_ignore_ascii_case(&base_scheme)
+    {
+        return false;
+    }
+    let Some(base_host) = base.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    let Some(cand_host) = cand.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    if base_host.is_empty() || cand_host.is_empty() || cand_host.starts_with('.') {
+        return false;
+    }
+    if cand.port_or_known_default() != base.port_or_known_default() {
+        return false;
+    }
+    cand_host == base_host || cand_host.ends_with(&format!(".{base_host}"))
+}
+
 /// 判断目标 URL 路径是否指向 `.json` 接口端点。
 fn is_json_endpoint_url(url: &str) -> bool {
     let path = extract_url_path(url);
@@ -129,11 +175,7 @@ fn normalize_cf_challenge_url(origin: &str, target_url: &str) -> String {
         return default_cf_challenge_url(origin);
     }
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let same_origin = trimmed == origin
-            || trimmed
-                .strip_prefix(origin)
-                .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('?'));
-        if same_origin {
+        if is_same_origin_or_subdomain(origin, trimmed) {
             trimmed.to_string()
         } else {
             default_cf_challenge_url(origin)
@@ -234,10 +276,11 @@ pub fn should_finish_cf_challenge(
         return false;
     };
     let origin = site_origin.trim_end_matches('/');
-    if navigations_completed == 0 && !current_url.starts_with(origin) {
+    let same_scope = is_same_origin_or_subdomain(origin, current_url);
+    if navigations_completed == 0 && !same_scope {
         return false;
     }
-    initial_cf != Some(curr_cf) && current_url.starts_with(origin)
+    initial_cf != Some(curr_cf) && same_scope
 }
 
 /// 判定用户手动关闭窗口时抓取到的 Cookie 是否足以构成有效会话。
@@ -577,6 +620,96 @@ mod tests {
         assert!(is_cf_silent_cancelled_err(&anyhow::anyhow!(
             "{CF_SILENT_CANCELLED_PREFIX} user"
         )));
+    }
+
+    #[test]
+    fn allows_subdomain_cf_challenge_and_rejects_spoofed_domains() {
+        assert_eq!(
+            extract_url_origin("https://Connect.Linux.Do/oauth2/authorize?a=1").as_deref(),
+            Some("https://connect.linux.do")
+        );
+        assert!(is_same_origin_or_subdomain(
+            "https://linux.do",
+            "https://connect.linux.do/"
+        ));
+        assert!(!is_same_origin_or_subdomain(
+            "https://linux.do",
+            "https://evil-linux.do/"
+        ));
+        assert!(!is_same_origin_or_subdomain(
+            "https://linux.do",
+            "https://idcflare.com/"
+        ));
+
+        assert_eq!(
+            target_url_for_mode(
+                "https://linux.do",
+                &AuthMode::CfChallenge {
+                    target_url: "https://connect.linux.do/".to_string(),
+                }
+            ),
+            "https://connect.linux.do/"
+        );
+        assert_eq!(
+            target_url_for_mode(
+                "https://linux.do",
+                &AuthMode::CfChallenge {
+                    target_url: "https://connect.linux.do/api.json".to_string(),
+                }
+            ),
+            "https://linux.do/challenge"
+        );
+        assert_eq!(
+            target_url_for_mode(
+                "https://linux.do",
+                &AuthMode::CfChallenge {
+                    target_url: "https://evil-linux.do/".to_string(),
+                }
+            ),
+            "https://linux.do/challenge"
+        );
+        assert_eq!(
+            target_url_for_mode(
+                "https://linux.do",
+                &AuthMode::CfChallenge {
+                    target_url: "https://example.com/".to_string(),
+                }
+            ),
+            "https://linux.do/challenge"
+        );
+
+        let sub_cf = vec![StoredCookie {
+            name: "cf_clearance".to_string(),
+            value: "sub_new_cf".to_string(),
+            domain: ".connect.linux.do".to_string(),
+            path: "/".to_string(),
+            secure: true,
+            http_only: true,
+        }];
+        assert!(should_finish_cf_challenge(
+            Some("old_cf"),
+            &sub_cf,
+            "https://connect.linux.do/",
+            "LINUX DO Connect",
+            "https://linux.do",
+            1,
+        ));
+        assert!(!should_finish_cf_challenge(
+            Some("sub_new_cf"),
+            &sub_cf,
+            "https://connect.linux.do/",
+            "LINUX DO Connect",
+            "https://linux.do",
+            1,
+        ));
+        assert!(!should_finish_cf_challenge(
+            Some("old_cf"),
+            &sub_cf,
+            "https://evil-linux.do/",
+            "Other",
+            "https://linux.do",
+            1,
+        ));
     }
 
     #[test]

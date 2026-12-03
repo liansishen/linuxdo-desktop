@@ -11,6 +11,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use futures::StreamExt;
@@ -38,6 +39,54 @@ fn http_status_err(status: u16, msg: impl Into<String>) -> DiscourseError {
         status,
         body_preview: msg.into(),
     }
+}
+
+/// 构造生态 OAuth 顶层文档导航请求头（自动计算 `Sec-Fetch-Site` 并携带完整导航语义头）。
+fn build_eco_document_nav_headers(target_url: &str, referer: Option<&str>) -> HeaderMap {
+    let clean_referer = referer.map(str::trim).filter(|r| !r.is_empty());
+    let sec_fetch_site = clean_referer
+        .map(|r| crate::client::compute_sec_fetch_site(target_url, r))
+        .unwrap_or("none");
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        ACCEPT,
+        HeaderValue::from_static(
+            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+        ),
+    );
+    headers.insert("Sec-Fetch-Dest", HeaderValue::from_static("document"));
+    headers.insert("Sec-Fetch-Mode", HeaderValue::from_static("navigate"));
+    headers.insert("Sec-Fetch-Site", HeaderValue::from_static(sec_fetch_site));
+    headers.insert("Sec-Fetch-User", HeaderValue::from_static("?1"));
+    headers.insert("Upgrade-Insecure-Requests", HeaderValue::from_static("1"));
+    if let Some(refr) = clean_referer
+        && let Ok(ref_val) = HeaderValue::from_str(refr)
+    {
+        headers.insert(REFERER, ref_val);
+    }
+    headers
+}
+
+/// 生成 `[min_ms, max_ms]` 区间内的拟人化操作延迟毫秒数（基于系统纳秒混合，无外部依赖）。
+fn eco_oauth_human_delay_ms(min_ms: u64, max_ms: u64) -> u64 {
+    if max_ms <= min_ms {
+        return min_ms;
+    }
+    let span = max_ms - min_ms + 1;
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let mixed = elapsed
+        .as_nanos()
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(u128::from(elapsed.subsec_nanos()));
+    min_ms + (mixed % u128::from(span)) as u64
+}
+
+async fn sleep_eco_oauth_human_delay(min_ms: u64, max_ms: u64) {
+    let delay_ms = eco_oauth_human_delay_ms(min_ms, max_ms);
+    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
 }
 
 // =============================================================================
@@ -967,36 +1016,14 @@ impl DiscourseClient {
             ));
         };
 
+        // 拟人化停顿，避免从 OAuth 入口瞬时直扑 connect.linux.do 授权页触发 WAF
+        sleep_eco_oauth_human_delay(450, 850).await;
+
         // 人工分步跟踪 connect.linux.do OAuth 页面（含可能的 /session/sso_provider 跳转）
         let mut curr = auth_url;
         let mut referer = format!("{origin}/");
         for _hop in 0..=10 {
-            let curr_host = Url::parse(&curr)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
-            let ref_host = Url::parse(&referer)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
-            let sec_fetch_site = if curr_host.is_some() && curr_host == ref_host {
-                "same-origin"
-            } else {
-                "cross-site"
-            };
-            let mut extra = HeaderMap::new();
-            extra.insert(
-                ACCEPT,
-                HeaderValue::from_static(
-                    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-                ),
-            );
-            extra.insert("Sec-Fetch-Dest", HeaderValue::from_static("document"));
-            extra.insert("Sec-Fetch-Mode", HeaderValue::from_static("navigate"));
-            extra.insert("Sec-Fetch-Site", HeaderValue::from_static(sec_fetch_site));
-            extra.insert("Sec-Fetch-User", HeaderValue::from_static("?1"));
-            extra.insert("Upgrade-Insecure-Requests", HeaderValue::from_static("1"));
-            if let Ok(ref_val) = HeaderValue::from_str(&referer) {
-                extra.insert(REFERER, ref_val);
-            }
+            let extra = build_eco_document_nav_headers(&curr, Some(&referer));
 
             let (status, location, body) = self
                 .send_no_redirect_for_tier3(Method::GET, &curr, Some(extra), None)
@@ -1080,16 +1107,7 @@ impl DiscourseClient {
             let mut found: Option<(String, String)> = None;
 
             for _ in 0..4 {
-                let mut extra = HeaderMap::new();
-                extra.insert(
-                    ACCEPT,
-                    HeaderValue::from_static(
-                        "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                    ),
-                );
-                if let Ok(ref_val) = HeaderValue::from_str(&referer) {
-                    extra.insert(REFERER, ref_val);
-                }
+                let extra = build_eco_document_nav_headers(&next_url, Some(&referer));
 
                 let (status, location, body) = self
                     .send_no_redirect_for_tier3(Method::GET, &next_url, Some(extra), None)
@@ -1123,6 +1141,9 @@ impl DiscourseClient {
                 DiscourseError::Parse("未能在回调地址中解析 code 与 state 参数".to_string())
             })?
         };
+
+        // 模拟浏览器回调重定向后发起 XHR 的自然间隔
+        sleep_eco_oauth_human_delay(350, 700).await;
 
         let callback_url = format!("{origin}/api/v1/oauth/callback");
         let mut cb_headers = HeaderMap::new();
@@ -1545,5 +1566,47 @@ mod tests {
             "https://credit.linux.do/oauth/callback?code=c_123&state=st_456",
         );
         assert_eq!(params, Some(("c_123".to_string(), "st_456".to_string())));
+    }
+
+    #[test]
+    fn builds_eco_document_nav_headers_and_human_delay_correctly() {
+        let same_origin = build_eco_document_nav_headers(
+            "https://connect.linux.do/oauth2/approve/token123",
+            Some("https://connect.linux.do/oauth2/authorize?client_id=abc"),
+        );
+        assert_eq!(same_origin.get("Sec-Fetch-Dest").unwrap(), "document");
+        assert_eq!(same_origin.get("Sec-Fetch-Mode").unwrap(), "navigate");
+        assert_eq!(same_origin.get("Sec-Fetch-Site").unwrap(), "same-origin");
+        assert_eq!(same_origin.get("Sec-Fetch-User").unwrap(), "?1");
+        assert_eq!(
+            same_origin.get("Upgrade-Insecure-Requests").unwrap(),
+            "1"
+        );
+        assert_eq!(
+            same_origin.get(REFERER).unwrap(),
+            "https://connect.linux.do/oauth2/authorize?client_id=abc"
+        );
+
+        let same_site = build_eco_document_nav_headers(
+            "https://connect.linux.do/oauth2/authorize?client_id=abc",
+            Some("https://credit.linux.do/"),
+        );
+        assert_eq!(same_site.get("Sec-Fetch-Site").unwrap(), "same-site");
+
+        let cross_site = build_eco_document_nav_headers(
+            "https://connect.linux.do/oauth2/authorize",
+            Some("https://example.org/"),
+        );
+        assert_eq!(cross_site.get("Sec-Fetch-Site").unwrap(), "cross-site");
+
+        let no_ref = build_eco_document_nav_headers("https://connect.linux.do/", None);
+        assert_eq!(no_ref.get("Sec-Fetch-Site").unwrap(), "none");
+        assert!(no_ref.get(REFERER).is_none());
+
+        for _ in 0..8 {
+            let d = eco_oauth_human_delay_ms(450, 850);
+            assert!((450..=850).contains(&d));
+        }
+        assert_eq!(eco_oauth_human_delay_ms(500, 400), 500);
     }
 }
