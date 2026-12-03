@@ -312,6 +312,49 @@ fn apply_command_with_delay_and_config(
     }
 }
 
+fn parse_status_message_id(val: &serde_json::Value) -> Option<i64> {
+    val.as_i64()
+        .or_else(|| val.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+}
+
+/// 处理一批 MessageBus 轮询事件：更新已订阅频道游标，返回待转发的业务事件与 `/__status` 基线游标推进标记。
+pub fn apply_message_bus_events(
+    channels: &mut HashMap<String, i64>,
+    events: Vec<MessageBusEvent>,
+) -> (Vec<MessageBusEvent>, bool) {
+    let mut forwarded = Vec::with_capacity(events.len());
+    let mut status_advanced = false;
+
+    for ev in events {
+        if ev.channel == "/__status" {
+            if let Some(status_map) = ev.data.as_object() {
+                for (ch, val) in status_map {
+                    if let Some(id) = parse_status_message_id(val)
+                        && id >= 0
+                        && let Some(cursor) = channels.get_mut(ch)
+                        && (*cursor < 0 || id > *cursor)
+                    {
+                        *cursor = id;
+                        status_advanced = true;
+                    }
+                }
+            }
+            continue;
+        }
+        if ev.channel.starts_with("/__status") {
+            continue;
+        }
+        if let Some(cursor) = channels.get_mut(&ev.channel)
+            && ev.message_id > *cursor
+        {
+            *cursor = ev.message_id;
+        }
+        forwarded.push(ev);
+    }
+
+    (forwarded, status_advanced)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_loop_command(
     cmd: MessageBusCommand,
@@ -473,19 +516,14 @@ async fn run_loop(
             Ok(events) => {
                 fail_count = 0;
                 consecutive_404 = 0;
-                let mut got_data = false;
-                for ev in events {
-                    if let Some(cursor) = channels.get_mut(&ev.channel)
-                        && ev.message_id > *cursor
-                    {
-                        *cursor = ev.message_id;
-                    }
-                    if !ev.channel.starts_with("/__status") {
-                        got_data = true;
-                        let _ = event_tx.unbounded_send(ev);
-                    }
+                let (forwarded, status_advanced) =
+                    apply_message_bus_events(&mut channels, events);
+                let got_data = !forwarded.is_empty();
+                for ev in forwarded {
+                    let _ = event_tx.unbounded_send(ev);
                 }
-                compute_poll_delay(got_data, 0, None)
+                // 收到业务事件或首次通过 `/__status` 推进基线游标后，2 秒内快速发起带真实游标的长轮询
+                compute_poll_delay(got_data || status_advanced, 0, None)
             }
             Err(DiscourseError::CfChallenge { status, .. }) => {
                 warn!(status, "MessageBus 命中 Cloudflare 验证，已静默暂停等待过盾");
@@ -708,5 +746,113 @@ mod tests {
             );
             assert_eq!(wait_until, Some(long_backoff));
         });
+    }
+
+    #[test]
+    fn status_events_advance_subscribed_cursors_and_trigger_quick_repoll() {
+        let mut channels = HashMap::from([("/notification/42".to_string(), -1_i64)]);
+        let status_events = crate::api_models::parse_message_bus_events(
+            r#"[{"channel":"/__status","data":{"/notification/42":128,"/unrelated":9}}]"#,
+        )
+        .unwrap();
+
+        let (forwarded, status_advanced) =
+            apply_message_bus_events(&mut channels, status_events);
+        assert!(forwarded.is_empty());
+        assert!(status_advanced);
+        assert_eq!(channels.get("/notification/42"), Some(&128));
+        assert!(!channels.contains_key("/unrelated"));
+        assert_eq!(
+            compute_poll_delay(!forwarded.is_empty() || status_advanced, 0, None),
+            QUICK_NEXT_INTERVAL
+        );
+
+        // 后续收到业务事件时推进到 129 并流出
+        let biz_events = crate::api_models::parse_message_bus_events(
+            r#"[{"channel":"/notification/42","message_id":129,"data":{"unread_notifications":1}}]"#,
+        )
+        .unwrap();
+        let (forwarded, status_advanced) = apply_message_bus_events(&mut channels, biz_events);
+        assert_eq!(forwarded.len(), 1);
+        assert_eq!(forwarded[0].channel, "/notification/42");
+        assert_eq!(forwarded[0].message_id, 129);
+        assert!(!status_advanced);
+        assert_eq!(channels.get("/notification/42"), Some(&129));
+        assert_eq!(
+            compute_poll_delay(!forwarded.is_empty() || status_advanced, 0, None),
+            QUICK_NEXT_INTERVAL
+        );
+
+        // 重复收到旧值或相同基线游标时不推进、不触发快速续轮
+        let stale_status = crate::api_models::parse_message_bus_events(
+            r#"[{"channel":"/__status","data":{"/notification/42":129}}]"#,
+        )
+        .unwrap();
+        let (forwarded, status_advanced) = apply_message_bus_events(&mut channels, stale_status);
+        assert!(forwarded.is_empty());
+        assert!(!status_advanced);
+        assert_eq!(channels.get("/notification/42"), Some(&129));
+        assert_eq!(
+            compute_poll_delay(!forwarded.is_empty() || status_advanced, 0, None),
+            DEFAULT_POLL_INTERVAL
+        );
+    }
+
+    #[test]
+    fn status_events_support_string_ids_zero_baseline_and_ignore_invalid_values() {
+        let mut channels = HashMap::from([
+            ("/notification/42".to_string(), -1_i64),
+            ("/topic/100".to_string(), 50_i64),
+        ]);
+
+        // 非法类型、负值、未订阅频道都不影响现有游标也不插入新频道
+        let invalid_status = vec![MessageBusEvent {
+            channel: "/__status".to_string(),
+            message_id: 0,
+            data: serde_json::json!({
+                "/notification/42": -3,
+                "/topic/100": "not-a-number",
+                "/unrelated": 999,
+            }),
+        }];
+        let (forwarded, status_advanced) =
+            apply_message_bus_events(&mut channels, invalid_status);
+        assert!(forwarded.is_empty());
+        assert!(!status_advanced);
+        assert_eq!(channels.get("/notification/42"), Some(&-1));
+        assert_eq!(channels.get("/topic/100"), Some(&50));
+        assert!(!channels.contains_key("/unrelated"));
+
+        // 零基线（初始 -1 -> 0）与字符串数字形式（" 77 "）均能正常推进游标
+        let valid_status = vec![MessageBusEvent {
+            channel: "/__status".to_string(),
+            message_id: 0,
+            data: serde_json::json!({
+                "/notification/42": 0,
+                "/topic/100": " 77 ",
+                "/unrelated": "500",
+            }),
+        }];
+        let (forwarded, status_advanced) = apply_message_bus_events(&mut channels, valid_status);
+        assert!(forwarded.is_empty());
+        assert!(status_advanced);
+        assert_eq!(channels.get("/notification/42"), Some(&0));
+        assert_eq!(channels.get("/topic/100"), Some(&77));
+        assert!(!channels.contains_key("/unrelated"));
+
+        // 负字符串与浮点/布尔等同样不得污染已有游标
+        let more_invalid = vec![MessageBusEvent {
+            channel: "/__status".to_string(),
+            message_id: 0,
+            data: serde_json::json!({
+                "/notification/42": "-1",
+                "/topic/100": 88.5,
+            }),
+        }];
+        let (forwarded, status_advanced) = apply_message_bus_events(&mut channels, more_invalid);
+        assert!(forwarded.is_empty());
+        assert!(!status_advanced);
+        assert_eq!(channels.get("/notification/42"), Some(&0));
+        assert_eq!(channels.get("/topic/100"), Some(&77));
     }
 }

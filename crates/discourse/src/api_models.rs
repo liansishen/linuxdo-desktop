@@ -871,6 +871,7 @@ pub struct TopicAiSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MessageBusEvent {
     pub channel: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub message_id: i64,
     #[serde(default)]
     pub data: serde_json::Value,
@@ -1957,13 +1958,61 @@ pub fn parse_notifications_json(
     })
 }
 
-/// 解析 MessageBus `/message-bus/{client_id}/poll` 返回的 JSON 消息数组。
+/// 解析 MessageBus `/message-bus/{client_id}/poll` 返回的 JSON 消息数组（兼容 `\n|\n` / `|` 多段分隔格式）。
 pub fn parse_message_bus_events(json: &str) -> Result<Vec<MessageBusEvent>, serde_json::Error> {
     let trimmed = json.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
-    serde_json::from_str(trimmed)
+    match serde_json::from_str::<Vec<MessageBusEvent>>(trimmed) {
+        Ok(events) => Ok(events),
+        Err(first_err) => {
+            if !trimmed.contains('|') {
+                return Err(first_err);
+            }
+            parse_chunked_message_bus_events(trimmed)
+        }
+    }
+}
+
+fn parse_chunked_message_bus_events(
+    input: &str,
+) -> Result<Vec<MessageBusEvent>, serde_json::Error> {
+    let mut events = Vec::new();
+    let mut rest = input;
+    while !rest.is_empty() {
+        let mut stream =
+            serde_json::Deserializer::from_str(rest).into_iter::<Vec<MessageBusEvent>>();
+        let mut batch = match stream.next() {
+            Some(Ok(batch)) => batch,
+            Some(Err(err)) => return Err(err),
+            None => break,
+        };
+        events.append(&mut batch);
+
+        let tail = rest[stream.byte_offset()..].trim_start();
+        if tail.is_empty() {
+            break;
+        }
+        if !tail.starts_with('|') {
+            return Err(<serde_json::Error as serde::de::Error>::custom(
+                "unexpected trailing data after message bus payload",
+            ));
+        }
+        rest = strip_message_bus_separators(tail);
+    }
+    Ok(events)
+}
+
+fn strip_message_bus_separators(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(after_pipe) = s.strip_prefix('|') {
+            s = after_pipe;
+        } else {
+            return s;
+        }
+    }
 }
 
 /// 解析 `/u/{username}.json` 用户资料响应体。
@@ -5901,5 +5950,56 @@ mod tests {
             Some("https://linux.do/user_avatar/linux.do/alice/96/1.png")
         );
         assert!(list.has_more);
+    }
+
+    #[test]
+    fn parses_message_bus_events_with_missing_id_and_chunk_separators() {
+        assert!(parse_message_bus_events("   \r\n ").unwrap().is_empty());
+
+        // 服务端 `/__status` 事件缺少 message_id 字段（或为 null）时默认按 0 反序列化
+        let status_only = parse_message_bus_events(
+            r#"[{"channel":"/__status","data":{"/notification/42":128,"/topic/7":5}}]"#,
+        )
+        .unwrap();
+        assert_eq!(status_only.len(), 1);
+        assert_eq!(status_only[0].channel, "/__status");
+        assert_eq!(status_only[0].message_id, 0);
+        assert_eq!(status_only[0].data["/notification/42"], 128);
+
+        let null_id = parse_message_bus_events(
+            r#"[{"channel":"/__status","message_id":null,"data":{"/notification/42":128}}]"#,
+        )
+        .unwrap();
+        assert_eq!(null_id.len(), 1);
+        assert_eq!(null_id[0].message_id, 0);
+
+        // 兼容 `\n|\n` 与 `|` 多段分隔格式，且不破坏 JSON 字符串内部含 `|` 的字段
+        let multi_newline_pipe = concat!(
+            r#"[{"channel":"/chat/1","message_id":5,"data":{"message":"a\n|\nb"}}]"#,
+            "\n|\n",
+            r#"[{"channel":"/__status","data":{"/chat/1":5,"/notification/42":128}}]"#,
+            "\n|\n"
+        );
+        let parsed_multi = parse_message_bus_events(multi_newline_pipe).unwrap();
+        assert_eq!(parsed_multi.len(), 2);
+        assert_eq!(parsed_multi[0].channel, "/chat/1");
+        assert_eq!(parsed_multi[0].message_id, 5);
+        assert_eq!(parsed_multi[0].data["message"], "a\n|\nb");
+        assert_eq!(parsed_multi[1].channel, "/__status");
+        assert_eq!(parsed_multi[1].message_id, 0);
+
+        let multi_plain_pipe = concat!(
+            r#"[{"channel":"/notification/42","message_id":129,"data":{"unread_notifications":1}}]"#,
+            "|",
+            r#"[{"channel":"/__status","data":{"/notification/42":129}}]"#
+        );
+        let parsed_pipe = parse_message_bus_events(multi_plain_pipe).unwrap();
+        assert_eq!(parsed_pipe.len(), 2);
+        assert_eq!(parsed_pipe[0].message_id, 129);
+        assert_eq!(parsed_pipe[1].channel, "/__status");
+
+        assert!(parse_message_bus_events("|").is_err());
+        assert!(parse_message_bus_events(r#"[{"channel":"/a"}]|broken"#).is_err());
+        assert!(parse_message_bus_events(r#"[{"channel":"/a","data":"x|y"}] trailing"#).is_err());
     }
 }
