@@ -387,7 +387,7 @@ mod windows_impl {
     use std::{
         path::{Path, PathBuf},
         sync::{
-            OnceLock,
+            Mutex,
             atomic::{AtomicBool, Ordering},
         },
     };
@@ -877,6 +877,7 @@ mod windows_impl {
         shortcut_path: &Path,
         exe_path: &Path,
     ) -> Result<StartMenuShortcutAction> {
+        let _coord_guard = crate::deeplink::acquire_registry_coord_guard()?;
         let existing = read_shortcut_metadata(shortcut_path).ok().flatten();
         let existing_target_exists = existing
             .as_ref()
@@ -976,43 +977,53 @@ mod windows_impl {
     }
 
     pub(super) fn ensure_aumid_registered() -> Result<()> {
-        static REGISTERED: OnceLock<std::result::Result<(), String>> = OnceLock::new();
-        let res = REGISTERED.get_or_init(|| {
-            let exe_path = std::env::current_exe().ok();
-            let fields = build_aumid_registration_fields(exe_path.as_deref());
-            let subkey = to_wide_null(&fields.subkey);
-            let mut key = HKEY::default();
-            // SAFETY: 传入有效以 NUL 结尾的宽字符串指针和有效 `HKEY` 输出指针。
-            let open_err = unsafe {
-                RegCreateKeyExW(
-                    HKEY_CURRENT_USER,
-                    PCWSTR(subkey.as_ptr()),
-                    Some(0),
-                    PCWSTR::null(),
-                    REG_OPTION_NON_VOLATILE,
-                    KEY_WRITE,
-                    None,
-                    &mut key,
-                    None,
-                )
-            };
-            if open_err != ERROR_SUCCESS {
-                return Err(format!("注册 AUMID 注册表键失败: {:?}", open_err));
-            }
-            let _guard = RegKeyGuard(key);
+        static REGISTERED: AtomicBool = AtomicBool::new(false);
+        static INIT_LOCK: Mutex<()> = Mutex::new(());
 
-            set_reg_sz(key, "DisplayName", fields.display_name)?;
-            if let Some(icon_uri) = fields.icon_uri.as_deref() {
-                set_reg_sz(key, "IconUri", icon_uri)?;
-            }
-            let _ = set_reg_dword(key, "ShowInSettings", fields.show_in_settings);
-            Ok(())
-        });
-
-        match res {
-            Ok(()) => Ok(()),
-            Err(err) => Err(anyhow!("{err}")),
+        if REGISTERED.load(Ordering::Acquire) {
+            return Ok(());
         }
+
+        let _process_guard = INIT_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if REGISTERED.load(Ordering::Acquire) {
+            return Ok(());
+        }
+
+        let _coord_guard = crate::deeplink::acquire_registry_coord_guard()?;
+        let exe_path = std::env::current_exe().ok();
+        let fields = build_aumid_registration_fields(exe_path.as_deref());
+        let subkey = to_wide_null(&fields.subkey);
+        let mut key = HKEY::default();
+        // SAFETY: 传入有效以 NUL 结尾的宽字符串指针和有效 `HKEY` 输出指针。
+        let open_err = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                Some(0),
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                None,
+                &mut key,
+                None,
+            )
+        };
+        if open_err != ERROR_SUCCESS {
+            return Err(anyhow!("注册 AUMID 注册表键失败: {:?}", open_err));
+        }
+        let _guard = RegKeyGuard(key);
+
+        set_reg_sz(key, "DisplayName", fields.display_name)
+            .map_err(|e| anyhow!("{e}"))?;
+        if let Some(icon_uri) = fields.icon_uri.as_deref() {
+            set_reg_sz(key, "IconUri", icon_uri).map_err(|e| anyhow!("{e}"))?;
+        }
+        let _ = set_reg_dword(key, "ShowInSettings", fields.show_in_settings);
+
+        REGISTERED.store(true, Ordering::Release);
+        Ok(())
     }
 
     fn ensure_protocols_registered_for_portable() {

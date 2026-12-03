@@ -12,7 +12,7 @@ use std::{
     net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -39,18 +39,27 @@ pub const IPC_PROTOCOL_VERSION: u32 = 2;
 /// Windows 默认单实例互斥锁前缀（v2 代际，实际选举锁名还会附加 Windows 登录会话后缀）。
 pub const DEFAULT_SINGLE_INSTANCE_MUTEX: &str = "Local\\LinuxDo.Desktop.SingleInstance.v2";
 
+/// Windows 用户级注册表及开始菜单快捷方式跨进程协调互斥锁名称。
+///
+/// 须与 `packaging/windows/linuxdo-desktop.iss` 中 `[Code]` 使用的互斥锁名称保持严格一致。
+pub const REGISTRY_COORD_MUTEX_NAME: &str = r"Local\LinuxDo.Desktop.RegistryCoord.v1";
+
 /// 本地单实例深链 IPC 读写超时、停机共享预算、字节上限、冷启动重试窗口与请求去重缓存上限。
 const IPC_TIMEOUT: Duration = Duration::from_millis(1500);
-const IPC_READ_POLL_STEP: Duration = Duration::from_millis(25);
+const IPC_READ_POLL_STEP: Duration = Duration::from_millis(15);
 const IPC_SHUTDOWN_BUDGET: Duration = Duration::from_millis(250);
 const IPC_STOP_CONN_HANDSHAKE_GRACE: Duration = Duration::from_millis(50);
+const IPC_UI_READY_WAIT_GRACE: Duration = Duration::from_millis(100);
 const IPC_WAKE_CONNECT_TIMEOUT: Duration = Duration::from_millis(40);
-const IPC_MAX_PENDING_DRAIN: usize = 16;
+const IPC_MAX_PENDING_DRAIN: usize = 64;
+const IPC_MAX_TOTAL_DRAIN: usize = 256;
 const IPC_MAX_LINE_BYTES: u64 = 32 * 1024;
 const IPC_COLD_START_RETRY_WINDOW: Duration = Duration::from_millis(1500);
 const IPC_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(40);
 const IPC_RETRY_MAX_BACKOFF: Duration = Duration::from_millis(160);
 const IPC_DEDUP_CACHE_CAPACITY: usize = 256;
+#[cfg(target_os = "windows")]
+const REGISTRY_COORD_WAIT_TIMEOUT_MS: u32 = 5000;
 
 #[cfg(test)]
 thread_local! {
@@ -169,6 +178,7 @@ enum IpcResponseStatus {
     Ok,
     Err,
     ShuttingDown,
+    NotReady,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -518,6 +528,38 @@ pub fn register_discourse_protocol(exe_path: &Path) -> Result<()> {
     register_hkcu_protocol(exe_path)
 }
 
+/// 获取跨进程 Windows 注册表与开始菜单快捷方式协调互斥锁守卫（非 Windows 平台为空操作）。
+#[cfg(target_os = "windows")]
+pub(crate) struct RegistryCoordGuard {
+    handle: isize,
+    owned: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for RegistryCoordGuard {
+    fn drop(&mut self) {
+        windows_reg::release_and_close_coord_mutex(self.handle, self.owned);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) struct RegistryCoordGuard;
+
+pub(crate) fn acquire_registry_coord_guard() -> Result<RegistryCoordGuard> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_reg::acquire_coord_mutex(
+            REGISTRY_COORD_MUTEX_NAME,
+            REGISTRY_COORD_WAIT_TIMEOUT_MS,
+        )
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(RegistryCoordGuard)
+    }
+}
+
 /// Windows 单实例命名互斥锁守卫；持有期间阻止并发冷启动拉起双窗，释放时自动关闭句柄。
 pub struct SingleInstanceGuard {
     #[cfg(target_os = "windows")]
@@ -603,7 +645,7 @@ mod windows_reg {
         Win32::{
             Foundation::{
                 CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HANDLE,
-                SetLastError,
+                SetLastError, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
             },
             System::{
                 Registry::{
@@ -611,13 +653,17 @@ mod windows_reg {
                     RegCloseKey, RegCreateKeyExW, RegSetValueExW,
                 },
                 RemoteDesktop::ProcessIdToSessionId,
-                Threading::{CreateMutexW, GetCurrentProcessId},
+                Threading::{
+                    CreateMutexW, GetCurrentProcessId, ReleaseMutex, WaitForSingleObject,
+                },
             },
         },
         core::PCWSTR,
     };
 
-    use crate::deeplink::{APP_DEEPLINK_SCHEME, DISCOURSE_AUTH_SCHEME};
+    use tracing::warn;
+
+    use crate::deeplink::{APP_DEEPLINK_SCHEME, DISCOURSE_AUTH_SCHEME, RegistryCoordGuard};
 
     struct RegKeyGuard(HKEY);
 
@@ -702,6 +748,8 @@ mod windows_reg {
     }
 
     pub(super) fn register_hkcu_protocol(exe_path: &Path) -> Result<()> {
+        let _coord_guard = super::acquire_registry_coord_guard()
+            .context("写入 HKCU 协议注册表前获取跨进程协调互斥锁失败")?;
         register_single_protocol(DISCOURSE_AUTH_SCHEME, "URL:Discourse Protocol", exe_path)?;
         register_single_protocol(
             APP_DEEPLINK_SCHEME,
@@ -709,6 +757,51 @@ mod windows_reg {
             exe_path,
         )?;
         Ok(())
+    }
+
+    pub(super) fn acquire_coord_mutex(name: &str, timeout_ms: u32) -> Result<RegistryCoordGuard> {
+        let wide = to_wide_null(name);
+        // SAFETY: `wide` 以 NUL 结尾，`bInitialOwner = false` 由随后 `WaitForSingleObject` 统一按超时抢占所有权。
+        let handle = unsafe { CreateMutexW(None, false, PCWSTR::from_raw(wide.as_ptr())) }
+            .context("创建或打开 Windows 注册表协调互斥锁失败")?;
+
+        // SAFETY: `handle` 为 `CreateMutexW` 返回的有效内核互斥锁句柄。
+        let wait_res = unsafe { WaitForSingleObject(handle, timeout_ms) };
+        if wait_res == WAIT_OBJECT_0 {
+            return Ok(RegistryCoordGuard {
+                handle: handle.0 as isize,
+                owned: true,
+            });
+        }
+        if wait_res == WAIT_ABANDONED {
+            warn!(mutex = name, "检测到上一持锁进程异常退出，已安全接管注册表协调互斥锁");
+            return Ok(RegistryCoordGuard {
+                handle: handle.0 as isize,
+                owned: true,
+            });
+        }
+
+        // SAFETY: 未获所有权时仅关闭句柄，严禁调用 `ReleaseMutex`。
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        if wait_res == WAIT_TIMEOUT {
+            bail!("等待注册表协调互斥锁超时（{timeout_ms}ms）");
+        }
+        bail!("等待注册表协调互斥锁失败（状态码 {}）", wait_res.0);
+    }
+
+    pub(super) fn release_and_close_coord_mutex(raw: isize, owned: bool) {
+        let handle = HANDLE(raw as *mut core::ffi::c_void);
+        if !handle.is_invalid() {
+            // SAFETY: 仅当 `acquire_coord_mutex` 确认拿到所有权时才配对 `ReleaseMutex`，随后关闭句柄。
+            unsafe {
+                if owned {
+                    let _ = ReleaseMutex(handle);
+                }
+                let _ = CloseHandle(handle);
+            }
+        }
     }
 
     pub(super) fn try_acquire_mutex(name: &str) -> Result<Option<isize>> {
@@ -739,13 +832,15 @@ mod windows_reg {
 }
 
 struct ServerGateState {
+    ui_ready: bool,
     shutting_down: bool,
     dedup_cache: VecDeque<(String, bool)>,
 }
 
 impl ServerGateState {
-    fn new() -> Self {
+    fn new(ui_ready: bool) -> Self {
         Self {
+            ui_ready,
             shutting_down: false,
             dedup_cache: VecDeque::new(),
         }
@@ -756,17 +851,19 @@ fn lock_gate(gate: &Mutex<ServerGateState>) -> std::sync::MutexGuard<'_, ServerG
     gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// 主实例深链监听器守卫；支持提前进入停机撤端点态，离开作用域时按序清理状态文件并停止后台监听线程。
+/// 主实例深链监听器守卫；支持两阶段 UI 就绪闸门、提前进入停机撤端点态，离开作用域时按序清理状态文件并停止后台监听线程。
 pub struct DeepLinkServerGuard {
     port: u16,
     session_id: u32,
     instance_id: String,
     token: String,
     state_path: PathBuf,
+    ui_ready: Arc<AtomicBool>,
     shutting_down: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     stop_deadline: Arc<Mutex<Option<Instant>>>,
     gate: Arc<Mutex<ServerGateState>>,
+    gate_cv: Arc<Condvar>,
     thread_handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -791,6 +888,22 @@ impl DeepLinkServerGuard {
         &self.state_path
     }
 
+    /// 返回当前监听器是否已标记为主窗口与消费泵就绪（可接收命令并返回 `OK`）。
+    pub fn is_ui_ready(&self) -> bool {
+        self.ui_ready.load(Ordering::SeqCst)
+    }
+
+    /// 标记主窗口与深链消费泵已创建并就绪，允许监听器正式接收深链命令并返回 `OK`。
+    /// 若监听器已进入停机态，该调用为空操作。
+    pub fn mark_ui_ready(&self) {
+        let mut gate = lock_gate(&self.gate);
+        if !gate.shutting_down {
+            gate.ui_ready = true;
+            self.ui_ready.store(true, Ordering::SeqCst);
+            self.gate_cv.notify_all();
+        }
+    }
+
     /// 返回当前监听器是否已进入关窗停机状态。
     pub fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(Ordering::SeqCst)
@@ -806,6 +919,7 @@ impl DeepLinkServerGuard {
         gate.shutting_down = true;
         self.shutting_down.store(true, Ordering::SeqCst);
         self.remove_owned_state_file_if_matches();
+        self.gate_cv.notify_all();
     }
 
     fn remove_owned_state_file_if_matches(&self) {
@@ -862,6 +976,20 @@ pub struct PrimaryInstanceGuard {
 }
 
 impl PrimaryInstanceGuard {
+    /// 返回主实例 UI 与消费泵是否已就绪。
+    pub fn is_ui_ready(&self) -> bool {
+        self.server
+            .as_ref()
+            .is_some_and(DeepLinkServerGuard::is_ui_ready)
+    }
+
+    /// 标记主窗口与消费泵已就绪，允许正式接收深链命令并回复 `OK`。
+    pub fn mark_ui_ready(&self) {
+        if let Some(server) = &self.server {
+            server.mark_ui_ready();
+        }
+    }
+
     /// 在真关窗退出流程中提前将 IPC 置于停机态并撤除端点状态文件（最小化到托盘时不得调用）。
     pub fn begin_shutdown(&self) {
         if let Some(server) = &self.server {
@@ -1010,6 +1138,89 @@ pub fn try_acquire_primary_with_listener_for_session_at_retry<F>(
 where
     F: Fn(String) -> bool + Send + Sync + 'static,
 {
+    try_acquire_primary_inner(mutex_name, state_path, session_id, lock_wait, true, on_uri)
+}
+
+/// 两阶段启动：获取当前会话单实例锁并启动监听器，但初始处于 UI 未就绪态（`ui_ready = false`）。
+///
+/// 须在主窗口创建且事件消费泵挂载完成后调用 `PrimaryInstanceGuard::mark_ui_ready()` 开放正式收件；
+/// 若开窗失败，请调用 `begin_shutdown()` 后释放守卫。
+pub fn try_acquire_primary_with_ui_gate<F>(
+    on_uri: F,
+) -> Result<Option<PrimaryInstanceGuard>>
+where
+    F: Fn(String) -> bool + Send + Sync + 'static,
+{
+    let session_id = current_windows_session_id()?;
+    let mutex_name = single_instance_mutex_name_for_session(session_id);
+    let state_path = ipc_state_path_for_session(session_id);
+    try_acquire_primary_with_ui_gate_for_session_at(&mutex_name, state_path, session_id, on_uri)
+}
+
+/// 两阶段启动（带锁重试窗口）：获取单实例锁并启动带 UI 就绪闸门的监听器。
+pub fn try_acquire_primary_with_ui_gate_retry<F>(
+    max_wait: Duration,
+    on_uri: F,
+) -> Result<Option<PrimaryInstanceGuard>>
+where
+    F: Fn(String) -> bool + Send + Sync + 'static,
+{
+    let session_id = current_windows_session_id()?;
+    let mutex_name = single_instance_mutex_name_for_session(session_id);
+    let state_path = ipc_state_path_for_session(session_id);
+    try_acquire_primary_with_ui_gate_for_session_at_retry(
+        &mutex_name,
+        state_path,
+        session_id,
+        max_wait,
+        on_uri,
+    )
+}
+
+/// 两阶段启动（指定互斥锁名、状态文件与会话 ID）：初始处于 UI 未就绪态。
+pub fn try_acquire_primary_with_ui_gate_for_session_at<F>(
+    mutex_name: &str,
+    state_path: PathBuf,
+    session_id: u32,
+    on_uri: F,
+) -> Result<Option<PrimaryInstanceGuard>>
+where
+    F: Fn(String) -> bool + Send + Sync + 'static,
+{
+    try_acquire_primary_with_ui_gate_for_session_at_retry(
+        mutex_name,
+        state_path,
+        session_id,
+        Duration::ZERO,
+        on_uri,
+    )
+}
+
+/// 两阶段启动（指定互斥锁名、状态文件、会话 ID 与锁重试窗口）：初始处于 UI 未就绪态。
+pub fn try_acquire_primary_with_ui_gate_for_session_at_retry<F>(
+    mutex_name: &str,
+    state_path: PathBuf,
+    session_id: u32,
+    lock_wait: Duration,
+    on_uri: F,
+) -> Result<Option<PrimaryInstanceGuard>>
+where
+    F: Fn(String) -> bool + Send + Sync + 'static,
+{
+    try_acquire_primary_inner(mutex_name, state_path, session_id, lock_wait, false, on_uri)
+}
+
+fn try_acquire_primary_inner<F>(
+    mutex_name: &str,
+    state_path: PathBuf,
+    session_id: u32,
+    lock_wait: Duration,
+    initial_ui_ready: bool,
+    on_uri: F,
+) -> Result<Option<PrimaryInstanceGuard>>
+where
+    F: Fn(String) -> bool + Send + Sync + 'static,
+{
     let guard_opt = if lock_wait.is_zero() {
         SingleInstanceGuard::try_acquire_named(mutex_name)?
     } else {
@@ -1018,7 +1229,7 @@ where
     let Some(guard) = guard_opt else {
         return Ok(None);
     };
-    match start_deeplink_listener_for_session_at(state_path, session_id, on_uri) {
+    match start_deeplink_listener_inner(state_path, session_id, initial_ui_ready, on_uri) {
         Ok(server) => Ok(Some(PrimaryInstanceGuard {
             server: Some(server),
             single_instance: Some(guard),
@@ -1065,6 +1276,55 @@ pub fn start_deeplink_listener_for_session_at<F>(
 where
     F: Fn(String) -> bool + Send + Sync + 'static,
 {
+    start_deeplink_listener_inner(state_path, session_id, true, on_uri)
+}
+
+/// 启动带两阶段 UI 就绪闸门的默认会话深链监听服务（初始 `ui_ready = false`，须调用 `mark_ui_ready()` 后才入队回 `OK`）。
+pub fn start_deeplink_listener_with_ui_gate<F>(on_uri: F) -> Result<DeepLinkServerGuard>
+where
+    F: Fn(String) -> bool + Send + Sync + 'static,
+{
+    let session_id = current_windows_session_id()?;
+    start_deeplink_listener_for_session_at_with_ui_gate(
+        ipc_state_path_for_session(session_id),
+        session_id,
+        on_uri,
+    )
+}
+
+/// 在指定状态文件位置启动带 UI 就绪闸门的当前会话深链监听服务。
+pub fn start_deeplink_listener_at_with_ui_gate<F>(
+    state_path: PathBuf,
+    on_uri: F,
+) -> Result<DeepLinkServerGuard>
+where
+    F: Fn(String) -> bool + Send + Sync + 'static,
+{
+    let session_id = current_windows_session_id()?;
+    start_deeplink_listener_for_session_at_with_ui_gate(state_path, session_id, on_uri)
+}
+
+/// 在指定状态文件位置与显式会话 ID 下启动带 UI 就绪闸门的单实例深链监听服务。
+pub fn start_deeplink_listener_for_session_at_with_ui_gate<F>(
+    state_path: PathBuf,
+    session_id: u32,
+    on_uri: F,
+) -> Result<DeepLinkServerGuard>
+where
+    F: Fn(String) -> bool + Send + Sync + 'static,
+{
+    start_deeplink_listener_inner(state_path, session_id, false, on_uri)
+}
+
+fn start_deeplink_listener_inner<F>(
+    state_path: PathBuf,
+    session_id: u32,
+    initial_ui_ready: bool,
+    on_uri: F,
+) -> Result<DeepLinkServerGuard>
+where
+    F: Fn(String) -> bool + Send + Sync + 'static,
+{
     if let Some(parent) = state_path.parent() {
         fs::create_dir_all(parent).context("创建深链 IPC 目录失败")?;
     }
@@ -1088,13 +1348,17 @@ where
     let serialized = serde_json::to_string(&state).context("序列化深链 IPC 状态失败")?;
     write_ipc_state_atomically(&state_path, &serialized)?;
 
+    let ui_ready = Arc::new(AtomicBool::new(initial_ui_ready));
     let shutting_down = Arc::new(AtomicBool::new(false));
+    let thread_shutting_down = shutting_down.clone();
     let stop_flag = Arc::new(AtomicBool::new(false));
     let thread_stop = stop_flag.clone();
     let stop_deadline = Arc::new(Mutex::new(None));
     let thread_stop_deadline = stop_deadline.clone();
-    let gate = Arc::new(Mutex::new(ServerGateState::new()));
+    let gate = Arc::new(Mutex::new(ServerGateState::new(initial_ui_ready)));
     let thread_gate = gate.clone();
+    let gate_cv = Arc::new(Condvar::new());
+    let thread_gate_cv = gate_cv.clone();
     let expected_instance_id = instance_id.clone();
     let expected_token = token.clone();
     let callback = Arc::new(on_uri);
@@ -1106,32 +1370,56 @@ where
                 session_id,
                 instance_id: &expected_instance_id,
                 token: &expected_token,
+                shutting_down: &thread_shutting_down,
                 stop_flag: &thread_stop,
                 stop_deadline: &thread_stop_deadline,
                 gate: &thread_gate,
+                gate_cv: &thread_gate_cv,
                 on_uri: &*callback,
             };
 
             loop {
                 if thread_stop.load(Ordering::Acquire) {
                     let deadline = read_stop_deadline(&thread_stop_deadline);
-                    drain_pending_ipc_connections(&listener, &ctx, deadline);
+                    drain_pending_ipc_connections(&listener, None, &ctx, deadline);
                     break;
+                }
+                if thread_shutting_down.load(Ordering::Acquire) {
+                    drain_pending_ipc_connections(
+                        &listener,
+                        None,
+                        &ctx,
+                        Instant::now() + IPC_SHUTDOWN_BUDGET,
+                    );
+                    if thread_stop.load(Ordering::Acquire) {
+                        break;
+                    }
                 }
 
                 match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        handle_ipc_connection(&mut stream, &ctx, None);
+                    Ok((stream, _)) => {
+                        if let Some(handover) = handle_ipc_connection(stream, &ctx) {
+                            let deadline = if thread_stop.load(Ordering::Acquire) {
+                                read_stop_deadline(&thread_stop_deadline)
+                            } else {
+                                Instant::now() + IPC_SHUTDOWN_BUDGET
+                            };
+                            drain_pending_ipc_connections(&listener, Some(handover), &ctx, deadline);
+                            if thread_stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            continue;
+                        }
                         if thread_stop.load(Ordering::Acquire) {
                             let deadline = read_stop_deadline(&thread_stop_deadline);
-                            drain_pending_ipc_connections(&listener, &ctx, deadline);
+                            drain_pending_ipc_connections(&listener, None, &ctx, deadline);
                             break;
                         }
                     }
                     Err(_) => {
                         if thread_stop.load(Ordering::Acquire) {
                             let deadline = read_stop_deadline(&thread_stop_deadline);
-                            drain_pending_ipc_connections(&listener, &ctx, deadline);
+                            drain_pending_ipc_connections(&listener, None, &ctx, deadline);
                             break;
                         }
                     }
@@ -1151,6 +1439,7 @@ where
         port,
         session_id,
         instance_id = %instance_id,
+        ui_ready = initial_ui_ready,
         "本地深链 v2 单实例监听已就绪"
     );
     Ok(DeepLinkServerGuard {
@@ -1159,10 +1448,12 @@ where
         instance_id,
         token,
         state_path,
+        ui_ready,
         shutting_down,
         stop_flag,
         stop_deadline,
         gate,
+        gate_cv,
         thread_handle: Some(thread_handle),
     })
 }
@@ -1171,9 +1462,11 @@ struct ServerConnectionContext<'a, F> {
     session_id: u32,
     instance_id: &'a str,
     token: &'a str,
+    shutting_down: &'a AtomicBool,
     stop_flag: &'a AtomicBool,
     stop_deadline: &'a Mutex<Option<Instant>>,
     gate: &'a Mutex<ServerGateState>,
+    gate_cv: &'a Condvar,
     on_uri: &'a F,
 }
 
@@ -1183,30 +1476,186 @@ fn read_stop_deadline(slot: &Mutex<Option<Instant>>) -> Instant {
         .unwrap_or_else(|| Instant::now() + IPC_SHUTDOWN_BUDGET)
 }
 
+struct PendingIpcConnection {
+    stream: TcpStream,
+    buf: Vec<u8>,
+    conn_deadline: Instant,
+}
+
 fn drain_pending_ipc_connections<F>(
     listener: &TcpListener,
+    initial_conn: Option<(TcpStream, Vec<u8>)>,
     ctx: &ServerConnectionContext<'_, F>,
-    stop_deadline: Instant,
+    initial_deadline: Instant,
 ) where
     F: Fn(String) -> bool,
 {
-    if Instant::now() >= stop_deadline {
+    let mut effective_deadline = if ctx.stop_flag.load(Ordering::Acquire) {
+        read_stop_deadline(ctx.stop_deadline)
+    } else {
+        initial_deadline
+    };
+
+    if Instant::now() >= effective_deadline && initial_conn.is_none() {
         return;
     }
     if listener.set_nonblocking(true).is_err() {
         return;
     }
-    for _ in 0..IPC_MAX_PENDING_DRAIN {
-        if Instant::now() >= stop_deadline {
+
+    let max_bytes = (IPC_MAX_LINE_BYTES as usize) * 2;
+    let mut pending: Vec<PendingIpcConnection> = Vec::new();
+    if let Some((stream, buf)) = initial_conn {
+        let _ = stream.set_nonblocking(true);
+        let now = Instant::now();
+        pending.push(PendingIpcConnection {
+            stream,
+            buf,
+            conn_deadline: effective_deadline.min(now + IPC_STOP_CONN_HANDSHAKE_GRACE),
+        });
+    }
+
+    let mut total_accepted = 0usize;
+    let mut chunk = [0u8; 1024];
+
+    loop {
+        if ctx.stop_flag.load(Ordering::Acquire) {
+            effective_deadline = read_stop_deadline(ctx.stop_deadline);
+        }
+
+        let mut progressed = false;
+
+        // 1. 非阻塞排干当前积压连接队列（直到配额或 WouldBlock）
+        while pending.len() < IPC_MAX_PENDING_DRAIN && total_accepted < IPC_MAX_TOTAL_DRAIN {
+            if Instant::now() >= effective_deadline {
+                break;
+            }
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    total_accepted += 1;
+                    let _ = stream.set_nonblocking(true);
+                    let now = Instant::now();
+                    pending.push(PendingIpcConnection {
+                        stream,
+                        buf: Vec::with_capacity(512),
+                        conn_deadline: effective_deadline.min(now + IPC_STOP_CONN_HANDSHAKE_GRACE),
+                    });
+                    progressed = true;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+
+        // 2. 非阻塞扫描所有已接收连接缓冲区：优先立即向已收到完整请求行的连接写出回执
+        let mut next_pending = Vec::with_capacity(pending.len());
+        for mut conn in pending.drain(..) {
+            let mut eof = false;
+            let mut io_err = false;
+
+            if !conn.buf.contains(&b'\n') && conn.buf.len() < max_bytes {
+                loop {
+                    match conn.stream.read(&mut chunk) {
+                        Ok(0) => {
+                            eof = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            progressed = true;
+                            let take = n.min(max_bytes - conn.buf.len());
+                            conn.buf.extend_from_slice(&chunk[..take]);
+                            if conn.buf.contains(&b'\n') || conn.buf.len() >= max_bytes {
+                                break;
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => {
+                            io_err = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if let Some(newline_pos) = conn.buf.iter().position(|&b| b == b'\n') {
+                conn.buf.truncate(newline_pos + 1);
+                let _ = conn.stream.set_nonblocking(false);
+                let wt = effective_deadline
+                    .saturating_duration_since(Instant::now())
+                    .clamp(Duration::from_millis(5), IPC_STOP_CONN_HANDSHAKE_GRACE);
+                match String::from_utf8(conn.buf) {
+                    Ok(line) => {
+                        respond_to_request_line(&mut conn.stream, &line, ctx, wt, true);
+                    }
+                    Err(_) => {
+                        let resp = build_rejected_response(
+                            ctx.session_id,
+                            ctx.instance_id,
+                            String::new(),
+                            "incomplete_handshake",
+                        );
+                        send_handshake_response(&mut conn.stream, &resp, wt);
+                    }
+                }
+                progressed = true;
+                continue;
+            }
+
+            if conn.buf.len() >= max_bytes || ((eof || io_err) && !conn.buf.is_empty()) {
+                let _ = conn.stream.set_nonblocking(false);
+                let wt = effective_deadline
+                    .saturating_duration_since(Instant::now())
+                    .clamp(Duration::from_millis(5), IPC_STOP_CONN_HANDSHAKE_GRACE);
+                let resp = build_rejected_response(
+                    ctx.session_id,
+                    ctx.instance_id,
+                    String::new(),
+                    "incomplete_handshake",
+                );
+                send_handshake_response(&mut conn.stream, &resp, wt);
+                progressed = true;
+                continue;
+            }
+
+            if eof || io_err {
+                progressed = true;
+                continue;
+            }
+
+            let now = Instant::now();
+            if now >= conn.conn_deadline || now >= effective_deadline {
+                continue;
+            }
+
+            next_pending.push(conn);
+        }
+        pending = next_pending;
+
+        let now = Instant::now();
+        if now >= effective_deadline {
             break;
         }
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                let _ = stream.set_nonblocking(false);
-                handle_ipc_connection(&mut stream, ctx, Some(stop_deadline));
-            }
-            Err(_) => break,
+        if pending.is_empty() && !progressed {
+            break;
         }
+        if !pending.is_empty() && !progressed {
+            let earliest_conn_dl = pending
+                .iter()
+                .map(|c| c.conn_deadline)
+                .min()
+                .unwrap_or(effective_deadline);
+            let wait_until = earliest_conn_dl.min(effective_deadline);
+            let remaining = wait_until.saturating_duration_since(now);
+            if remaining.is_zero() {
+                continue;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(2)));
+        }
+    }
+
+    if !ctx.stop_flag.load(Ordering::Acquire) {
+        let _ = listener.set_nonblocking(false);
     }
 }
 
@@ -1294,6 +1743,23 @@ fn build_shutting_down_response(
     }
 }
 
+fn build_not_ready_response(
+    session_id: u32,
+    instance_id: &str,
+    request_id: String,
+    reason: &str,
+) -> IpcHandshakeResponse {
+    IpcHandshakeResponse {
+        protocol_version: IPC_PROTOCOL_VERSION,
+        session_id,
+        instance_id: instance_id.to_string(),
+        request_id,
+        status: IpcResponseStatus::NotReady,
+        accepted: false,
+        reason: Some(reason.to_string()),
+    }
+}
+
 fn build_rejected_response(
     session_id: u32,
     instance_id: &str,
@@ -1315,22 +1781,18 @@ enum ReadLineOutcome {
     Line(String),
     EofEmpty,
     Incomplete,
-    AbortedOnShutdown,
+    HandoverToDrain(Vec<u8>),
 }
 
 fn read_request_line_with_deadline(
     stream: &mut TcpStream,
+    shutting_down: &AtomicBool,
     stop_flag: &AtomicBool,
-    stop_deadline_slot: &Mutex<Option<Instant>>,
-    shared_stop_deadline: Option<Instant>,
 ) -> ReadLineOutcome {
     let normal_deadline = Instant::now() + IPC_TIMEOUT;
     let max_bytes = (IPC_MAX_LINE_BYTES as usize) * 2;
     let mut buf = Vec::with_capacity(512);
     let mut chunk = [0u8; 1024];
-    let mut cached_stop_deadline = shared_stop_deadline;
-    let mut conn_stop_deadline =
-        shared_stop_deadline.map(|dl| dl.min(Instant::now() + IPC_STOP_CONN_HANDSHAKE_GRACE));
 
     loop {
         if let Some(newline_pos) = buf.iter().position(|&b| b == b'\n') {
@@ -1344,34 +1806,20 @@ fn read_request_line_with_deadline(
             return ReadLineOutcome::Incomplete;
         }
 
-        let now = Instant::now();
-        if conn_stop_deadline.is_none() && stop_flag.load(Ordering::Acquire) {
-            let global_dl = cached_stop_deadline.or_else(|| {
-                *stop_deadline_slot
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-            });
-            cached_stop_deadline = global_dl;
-            let dl = global_dl.unwrap_or(now);
-            conn_stop_deadline = Some(dl.min(now + IPC_STOP_CONN_HANDSHAKE_GRACE));
+        if stop_flag.load(Ordering::Acquire) || shutting_down.load(Ordering::Acquire) {
+            return ReadLineOutcome::HandoverToDrain(buf);
         }
 
-        let effective_deadline = match conn_stop_deadline {
-            Some(stop_dl) => normal_deadline.min(stop_dl),
-            None => normal_deadline,
-        };
-
-        if now >= effective_deadline {
-            return if conn_stop_deadline.is_some() {
-                ReadLineOutcome::AbortedOnShutdown
-            } else if buf.is_empty() {
+        let now = Instant::now();
+        if now >= normal_deadline {
+            return if buf.is_empty() {
                 ReadLineOutcome::EofEmpty
             } else {
                 ReadLineOutcome::Incomplete
             };
         }
 
-        let remaining = effective_deadline.saturating_duration_since(now);
+        let remaining = normal_deadline.saturating_duration_since(now);
         let step = remaining
             .min(IPC_READ_POLL_STEP)
             .max(Duration::from_millis(1));
@@ -1410,35 +1858,16 @@ fn read_request_line_with_deadline(
     }
 }
 
-fn handle_ipc_connection<F>(
+fn respond_to_request_line<F>(
     stream: &mut TcpStream,
+    payload_line: &str,
     ctx: &ServerConnectionContext<'_, F>,
-    shared_stop_deadline: Option<Instant>,
+    write_timeout: Duration,
+    force_shutdown: bool,
 ) where
     F: Fn(String) -> bool,
 {
-    let payload_line = match read_request_line_with_deadline(
-        stream,
-        ctx.stop_flag,
-        ctx.stop_deadline,
-        shared_stop_deadline,
-    ) {
-        ReadLineOutcome::Line(line) => line,
-        ReadLineOutcome::EofEmpty | ReadLineOutcome::AbortedOnShutdown => return,
-        ReadLineOutcome::Incomplete => {
-            let resp = build_rejected_response(
-                ctx.session_id,
-                ctx.instance_id,
-                String::new(),
-                "incomplete_handshake",
-            );
-            let wt = effective_write_timeout(ctx.stop_flag, ctx.stop_deadline, shared_stop_deadline);
-            send_handshake_response(stream, &resp, wt);
-            return;
-        }
-    };
-
-    let trimmed_line = strip_line_ending(&payload_line).trim();
+    let trimmed_line = strip_line_ending(payload_line).trim();
     let Ok(req) = serde_json::from_str::<IpcHandshakeRequest>(trimmed_line) else {
         warn!("拒绝非 v2 握手格式的本地深链 IPC 请求");
         let resp = build_rejected_response(
@@ -1447,8 +1876,7 @@ fn handle_ipc_connection<F>(
             String::new(),
             "invalid_handshake",
         );
-        let wt = effective_write_timeout(ctx.stop_flag, ctx.stop_deadline, shared_stop_deadline);
-        send_handshake_response(stream, &resp, wt);
+        send_handshake_response(stream, &resp, write_timeout);
         return;
     };
 
@@ -1476,8 +1904,7 @@ fn handle_ipc_connection<F>(
             req.request_id,
             reason,
         );
-        let wt = effective_write_timeout(ctx.stop_flag, ctx.stop_deadline, shared_stop_deadline);
-        send_handshake_response(stream, &resp, wt);
+        send_handshake_response(stream, &resp, write_timeout);
         return;
     }
 
@@ -1486,30 +1913,62 @@ fn handle_ipc_connection<F>(
     enum GateDecision {
         DedupHit(bool),
         ShuttingDown,
+        NotReady,
         Processed(bool),
     }
 
-    // 在同一互斥闸门内原子完成去重判定、停机状态检查与 `on_uri` 入队，
-    // 消除“检查未停机 -> 窗口/通道销毁 -> on_uri 返回 OK”跨线程丢命令竞态。
+    // 在同一互斥闸门与条件变量内原子完成去重判定、停机/UI就绪闸门检查与 `on_uri` 入队，
+    // 消除“未创建主窗口前提前回 OK”或“检查未停机 -> 窗口销毁 -> 回 OK”竞态。
     let decision = {
         let mut gate = lock_gate(ctx.gate);
         if let Some((_, prev_accepted)) =
             gate.dedup_cache.iter().find(|(id, _)| id == &req.request_id)
         {
             GateDecision::DedupHit(*prev_accepted)
-        } else if gate.shutting_down {
+        } else if force_shutdown || gate.shutting_down || ctx.stop_flag.load(Ordering::Acquire) {
             GateDecision::ShuttingDown
         } else {
-            let accepted = (ctx.on_uri)(normalized_uri);
-            if accepted || !gate.shutting_down {
-                if gate.dedup_cache.len() >= IPC_DEDUP_CACHE_CAPACITY {
-                    gate.dedup_cache.pop_front();
+            if !gate.ui_ready {
+                let wait_deadline = Instant::now() + IPC_UI_READY_WAIT_GRACE;
+                while !gate.ui_ready
+                    && !gate.shutting_down
+                    && !ctx.stop_flag.load(Ordering::Acquire)
+                {
+                    let now = Instant::now();
+                    if now >= wait_deadline {
+                        break;
+                    }
+                    let (next_gate, wait_res) = ctx
+                        .gate_cv
+                        .wait_timeout(gate, wait_deadline - now)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    gate = next_gate;
+                    if wait_res.timed_out() {
+                        break;
+                    }
                 }
-                gate.dedup_cache
-                    .push_back((req.request_id.clone(), accepted));
-                GateDecision::Processed(accepted)
-            } else {
+            }
+
+            if let Some((_, prev_accepted)) =
+                gate.dedup_cache.iter().find(|(id, _)| id == &req.request_id)
+            {
+                GateDecision::DedupHit(*prev_accepted)
+            } else if gate.shutting_down || ctx.stop_flag.load(Ordering::Acquire) {
                 GateDecision::ShuttingDown
+            } else if !gate.ui_ready {
+                GateDecision::NotReady
+            } else {
+                let accepted = (ctx.on_uri)(normalized_uri);
+                if accepted || !gate.shutting_down {
+                    if gate.dedup_cache.len() >= IPC_DEDUP_CACHE_CAPACITY {
+                        gate.dedup_cache.pop_front();
+                    }
+                    gate.dedup_cache
+                        .push_back((req.request_id.clone(), accepted));
+                    GateDecision::Processed(accepted)
+                } else {
+                    GateDecision::ShuttingDown
+                }
             }
         }
     };
@@ -1530,6 +1989,12 @@ fn handle_ipc_connection<F>(
             req.request_id,
             "server_stopping",
         ),
+        GateDecision::NotReady => build_not_ready_response(
+            ctx.session_id,
+            ctx.instance_id,
+            req.request_id,
+            "server_not_ready",
+        ),
         GateDecision::Processed(true) => {
             debug!(request_id = %req.request_id, "收到并成功入队来自副进程的深链请求");
             build_ok_response(ctx.session_id, ctx.instance_id, req.request_id)
@@ -1545,10 +2010,40 @@ fn handle_ipc_connection<F>(
         }
     };
 
-    let wt = effective_write_timeout(ctx.stop_flag, ctx.stop_deadline, shared_stop_deadline);
-    send_handshake_response(stream, &resp, wt);
+    send_handshake_response(stream, &resp, write_timeout);
 }
 
+fn handle_ipc_connection<F>(
+    mut stream: TcpStream,
+    ctx: &ServerConnectionContext<'_, F>,
+) -> Option<(TcpStream, Vec<u8>)>
+where
+    F: Fn(String) -> bool,
+{
+    let payload_line =
+        match read_request_line_with_deadline(&mut stream, ctx.shutting_down, ctx.stop_flag) {
+            ReadLineOutcome::Line(line) => line,
+            ReadLineOutcome::EofEmpty => return None,
+            ReadLineOutcome::HandoverToDrain(buf) => return Some((stream, buf)),
+            ReadLineOutcome::Incomplete => {
+                let resp = build_rejected_response(
+                    ctx.session_id,
+                    ctx.instance_id,
+                    String::new(),
+                    "incomplete_handshake",
+                );
+                let wt = effective_write_timeout(ctx.stop_flag, ctx.stop_deadline, None);
+                send_handshake_response(&mut stream, &resp, wt);
+                return None;
+            }
+        };
+
+    let wt = effective_write_timeout(ctx.stop_flag, ctx.stop_deadline, None);
+    respond_to_request_line(&mut stream, &payload_line, ctx, wt, false);
+    None
+}
+
+#[derive(Debug)]
 enum ForwardAttempt {
     Enqueued {
         instance_id: String,
@@ -1558,6 +2053,9 @@ enum ForwardAttempt {
     ShuttingDown {
         instance_id: String,
         request_id: String,
+        reason: String,
+    },
+    RetryableNotReady {
         reason: String,
     },
     ExplicitRejected {
@@ -1612,6 +2110,11 @@ fn interpret_ipc_response(
                     .reason
                     .unwrap_or_else(|| "主实例正在关闭停机".to_string()),
             },
+            (IpcResponseStatus::NotReady, false) => ForwardAttempt::RetryableNotReady {
+                reason: resp
+                    .reason
+                    .unwrap_or_else(|| "server_not_ready".to_string()),
+            },
             (IpcResponseStatus::Err, false) => ForwardAttempt::ExplicitRejected {
                 reason: resp
                     .reason
@@ -1635,6 +2138,10 @@ fn interpret_ipc_response(
                     instance_id: resp.instance_id,
                     request_id: resp.request_id,
                     reason: "server_stopping".to_string(),
+                }
+            } else if resp.reason.as_deref() == Some("server_not_ready") {
+                ForwardAttempt::RetryableNotReady {
+                    reason: "server_not_ready".to_string(),
                 }
             } else {
                 ForwardAttempt::ExplicitRejected {
@@ -1822,6 +2329,15 @@ pub fn try_forward_deeplink_outcome_for_session_at_with_retry(
             }
             ForwardAttempt::OutcomeUncertain { request_id, reason } => {
                 return DeepLinkForwardOutcome::OutcomeUncertain { request_id, reason };
+            }
+            ForwardAttempt::RetryableNotReady { reason } => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return DeepLinkForwardOutcome::ExplicitRejected { reason };
+                }
+                let sleep_dur = backoff.min(deadline - now);
+                std::thread::sleep(sleep_dur);
+                backoff = (backoff * 2).min(IPC_RETRY_MAX_BACKOFF);
             }
             ForwardAttempt::RetryableUnreachable { reason } => {
                 let now = Instant::now();
@@ -3096,5 +3612,251 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn shutdown_nonblocking_drain_replies_shutting_down_to_trailing_complete_clients_behind_multiple_slow_clients() {
+        let temp_dir =
+            app_data_dir().join(format!("test-ipc-multi-slow-drain-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let state_path = temp_dir.join("ipc-v2-s91.json");
+        let received = Arc::new(Mutex::new(Vec::<String>::new()));
+        let received_cb = received.clone();
+
+        let guard = start_deeplink_listener_for_session_at(state_path.clone(), 91, move |uri| {
+            received_cb.lock().unwrap().push(uri);
+            true
+        })
+        .expect("启动测试 IPC 服务失败");
+        let addr: SocketAddr = ([127, 0, 0, 1], guard.port()).into();
+        let instance_id = guard.instance_id().to_string();
+        let token = guard.token.clone();
+
+        // 前排连入 10 个只连不发字节的慢客户端（足以在旧串行 50ms 逻辑下耗尽 250ms 预算）
+        let mut slow_clients = Vec::with_capacity(10);
+        for idx in 0..10 {
+            slow_clients.push(TcpStream::connect_timeout(&addr, IPC_TIMEOUT).unwrap());
+            if idx == 0 {
+                // 让第 1 条慢连接进入服务端阻塞读，确保覆盖活跃读交接路径
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+
+        // 后排连入 3 个完整客户端（写出完整合法请求并 flush）
+        let mut trailing_clients = Vec::new();
+        for idx in 0..3 {
+            let mut stream = TcpStream::connect_timeout(&addr, IPC_TIMEOUT).unwrap();
+            let _ = stream.set_read_timeout(Some(IPC_TIMEOUT));
+            let req_id = uuid::Uuid::new_v4().to_string();
+            let req = IpcHandshakeRequest {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                session_id: 91,
+                target_instance_id: instance_id.clone(),
+                token: token.clone(),
+                request_id: req_id.clone(),
+                uri: build_notifications_panel_deeplink(ForumSite::LinuxDo, Some(idx + 1))
+                    .unwrap(),
+            };
+            stream
+                .write_all(format!("{}\n", serde_json::to_string(&req).unwrap()).as_bytes())
+                .unwrap();
+            stream.flush().unwrap();
+            trailing_clients.push((stream, req_id));
+        }
+
+        let drop_start = Instant::now();
+        drop(guard);
+        let drop_elapsed = drop_start.elapsed();
+        assert!(
+            drop_elapsed <= Duration::from_millis(400),
+            "前排多慢连接停机排空不应超过 400ms: {drop_elapsed:?}"
+        );
+
+        // 校验后排全部 3 个完整客户端均稳定收到已核验身份的 ShuttingDown（而不是 OutcomeUncertain）
+        for (idx, (stream, req_id)) in trailing_clients.into_iter().enumerate() {
+            let mut reply = String::new();
+            let read_res = BufReader::new(stream).read_line(&mut reply);
+            assert!(
+                read_res.is_ok() && reply.ends_with('\n'),
+                "后排第 {idx} 个完整客户端在停机窗口内必须收到完整回执而非 EOF/超时"
+            );
+            let attempt = interpret_ipc_response(&reply, 91, &instance_id, 1234, &req_id);
+            assert!(
+                matches!(
+                    attempt,
+                    ForwardAttempt::ShuttingDown {
+                        instance_id: ref got_inst,
+                        request_id: ref got_req,
+                        ref reason,
+                    } if got_inst == &instance_id && got_req == &req_id && reason == "server_stopping"
+                ),
+                "后排第 {idx} 个完整客户端应被精确判定为 ShuttingDown，实际: {attempt:?}"
+            );
+        }
+
+        assert!(
+            received.lock().unwrap().is_empty(),
+            "停机期间完整客户端只能收到 ShuttingDown，不能误入队"
+        );
+        drop(slow_clients);
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn ui_gate_blocks_ok_until_mark_ui_ready_and_releases_on_shutdown() {
+        let temp_dir = app_data_dir().join(format!("test-ipc-ui-gate-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let state_path = temp_dir.join("ipc-v2-s92.json");
+        let mutex_name = format!("Local\\LinuxDo.Desktop.UiGate.{}", uuid::Uuid::new_v4());
+        let received = Arc::new(Mutex::new(Vec::<String>::new()));
+        let received_cb = received.clone();
+
+        let primary = try_acquire_primary_with_ui_gate_for_session_at(
+            &mutex_name,
+            state_path.clone(),
+            92,
+            move |uri| {
+                received_cb.lock().unwrap().push(uri);
+                true
+            },
+        )
+        .expect("启动带 UI 闸门主实例不应失败")
+        .expect("主实例必须成功获取单实例锁");
+        assert!(!primary.is_ui_ready(), "初始尚未调用 mark_ui_ready");
+
+        let uri1 = build_notifications_panel_deeplink(ForumSite::LinuxDo, Some(1)).unwrap();
+        let uri2 = build_notifications_panel_deeplink(ForumSite::LinuxDo, Some(2)).unwrap();
+
+        // 1. 未就绪时（零重试窗口）应明确拒绝为 server_not_ready，绝不触发 on_uri 或抢锁
+        let not_ready = try_forward_deeplink_outcome_for_session_at_with_retry(
+            &state_path,
+            &uri1,
+            92,
+            Duration::ZERO,
+        );
+        assert!(
+            matches!(
+                not_ready,
+                DeepLinkForwardOutcome::ExplicitRejected { ref reason } if reason == "server_not_ready"
+            ),
+            "未就绪时必须返回 ExplicitRejected(server_not_ready)，实际: {not_ready:?}"
+        );
+        assert!(!not_ready.is_enqueued());
+        assert!(!not_ready.should_attempt_takeover());
+        assert!(received.lock().unwrap().is_empty());
+
+        // 2. 重试窗口内异步完成开窗并调用 mark_ui_ready -> 自动重连并成功入队返回 Enqueued
+        let primary_arc = Arc::new(primary);
+        let marker_guard = primary_arc.clone();
+        let marker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            marker_guard.mark_ui_ready();
+        });
+        let enqueued = try_forward_deeplink_outcome_for_session_at_with_retry(
+            &state_path,
+            &uri2,
+            92,
+            Duration::from_millis(1000),
+        );
+        marker.join().unwrap();
+        assert!(primary_arc.is_ui_ready());
+        assert!(
+            enqueued.is_enqueued(),
+            "mark_ui_ready 后客户端应成功入队，实际: {enqueued:?}"
+        );
+        assert_eq!(received.lock().unwrap().as_slice(), &[uri2]);
+
+        drop(primary_arc);
+
+        // 3. 模拟开窗失败分支：未调用 mark_ui_ready 前直接 begin_shutdown() + release()
+        let state_path_fail = temp_dir.join("ipc-v2-s93.json");
+        let mutex_name_fail = format!("Local\\LinuxDo.Desktop.UiGateFail.{}", uuid::Uuid::new_v4());
+        let fail_primary = try_acquire_primary_with_ui_gate_for_session_at(
+            &mutex_name_fail,
+            state_path_fail.clone(),
+            93,
+            |_uri| true,
+        )
+        .unwrap()
+        .unwrap();
+
+        fail_primary.begin_shutdown();
+        fail_primary.mark_ui_ready();
+        assert!(
+            fail_primary.is_shutting_down() && !fail_primary.is_ui_ready(),
+            "进入停机态后严禁再标记为 ui_ready"
+        );
+        assert!(!state_path_fail.exists(), "begin_shutdown 应立即撤除状态文件");
+
+        let after_fail = try_forward_deeplink_outcome_for_session_at_with_retry(
+            &state_path_fail,
+            &uri1,
+            93,
+            Duration::from_millis(40),
+        );
+        assert!(
+            after_fail.should_attempt_takeover(),
+            "开窗失败停机后客户端应可感知并接管，实际: {after_fail:?}"
+        );
+
+        fail_primary.release();
+        let next = SingleInstanceGuard::try_acquire_named(&mutex_name_fail)
+            .unwrap()
+            .expect("开窗失败 release 后单实例锁必须已释放");
+        next.release();
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_registry_coord_mutex_serializes_threads_and_matches_iss_contract() {
+        assert_eq!(
+            REGISTRY_COORD_MUTEX_NAME,
+            r"Local\LinuxDo.Desktop.RegistryCoord.v1"
+        );
+        let iss_content = include_str!("../../../packaging/windows/linuxdo-desktop.iss");
+        assert!(
+            iss_content.contains(r"Local\LinuxDo.Desktop.RegistryCoord.v1"),
+            "Inno Setup 脚本必须使用相同的跨进程协调互斥锁名称"
+        );
+        assert!(
+            !iss_content.contains("HasAnyNewExternalTakeover"),
+            "Inno Setup 脚本必须移除全局一刀切 HasAnyNewExternalTakeover 跳过逻辑"
+        );
+
+        let test_mutex = format!("Local\\LinuxDo.Desktop.RegCoordTest.{}", uuid::Uuid::new_v4());
+        let g1 = windows_reg::acquire_coord_mutex(&test_mutex, 2000)
+            .expect("首次获取协调锁必须成功");
+
+        // 另一线程短超时抢同一把锁必须超时失败
+        let m_timeout = test_mutex.clone();
+        let t_timeout = std::thread::spawn(move || windows_reg::acquire_coord_mutex(&m_timeout, 40));
+        assert!(
+            t_timeout.join().unwrap().is_err(),
+            "持锁期间另一线程短超时等待必须返回超时错误"
+        );
+
+        // 另一线程长超时等待，并在持锁者释放后接续拿到锁
+        let released_at = Arc::new(Mutex::new(None::<Instant>));
+        let released_at_clone = released_at.clone();
+        let m_wait = test_mutex.clone();
+        let t_wait = std::thread::spawn(move || {
+            let g2 = windows_reg::acquire_coord_mutex(&m_wait, 2000)
+                .expect("前驱释放后等待线程应成功拿锁");
+            let acquired = Instant::now();
+            let rel = released_at_clone.lock().unwrap().expect("应已记录释放时间");
+            assert!(
+                acquired >= rel,
+                "等待线程只能在持锁者释放互斥锁之后拿锁"
+            );
+            drop(g2);
+        });
+
+        std::thread::sleep(Duration::from_millis(80));
+        *released_at.lock().unwrap() = Some(Instant::now());
+        drop(g1);
+        t_wait.join().unwrap();
     }
 }

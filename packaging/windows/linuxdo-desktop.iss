@@ -82,6 +82,21 @@ const
   SHARED_ENTRY_LINUXDO = 1;
   SHARED_ENTRY_AUMID = 2;
 
+  { 须与 crates/core/src/deeplink.rs 中的 REGISTRY_COORD_MUTEX_NAME 严格一致 }
+  REGISTRY_COORD_MUTEX_NAME = 'Local\LinuxDo.Desktop.RegistryCoord.v1';
+  REGISTRY_COORD_WAIT_TIMEOUT_MS = 5000;
+  WAIT_OBJECT_0 = $00000000;
+  WAIT_ABANDONED = $00000080;
+
+function CreateMutexW(lpMutexAttributes: THandle; bInitialOwner: BOOL; lpName: String): THandle;
+  external 'CreateMutexW@kernel32.dll stdcall';
+function WaitForSingleObject(hHandle: THandle; dwMilliseconds: Cardinal): Cardinal;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+function ReleaseMutex(hMutex: THandle): BOOL;
+  external 'ReleaseMutex@kernel32.dll stdcall';
+function CloseHandle(hObject: THandle): BOOL;
+  external 'CloseHandle@kernel32.dll stdcall';
+
 type
   TRegBackupValue = record
     EntryKind: Integer;
@@ -99,9 +114,37 @@ var
   SnapshotDiscourseExe: String;
   SnapshotLinuxDoExe: String;
   SnapshotAumidExe: String;
-  OrigDiscourseExe: String;
-  OrigLinuxDoExe: String;
-  OrigAumidExe: String;
+
+function AcquireRegistryCoordMutex(var OutHandle: THandle): Boolean;
+var
+  WaitResult: Cardinal;
+begin
+  Result := False;
+  OutHandle := CreateMutexW(0, False, REGISTRY_COORD_MUTEX_NAME);
+  if OutHandle = 0 then
+    Exit;
+
+  WaitResult := WaitForSingleObject(OutHandle, REGISTRY_COORD_WAIT_TIMEOUT_MS);
+  if (WaitResult = WAIT_OBJECT_0) or (WaitResult = WAIT_ABANDONED) then
+  begin
+    Result := True;
+  end
+  else
+  begin
+    CloseHandle(OutHandle);
+    OutHandle := 0;
+  end;
+end;
+
+procedure ReleaseRegistryCoordMutex(const MutexHandle: THandle; const Owned: Boolean);
+begin
+  if MutexHandle <> 0 then
+  begin
+    if Owned then
+      ReleaseMutex(MutexHandle);
+    CloseHandle(MutexHandle);
+  end;
+end;
 
 function NormalizeWinPath(const RawPath: String): String;
 var
@@ -254,9 +297,6 @@ begin
   SnapshotDiscourseExe := '';
   SnapshotLinuxDoExe := '';
   SnapshotAumidExe := '';
-  OrigDiscourseExe := '';
-  OrigLinuxDoExe := '';
-  OrigAumidExe := '';
 end;
 
 procedure AppendRegBackupValue(
@@ -354,29 +394,6 @@ begin
   end;
 end;
 
-function IsEntryNewlyTakenOverByExternalValidExe(
-  const EntryKind: Integer;
-  const InstalledExe, OrigExe: String): Boolean;
-var
-  CurrentExe: String;
-begin
-  Result := False;
-  CurrentExe := ResolveEntryTargetExe(EntryKind);
-  if IsExternalExistingExe(CurrentExe, InstalledExe) then
-  begin
-    if (Length(OrigExe) = 0) or (CompareText(CurrentExe, OrigExe) <> 0) then
-      Result := True;
-  end;
-end;
-
-function HasAnyNewExternalTakeover(const InstalledExe: String): Boolean;
-begin
-  Result :=
-    IsEntryNewlyTakenOverByExternalValidExe(SHARED_ENTRY_DISCOURSE, InstalledExe, OrigDiscourseExe) or
-    IsEntryNewlyTakenOverByExternalValidExe(SHARED_ENTRY_LINUXDO, InstalledExe, OrigLinuxDoExe) or
-    IsEntryNewlyTakenOverByExternalValidExe(SHARED_ENTRY_AUMID, InstalledExe, OrigAumidExe);
-end;
-
 function ShouldRestorePreservedEntry(
   const EntryKind: Integer;
   const InstalledExe, SnapshotExe: String): Boolean;
@@ -391,11 +408,7 @@ begin
   if not HasEntryBackupValues(EntryKind) then
     Exit;
 
-  // 若卸载期间已有其它有效副本 B 刚刚接管任意共享入口，绝对保留新归属 B，防止覆盖或撕裂。
-  if HasAnyNewExternalTakeover(InstalledExe) then
-    Exit;
-
-  // 快照 A 原记录的目标可执行文件此刻必须在磁盘上仍然存在。
+  // 快照 A 对应该共享键记录的目标可执行文件此刻必须在磁盘上仍然存在。
   if (Length(SnapshotExe) = 0) or (not FileExists(SnapshotExe)) then
     Exit;
 
@@ -404,11 +417,11 @@ begin
     Exit;
 
   CurrentExe := ResolveEntryTargetExe(EntryKind);
-  // 若该入口此刻已指向有效的外部副本，绝对保留当前有效归属。
+  // 按单个共享键独立判断：若该键此刻已指向有效的外部副本 B，保持 B 不动。
   if IsExternalExistingExe(CurrentExe, InstalledExe) then
     Exit;
 
-  // 仅当对应注册表键此刻缺失，或仅残留指向本次被卸载且已被删的 {app} 时，才允许回放恢复。
+  // 仅当该共享键此刻缺失，或仍指向本次被卸载且已被删除的 {app} 时，才独立恢复该键。
   KeyExists := RegKeyExists(HKCU, RootSubkey);
   IsMissingOrStaleSelf := not KeyExists;
   if KeyExists and (Length(CurrentExe) > 0) then
@@ -482,44 +495,59 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   InstalledExe: String;
+  CoordMutex: THandle;
+  CoordOwned: Boolean;
+  CurDiscourseExe, CurLinuxDoExe, CurAumidExe: String;
 begin
   InstalledExe := NormalizeWinPath(ExpandConstant('{app}\{#MyAppExeName}'));
 
   if CurUninstallStep = usUninstall then
   begin
-    ClearPreservedRegistryState();
-    if Length(InstalledExe) > 0 then
-    begin
-      OrigDiscourseExe := ResolveProtocolKeyTargetExe('discourse');
-      OrigLinuxDoExe := ResolveProtocolKeyTargetExe('linuxdo-desktop');
-      OrigAumidExe := ResolveAumidKeyTargetExe();
+    CoordMutex := 0;
+    CoordOwned := AcquireRegistryCoordMutex(CoordMutex);
+    try
+      ClearPreservedRegistryState();
+      if Length(InstalledExe) > 0 then
+      begin
+        CurDiscourseExe := ResolveProtocolKeyTargetExe('discourse');
+        CurLinuxDoExe := ResolveProtocolKeyTargetExe('linuxdo-desktop');
+        CurAumidExe := ResolveAumidKeyTargetExe();
 
-      if IsExternalExistingExe(OrigDiscourseExe, InstalledExe) then
-      begin
-        SnapshotDiscourseExe := OrigDiscourseExe;
-        SnapshotRegistryTree(SHARED_ENTRY_DISCOURSE, 'Software\Classes\discourse');
+        if IsExternalExistingExe(CurDiscourseExe, InstalledExe) then
+        begin
+          SnapshotDiscourseExe := CurDiscourseExe;
+          SnapshotRegistryTree(SHARED_ENTRY_DISCOURSE, 'Software\Classes\discourse');
+        end;
+        if IsExternalExistingExe(CurLinuxDoExe, InstalledExe) then
+        begin
+          SnapshotLinuxDoExe := CurLinuxDoExe;
+          SnapshotRegistryTree(SHARED_ENTRY_LINUXDO, 'Software\Classes\linuxdo-desktop');
+        end;
+        if IsExternalExistingExe(CurAumidExe, InstalledExe) then
+        begin
+          SnapshotAumidExe := CurAumidExe;
+          SnapshotRegistryTree(SHARED_ENTRY_AUMID, 'Software\Classes\AppUserModelId\LinuxDo.Desktop');
+        end;
       end;
-      if IsExternalExistingExe(OrigLinuxDoExe, InstalledExe) then
-      begin
-        SnapshotLinuxDoExe := OrigLinuxDoExe;
-        SnapshotRegistryTree(SHARED_ENTRY_LINUXDO, 'Software\Classes\linuxdo-desktop');
-      end;
-      if IsExternalExistingExe(OrigAumidExe, InstalledExe) then
-      begin
-        SnapshotAumidExe := OrigAumidExe;
-        SnapshotRegistryTree(SHARED_ENTRY_AUMID, 'Software\Classes\AppUserModelId\LinuxDo.Desktop');
-      end;
+    finally
+      ReleaseRegistryCoordMutex(CoordMutex, CoordOwned);
     end;
   end
   else if CurUninstallStep = usPostUninstall then
   begin
-    if Length(InstalledExe) > 0 then
-    begin
-      CleanupProtocolKeyIfOwned('discourse', InstalledExe);
-      CleanupProtocolKeyIfOwned('linuxdo-desktop', InstalledExe);
-      CleanupAumidKeyIfOwned(InstalledExe);
-      RestorePreservedRegistryEntriesSafe(InstalledExe);
+    CoordMutex := 0;
+    CoordOwned := AcquireRegistryCoordMutex(CoordMutex);
+    try
+      if Length(InstalledExe) > 0 then
+      begin
+        CleanupProtocolKeyIfOwned('discourse', InstalledExe);
+        CleanupProtocolKeyIfOwned('linuxdo-desktop', InstalledExe);
+        CleanupAumidKeyIfOwned(InstalledExe);
+        RestorePreservedRegistryEntriesSafe(InstalledExe);
+      end;
+      ClearPreservedRegistryState();
+    finally
+      ReleaseRegistryCoordMutex(CoordMutex, CoordOwned);
     end;
-    ClearPreservedRegistryState();
   end;
 end;
