@@ -11,7 +11,6 @@ mod workspace;
 
 use std::{cell::RefCell, sync::Arc, time::Duration};
 
-use futures::channel::mpsc;
 use gpui_kit::{
     App, AppContext as _, Bounds, Pixels, WindowBounds, WindowOptions, component::TitleBar, point,
     px, size,
@@ -33,7 +32,7 @@ use linuxdo_media::DiskMediaCache;
 use crate::{
     http_adapter::DiscourseGpuiHttpClient,
     theme::{apply_appearance_settings, init_ui_fonts, is_window_appearance_dark},
-    workspace::WorkspaceView,
+    workspace::{DeeplinkInbox, WorkspaceView},
 };
 
 fn bounds_visible_on_any_display(candidate: Bounds<Pixels>, cx: &App) -> bool {
@@ -194,18 +193,18 @@ fn main() {
         .filter(|arg| is_supported_deeplink(arg))
         .collect();
 
-    let (deeplink_tx, deeplink_rx) = mpsc::unbounded::<String>();
-    let listener_tx = deeplink_tx.clone();
+    let (deeplink_inbox, deeplink_wake_rx) = DeeplinkInbox::new();
+    let listener_inbox = Arc::clone(&deeplink_inbox);
     let (primary_guard, pending_deeplinks) = match acquire_or_forward_deeplinks(
         &cli_deeplinks,
         || {
-            let tx = listener_tx.clone();
-            try_acquire_primary_with_listener(move |uri| tx.unbounded_send(uri).is_ok())
+            let inbox = Arc::clone(&listener_inbox);
+            try_acquire_primary_with_listener(move |uri| inbox.push(uri))
         },
         || {
-            let tx = listener_tx.clone();
+            let inbox = Arc::clone(&listener_inbox);
             try_acquire_primary_with_listener_retry(Duration::from_millis(1200), move |uri| {
-                tx.unbounded_send(uri).is_ok()
+                inbox.push(uri)
             })
         },
         try_forward_deeplink_outcome,
@@ -240,7 +239,7 @@ fn main() {
     );
 
     for uri in pending_deeplinks {
-        let _ = deeplink_tx.unbounded_send(uri);
+        let _ = deeplink_inbox.push(uri);
     }
 
     let discourse =
@@ -252,7 +251,7 @@ fn main() {
         tokio_rt.clone(),
         media_cache.clone(),
     ));
-    let rx_slot = RefCell::new(Some(deeplink_rx));
+    let rx_slot = RefCell::new(Some(deeplink_wake_rx));
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
@@ -285,6 +284,7 @@ fn main() {
 
             let initial_rx = rx_slot.borrow_mut().take();
             let guard_for_view = view_primary_guard.clone();
+            let inbox_for_view = Arc::clone(&deeplink_inbox);
             let cache_for_view = media_cache.clone();
             let settings_for_view = initial_settings.clone();
             let state_for_view = initial_local_state.clone();
@@ -296,6 +296,7 @@ fn main() {
                         cache_for_view,
                         settings_for_view,
                         state_for_view,
+                        inbox_for_view,
                         initial_rx,
                         guard_for_view,
                         window,
@@ -304,6 +305,11 @@ fn main() {
                 })
             }) {
                 tracing::error!("打开主窗口失败: {err:#}");
+                if let Some(guard) = &view_primary_guard {
+                    guard.begin_shutdown();
+                }
+                let _ = deeplink_inbox.close_and_drain();
+                cx.quit();
             }
         });
     drop(main_guard_keepalive);

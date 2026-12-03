@@ -344,7 +344,10 @@ impl WorkspaceView {
     }
 
     pub(crate) fn mark_active_chat_read(&self, channel_id: u64, message_id: Option<u64>) {
-        let client = self.client.clone();
+        if self.account_switch_in_flight || self.current_user.is_none() || !self.client.has_auth_token() {
+            return;
+        }
+        let client = self.client.pinned_to_current_session();
         self.tokio_rt.spawn(async move {
             let _ = client.mark_chat_channel_read(channel_id, message_id).await;
         });
@@ -362,6 +365,9 @@ impl WorkspaceView {
 
     /// 发送当前聊天输入框中的消息（支持附带已上传图片/附件 `upload_ids`），并在完成后合入最新消息。
     pub(crate) fn send_active_chat_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.require_login("发送聊天消息", cx) {
+            return;
+        }
         if self.chat_overlay.sending || self.chat_overlay.uploading_count > 0 {
             return;
         }
@@ -384,7 +390,7 @@ impl WorkspaceView {
         self.chat_overlay.sending = true;
         cx.notify();
 
-        let client = self.client.clone();
+        let (scope, client) = self.snapshot_ui_write_scope();
         let tokio_rt = self.tokio_rt.clone();
         let sent_text = text.clone();
         let win_handle = window.window_handle();
@@ -403,6 +409,9 @@ impl WorkspaceView {
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
+                if !view.ui_write_identity_matches(scope) {
+                    return;
+                }
                 view.chat_overlay.sending = false;
                 match send_res {
                     Ok((_sent_id, maybe_latest)) => {
@@ -437,6 +446,9 @@ impl WorkspaceView {
         emoji: String,
         cx: &mut Context<Self>,
     ) {
+        if !self.require_login("切换聊天表情回应", cx) {
+            return;
+        }
         let Some(channel_id) = self.chat_overlay.active_channel_id else {
             return;
         };
@@ -475,7 +487,7 @@ impl WorkspaceView {
         }
         cx.notify();
 
-        let client = self.client.clone();
+        let (scope, client) = self.snapshot_ui_write_scope();
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let res = spawn_tokio(&tokio_rt, async move {
@@ -488,6 +500,9 @@ impl WorkspaceView {
 
             if let Err(err) = res {
                 let _ = this.update(cx, |view, cx| {
+                    if !view.ui_write_identity_matches(scope) {
+                        return;
+                    }
                     view.handle_discourse_error(&err, cx);
                     if view.chat_overlay.open && view.chat_overlay.active_channel_id == Some(channel_id)
                     {
@@ -743,7 +758,7 @@ impl WorkspaceView {
             .insert(channel_id);
         cx.notify();
 
-        let client = self.client.clone();
+        let (scope, client) = self.snapshot_ui_write_scope();
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let res = spawn_tokio(&tokio_rt, async move {
@@ -753,6 +768,9 @@ impl WorkspaceView {
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
+                if !view.ui_write_identity_matches(scope) {
+                    return;
+                }
                 view.chat_overlay
                     .channel_membership_in_flight
                     .remove(&channel_id);
@@ -796,7 +814,7 @@ impl WorkspaceView {
             .insert(channel_id);
         cx.notify();
 
-        let client = self.client.clone();
+        let (scope, client) = self.snapshot_ui_write_scope();
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let res = spawn_tokio(&tokio_rt, async move {
@@ -806,6 +824,9 @@ impl WorkspaceView {
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
+                if !view.ui_write_identity_matches(scope) {
+                    return;
+                }
                 view.chat_overlay
                     .channel_membership_in_flight
                     .remove(&channel_id);
@@ -941,6 +962,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.require_login("发送聊天话题回复", cx) {
+            return;
+        }
         if self.chat_overlay.thread_sending || self.chat_overlay.thread_uploading_count > 0 {
             return;
         }
@@ -964,7 +988,7 @@ impl WorkspaceView {
         self.chat_overlay.thread_sending = true;
         cx.notify();
 
-        let client = self.client.clone();
+        let (scope, client) = self.snapshot_ui_write_scope();
         let tokio_rt = self.tokio_rt.clone();
         let win_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
@@ -985,6 +1009,9 @@ impl WorkspaceView {
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
+                if !view.ui_write_identity_matches(scope) {
+                    return;
+                }
                 view.chat_overlay.thread_sending = false;
                 match res {
                     Ok((_sent_id, maybe_latest)) => {
