@@ -1,6 +1,7 @@
 //! 结构化日志初始化模块（同时输出至控制台 `stderr` 与按日滚动磁盘文件）。
 
 use std::{
+    borrow::Cow,
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
@@ -8,15 +9,136 @@ use std::{
 };
 
 use chrono::{Duration, Local, NaiveDate};
-use tracing_subscriber::{EnvFilter, fmt::MakeWriter};
+use tracing::{Event, Level, Metadata, Subscriber, field::Visit, subscriber::Interest};
+use tracing_subscriber::{
+    EnvFilter, Layer,
+    fmt::MakeWriter,
+    layer::{Context, SubscriberExt as _},
+    util::SubscriberInitExt as _,
+};
 
 use crate::paths::logs_dir;
 
 const LOG_FILE_PREFIX: &str = "linuxdo-desktop-";
 const LOG_FILE_EXT: &str = ".log";
 const DEFAULT_RETENTION_DAYS: i64 = 7;
+const DIRECT_WRITE_NOISE_PREFIX: &str = "No localised string for ";
 
 static INIT_LOGGER: Once = Once::new();
+
+/// 清洗字节流中的 NUL（`0x00`）字节：无 NUL 时直接借用原切片零分配；含 NUL 时剔除。
+/// UTF-8 多字节字符（含全部 CJK 字符）不可能包含 `0x00` 字节，因此可安全保持多字节字符完整。
+fn sanitize_nul_bytes(buf: &[u8]) -> Cow<'_, [u8]> {
+    if !buf.contains(&0) {
+        Cow::Borrowed(buf)
+    } else {
+        Cow::Owned(buf.iter().copied().filter(|&b| b != 0).collect())
+    }
+}
+
+fn is_gpui_direct_write_source(file_path: &str) -> bool {
+    let normalized = file_path.replace('\\', "/");
+    normalized.contains("gpui-pre-windows") && normalized.contains("src/direct_write.rs")
+}
+
+fn message_starts_with_direct_write_noise_prefix(message: &str) -> bool {
+    if !message.as_bytes().contains(&0) {
+        return message.starts_with(DIRECT_WRITE_NOISE_PREFIX);
+    }
+    let mut remaining = DIRECT_WRITE_NOISE_PREFIX.as_bytes();
+    for &byte in message.as_bytes() {
+        if byte == 0 {
+            continue;
+        }
+        let Some((&expected, rest)) = remaining.split_first() else {
+            return true;
+        };
+        if byte != expected {
+            return false;
+        }
+        remaining = rest;
+    }
+    remaining.is_empty()
+}
+
+fn should_suppress_direct_write_locale_error(
+    level: Level,
+    file_path: Option<&str>,
+    message: &str,
+) -> bool {
+    if level != Level::ERROR {
+        return false;
+    }
+    let Some(path) = file_path else {
+        return false;
+    };
+    is_gpui_direct_write_source(path) && message_starts_with_direct_write_noise_prefix(message)
+}
+
+#[derive(Default)]
+struct DirectWriteEventInspector {
+    log_file: Option<String>,
+    message: Option<String>,
+}
+
+impl Visit for DirectWriteEventInspector {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        match field.name() {
+            "log.file" => self.log_file = Some(value.to_string()),
+            "message" => self.message = Some(value.to_string()),
+            _ => {}
+        }
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write as _;
+        match field.name() {
+            "log.file" if self.log_file.is_none() => {
+                let mut buf = String::new();
+                if write!(&mut buf, "{value:?}").is_ok() {
+                    let unquoted = buf
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .unwrap_or(&buf);
+                    self.log_file = Some(unquoted.to_string());
+                }
+            }
+            "message" if self.message.is_none() => {
+                let mut buf = String::new();
+                if write!(&mut buf, "{value:?}").is_ok() {
+                    self.message = Some(buf);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 精确屏蔽锁定依赖 `gpui-pre-windows/src/direct_write.rs` 在缺失本地化名称时发出的噪音 ERROR。
+struct DirectWriteNoiseFilterLayer;
+
+impl<S: Subscriber> Layer<S> for DirectWriteNoiseFilterLayer {
+    fn register_callsite(&self, _metadata: &'static Metadata<'static>) -> Interest {
+        Interest::always()
+    }
+
+    fn event_enabled(&self, event: &Event<'_>, _ctx: Context<'_, S>) -> bool {
+        let level = *event.metadata().level();
+        if level != Level::ERROR {
+            return true;
+        }
+        let mut inspector = DirectWriteEventInspector::default();
+        event.record(&mut inspector);
+        let file_path = inspector
+            .log_file
+            .as_deref()
+            .or_else(|| event.metadata().file());
+        let Some(message) = inspector.message.as_deref() else {
+            return true;
+        };
+        !should_suppress_direct_write_locale_error(level, file_path, message)
+    }
+}
 
 struct DailyFileState {
     dir: PathBuf,
@@ -45,10 +167,11 @@ impl RollingDailyFileWriter {
         }
     }
 
-    fn write_with_date(&self, date: NaiveDate, buf: &[u8]) -> io::Result<usize> {
-        let mut guard = self.inner.lock().map_err(|_| {
-            io::Error::other("log file mutex poisoned")
-        })?;
+    fn write_sanitized_with_date(&self, date: NaiveDate, sanitized: &[u8]) -> io::Result<()> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| io::Error::other("log file mutex poisoned"))?;
         if guard.current_date != date || guard.file.is_none() {
             let dir = guard.dir.clone();
             guard.file = open_daily_log_file(&dir, date).ok();
@@ -56,29 +179,33 @@ impl RollingDailyFileWriter {
             cleanup_old_logs_in(&dir, date, DEFAULT_RETENTION_DAYS);
         }
         if let Some(file) = guard.file.as_mut() {
-            let written = file.write(buf)?;
+            file.write_all(sanitized)?;
             let _ = file.flush();
-            Ok(written)
-        } else {
-            Ok(buf.len())
         }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn write_with_date(&self, date: NaiveDate, buf: &[u8]) -> io::Result<usize> {
+        let clean = sanitize_nul_bytes(buf);
+        self.write_sanitized_with_date(date, &clean)?;
+        Ok(buf.len())
     }
 }
 
-/// 双通道写入器：同时写入磁盘日志与 `stderr`（写入文件失败时不阻断控制台）。
-#[derive(Clone)]
-struct TeeLogMakeWriter {
+/// 共用双通道 NUL 清洗写入器：两个 sink 接收完全一致的清洗后字节，且始终返回原始 `buf.len()`。
+struct SanitizingTeeWriter<W> {
     file_writer: RollingDailyFileWriter,
+    secondary: W,
 }
 
-struct TeeLogWriter {
-    file_writer: RollingDailyFileWriter,
-}
-
-impl Write for TeeLogWriter {
+impl<W: Write> Write for SanitizingTeeWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let _ = self.file_writer.write_with_date(Local::now().date_naive(), buf);
-        let _ = io::stderr().write_all(buf);
+        let clean = sanitize_nul_bytes(buf);
+        let _ = self
+            .file_writer
+            .write_sanitized_with_date(Local::now().date_naive(), &clean);
+        let _ = self.secondary.write_all(&clean);
         Ok(buf.len())
     }
 
@@ -88,17 +215,26 @@ impl Write for TeeLogWriter {
         {
             let _ = file.flush();
         }
-        let _ = io::stderr().flush();
+        let _ = self.secondary.flush();
         Ok(())
     }
 }
+
+/// 双通道写入器：同时写入磁盘日志与 `stderr`（写入文件失败时不阻断控制台）。
+#[derive(Clone)]
+struct TeeLogMakeWriter {
+    file_writer: RollingDailyFileWriter,
+}
+
+type TeeLogWriter = SanitizingTeeWriter<io::Stderr>;
 
 impl<'a> MakeWriter<'a> for TeeLogMakeWriter {
     type Writer = TeeLogWriter;
 
     fn make_writer(&'a self) -> Self::Writer {
-        TeeLogWriter {
+        SanitizingTeeWriter {
             file_writer: self.file_writer.clone(),
+            secondary: io::stderr(),
         }
     }
 }
@@ -190,29 +326,80 @@ pub fn read_recent_log_lines(max_lines: usize) -> String {
     read_recent_log_lines_from(&logs_dir(), max_lines)
 }
 
+fn default_env_filter() -> EnvFilter {
+    EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        EnvFilter::new(
+            "info,linuxdo_desktop=debug,linuxdo_discourse=debug,linuxdo_auth_webview=debug,gpui=warn,gpui_platform=warn",
+        )
+    })
+}
+
+fn build_subscriber<W>(
+    writer: W,
+    env_filter: EnvFilter,
+) -> impl Subscriber + Send + Sync
+where
+    W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
+{
+    let fmt_layer = tracing_subscriber::fmt::layer()
+        .with_ansi(false)
+        .with_target(true)
+        .log_internal_errors(true)
+        .with_writer(writer);
+    tracing_subscriber::registry()
+        .with(fmt_layer)
+        .with(DirectWriteNoiseFilterLayer)
+        .with(env_filter)
+}
+
 /// 初始化全局结构化日志，重复调用安全且幂等。
 pub fn init() {
     INIT_LOGGER.call_once(|| {
-        let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-            EnvFilter::new(
-                "info,linuxdo_desktop=debug,linuxdo_discourse=debug,linuxdo_auth_webview=debug,gpui=warn,gpui_platform=warn",
-            )
-        });
+        let filter = default_env_filter();
         let writer = TeeLogMakeWriter {
             file_writer: RollingDailyFileWriter::new(logs_dir()),
         };
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_ansi(false)
-            .with_target(true)
-            .with_writer(writer)
-            .try_init();
+        let _ = build_subscriber(writer, filter).try_init();
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Clone, Default)]
+    struct SharedBufferWriter {
+        buf: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl SharedBufferWriter {
+        fn snapshot(&self) -> Vec<u8> {
+            self.buf.lock().unwrap().clone()
+        }
+
+        fn as_string(&self) -> String {
+            String::from_utf8(self.snapshot()).expect("日志输出必须保持合法 UTF-8")
+        }
+    }
+
+    impl Write for SharedBufferWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.buf.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for SharedBufferWriter {
+        type Writer = SharedBufferWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
 
     #[test]
     fn rolling_writer_rotates_cleans_old_files_and_reads_tail() {
@@ -237,6 +424,145 @@ mod tests {
 
         let tail = read_recent_log_lines_from(&dir, 2);
         assert_eq!(tail, "line 3\nline 4");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_write_noise_filter_rule_matches_precisely() {
+        assert!(should_suppress_direct_write_locale_error(
+            Level::ERROR,
+            Some(r"C:\Users\dev\.cargo\registry\src\idx\gpui-pre-windows-0.3.15\src\direct_write.rs"),
+            "No localised string for ja-JP\0\0\0",
+        ));
+        assert!(should_suppress_direct_write_locale_error(
+            Level::ERROR,
+            Some("crates/gpui-pre-windows/src/direct_write.rs"),
+            "\0No \0localised string for en-GB\0",
+        ));
+
+        // 保留同文件其他 DirectWrite 错误
+        assert!(!should_suppress_direct_write_locale_error(
+            Level::ERROR,
+            Some(r"C:\Users\dev\.cargo\registry\src\idx\gpui-pre-windows-0.3.15\src\direct_write.rs"),
+            "Failed to initialize IDWriteFactory",
+        ));
+        // 保留非 ERROR 级别
+        assert!(!should_suppress_direct_write_locale_error(
+            Level::WARN,
+            Some("gpui-pre-windows-0.3.15/src/direct_write.rs"),
+            "No localised string for ja-JP",
+        ));
+        // 保留其他来源同文案错误
+        assert!(!should_suppress_direct_write_locale_error(
+            Level::ERROR,
+            Some("crates/app/src/workspace.rs"),
+            "No localised string for ja-JP",
+        ));
+        assert!(!should_suppress_direct_write_locale_error(
+            Level::ERROR,
+            Some("gpui-fast-windows-0.1.20/src/direct_write.rs"),
+            "No localised string for ja-JP",
+        ));
+        assert!(!should_suppress_direct_write_locale_error(
+            Level::ERROR,
+            None,
+            "No localised string for ja-JP",
+        ));
+    }
+
+    #[test]
+    fn subscriber_filters_direct_write_noise_and_preserves_rust_log_directives() {
+        let sink = SharedBufferWriter::default();
+        let filter = EnvFilter::new("info,custom_diag=debug");
+        let subscriber = build_subscriber(sink.clone(), filter);
+
+        tracing::subscriber::with_default(subscriber, || {
+            // 1. 模拟 tracing-log 桥接过来的 gpui-pre-windows DirectWrite 日语 locale 错误 -> 应拦截
+            tracing::error!(
+                target: "log",
+                { log.file = r"C:\Users\dev\.cargo\registry\src\mirror\gpui-pre-windows-0.3.15\src\direct_write.rs" },
+                "No localised string for ja-JP\0\0\0"
+            );
+            // 2. 同文件其他错误 -> 必须保留
+            tracing::error!(
+                target: "log",
+                { log.file = r"C:\Users\dev\.cargo\registry\src\mirror\gpui-pre-windows-0.3.15\src\direct_write.rs" },
+                "DirectWrite CreateTextFormat failed"
+            );
+            // 3. 其他来源同文案错误 -> 必须保留
+            tracing::error!(
+                target: "log",
+                { log.file = "crates/app/src/main.rs" },
+                "No localised string for en-US"
+            );
+            // 4. 元数据自带 file() 且命中 direct_write.rs 的同文案 ERROR -> 也应拦截
+            tracing::error!(
+                target: "log",
+                { log.file = "crates/gpui-pre-windows/src/direct_write.rs" },
+                "No localised string for {}",
+                "ko-KR\0"
+            );
+            // 5. RUST_LOG 自定义指令仍生效（custom_diag=debug 放行，other_mod=debug 被挡）
+            tracing::debug!(target: "custom_diag", "custom debug visible");
+            tracing::debug!(target: "other_mod", "hidden debug");
+        });
+
+        let output = sink.as_string();
+        assert!(!output.contains("ja-JP"));
+        assert!(!output.contains("ko-KR"));
+        assert!(!output.contains('\0'));
+        assert!(output.contains("DirectWrite CreateTextFormat failed"));
+        assert!(output.contains("No localised string for en-US"));
+        assert!(output.contains("custom debug visible"));
+        assert!(!output.contains("hidden debug"));
+    }
+
+    #[test]
+    fn tee_writer_sanitizes_nul_consistently_zero_alloc_on_clean_and_preserves_cjk() {
+        let clean_input = "正常中文日志 hello\n".as_bytes();
+        assert!(matches!(sanitize_nul_bytes(clean_input), Cow::Borrowed(_)));
+
+        let dir = std::env::temp_dir().join(format!("linuxdo_nul_tee_test_{}", uuid::Uuid::new_v4()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let secondary = SharedBufferWriter::default();
+        let file_writer = RollingDailyFileWriter::new(dir.clone());
+        let mut tee = SanitizingTeeWriter {
+            file_writer,
+            secondary: secondary.clone(),
+        };
+
+        // 无 NUL 正常写入
+        let n1 = tee.write(clean_input).unwrap();
+        assert_eq!(n1, clean_input.len());
+
+        // 含多个 NUL 与 CJK 混排：write 必须返回原始输入长度
+        let dirty_input = "日本語テスト\0中文\0\0混合\0end\n".as_bytes();
+        let n2 = tee.write(dirty_input).unwrap();
+        assert_eq!(n2, dirty_input.len());
+
+        // 跨边界拆分的 3 字节 UTF-8 CJK 字符（'中' = [0xE4, 0xB8, 0xAD]）夹带邻近 NUL
+        let zhong = "中".as_bytes();
+        assert_eq!(zhong.len(), 3);
+        let part1 = [zhong[0], zhong[1]];
+        let part2 = [zhong[2], 0, b'A', b'\n'];
+        assert_eq!(tee.write(&part1).unwrap(), part1.len());
+        assert_eq!(tee.write(&part2).unwrap(), part2.len());
+        tee.flush().unwrap();
+
+        let today = Local::now().date_naive();
+        let file_bytes = fs::read(log_file_path_for_date(&dir, today)).unwrap();
+        let sec_bytes = secondary.snapshot();
+
+        assert_eq!(file_bytes, sec_bytes);
+        assert!(!file_bytes.contains(&0));
+        let text = String::from_utf8(file_bytes).expect("清洗后磁盘日志必须保持合法 UTF-8 与 CJK 完整");
+        assert_eq!(
+            text,
+            "正常中文日志 hello\n日本語テスト中文混合end\n中A\n"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
