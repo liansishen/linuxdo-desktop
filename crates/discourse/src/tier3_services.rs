@@ -21,7 +21,7 @@ use linuxdo_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tracing::{debug, warn};
+use tracing::debug;
 use url::Url;
 use wreq::{
     Method,
@@ -29,7 +29,10 @@ use wreq::{
 };
 
 use crate::{
-    client::{DiscourseClient, extract_response_meta, sanitize_url_for_log, summarize_body_for_log},
+    client::{
+        DiscourseClient, extract_response_meta, extract_route_template, extract_url_host,
+        sanitize_url_for_log,
+    },
     error::DiscourseError,
     scheduler::RequestPriority,
 };
@@ -893,13 +896,13 @@ impl DiscourseClient {
         parse_ai_completion_response(req.provider, &text)
     }
 
-    async fn get_ecosystem_json_with_session(
+    pub(crate) async fn get_ecosystem_json_with_session(
         &self,
         url: &str,
         origin: &str,
     ) -> Result<String, DiscourseError> {
-        let _permit = self
-            .acquire_scheduler_permit_for_tier3(RequestPriority::Normal)
+        let permit = self
+            .acquire_scheduler_permit_for_url(url, RequestPriority::Normal)
             .await?;
         let http = self.clone_main_http_for_tier3();
         let mut builder = self
@@ -917,6 +920,7 @@ impl DiscourseClient {
             .send()
             .await
             .map_err(|e| DiscourseError::Network(e.to_string()))?;
+        let final_url = resp.uri().to_string();
         let status = resp.status().as_u16();
         let meta = extract_response_meta(&resp);
         let text = resp
@@ -924,9 +928,15 @@ impl DiscourseClient {
             .await
             .map_err(|e| DiscourseError::Network(e.to_string()))?;
 
-        if let Some(err) =
-            self.check_tier3_cf_challenge(&Method::GET, url, status, &meta, &text)
-        {
+        if let Some(err) = self.classify_tier3_response(
+            &Method::GET,
+            url,
+            &final_url,
+            status,
+            &meta,
+            &text,
+            Some(&permit),
+        ) {
             return Err(err);
         }
         if status == 401 || status == 403 {
@@ -935,30 +945,26 @@ impl DiscourseClient {
                 "子站点尚未完成 OAuth 授权，请在顶部生态卡片点击「连接授权」或使用内置浏览器授权",
             ));
         }
-        let safe_url = sanitize_url_for_log(url);
-        if status == 429 {
-            let preview = summarize_body_for_log(&text);
-            warn!(
-                url = %safe_url,
-                cf_mitigated = ?meta.cf_mitigated,
-                content_type = ?meta.content_type,
-                retry_after = ?meta.retry_after,
-                cf_ray = ?meta.cf_ray,
-                server = ?meta.server,
-                body_preview = %preview,
-                "生态子站接口触发 429 速率限制"
-            );
-            return Err(DiscourseError::RateLimited {
-                retry_after_secs: meta.retry_after,
-            });
-        }
+        let safe_url = sanitize_url_for_log(&final_url);
         if !(200..300).contains(&status) {
             return Err(http_status_err(
                 status,
                 text.chars().take(200).collect::<String>(),
             ));
         }
-        debug!(url = %safe_url, status, "生态子站接口请求完成");
+        let final_host = extract_url_host(&final_url).unwrap_or("");
+        let route_template = extract_route_template(&final_url);
+        let final_scope = self.scope_for_url(&final_url);
+        debug!(
+            url = %safe_url,
+            final_host,
+            route_template = %route_template,
+            scope = %final_scope.label(),
+            permit_wait_ms = permit.wait_ms(),
+            granted_at_unix_ms = permit.granted_at_unix_ms(),
+            status,
+            "生态子站接口请求完成"
+        );
         Ok(text)
     }
 

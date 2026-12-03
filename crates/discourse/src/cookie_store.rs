@@ -1,10 +1,11 @@
-//! 线程安全的 `wreq::cookie::CookieStore` 实现，支持与持久化会话双向同步。
+//! 线程安全的 `wreq::cookie::CookieStore` 实现，支持与持久化会话双向同步及 RFC 6265 同源匹配。
 
 use std::sync::{
     RwLock,
     atomic::{AtomicU64, Ordering},
 };
 
+use chrono::Utc;
 use linuxdo_core::credentials::{
     StoredCookie, eco_slot_key_for_cookie, filter_essential_cookies, is_eco_cookie,
     is_essential_cookie_name,
@@ -14,6 +15,8 @@ use wreq::{
     cookie::{CookieStore, Cookies},
     header::HeaderValue,
 };
+
+use crate::client::parse_http_date_utc;
 
 /// 共享 Cookie 存储器：承载登录态（`_t`）、过盾凭据（`cf_clearance`）与服务端轮换 Cookie。
 #[derive(Debug, Default)]
@@ -111,42 +114,102 @@ impl SharedCookieStore {
             .unwrap_or_default()
     }
 
-    /// 导出核心认证与过盾 Cookie（供写入 Windows 凭据管理器）。
+    /// 导出未过期的核心认证与过盾 Cookie（供写入 Windows 凭据管理器）。
     pub fn export_essential(&self) -> Vec<StoredCookie> {
-        let all = self.export_all();
+        let now_unix = Utc::now().timestamp();
+        let all: Vec<StoredCookie> = self
+            .export_all()
+            .into_iter()
+            .filter(|c| !is_cookie_expired(c, now_unix))
+            .collect();
         filter_essential_cookies(&all)
     }
 
-    /// 导出需要预注入进 WebView2 窗口的有效 Cookie（主站登录/过盾 + 生态子站）。
+    /// 导出需要预注入进 WebView2 窗口的有效 Cookie（主站登录/过盾 + 生态子站，过滤空值与已过期）。
     pub fn export_for_webview(&self) -> Vec<StoredCookie> {
+        let now_unix = Utc::now().timestamp();
         self.export_all()
             .into_iter()
-            .filter(|c| !c.name.trim().is_empty() && !c.value.is_empty())
+            .filter(|c| {
+                !c.name.trim().is_empty()
+                    && !c.value.is_empty()
+                    && !is_cookie_expired(c, now_unix)
+            })
             .collect()
     }
 
-    /// 当前是否持有登录令牌 `_t`。
+    /// 当前是否持有未过期且有效的登录令牌 `_t`。
     pub fn has_auth_token(&self) -> bool {
-        self.cookies
-            .read()
-            .map(|g| g.iter().any(|c| c.name == "_t" && !c.value.is_empty()))
-            .unwrap_or(false)
+        self.has_auth_token_at(Utc::now().timestamp())
     }
 
-    /// 当前是否持有 Cloudflare 通行 Cookie `cf_clearance`。
-    pub fn has_cf_clearance(&self) -> bool {
+    /// 判断对指定目标 URI 是否持有有效且可发送的登录令牌 `_t`。
+    pub fn has_auth_token_for_uri(&self, uri: &Uri) -> bool {
+        self.has_auth_token_for_uri_at(uri, Utc::now().timestamp())
+    }
+
+    pub(crate) fn has_auth_token_for_uri_at(&self, uri: &Uri, now_unix: i64) -> bool {
         self.cookies
             .read()
             .map(|g| {
                 g.iter()
-                    .any(|c| c.name == "cf_clearance" && !c.value.is_empty())
+                    .any(|c| c.name == "_t" && cookie_matches_uri(c, uri, now_unix))
             })
             .unwrap_or(false)
     }
-}
 
-impl CookieStore for SharedCookieStore {
-    fn set_cookies(&self, cookie_headers: &mut dyn Iterator<Item = &HeaderValue>, uri: &Uri) {
+    fn has_auth_token_at(&self, now_unix: i64) -> bool {
+        self.cookies
+            .read()
+            .map(|g| {
+                g.iter().any(|c| {
+                    c.name == "_t"
+                        && synthetic_uri_for_cookie(c)
+                            .is_some_and(|uri| cookie_matches_uri(c, &uri, now_unix))
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    /// 当前是否持有有效未过期的 Cloudflare 通行 Cookie `cf_clearance`（与实际发送规则同源）。
+    pub fn has_cf_clearance(&self) -> bool {
+        self.has_cf_clearance_at(Utc::now().timestamp())
+    }
+
+    /// 判断对指定目标 URI 是否持有有效且符合 RFC 6265 发送条件的 `cf_clearance`。
+    pub fn has_cf_clearance_for_uri(&self, uri: &Uri) -> bool {
+        self.has_cf_clearance_for_uri_at(uri, Utc::now().timestamp())
+    }
+
+    pub(crate) fn has_cf_clearance_for_uri_at(&self, uri: &Uri, now_unix: i64) -> bool {
+        self.cookies
+            .read()
+            .map(|g| {
+                g.iter()
+                    .any(|c| c.name == "cf_clearance" && cookie_matches_uri(c, uri, now_unix))
+            })
+            .unwrap_or(false)
+    }
+
+    fn has_cf_clearance_at(&self, now_unix: i64) -> bool {
+        self.cookies
+            .read()
+            .map(|g| {
+                g.iter().any(|c| {
+                    c.name == "cf_clearance"
+                        && synthetic_uri_for_cookie(c)
+                            .is_some_and(|uri| cookie_matches_uri(c, &uri, now_unix))
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn set_cookies_at(
+        &self,
+        cookie_headers: &mut dyn Iterator<Item = &HeaderValue>,
+        uri: &Uri,
+        now_unix: i64,
+    ) {
         let Some(host) = uri.host() else {
             return;
         };
@@ -161,7 +224,7 @@ impl CookieStore for SharedCookieStore {
                 let Ok(raw) = header_val.to_str() else {
                     continue;
                 };
-                match parse_set_cookie_line(raw, host) {
+                match parse_set_cookie_line_at(raw, host, now_unix) {
                     ParsedSetCookie::Set(cookie) => {
                         let eco_hit = is_eco_cookie(&cookie);
                         if upsert_cookie_inner(&mut guard, cookie.clone()) {
@@ -173,10 +236,12 @@ impl CookieStore for SharedCookieStore {
                             }
                         }
                     }
-                    ParsedSetCookie::Remove { name, domain } => {
+                    ParsedSetCookie::Remove { name, domain, path } => {
                         let before = guard.len();
                         guard.retain(|c| {
-                            !(c.name == name && domains_overlap(&c.domain, &domain))
+                            !(c.name == name
+                                && domains_overlap(&c.domain, &domain)
+                                && c.path == path)
                         });
                         if guard.len() != before {
                             if is_essential_cookie_name(&name) {
@@ -199,26 +264,16 @@ impl CookieStore for SharedCookieStore {
         }
     }
 
-    fn cookies(&self, uri: &Uri, version: Version) -> Cookies {
-        let Some(host) = uri.host() else {
+    pub(crate) fn cookies_at(&self, uri: &Uri, version: Version, now_unix: i64) -> Cookies {
+        if uri.host().is_none() {
             return Cookies::Empty;
-        };
-        let req_path = uri.path();
-        let is_https = uri
-            .scheme_str()
-            .is_some_and(|s| s.eq_ignore_ascii_case("https"));
-
+        }
         let Ok(guard) = self.cookies.read() else {
             return Cookies::Empty;
         };
         let matched: Vec<(&str, &str)> = guard
             .iter()
-            .filter(|c| {
-                !c.value.is_empty()
-                    && (!c.secure || is_https)
-                    && domain_matches(host, &c.domain)
-                    && path_matches(req_path, &c.path)
-            })
+            .filter(|c| cookie_matches_uri(c, uri, now_unix))
             .map(|c| (c.name.as_str(), c.value.as_str()))
             .collect();
 
@@ -246,13 +301,72 @@ impl CookieStore for SharedCookieStore {
     }
 }
 
+impl CookieStore for SharedCookieStore {
+    fn set_cookies(&self, cookie_headers: &mut dyn Iterator<Item = &HeaderValue>, uri: &Uri) {
+        self.set_cookies_at(cookie_headers, uri, Utc::now().timestamp());
+    }
+
+    fn cookies(&self, uri: &Uri, version: Version) -> Cookies {
+        self.cookies_at(uri, version, Utc::now().timestamp())
+    }
+}
+
+pub(crate) fn is_cookie_expired(cookie: &StoredCookie, now_unix: i64) -> bool {
+    cookie.expires_at_unix.is_some_and(|exp| exp <= now_unix)
+}
+
+/// 单一 Cookie 与请求 URI 匹配校验函数（发送筛选、`has_cf_clearance_for_uri`、`has_cf_clearance` 共用）。
+pub fn cookie_matches_uri(cookie: &StoredCookie, uri: &Uri, now_unix: i64) -> bool {
+    if cookie.name.trim().is_empty() || cookie.value.is_empty() {
+        return false;
+    }
+    if is_cookie_expired(cookie, now_unix) {
+        return false;
+    }
+    let Some(host) = uri.host() else {
+        return false;
+    };
+    let is_https = uri
+        .scheme_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("https"));
+    if cookie.secure && !is_https {
+        return false;
+    }
+    if !domain_matches_cookie(host, &cookie.domain) {
+        return false;
+    }
+    path_matches(uri.path(), &cookie.path)
+}
+
+fn synthetic_uri_for_cookie(cookie: &StoredCookie) -> Option<Uri> {
+    let host = cookie
+        .domain
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let authority = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host
+    };
+    format!("https://{authority}/").parse::<Uri>().ok()
+}
+
 enum ParsedSetCookie {
     Set(StoredCookie),
-    Remove { name: String, domain: String },
+    Remove {
+        name: String,
+        domain: String,
+        path: String,
+    },
     Ignore,
 }
 
-fn parse_set_cookie_line(raw: &str, request_host: &str) -> ParsedSetCookie {
+fn parse_set_cookie_line_at(raw: &str, request_host: &str, now_unix: i64) -> ParsedSetCookie {
     let mut parts = raw.split(';');
     let Some(first) = parts.next() else {
         return ParsedSetCookie::Ignore;
@@ -266,10 +380,15 @@ fn parse_set_cookie_line(raw: &str, request_host: &str) -> ParsedSetCookie {
         return ParsedSetCookie::Ignore;
     }
 
-    let mut domain = request_host.to_ascii_lowercase();
+    let mut domain = request_host
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     let mut path = "/".to_string();
     let mut secure = false;
     let mut http_only = false;
+    let mut max_age_expires: Option<i64> = None;
+    let mut expires_attr: Option<i64> = None;
     let mut expired = value.is_empty() || value.eq_ignore_ascii_case("deleted");
 
     for attr in parts {
@@ -290,22 +409,33 @@ fn parse_set_cookie_line(raw: &str, request_host: &str) -> ParsedSetCookie {
             let v = v.trim();
             match k_lower.as_str() {
                 "domain" if !v.is_empty() => {
-                    let clean = v.trim_start_matches('.').to_ascii_lowercase();
+                    let clean = v
+                        .trim_start_matches('.')
+                        .trim_end_matches('.')
+                        .to_ascii_lowercase();
                     // 仅允许当前主机或其父域，拒绝跨站设置 Cookie
-                    if domain_matches(request_host, &clean) {
+                    if domain_allows_set_cookie(request_host, &clean) {
                         domain = format!(".{clean}");
                     } else {
                         return ParsedSetCookie::Ignore;
                     }
                 }
-                "path" if !v.is_empty() => {
+                "path" if !v.is_empty() && v.starts_with('/') => {
                     path = v.to_string();
                 }
                 "max-age" => {
-                    if let Ok(secs) = v.parse::<i64>()
-                        && secs <= 0
-                    {
-                        expired = true;
+                    if let Ok(secs) = v.parse::<i64>() {
+                        if secs <= 0 {
+                            max_age_expires = Some(now_unix);
+                            expired = true;
+                        } else {
+                            max_age_expires = Some(now_unix.saturating_add(secs));
+                        }
+                    }
+                }
+                "expires" => {
+                    if let Some(dt) = parse_http_date_utc(v) {
+                        expires_attr = Some(dt.timestamp());
                     }
                 }
                 _ => {}
@@ -313,8 +443,16 @@ fn parse_set_cookie_line(raw: &str, request_host: &str) -> ParsedSetCookie {
         }
     }
 
+    // RFC 6265: Max-Age 优先级高于 Expires
+    let expires_at_unix = max_age_expires.or(expires_attr);
+    if max_age_expires.is_some_and(|exp| exp <= now_unix)
+        || (max_age_expires.is_none() && expires_attr.is_some_and(|exp| exp <= now_unix))
+    {
+        expired = true;
+    }
+
     if expired {
-        return ParsedSetCookie::Remove { name, domain };
+        return ParsedSetCookie::Remove { name, domain, path };
     }
 
     ParsedSetCookie::Set(StoredCookie {
@@ -324,19 +462,22 @@ fn parse_set_cookie_line(raw: &str, request_host: &str) -> ParsedSetCookie {
         path,
         secure,
         http_only,
+        expires_at_unix,
     })
 }
 
 fn upsert_cookie_inner(target: &mut Vec<StoredCookie>, cookie: StoredCookie) -> bool {
-    if let Some(existing) = target
-        .iter_mut()
-        .find(|c| c.name == cookie.name && domains_overlap(&c.domain, &cookie.domain))
-    {
+    if let Some(existing) = target.iter_mut().find(|c| {
+        c.name == cookie.name
+            && domains_overlap(&c.domain, &cookie.domain)
+            && c.path == cookie.path
+    }) {
         if existing.value == cookie.value
             && existing.domain.eq_ignore_ascii_case(&cookie.domain)
             && existing.path == cookie.path
             && existing.secure == cookie.secure
             && existing.http_only == cookie.http_only
+            && existing.expires_at_unix == cookie.expires_at_unix
         {
             return false;
         }
@@ -349,24 +490,66 @@ fn upsert_cookie_inner(target: &mut Vec<StoredCookie>, cookie: StoredCookie) -> 
 }
 
 fn domains_overlap(a: &str, b: &str) -> bool {
-    a.trim_start_matches('.')
-        .eq_ignore_ascii_case(b.trim_start_matches('.'))
+    a.trim()
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .eq_ignore_ascii_case(b.trim().trim_start_matches('.').trim_end_matches('.'))
 }
 
-fn domain_matches(host: &str, cookie_domain: &str) -> bool {
-    let host = host.to_ascii_lowercase();
-    let cd = cookie_domain.trim_start_matches('.').to_ascii_lowercase();
-    if cd.is_empty() {
+fn domain_allows_set_cookie(request_host: &str, clean_domain: &str) -> bool {
+    let host = request_host
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let cd = clean_domain
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() || cd.is_empty() {
         return false;
     }
-    host == cd || host.ends_with(&format!(".{cd}"))
-}
-
-fn path_matches(req_path: &str, cookie_path: &str) -> bool {
-    if cookie_path.is_empty() || cookie_path == "/" {
+    if host == cd {
         return true;
     }
-    req_path.starts_with(cookie_path)
+    host.parse::<std::net::IpAddr>().is_err() && host.ends_with(&format!(".{cd}"))
+}
+
+/// RFC 6265 域名匹配：带前导 `.` 允许精确与子域；不带前导 `.` 为 host-only 仅允许精确匹配。
+fn domain_matches_cookie(host: &str, cookie_domain: &str) -> bool {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let raw_cd = cookie_domain.trim();
+    if host.is_empty() || raw_cd.is_empty() {
+        return false;
+    }
+    if let Some(stripped) = raw_cd.strip_prefix('.') {
+        let cd = stripped.trim_end_matches('.').to_ascii_lowercase();
+        if cd.is_empty() {
+            return false;
+        }
+        host == cd
+            || (host.parse::<std::net::IpAddr>().is_err() && host.ends_with(&format!(".{cd}")))
+    } else {
+        let cd = raw_cd.trim_end_matches('.').to_ascii_lowercase();
+        !cd.is_empty() && host == cd
+    }
+}
+
+/// RFC 6265 路径边界匹配（如 `/app` 匹配 `/app` 与 `/app/x`，绝不误匹配 `/apple`）。
+fn path_matches(req_path: &str, cookie_path: &str) -> bool {
+    let cp = if cookie_path.trim().is_empty() {
+        "/"
+    } else {
+        cookie_path.trim()
+    };
+    let rp = if req_path.is_empty() { "/" } else { req_path };
+    if rp == cp {
+        return true;
+    }
+    if !rp.starts_with(cp) {
+        return false;
+    }
+    cp.ends_with('/') || rp.as_bytes().get(cp.len()) == Some(&b'/')
 }
 
 #[cfg(test)]
@@ -385,6 +568,7 @@ mod tests {
 
         assert!(store.has_auth_token());
         assert!(store.has_cf_clearance());
+        assert!(store.has_cf_clearance_for_uri(&url));
 
         let Cookies::Compressed(sent) = store.cookies(&url, Version::HTTP_11) else {
             panic!("预期 HTTP/1.1 返回合并后的 Compressed Cookie");
@@ -413,6 +597,109 @@ mod tests {
             store.cookies(&other, Version::HTTP_11),
             Cookies::Empty
         ));
+    }
+
+    #[test]
+    fn enforces_host_only_domain_path_https_expiry_and_server_deletion_rules() {
+        let store = SharedCookieStore::new();
+        let now = 1_700_000_000_i64;
+        let main_url: Uri = "https://linux.do/app/home".parse().unwrap();
+        let sub_url: Uri = "https://credit.linux.do/app/home".parse().unwrap();
+        let spoof_url: Uri = "https://evil-linux.do/app/home".parse().unwrap();
+        let http_url: Uri = "http://linux.do/app/home".parse().unwrap();
+        let boundary_fail_url: Uri = "https://linux.do/apple".parse().unwrap();
+
+        // 1. host-only _t（无 Domain=），带正 Max-Age=600 与 Path=/app；
+        //    domain cookie cf_clearance（Domain=.linux.do），带 Expires（未来），Secure
+        let h_host =
+            HeaderValue::from_static("_t=host_tok; Path=/app; Max-Age=600; Secure; HttpOnly");
+        let h_dom = HeaderValue::from_static(
+            "cf_clearance=dom_cf; Domain=.linux.do; Path=/; Expires=Wed, 15 Nov 2023 00:00:00 GMT; Secure",
+        );
+        // now=1_700_000_000 对应 2023-11-14T22:13:20Z，2023-11-15T00:00:00Z 为 1_700_006_400（未来）
+        store.set_cookies_at(&mut [h_host, h_dom].iter(), &main_url, now);
+
+        // 主站 /app/home 均命中
+        let Cookies::Compressed(sent_main) = store.cookies_at(&main_url, Version::HTTP_11, now)
+        else {
+            panic!("预期主站命中两条 Cookie");
+        };
+        let s_main = sent_main.to_str().unwrap();
+        assert!(s_main.contains("_t=host_tok"));
+        assert!(s_main.contains("cf_clearance=dom_cf"));
+        assert!(store.has_cf_clearance_for_uri_at(&main_url, now));
+
+        // 子域 credit.linux.do 仅发送带前导 `.` 的 cf_clearance，不泄露 host-only _t
+        let Cookies::Compressed(sent_sub) = store.cookies_at(&sub_url, Version::HTTP_11, now)
+        else {
+            panic!("预期子域命中 cf_clearance");
+        };
+        let s_sub = sent_sub.to_str().unwrap();
+        assert!(!s_sub.contains("_t=host_tok"));
+        assert!(s_sub.contains("cf_clearance=dom_cf"));
+        assert!(store.has_cf_clearance_for_uri_at(&sub_url, now));
+
+        // 假冒尾缀域 evil-linux.do 不匹配
+        assert!(matches!(
+            store.cookies_at(&spoof_url, Version::HTTP_11, now),
+            Cookies::Empty
+        ));
+        assert!(!store.has_cf_clearance_for_uri_at(&spoof_url, now));
+
+        // 非 HTTPS 请求不发送 Secure Cookie
+        assert!(matches!(
+            store.cookies_at(&http_url, Version::HTTP_11, now),
+            Cookies::Empty
+        ));
+        assert!(!store.has_cf_clearance_for_uri_at(&http_url, now));
+
+        // 路径边界：/app 绝不能匹配 /apple
+        let Cookies::Compressed(sent_apple) =
+            store.cookies_at(&boundary_fail_url, Version::HTTP_11, now)
+        else {
+            panic!("预期 /apple 只命中 Path=/ 的 cf_clearance");
+        };
+        assert!(!sent_apple.to_str().unwrap().contains("_t=host_tok"));
+
+        // 2. 过期判定：推进到 _t 过期（+600s），未到 cf_clearance 过期（+6400s）
+        let t_mid = now + 600;
+        let Cookies::Compressed(sent_mid) = store.cookies_at(&main_url, Version::HTTP_11, t_mid)
+        else {
+            panic!("预期 _t 过期后仍发 cf_clearance");
+        };
+        assert!(!sent_mid.to_str().unwrap().contains("_t=host_tok"));
+        assert!(sent_mid.to_str().unwrap().contains("cf_clearance=dom_cf"));
+        assert!(!store.has_auth_token_at(t_mid));
+        assert!(store.has_cf_clearance_for_uri_at(&main_url, t_mid));
+
+        // 推进到 cf_clearance 也过期
+        let t_exp = 1_700_006_400;
+        assert!(matches!(
+            store.cookies_at(&main_url, Version::HTTP_11, t_exp),
+            Cookies::Empty
+        ));
+        assert!(!store.has_cf_clearance_for_uri_at(&main_url, t_exp));
+        assert!(!store.has_cf_clearance_at(t_exp));
+
+        // 3. 服务端删除：deleted 值 & 过期 Expires & Max-Age=0
+        let del_cf = HeaderValue::from_static(
+            "cf_clearance=deleted; Domain=.linux.do; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+        );
+        store.set_cookies_at(&mut [del_cf].iter(), &main_url, now);
+        assert!(!store.has_cf_clearance_for_uri_at(&main_url, now));
+
+        // 4. 旧凭据无 expires_at_unix 迁移兼容：视为会话级有效
+        store.upsert_many(&[StoredCookie {
+            name: "cf_clearance".to_string(),
+            value: "legacy_cf".to_string(),
+            domain: ".linux.do".to_string(),
+            path: "/".to_string(),
+            secure: true,
+            http_only: true,
+            expires_at_unix: None,
+        }]);
+        assert!(store.has_cf_clearance_for_uri_at(&main_url, t_exp + 99999));
+        assert!(store.has_cf_clearance_at(t_exp + 99999));
     }
 
     #[test]
@@ -470,6 +757,7 @@ mod tests {
             path: "/".to_string(),
             secure: true,
             http_only: true,
+            expires_at_unix: None,
         }]);
         let all = store.export_all();
         assert!(all

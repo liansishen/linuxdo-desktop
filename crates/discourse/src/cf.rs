@@ -34,16 +34,22 @@ pub fn is_cf_challenge(
     has_challenge_markers(body)
 }
 
-/// 判定响应正文是否包含 Cloudflare 挑战页特征。
+/// 判定响应正文是否包含 Cloudflare 挑战页特征（仅扫描安全前缀并大小写不敏感）。
 pub fn has_challenge_markers(body: &str) -> bool {
-    if body.contains("cf_chl_opt") {
+    let limit = body.len().min(32 * 1024);
+    let mut cut = limit;
+    while cut > 0 && !body.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let lower = body[..cut].to_ascii_lowercase();
+    if lower.contains("cf_chl_opt") {
         return true;
     }
-    if body.contains("challenge-platform") && body.contains("cloudflare") {
+    if lower.contains("challenge-platform") && lower.contains("cloudflare") {
         return true;
     }
-    if body.contains("Just a moment")
-        && (body.contains("cloudflare") || body.contains("cf-challenge"))
+    if lower.contains("just a moment")
+        && (lower.contains("cloudflare") || lower.contains("cf-challenge"))
     {
         return true;
     }

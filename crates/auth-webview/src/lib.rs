@@ -324,6 +324,7 @@ pub fn parse_manual_cookie_header(raw: &str, domain: &str) -> Vec<StoredCookie> 
             path: "/".to_string(),
             secure: true,
             http_only: true,
+            expires_at_unix: None,
         });
     }
     result
@@ -444,6 +445,7 @@ mod tests {
             path: "/".to_string(),
             secure: true,
             http_only: true,
+            expires_at_unix: None,
         }
     }
 
@@ -685,6 +687,7 @@ mod tests {
             path: "/".to_string(),
             secure: true,
             http_only: true,
+            expires_at_unix: None,
         }];
         assert!(should_finish_cf_challenge(
             Some("old_cf"),

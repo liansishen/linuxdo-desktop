@@ -1,8 +1,9 @@
-//! 全局异步请求并发与滑动窗口速率限制调度器（参考 CFluxDo 限流机制）。
+//! 全局异步请求并发与滑动窗口速率限制调度器（支持按目标作用域隔离与冷却准入统一管控）。
 
 use std::{
     cmp::Ordering,
-    collections::{BinaryHeap, VecDeque},
+    collections::{BinaryHeap, HashMap, VecDeque},
+    fmt,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering as AtomicOrdering},
@@ -10,7 +11,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use chrono::{SecondsFormat, Utc};
 use tokio::sync::oneshot;
+use tracing::debug;
 
 use crate::error::DiscourseError;
 
@@ -20,16 +23,84 @@ pub const DEFAULT_MAX_CONCURRENT: u32 = 3;
 pub const DEFAULT_MAX_PER_WINDOW: u32 = 6;
 /// 默认滑动窗口时长（秒）。
 pub const DEFAULT_WINDOW_SECONDS: u32 = 3;
-/// 命中 429 真限流且无 Retry-After 时后台请求的默认退避时长（秒）。
+/// 命中 429 真限流且无 Retry-After 时的默认退避时长（秒）。
 const DEFAULT_RATE_LIMIT_BACKOFF_SECS: u64 = 15;
+/// 服务端显式返回 `Retry-After` 时的最高安全护栏（秒），防止异常头溢出。
+pub const MAX_RETRY_AFTER_SECS: u64 = 3600;
 /// Cloudflare 挑战型 429（速率限制规则质询）分级冷却档位（秒）。
 const CF_RATE_CHALLENGE_STEPS_SECS: [u64; 4] = [60, 90, 180, 300];
 /// 挑战型 429 连续无撞击后重置阶梯档位的时间窗（秒）。
 const CF_RATE_STREAK_RESET_SECS: u64 = 600;
-/// 挑战型 429 冷却结束后，后台请求维持低速恢复期的时长（秒）。
+/// 挑战型 429 冷却结束后，受影响作用域维持低速恢复期的时长（秒）。
 const CF_RATE_RECOVERY_SECS: u64 = 20;
-/// 低速恢复期内连续后台请求的最小发放间隔。
-const CF_RATE_RECOVERY_SPACING: Duration = Duration::from_secs(1);
+/// 普通 429 退避结束后，受影响作用域维持低速恢复期的时长（秒）。
+const NORMAL_RATE_RECOVERY_SECS: u64 = 15;
+
+/// 请求调度作用域：主站与其同源/直连媒体共用 `Main`，其余生态子站与独立主机按 host 分桶隔离。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RateLimitScope {
+    /// 当前社区主站（主站 API、直连主站媒体与同源 MessageBus 共享）。
+    Main,
+    /// 独立目标主机作用域（按规范化小写 host 隔离，如 `credit.linux.do`、`ping.ldstatic.com`）。
+    Host(String),
+}
+
+impl RateLimitScope {
+    /// 根据请求 URL 与主站 `base_url` 归类目标限流作用域。
+    pub fn from_url(target_url: &str, main_base_url: &str) -> Self {
+        let Some(target_host) = normalize_scope_host(target_url) else {
+            return Self::Main;
+        };
+        let Some(main_host) = normalize_scope_host(main_base_url) else {
+            return Self::Main;
+        };
+        if target_host == main_host {
+            Self::Main
+        } else {
+            Self::Host(target_host)
+        }
+    }
+
+    /// 返回用于日志观测的规范化作用域名称。
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Main => "main",
+            Self::Host(host) => host.as_str(),
+        }
+    }
+}
+
+impl fmt::Display for RateLimitScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+fn normalize_scope_host(raw_url: &str) -> Option<String> {
+    url::Url::parse(raw_url.trim())
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+        })
+        .filter(|h| !h.is_empty())
+}
+
+fn ceil_remaining_secs(until: Instant, now: Instant) -> u64 {
+    let dur = until.saturating_duration_since(now);
+    let secs = dur.as_secs().saturating_add(u64::from(dur.subsec_nanos() > 0));
+    secs.max(1)
+}
+
+fn recovery_spacing(remaining: Duration) -> Duration {
+    if remaining > Duration::from_secs(12) {
+        Duration::from_millis(1200)
+    } else if remaining > Duration::from_secs(6) {
+        Duration::from_millis(1000)
+    } else {
+        Duration::from_millis(400)
+    }
+}
 
 /// 请求调度参数配置（支持用户热更新）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,7 +145,9 @@ pub enum RequestPriority {
 struct Waiter {
     priority: RequestPriority,
     seq: u64,
-    tx: oneshot::Sender<SchedulerPermit>,
+    enqueued_at: Instant,
+    recovery_cleared: bool,
+    tx: oneshot::Sender<Result<SchedulerPermit, DiscourseError>>,
 }
 
 impl PartialEq for Waiter {
@@ -101,13 +174,14 @@ impl Ord for Waiter {
     }
 }
 
-struct SchedulerInner {
-    config: RateLimitConfig,
+#[derive(Default)]
+struct ScopeState {
     running: usize,
     seq: u64,
     timestamps: VecDeque<Instant>,
     waiters: BinaryHeap<Waiter>,
     bg_backoff_until: Option<Instant>,
+    bg_backoff_has_retry_after: bool,
     cf_rate_streak: u32,
     cf_rate_last_at: Option<Instant>,
     cf_rate_until: Option<Instant>,
@@ -117,21 +191,56 @@ struct SchedulerInner {
     next_wake_at: Option<Instant>,
 }
 
-/// 并发槽位守护凭证（Drop 时自动归还槽位并触发后续调度，具备 Cancel-Safety）。
+struct SchedulerInner {
+    config: RateLimitConfig,
+    scopes: HashMap<RateLimitScope, ScopeState>,
+}
+
+enum Admission {
+    Allow,
+    RecoveryDelay {
+        wait: Duration,
+        slot: Instant,
+        spacing: Duration,
+    },
+    Reject(DiscourseError),
+}
+
+/// 并发槽位守护凭证（Drop 时自动归还所属作用域槽位并触发后续调度，具备 Cancel-Safety）。
 pub struct SchedulerPermit {
     scheduler: Arc<RequestScheduler>,
+    scope: RateLimitScope,
+    waited: Duration,
+    granted_at_unix_ms: i64,
     armed: bool,
+}
+
+impl SchedulerPermit {
+    /// 该许可所属的目标限流作用域。
+    pub fn scope(&self) -> &RateLimitScope {
+        &self.scope
+    }
+
+    /// 申请该许可的实际排队/等待耗时（毫秒）。
+    pub fn wait_ms(&self) -> u64 {
+        self.waited.as_millis() as u64
+    }
+
+    /// 发放许可时的 UTC Unix 毫秒时间戳。
+    pub fn granted_at_unix_ms(&self) -> i64 {
+        self.granted_at_unix_ms
+    }
 }
 
 impl Drop for SchedulerPermit {
     fn drop(&mut self) {
         if self.armed {
-            self.scheduler.release();
+            self.scheduler.release(&self.scope);
         }
     }
 }
 
-/// 同域共享的优先级 + 滑动窗口速率限制调度器。
+/// 按目标作用域隔离的优先级 + 滑动窗口速率限制调度器。
 pub struct RequestScheduler {
     inner: Mutex<SchedulerInner>,
     cf_verifying: AtomicBool,
@@ -140,35 +249,31 @@ pub struct RequestScheduler {
 impl RequestScheduler {
     /// 创建使用指定配置的调度器实例。
     pub fn new(config: RateLimitConfig) -> Arc<Self> {
+        let mut scopes = HashMap::new();
+        scopes.insert(RateLimitScope::Main, ScopeState::default());
         Arc::new(Self {
             inner: Mutex::new(SchedulerInner {
                 config: config.normalized(),
-                running: 0,
-                seq: 0,
-                timestamps: VecDeque::with_capacity(32),
-                waiters: BinaryHeap::new(),
-                bg_backoff_until: None,
-                cf_rate_streak: 0,
-                cf_rate_last_at: None,
-                cf_rate_until: None,
-                cf_rate_recovery_until: None,
-                next_recovery_slot: None,
-                next_wake_gen: 0,
-                next_wake_at: None,
+                scopes,
             }),
             cf_verifying: AtomicBool::new(false),
         })
     }
 
-    /// 热更新调度参数，若额度放宽则立即尝试唤醒等待请求。
+    /// 热更新调度参数，若额度放宽则立即尝试唤醒各作用域等待请求。
     pub fn update_config(self: &Arc<Self>, config: RateLimitConfig) {
-        {
+        let scopes: Vec<RateLimitScope> = {
             let mut guard = self.inner.lock().expect("调度器锁被污染");
             guard.config = config.normalized();
-            guard.next_wake_at = None;
-            guard.next_wake_gen = guard.next_wake_gen.wrapping_add(1);
+            for state in guard.scopes.values_mut() {
+                state.next_wake_at = None;
+                state.next_wake_gen = state.next_wake_gen.wrapping_add(1);
+            }
+            guard.scopes.keys().cloned().collect()
+        };
+        for scope in scopes {
+            self.pump_scope(&scope);
         }
-        self.pump();
     }
 
     /// 返回当前生效的规范化限流配置。
@@ -176,9 +281,16 @@ impl RequestScheduler {
         self.inner.lock().expect("调度器锁被污染").config
     }
 
-    /// 标记是否处于 Cloudflare 验证中（期间暂停低优先级后台请求）。
+    /// 标记是否处于 Cloudflare 验证中（期间暂停主站低优先级后台请求并清退排队中的 `Low`）。
     pub fn set_cf_verifying(&self, verifying: bool) {
         self.cf_verifying.store(verifying, AtomicOrdering::Release);
+        if verifying {
+            let now = Instant::now();
+            let mut guard = self.inner.lock().expect("调度器锁被污染");
+            if let Some(state) = guard.scopes.get_mut(&RateLimitScope::Main) {
+                Self::drain_rejected_waiters_locked(state, true, now);
+            }
+        }
     }
 
     /// 查询当前是否正处于 Cloudflare 验证中。
@@ -186,341 +298,679 @@ impl RequestScheduler {
         self.cf_verifying.load(AtomicOrdering::Acquire)
     }
 
-    /// 查询当前是否处于过盾验证或 429 后台限流退避期内。
+    fn scope_cf_verifying(&self, scope: &RateLimitScope) -> bool {
+        *scope == RateLimitScope::Main && self.cf_verifying.load(AtomicOrdering::Acquire)
+    }
+
+    /// 查询主站作用域当前是否处于过盾验证或 429 限流冷却期内。
     pub fn is_cf_or_rate_limited(&self) -> bool {
-        if self.cf_verifying.load(AtomicOrdering::Acquire) {
+        self.is_cf_or_rate_limited_for_scope(&RateLimitScope::Main)
+    }
+
+    /// 查询指定作用域当前是否处于（主站过盾验证或）429 限流冷却期内。
+    pub fn is_cf_or_rate_limited_for_scope(&self, scope: &RateLimitScope) -> bool {
+        if self.scope_cf_verifying(scope) {
             return true;
         }
         let now = Instant::now();
         let mut guard = self.inner.lock().expect("调度器锁被污染");
-        if let Some(until) = guard.cf_rate_until {
-            if now < until {
-                return true;
-            }
-            guard.cf_rate_until = None;
-        }
-        if let Some(until) = guard.bg_backoff_until {
-            if now < until {
-                return true;
-            }
-            guard.bg_backoff_until = None;
-        }
-        false
+        let Some(state) = guard.scopes.get_mut(scope) else {
+            return false;
+        };
+        Self::cleanup_expired_locked(state, now);
+        state.cf_rate_until.is_some() || state.bg_backoff_until.is_some()
     }
 
-    /// 切换社区站点时清空上一站点的冷却、退避与验证阻塞状态。
+    /// 切换社区站点时清空所有作用域的冷却、退避与验证阻塞状态。
     pub fn reset_rate_limit_state(&self) {
         self.cf_verifying.store(false, AtomicOrdering::Release);
         let mut guard = self.inner.lock().expect("调度器锁被污染");
-        guard.bg_backoff_until = None;
-        guard.cf_rate_streak = 0;
-        guard.cf_rate_last_at = None;
-        guard.cf_rate_until = None;
-        guard.cf_rate_recovery_until = None;
-        guard.next_recovery_slot = None;
-        guard.timestamps.clear();
-        guard.next_wake_at = None;
-        guard.next_wake_gen = guard.next_wake_gen.wrapping_add(1);
+        for state in guard.scopes.values_mut() {
+            state.bg_backoff_until = None;
+            state.bg_backoff_has_retry_after = false;
+            state.cf_rate_streak = 0;
+            state.cf_rate_last_at = None;
+            state.cf_rate_until = None;
+            state.cf_rate_recovery_until = None;
+            state.next_recovery_slot = None;
+            state.timestamps.clear();
+            state.next_wake_at = None;
+            state.next_wake_gen = state.next_wake_gen.wrapping_add(1);
+        }
     }
 
-    /// 记录一次 429 真限流响应，使后续低优先级后台请求进入短暂退避。
+    /// 记录一次主站 429 普通限流响应。
     pub fn report_rate_limited(&self, retry_after_secs: Option<u64>) {
+        let _ = self.report_rate_limited_for_scope(&RateLimitScope::Main, retry_after_secs);
+    }
+
+    /// 记录一次指定作用域的 429 普通限流响应，延长（或开启）对应冷却窗并同步清退受阻排队请求。
+    pub fn report_rate_limited_for_scope(
+        &self,
+        scope: &RateLimitScope,
+        retry_after_secs: Option<u64>,
+    ) -> Duration {
+        let now = Instant::now();
+        let has_server_retry_after = retry_after_secs.is_some();
         let secs = retry_after_secs
             .unwrap_or(DEFAULT_RATE_LIMIT_BACKOFF_SECS)
-            .clamp(3, 180);
-        let until = Instant::now() + Duration::from_secs(secs);
+            .clamp(1, MAX_RETRY_AFTER_SECS);
+        let candidate_until = now + Duration::from_secs(secs);
+        let cf_verifying = self.scope_cf_verifying(scope);
+
         let mut guard = self.inner.lock().expect("调度器锁被污染");
-        if guard.bg_backoff_until.is_none_or(|prev| until > prev) {
-            guard.bg_backoff_until = Some(until);
+        let state = guard.scopes.entry(scope.clone()).or_default();
+        Self::cleanup_expired_locked(state, now);
+
+        let mut effective_until = candidate_until;
+        if let Some(prev) = state.bg_backoff_until {
+            if candidate_until > prev {
+                state.bg_backoff_until = Some(candidate_until);
+            } else {
+                effective_until = prev;
+            }
+            if has_server_retry_after {
+                state.bg_backoff_has_retry_after = true;
+            }
+        } else {
+            state.bg_backoff_until = Some(candidate_until);
+            state.bg_backoff_has_retry_after = has_server_retry_after;
         }
+
+        if let Some(cf_until) = state.cf_rate_until
+            && cf_until > effective_until
+        {
+            effective_until = cf_until;
+        }
+
+        let rec_until = effective_until + Duration::from_secs(NORMAL_RATE_RECOVERY_SECS);
+        if state
+            .cf_rate_recovery_until
+            .is_none_or(|prev| rec_until > prev)
+        {
+            state.cf_rate_recovery_until = Some(rec_until);
+            state.next_recovery_slot = None;
+        }
+
+        Self::drain_rejected_waiters_locked(state, cf_verifying, now);
+        effective_until.saturating_duration_since(now)
     }
 
-    /// 记录一次 Cloudflare 挑战型 429（速率质询）：进入分级冷却并同步暂停后台请求。
-    ///
-    /// 若当前已在冷却窗口内，直接返回剩余冷却时间（不升档、不延长时间）。
+    /// 记录一次主站 Cloudflare 挑战型 429（速率质询）。
     pub fn report_cf_rate_challenge(&self, retry_after_secs: Option<u64>) -> Duration {
+        self.report_cf_rate_challenge_for_scope(&RateLimitScope::Main, retry_after_secs)
+    }
+
+    /// 记录一次指定作用域 Cloudflare 挑战型 429：进入分级冷却并同步清退等待队列。
+    ///
+    /// 若当前已在活跃冷却窗口内：不递增 `cf_rate_streak`（不升档）；若服务端本次给出的等待
+    /// 截止时间晚于当前 `until`，则延长同一冷却窗口 `until` 并顺延 `recovery_until`。
+    pub fn report_cf_rate_challenge_for_scope(
+        &self,
+        scope: &RateLimitScope,
+        retry_after_secs: Option<u64>,
+    ) -> Duration {
         let now = Instant::now();
+        let server_secs = retry_after_secs.map(|s| s.clamp(1, MAX_RETRY_AFTER_SECS));
+        let cf_verifying = self.scope_cf_verifying(scope);
+
         let mut guard = self.inner.lock().expect("调度器锁被污染");
-        if let Some(until) = guard.cf_rate_until {
-            if now < until {
-                return until.saturating_duration_since(now);
+        let state = guard.scopes.entry(scope.clone()).or_default();
+        Self::cleanup_expired_locked(state, now);
+
+        if let Some(cur_until) = state.cf_rate_until {
+            let mut final_until = cur_until;
+            if let Some(secs) = server_secs {
+                let candidate_until = now + Duration::from_secs(secs);
+                if candidate_until > cur_until {
+                    final_until = candidate_until;
+                    state.cf_rate_until = Some(candidate_until);
+                    state.cf_rate_recovery_until =
+                        Some(candidate_until + Duration::from_secs(CF_RATE_RECOVERY_SECS));
+                    state.next_recovery_slot = None;
+                    state.cf_rate_last_at = Some(now);
+                    if state
+                        .bg_backoff_until
+                        .is_none_or(|prev| candidate_until > prev)
+                    {
+                        state.bg_backoff_until = Some(candidate_until);
+                    }
+                }
             }
-            guard.cf_rate_until = None;
+            Self::drain_rejected_waiters_locked(state, cf_verifying, now);
+            return final_until.saturating_duration_since(now);
         }
 
-        if guard
-            .cf_rate_last_at
-            .is_some_and(|last| now.saturating_duration_since(last).as_secs() >= CF_RATE_STREAK_RESET_SECS)
-        {
-            guard.cf_rate_streak = 0;
+        if state.cf_rate_last_at.is_some_and(|last| {
+            now.saturating_duration_since(last).as_secs() >= CF_RATE_STREAK_RESET_SECS
+        }) {
+            state.cf_rate_streak = 0;
         }
 
-        let idx = (guard.cf_rate_streak as usize).min(CF_RATE_CHALLENGE_STEPS_SECS.len() - 1);
+        let idx = (state.cf_rate_streak as usize).min(CF_RATE_CHALLENGE_STEPS_SECS.len() - 1);
         let base = CF_RATE_CHALLENGE_STEPS_SECS[idx];
-        let secs = retry_after_secs.unwrap_or(base).max(base).min(300);
+        let secs = match server_secs {
+            Some(s) => s.max(base).min(MAX_RETRY_AFTER_SECS),
+            None => base,
+        };
         let wait = Duration::from_secs(secs);
         let until = now + wait;
 
-        guard.cf_rate_streak = guard.cf_rate_streak.saturating_add(1);
-        guard.cf_rate_last_at = Some(now);
-        guard.cf_rate_until = Some(until);
-        guard.cf_rate_recovery_until = Some(until + Duration::from_secs(CF_RATE_RECOVERY_SECS));
-        guard.next_recovery_slot = None;
-        if guard.bg_backoff_until.is_none_or(|prev| until > prev) {
-            guard.bg_backoff_until = Some(until);
+        state.cf_rate_streak = state.cf_rate_streak.saturating_add(1);
+        state.cf_rate_last_at = Some(now);
+        state.cf_rate_until = Some(until);
+        state.cf_rate_recovery_until = Some(until + Duration::from_secs(CF_RATE_RECOVERY_SECS));
+        state.next_recovery_slot = None;
+        if state.bg_backoff_until.is_none_or(|prev| until > prev) {
+            state.bg_backoff_until = Some(until);
         }
+        Self::drain_rejected_waiters_locked(state, cf_verifying, now);
         wait
     }
 
-    /// 返回当前挑战型 429 剩余冷却时长；无冷却或已过期则归零并返回 `Duration::ZERO`。
-    pub fn cf_rate_challenge_remaining(&self) -> Duration {
+    #[cfg(test)]
+    pub(crate) fn force_enter_recovery_for_test(
+        &self,
+        scope: &RateLimitScope,
+        recovery_secs: u64,
+    ) {
         let now = Instant::now();
+        let expired = now - Duration::from_secs(1);
         let mut guard = self.inner.lock().expect("调度器锁被污染");
-        if let Some(until) = guard.cf_rate_until {
-            if now < until {
-                return until.saturating_duration_since(now);
-            }
-            guard.cf_rate_until = None;
-        }
-        Duration::ZERO
+        let state = guard.scopes.entry(scope.clone()).or_default();
+        state.cf_rate_until = Some(expired);
+        state.bg_backoff_until = Some(expired);
+        state.bg_backoff_has_retry_after = false;
+        state.cf_rate_recovery_until = Some(now + Duration::from_secs(recovery_secs));
+        state.next_recovery_slot = None;
     }
 
-    /// 记录一次未走调度队列的直发请求（如 CSRF 刷新、OTP 兑换），使其计入共享滑动窗口预算。
-    pub fn record_direct_request(&self) {
+    /// 返回主站当前挑战型 429 剩余冷却时长；无冷却或已过期则返回 `Duration::ZERO`。
+    pub fn cf_rate_challenge_remaining(&self) -> Duration {
+        self.cf_rate_challenge_remaining_for_scope(&RateLimitScope::Main)
+    }
+
+    /// 返回指定作用域当前挑战型 429 剩余冷却时长；无冷却或已过期则返回 `Duration::ZERO`。
+    pub fn cf_rate_challenge_remaining_for_scope(&self, scope: &RateLimitScope) -> Duration {
         let now = Instant::now();
         let mut guard = self.inner.lock().expect("调度器锁被污染");
-        Self::evict_expired(&mut guard, now);
-        guard.timestamps.push_back(now);
+        let Some(state) = guard.scopes.get_mut(scope) else {
+            return Duration::ZERO;
+        };
+        Self::cleanup_expired_locked(state, now);
+        state
+            .cf_rate_until
+            .map_or(Duration::ZERO, |until| until.saturating_duration_since(now))
+    }
+
+    /// 记录一次未走调度队列的直发请求（主站作用域），使其计入共享滑动窗口预算。
+    pub fn record_direct_request(&self) {
+        self.record_direct_request_for_scope(&RateLimitScope::Main);
+    }
+
+    /// 记录一次指定作用域的直发请求，使其计入对应作用域滑动窗口预算。
+    pub fn record_direct_request_for_scope(&self, scope: &RateLimitScope) {
+        let now = Instant::now();
+        let mut guard = self.inner.lock().expect("调度器锁被污染");
+        let window_seconds = guard.config.window_seconds;
+        let state = guard.scopes.entry(scope.clone()).or_default();
+        Self::evict_expired(state, window_seconds, now);
+        state.timestamps.push_back(now);
+    }
+
+    /// 供直发路径（`refresh_csrf_token`、`redeem_otp`、媒体前置）在发包前统一检查目标作用域冷却准入。
+    pub fn check_direct_admission_for_scope(
+        &self,
+        scope: &RateLimitScope,
+        priority: RequestPriority,
+    ) -> Result<(), DiscourseError> {
+        let cf_verifying = self.scope_cf_verifying(scope);
+        let now = Instant::now();
+        let mut guard = self.inner.lock().expect("调度器锁被污染");
+        let Some(state) = guard.scopes.get_mut(scope) else {
+            if cf_verifying && priority == RequestPriority::Low {
+                return Err(DiscourseError::RateLimited {
+                    retry_after_secs: Some(5),
+                });
+            }
+            return Ok(());
+        };
+        match Self::inspect_admission_locked(state, cf_verifying, priority, true, now) {
+            Admission::Reject(err) => Err(err),
+            Admission::Allow | Admission::RecoveryDelay { .. } => Ok(()),
+        }
     }
 
     /// 申请必须直连主站的媒体资源调度许可；在过盾、429 冷却或冷却后低速恢复期内直接让路拒绝。
     pub async fn acquire_media_permit(
         self: &Arc<Self>,
     ) -> Result<SchedulerPermit, DiscourseError> {
-        if self.cf_verifying.load(AtomicOrdering::Acquire) {
-            return Err(DiscourseError::RateLimited {
-                retry_after_secs: Some(5),
-            });
-        }
+        self.acquire_media_permit_for_scope(RateLimitScope::Main)
+            .await
+    }
+
+    /// 申请指定作用域媒体资源调度许可；在过盾、429 冷却或冷却后低速恢复期内直接让路拒绝。
+    pub async fn acquire_media_permit_for_scope(
+        self: &Arc<Self>,
+        scope: RateLimitScope,
+    ) -> Result<SchedulerPermit, DiscourseError> {
+        let cf_verifying = self.scope_cf_verifying(&scope);
         {
             let now = Instant::now();
             let mut guard = self.inner.lock().expect("调度器锁被污染");
-            if let Some(until) = guard.cf_rate_until {
-                if now < until {
-                    return Err(DiscourseError::RateLimited {
-                        retry_after_secs: Some(until.saturating_duration_since(now).as_secs().max(1)),
-                    });
+            if let Some(state) = guard.scopes.get_mut(&scope) {
+                match Self::inspect_admission_locked(
+                    state,
+                    cf_verifying,
+                    RequestPriority::Low,
+                    false,
+                    now,
+                ) {
+                    Admission::Reject(err) => return Err(err),
+                    Admission::RecoveryDelay { .. } => {
+                        if let Some(rec_until) = state.cf_rate_recovery_until {
+                            return Err(DiscourseError::RateLimited {
+                                retry_after_secs: Some(ceil_remaining_secs(rec_until, now)),
+                            });
+                        }
+                    }
+                    Admission::Allow => {}
                 }
-                guard.cf_rate_until = None;
-            }
-            if let Some(until) = guard.bg_backoff_until {
-                if now < until {
-                    return Err(DiscourseError::RateLimited {
-                        retry_after_secs: Some(until.saturating_duration_since(now).as_secs().max(1)),
-                    });
-                }
-                guard.bg_backoff_until = None;
-            }
-            if let Some(until) = guard.cf_rate_recovery_until {
-                if now < until {
-                    return Err(DiscourseError::RateLimited {
-                        retry_after_secs: Some(until.saturating_duration_since(now).as_secs().max(1)),
-                    });
-                }
-                guard.cf_rate_recovery_until = None;
-                guard.next_recovery_slot = None;
-            }
-        }
-        self.acquire(RequestPriority::Low).await
-    }
-
-    /// 检查 `Low` 优先级请求在当前时刻是否应被退避拒绝或需在低速恢复期等待的时长。
-    fn check_low_priority_gate(&self) -> Result<Duration, DiscourseError> {
-        if self.cf_verifying.load(AtomicOrdering::Acquire) {
-            return Err(DiscourseError::RateLimited {
-                retry_after_secs: Some(5),
-            });
-        }
-        let now = Instant::now();
-        let mut guard = self.inner.lock().expect("调度器锁被污染");
-        if let Some(until) = guard.cf_rate_until {
-            if now < until {
-                let rem = until.saturating_duration_since(now).as_secs().max(1);
+            } else if cf_verifying {
                 return Err(DiscourseError::RateLimited {
-                    retry_after_secs: Some(rem),
+                    retry_after_secs: Some(5),
                 });
             }
-            guard.cf_rate_until = None;
         }
-        if let Some(until) = guard.bg_backoff_until {
-            if now < until {
-                let rem = until.saturating_duration_since(now).as_secs().max(1);
-                return Err(DiscourseError::RateLimited {
-                    retry_after_secs: Some(rem),
-                });
-            }
-            guard.bg_backoff_until = None;
-        }
-        if let Some(recovery_until) = guard.cf_rate_recovery_until {
-            if now < recovery_until {
-                let slot = guard
-                    .next_recovery_slot
-                    .map_or(now, |prev| prev.max(now));
-                guard.next_recovery_slot = Some(slot + CF_RATE_RECOVERY_SPACING);
-                return Ok(slot.saturating_duration_since(now));
-            }
-            guard.cf_rate_recovery_until = None;
-            guard.next_recovery_slot = None;
-        }
-        Ok(Duration::ZERO)
+        self.acquire_for_scope(scope, RequestPriority::Low).await
     }
 
-    /// 请求并等待发放调度许可；`Low` 优先级在过盾期或 429 退避期内将直接跳过并返回限流错误。
+    /// 请求并等待发放主站作用域调度许可。
     pub async fn acquire(
         self: &Arc<Self>,
         priority: RequestPriority,
     ) -> Result<SchedulerPermit, DiscourseError> {
-        if priority == RequestPriority::Low {
-            let recovery_wait = self.check_low_priority_gate()?;
-            if !recovery_wait.is_zero() {
-                tokio::time::sleep(recovery_wait).await;
-                // 睡醒后二次复核是否重新触发了过盾或 429 退避
-                if self.cf_verifying.load(AtomicOrdering::Acquire) {
-                    return Err(DiscourseError::RateLimited {
-                        retry_after_secs: Some(5),
-                    });
-                }
+        self.acquire_for_scope(RateLimitScope::Main, priority).await
+    }
+
+    /// 请求并等待发放指定作用域调度许可（冷却准入、恢复期节流与优先级排队统一执行）。
+    pub async fn acquire_for_scope(
+        self: &Arc<Self>,
+        scope: RateLimitScope,
+        priority: RequestPriority,
+    ) -> Result<SchedulerPermit, DiscourseError> {
+        enum AcquireStep {
+            Permit(SchedulerPermit),
+            Sleep(Duration),
+            Queued(oneshot::Receiver<Result<SchedulerPermit, DiscourseError>>),
+        }
+
+        let started_at = Instant::now();
+        let mut recovery_cleared = false;
+
+        let rx = loop {
+            let cf_verifying = self.scope_cf_verifying(&scope);
+            let step = {
                 let now = Instant::now();
                 let mut guard = self.inner.lock().expect("调度器锁被污染");
-                if let Some(until) = guard.cf_rate_until {
-                    if now < until {
-                        return Err(DiscourseError::RateLimited {
-                            retry_after_secs: Some(
-                                until.saturating_duration_since(now).as_secs().max(1),
-                            ),
-                        });
+                let config = guard.config;
+                let state = guard.scopes.entry(scope.clone()).or_default();
+
+                match Self::inspect_admission_locked(
+                    state,
+                    cf_verifying,
+                    priority,
+                    recovery_cleared,
+                    now,
+                ) {
+                    Admission::Reject(err) => return Err(err),
+                    Admission::RecoveryDelay {
+                        wait,
+                        slot,
+                        spacing,
+                    } => {
+                        state.next_recovery_slot = Some(slot + spacing);
+                        recovery_cleared = true;
+                        if !wait.is_zero() {
+                            AcquireStep::Sleep(wait)
+                        } else {
+                            match Self::try_immediate_or_enqueue_locked(
+                                self,
+                                &scope,
+                                state,
+                                config,
+                                priority,
+                                started_at,
+                                recovery_cleared,
+                                now,
+                            ) {
+                                Ok(permit) => AcquireStep::Permit(permit),
+                                Err(rx) => AcquireStep::Queued(rx),
+                            }
+                        }
                     }
-                    guard.cf_rate_until = None;
+                    Admission::Allow => match Self::try_immediate_or_enqueue_locked(
+                        self,
+                        &scope,
+                        state,
+                        config,
+                        priority,
+                        started_at,
+                        recovery_cleared,
+                        now,
+                    ) {
+                        Ok(permit) => AcquireStep::Permit(permit),
+                        Err(rx) => AcquireStep::Queued(rx),
+                    },
                 }
-                if let Some(until) = guard.bg_backoff_until {
-                    if now < until {
-                        return Err(DiscourseError::RateLimited {
-                            retry_after_secs: Some(
-                                until.saturating_duration_since(now).as_secs().max(1),
-                            ),
-                        });
-                    }
-                    guard.bg_backoff_until = None;
+            };
+
+            match step {
+                AcquireStep::Permit(permit) => return Ok(permit),
+                AcquireStep::Sleep(wait) => {
+                    tokio::time::sleep(wait).await;
                 }
+                AcquireStep::Queued(rx) => break rx,
             }
-        }
-
-        let rx = {
-            let now = Instant::now();
-            let mut guard = self.inner.lock().expect("调度器锁被污染");
-            Self::evict_expired(&mut guard, now);
-            let max_concurrent = guard.config.max_concurrent as usize;
-            let max_per_window = guard.config.max_per_window as usize;
-
-            if guard.waiters.is_empty()
-                && guard.running < max_concurrent
-                && guard.timestamps.len() < max_per_window
-            {
-                guard.running += 1;
-                guard.timestamps.push_back(now);
-                return Ok(SchedulerPermit {
-                    scheduler: Arc::clone(self),
-                    armed: true,
-                });
-            }
-
-            let (tx, rx) = oneshot::channel();
-            let seq = guard.seq;
-            guard.seq = guard.seq.wrapping_add(1);
-            guard.waiters.push(Waiter { priority, seq, tx });
-            rx
         };
 
-        self.pump();
+        self.pump_scope(&scope);
 
-        rx.await.map_err(|_| {
-            DiscourseError::Network("请求调度器已关闭或取消".to_string())
-        })
+        match rx.await {
+            Ok(result) => result,
+            Err(_) => Err(DiscourseError::Network(
+                "请求调度器已关闭或取消".to_string(),
+            )),
+        }
     }
 
-    fn release(self: &Arc<Self>) {
+    #[allow(clippy::too_many_arguments)]
+    fn try_immediate_or_enqueue_locked(
+        sched: &Arc<Self>,
+        scope: &RateLimitScope,
+        state: &mut ScopeState,
+        config: RateLimitConfig,
+        priority: RequestPriority,
+        started_at: Instant,
+        recovery_cleared: bool,
+        now: Instant,
+    ) -> Result<SchedulerPermit, oneshot::Receiver<Result<SchedulerPermit, DiscourseError>>> {
+        Self::evict_expired(state, config.window_seconds, now);
+        let max_concurrent = config.max_concurrent as usize;
+        let max_per_window = config.max_per_window as usize;
+
+        if state.waiters.is_empty()
+            && state.running < max_concurrent
+            && state.timestamps.len() < max_per_window
+        {
+            state.running += 1;
+            state.timestamps.push_back(now);
+            let granted_at_utc = Utc::now();
+            let waited = Instant::now().saturating_duration_since(started_at);
+            let permit = SchedulerPermit {
+                scheduler: Arc::clone(sched),
+                scope: scope.clone(),
+                waited,
+                granted_at_unix_ms: granted_at_utc.timestamp_millis(),
+                armed: true,
+            };
+            debug!(
+                scope = %scope.label(),
+                ?priority,
+                permit_wait_ms = permit.wait_ms(),
+                granted_at = %granted_at_utc.to_rfc3339_opts(SecondsFormat::Millis, true),
+                "已立即发放请求调度许可"
+            );
+            return Ok(permit);
+        }
+
+        let (tx, rx) = oneshot::channel();
+        let seq = state.seq;
+        state.seq = state.seq.wrapping_add(1);
+        state.waiters.push(Waiter {
+            priority,
+            seq,
+            enqueued_at: started_at,
+            recovery_cleared,
+            tx,
+        });
+        Err(rx)
+    }
+
+    fn cleanup_expired_locked(state: &mut ScopeState, now: Instant) {
+        if state.cf_rate_until.is_some_and(|until| now >= until) {
+            state.cf_rate_until = None;
+        }
+        if state.bg_backoff_until.is_some_and(|until| now >= until) {
+            state.bg_backoff_until = None;
+            state.bg_backoff_has_retry_after = false;
+        }
+        if state
+            .cf_rate_recovery_until
+            .is_some_and(|until| now >= until)
+        {
+            state.cf_rate_recovery_until = None;
+            state.next_recovery_slot = None;
+        }
+    }
+
+    /// 统一准入判断逻辑（被立即放行、`pump` 出队放行、冷却清退及直发校验共同复用）。
+    fn inspect_admission_locked(
+        state: &mut ScopeState,
+        cf_verifying: bool,
+        priority: RequestPriority,
+        recovery_cleared: bool,
+        now: Instant,
+    ) -> Admission {
+        Self::cleanup_expired_locked(state, now);
+
+        // 1. 挑战型 429 冷却期内：Low / Normal / High 全部拒绝
+        if let Some(until) = state.cf_rate_until {
+            return Admission::Reject(DiscourseError::RateLimited {
+                retry_after_secs: Some(ceil_remaining_secs(until, now)),
+            });
+        }
+
+        // 2. 普通 429 退避期内：Low / Normal 阻断；携带明确服务端 Retry-After 时 High 也阻断
+        if let Some(until) = state.bg_backoff_until
+            && (priority != RequestPriority::High || state.bg_backoff_has_retry_after)
+        {
+            return Admission::Reject(DiscourseError::RateLimited {
+                retry_after_secs: Some(ceil_remaining_secs(until, now)),
+            });
+        }
+
+        // 3. 主站过盾中：暂停 Low 后台流量
+        if cf_verifying && priority == RequestPriority::Low {
+            return Admission::Reject(DiscourseError::RateLimited {
+                retry_after_secs: Some(5),
+            });
+        }
+
+        // 4. 冷却结束后的低速恢复期：非 High 请求按逐步放开的节奏分配槽位
+        if !recovery_cleared
+            && priority != RequestPriority::High
+            && let Some(rec_until) = state.cf_rate_recovery_until
+        {
+            let rem = rec_until.saturating_duration_since(now);
+            let spacing = recovery_spacing(rem);
+            let slot = state.next_recovery_slot.map_or(now, |prev| prev.max(now));
+            let wait = slot.saturating_duration_since(now);
+            return Admission::RecoveryDelay {
+                wait,
+                slot,
+                spacing,
+            };
+        }
+
+        Admission::Allow
+    }
+
+    fn drain_rejected_waiters_locked(state: &mut ScopeState, cf_verifying: bool, now: Instant) {
+        if state.waiters.is_empty() {
+            return;
+        }
+        let mut drained = Vec::with_capacity(state.waiters.len());
+        while let Some(w) = state.waiters.pop() {
+            drained.push(w);
+        }
+        for w in drained {
+            if w.tx.is_closed() {
+                continue;
+            }
+            match Self::inspect_admission_locked(
+                state,
+                cf_verifying,
+                w.priority,
+                w.recovery_cleared,
+                now,
+            ) {
+                Admission::Reject(err) => {
+                    let _ = w.tx.send(Err(err));
+                }
+                Admission::Allow | Admission::RecoveryDelay { .. } => {
+                    state.waiters.push(w);
+                }
+            }
+        }
+    }
+
+    fn release(self: &Arc<Self>, scope: &RateLimitScope) {
         {
             let mut guard = self.inner.lock().expect("调度器锁被污染");
-            guard.running = guard.running.saturating_sub(1);
+            if let Some(state) = guard.scopes.get_mut(scope) {
+                state.running = state.running.saturating_sub(1);
+            }
         }
-        self.pump();
+        self.pump_scope(scope);
     }
 
-    fn evict_expired(guard: &mut SchedulerInner, now: Instant) {
-        let window = Duration::from_secs(u64::from(guard.config.window_seconds));
-        while let Some(&front) = guard.timestamps.front() {
+    fn evict_expired(state: &mut ScopeState, window_seconds: u32, now: Instant) {
+        let window = Duration::from_secs(u64::from(window_seconds));
+        while let Some(&front) = state.timestamps.front() {
             if now.saturating_duration_since(front) >= window {
-                guard.timestamps.pop_front();
+                state.timestamps.pop_front();
             } else {
                 break;
             }
         }
     }
 
-    fn pump(self: &Arc<Self>) {
+    fn pump_scope(self: &Arc<Self>, scope: &RateLimitScope) {
         let schedule_wake: Option<(Instant, u64)>;
+        let cf_verifying = self.scope_cf_verifying(scope);
 
         {
             let now = Instant::now();
             let mut guard = self.inner.lock().expect("调度器锁被污染");
-            Self::evict_expired(&mut guard, now);
+            let config = guard.config;
+            let Some(state) = guard.scopes.get_mut(scope) else {
+                return;
+            };
+            Self::evict_expired(state, config.window_seconds, now);
 
-            let max_concurrent = guard.config.max_concurrent as usize;
-            let max_per_window = guard.config.max_per_window as usize;
-            let window = Duration::from_secs(u64::from(guard.config.window_seconds));
+            let max_concurrent = config.max_concurrent as usize;
+            let max_per_window = config.max_per_window as usize;
+            let window = Duration::from_secs(u64::from(config.window_seconds));
             let mut wake_needed: Option<Instant> = None;
 
-            while guard.running < max_concurrent && !guard.waiters.is_empty() {
-                if guard.timestamps.len() >= max_per_window {
-                    if let Some(&oldest) = guard.timestamps.front() {
-                        let candidate = oldest + window + Duration::from_millis(2);
-                        wake_needed = Some(candidate);
-                    }
-                    break;
-                }
-
-                let Some(waiter) = guard.waiters.pop() else {
-                    break;
-                };
-                if waiter.tx.is_closed() {
+            while let Some(top) = state.waiters.peek() {
+                if top.tx.is_closed() {
+                    state.waiters.pop();
                     continue;
                 }
 
-                guard.running += 1;
+                let top_priority = top.priority;
+                let top_recovery_cleared = top.recovery_cleared;
+                let admission = Self::inspect_admission_locked(
+                    state,
+                    cf_verifying,
+                    top_priority,
+                    top_recovery_cleared,
+                    now,
+                );
+
+                let pending_recovery_slot = match admission {
+                    Admission::Reject(err) => {
+                        let waiter = state.waiters.pop().expect("peek 后 waiter 必存在");
+                        let _ = waiter.tx.send(Err(err));
+                        continue;
+                    }
+                    Admission::RecoveryDelay {
+                        wait,
+                        slot,
+                        spacing,
+                    } => {
+                        if !wait.is_zero() {
+                            wake_needed = Some(
+                                wake_needed.map_or(slot, |prev| prev.min(slot)),
+                            );
+                            break;
+                        }
+                        Some(slot + spacing)
+                    }
+                    Admission::Allow => None,
+                };
+
+                if state.running >= max_concurrent {
+                    break;
+                }
+                if state.timestamps.len() >= max_per_window {
+                    if let Some(&oldest) = state.timestamps.front() {
+                        let candidate = oldest + window + Duration::from_millis(2);
+                        wake_needed = Some(
+                            wake_needed.map_or(candidate, |prev| prev.min(candidate)),
+                        );
+                    }
+                    break;
+                }
+
+                let waiter = state.waiters.pop().expect("peek 后 waiter 必存在");
+                if let Some(next_slot) = pending_recovery_slot {
+                    state.next_recovery_slot = Some(next_slot);
+                }
+
+                state.running += 1;
+                let granted_at_utc = Utc::now();
+                let waited = Instant::now().saturating_duration_since(waiter.enqueued_at);
+                let permit_wait_ms = waited.as_millis() as u64;
                 let permit = SchedulerPermit {
                     scheduler: Arc::clone(self),
+                    scope: scope.clone(),
+                    waited,
+                    granted_at_unix_ms: granted_at_utc.timestamp_millis(),
                     armed: true,
                 };
-                match waiter.tx.send(permit) {
+                match waiter.tx.send(Ok(permit)) {
                     Ok(()) => {
-                        guard.timestamps.push_back(now);
+                        state.timestamps.push_back(now);
+                        debug!(
+                            scope = %scope.label(),
+                            priority = ?top_priority,
+                            permit_wait_ms,
+                            granted_at = %granted_at_utc.to_rfc3339_opts(SecondsFormat::Millis, true),
+                            "已从等待队列发放请求调度许可"
+                        );
                     }
-                    Err(mut rejected) => {
+                    Err(Ok(mut rejected)) => {
                         rejected.armed = false;
-                        guard.running = guard.running.saturating_sub(1);
+                        state.running = state.running.saturating_sub(1);
+                    }
+                    Err(Err(_)) => {
+                        state.running = state.running.saturating_sub(1);
                     }
                 }
             }
 
             schedule_wake = if let Some(target_at) = wake_needed {
-                let need_new = match guard.next_wake_at {
+                let need_new = match state.next_wake_at {
                     None => true,
                     Some(prev) => prev <= now || target_at < prev,
                 };
                 if need_new {
-                    guard.next_wake_at = Some(target_at);
-                    guard.next_wake_gen = guard.next_wake_gen.wrapping_add(1);
-                    Some((target_at, guard.next_wake_gen))
+                    state.next_wake_at = Some(target_at);
+                    state.next_wake_gen = state.next_wake_gen.wrapping_add(1);
+                    Some((target_at, state.next_wake_gen))
                 } else {
                     None
                 }
@@ -533,15 +983,18 @@ impl RequestScheduler {
             && let Ok(rt) = tokio::runtime::Handle::try_current()
         {
             let sched = Arc::clone(self);
+            let scope_clone = scope.clone();
             rt.spawn(async move {
                 tokio::time::sleep_until(tokio::time::Instant::from_std(wake_at)).await;
                 {
                     let mut guard = sched.inner.lock().expect("调度器锁被污染");
-                    if guard.next_wake_gen == gen_id {
-                        guard.next_wake_at = None;
+                    if let Some(state) = guard.scopes.get_mut(&scope_clone)
+                        && state.next_wake_gen == gen_id
+                    {
+                        state.next_wake_at = None;
                     }
                 }
-                sched.pump();
+                sched.pump_scope(&scope_clone);
             });
         }
     }
@@ -557,7 +1010,7 @@ mod tests {
 
     use tokio::sync::Mutex as AsyncMutex;
 
-    use super::{RateLimitConfig, RequestPriority, RequestScheduler};
+    use super::{RateLimitConfig, RateLimitScope, RequestPriority, RequestScheduler};
     use crate::error::DiscourseError;
 
     #[test]
@@ -674,7 +1127,7 @@ mod tests {
     }
 
     #[test]
-    fn low_priority_skips_during_cf_or_rate_limit_backoff() {
+    fn low_and_normal_skip_during_rate_limit_backoff_while_high_honors_retry_after() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let sched = RequestScheduler::new(RateLimitConfig::default());
@@ -683,28 +1136,43 @@ mod tests {
                 sched.acquire(RequestPriority::Low).await,
                 Err(DiscourseError::RateLimited { .. })
             ));
-            let _high = sched
+            let high = sched
                 .acquire(RequestPriority::High)
                 .await
-                .expect("高优先级不受阻塞");
+                .expect("过盾验证期间 High 不受阻塞");
+            drop(high);
             sched.set_cf_verifying(false);
 
-            sched.report_rate_limited(Some(10));
+            // 无 Retry-After 的普通 429：Low 与 Normal 均被阻断
+            sched.report_rate_limited(None);
             assert!(sched.is_cf_or_rate_limited());
             assert!(matches!(
                 sched.acquire(RequestPriority::Low).await,
                 Err(DiscourseError::RateLimited { .. })
             ));
+            assert!(matches!(
+                sched.acquire(RequestPriority::Normal).await,
+                Err(DiscourseError::RateLimited { .. })
+            ));
+
+            // 携带明确服务端 Retry-After 的普通 429：High 也受冷却阻断且移除 180s 过低截断
+            sched.report_rate_limited(Some(420));
+            assert!(matches!(
+                sched.acquire(RequestPriority::High).await,
+                Err(DiscourseError::RateLimited {
+                    retry_after_secs: Some(rem)
+                }) if rem > 300 && rem <= 420
+            ));
         });
     }
 
     #[test]
-    fn cf_rate_challenge_escalates_steps_without_double_counting_active_window() {
+    fn cf_rate_challenge_extends_active_window_without_escalating_streak() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let sched = RequestScheduler::new(RateLimitConfig::default());
 
-            // 首次命中挑战型 429 -> 60s 冷却并冻结 Low 优先级后台流量
+            // 首次命中挑战型 429 -> 60s 冷却并冻结 Low/Normal/High 全部优先级
             let w1 = sched.report_cf_rate_challenge(None);
             assert_eq!(w1, Duration::from_secs(60));
             assert!(sched.cf_rate_challenge_remaining() > Duration::ZERO);
@@ -713,23 +1181,50 @@ mod tests {
                 sched.acquire(RequestPriority::Low).await,
                 Err(DiscourseError::RateLimited { .. })
             ));
+            assert!(matches!(
+                sched.acquire(RequestPriority::Normal).await,
+                Err(DiscourseError::RateLimited { .. })
+            ));
+            assert!(matches!(
+                sched.acquire(RequestPriority::High).await,
+                Err(DiscourseError::RateLimited { .. })
+            ));
 
-            // 仍在同一冷却窗口内再次触发 -> 不升档、不延长
-            let w_dup = sched.report_cf_rate_challenge(Some(120));
-            assert!(w_dup <= Duration::from_secs(60));
-            assert_eq!(sched.inner.lock().unwrap().cf_rate_streak, 1);
+            // 活跃窗口内再次触发且未要求等待更久（None / 30s）-> 不升档、不延长
+            let w_same = sched.report_cf_rate_challenge(Some(30));
+            assert!(w_same <= Duration::from_secs(60));
+            assert_eq!(
+                sched.inner.lock().unwrap().scopes[&RateLimitScope::Main].cf_rate_streak,
+                1
+            );
 
-            // 模拟首轮冷却过期后再次触发 -> 升级到 90s
+            // 活跃 60s 冷却窗内再收到更长的 Retry-After: 420 -> 延长同一冷却窗口，且 streak 仍为 1 不升档
+            let w_ext = sched.report_cf_rate_challenge(Some(420));
+            assert!(w_ext > Duration::from_secs(300));
+            assert!(w_ext <= Duration::from_secs(420));
+            {
+                let guard = sched.inner.lock().unwrap();
+                let st = &guard.scopes[&RateLimitScope::Main];
+                assert_eq!(st.cf_rate_streak, 1);
+                assert!(st.cf_rate_recovery_until > st.cf_rate_until);
+            }
+
+            // 模拟首轮冷却过期后再次触发 -> 升级到 90s（streak 升至 2）
             {
                 let mut guard = sched.inner.lock().unwrap();
+                let st = guard.scopes.get_mut(&RateLimitScope::Main).unwrap();
                 let expired = Instant::now() - Duration::from_secs(1);
-                guard.cf_rate_until = Some(expired);
-                guard.bg_backoff_until = Some(expired);
+                st.cf_rate_until = Some(expired);
+                st.bg_backoff_until = Some(expired);
+                st.cf_rate_recovery_until = Some(expired);
             }
             assert_eq!(sched.cf_rate_challenge_remaining(), Duration::ZERO);
             let w2 = sched.report_cf_rate_challenge(None);
             assert_eq!(w2, Duration::from_secs(90));
-            assert_eq!(sched.inner.lock().unwrap().cf_rate_streak, 2);
+            assert_eq!(
+                sched.inner.lock().unwrap().scopes[&RateLimitScope::Main].cf_rate_streak,
+                2
+            );
         });
     }
 
@@ -757,15 +1252,16 @@ mod tests {
                 Err(DiscourseError::RateLimited { .. })
             ));
 
-            // 3. 模拟冷却刚刚到期（处于 20s 低速恢复期）：media 仍拒绝；连续 2 个 Low 间隔约 1s
+            // 3. 模拟冷却刚刚到期（处于低速恢复期）：media 仍拒绝；连续 2 个 Low 间隔约 1s
             {
                 let mut guard = sched.inner.lock().unwrap();
+                let st = guard.scopes.get_mut(&RateLimitScope::Main).unwrap();
                 let expired = Instant::now() - Duration::from_millis(10);
-                guard.cf_rate_until = Some(expired);
-                guard.bg_backoff_until = Some(expired);
-                guard.cf_rate_recovery_until = Some(Instant::now() + Duration::from_secs(10));
-                guard.next_recovery_slot = None;
-                guard.timestamps.clear();
+                st.cf_rate_until = Some(expired);
+                st.bg_backoff_until = Some(expired);
+                st.cf_rate_recovery_until = Some(Instant::now() + Duration::from_secs(10));
+                st.next_recovery_slot = None;
+                st.timestamps.clear();
             }
             assert!(matches!(
                 sched.acquire_media_permit().await,
@@ -775,6 +1271,141 @@ mod tests {
             let _l1 = sched.acquire(RequestPriority::Low).await.unwrap();
             let _l2 = sched.acquire(RequestPriority::Low).await.unwrap();
             assert!(t0.elapsed() >= Duration::from_millis(850));
+        });
+    }
+
+    #[test]
+    fn queued_waiters_are_evicted_immediately_and_pump_never_leaks_on_429() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let sched = RequestScheduler::new(RateLimitConfig {
+                max_concurrent: 1,
+                max_per_window: 20,
+                window_seconds: 2,
+            });
+
+            let hold = sched.acquire(RequestPriority::High).await.unwrap();
+
+            let s_low = Arc::clone(&sched);
+            let h_low = tokio::spawn(async move { s_low.acquire(RequestPriority::Low).await });
+            let s_norm = Arc::clone(&sched);
+            let h_norm =
+                tokio::spawn(async move { s_norm.acquire(RequestPriority::Normal).await });
+            let s_high = Arc::clone(&sched);
+            let h_high = tokio::spawn(async move { s_high.acquire(RequestPriority::High).await });
+
+            // 等 3 个 waiter 全部进入队列
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert_eq!(
+                sched.inner.lock().unwrap().scopes[&RateLimitScope::Main]
+                    .waiters
+                    .len(),
+                3
+            );
+
+            // 在途期间触发挑战型 429 -> 队列中 Low/Normal/High 必须立即被清退返回准确的 RateLimited
+            let _ = sched.report_cf_rate_challenge(Some(75));
+            drop(hold);
+
+            let res_low = h_low.await.unwrap();
+            let res_norm = h_norm.await.unwrap();
+            let res_high = h_high.await.unwrap();
+
+            assert!(matches!(
+                res_low,
+                Err(DiscourseError::RateLimited {
+                    retry_after_secs: Some(s)
+                }) if (70..=75).contains(&s)
+            ));
+            assert!(matches!(
+                res_norm,
+                Err(DiscourseError::RateLimited {
+                    retry_after_secs: Some(s)
+                }) if (70..=75).contains(&s)
+            ));
+            assert!(matches!(
+                res_high,
+                Err(DiscourseError::RateLimited {
+                    retry_after_secs: Some(s)
+                }) if (70..=75).contains(&s)
+            ));
+
+            // 模拟再有一个手动滞留 waiter 时，pump() 出队前也必须复核冷却，绝不漏放
+            {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                {
+                    let mut guard = sched.inner.lock().unwrap();
+                    let st = guard.scopes.get_mut(&RateLimitScope::Main).unwrap();
+                    st.waiters.push(super::Waiter {
+                        priority: RequestPriority::Normal,
+                        seq: 999,
+                        enqueued_at: Instant::now(),
+                        recovery_cleared: false,
+                        tx,
+                    });
+                }
+                sched.pump_scope(&RateLimitScope::Main);
+                assert!(matches!(
+                    rx.await.unwrap(),
+                    Err(DiscourseError::RateLimited {
+                        retry_after_secs: Some(s)
+                    }) if s >= 1
+                ));
+            }
+        });
+    }
+
+    #[test]
+    fn isolates_rate_limits_across_target_scopes() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let sched = RequestScheduler::new(RateLimitConfig::default());
+
+            let main = RateLimitScope::from_url("https://linux.do/latest.json", "https://linux.do");
+            let same_origin_bus =
+                RateLimitScope::from_url("https://linux.do/message-bus/abc/poll", "https://linux.do");
+            let credit = RateLimitScope::from_url(
+                "https://credit.linux.do/api/v1/oauth/user-info",
+                "https://linux.do",
+            );
+            let ping = RateLimitScope::from_url(
+                "https://ping.ldstatic.com/message-bus/abc/poll",
+                "https://linux.do",
+            );
+
+            assert_eq!(main, RateLimitScope::Main);
+            assert_eq!(same_origin_bus, RateLimitScope::Main);
+            assert_eq!(credit, RateLimitScope::Host("credit.linux.do".to_string()));
+            assert_eq!(ping, RateLimitScope::Host("ping.ldstatic.com".to_string()));
+
+            // credit.linux.do 触发挑战型 429，不误伤 Main 和 ping.ldstatic.com
+            let _ = sched.report_cf_rate_challenge_for_scope(&credit, Some(60));
+            assert!(sched.is_cf_or_rate_limited_for_scope(&credit));
+            assert!(!sched.is_cf_or_rate_limited());
+            assert!(!sched.is_cf_or_rate_limited_for_scope(&ping));
+
+            assert!(matches!(
+                sched
+                    .acquire_for_scope(credit.clone(), RequestPriority::Normal)
+                    .await,
+                Err(DiscourseError::RateLimited { .. })
+            ));
+            let _main_ok = sched
+                .acquire_for_scope(RateLimitScope::Main, RequestPriority::Normal)
+                .await
+                .expect("credit 429 不得误伤主站");
+            let _ping_ok = sched
+                .acquire_for_scope(ping.clone(), RequestPriority::Low)
+                .await
+                .expect("credit 429 不得误伤 ping.ldstatic.com");
+
+            // 反过来：Main 触发 429 冷却也不得误伤 credit 与 ping
+            let _ = sched.report_cf_rate_challenge(Some(60));
+            assert!(sched.is_cf_or_rate_limited());
+            let _ping_still_ok = sched
+                .acquire_for_scope(ping, RequestPriority::Low)
+                .await
+                .expect("主站 429 不得误伤独立长轮询域名");
         });
     }
 }

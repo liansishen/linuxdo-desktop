@@ -32,6 +32,8 @@ pub struct StoredCookie {
     pub path: String,
     pub secure: bool,
     pub http_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix: Option<i64>,
 }
 
 /// 保存在 Windows 凭据管理器中的站点会话。
@@ -632,6 +634,7 @@ mod tests {
             path: "/".to_string(),
             secure: true,
             http_only: true,
+            expires_at_unix: None,
         }
     }
 
@@ -736,6 +739,7 @@ mod tests {
             path: "/".to_string(),
             secure: true,
             http_only,
+            expires_at_unix: None,
         };
 
         assert_eq!(
@@ -781,6 +785,7 @@ mod tests {
             path: "/".to_string(),
             secure: true,
             http_only,
+            expires_at_unix: None,
         };
 
         assert_eq!(
@@ -814,5 +819,24 @@ mod tests {
             account_keyring_key_for_site(ForumSite::LinuxDo, "neo"),
             account_keyring_key_for_site(ForumSite::IdcFlare, "neo")
         );
+    }
+
+    #[test]
+    fn stored_cookie_deserializes_legacy_payload_without_expires_and_roundtrips_with_expires() {
+        let legacy_json = r#"{"name":"_t","value":"tok","domain":".linux.do","path":"/","secure":true,"http_only":true}"#;
+        let legacy: StoredCookie = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.expires_at_unix, None);
+
+        let serialized_none = serde_json::to_string(&legacy).unwrap();
+        assert!(!serialized_none.contains("expires_at_unix"));
+
+        let persistent = StoredCookie {
+            expires_at_unix: Some(1_900_000_000),
+            ..legacy
+        };
+        let serialized_some = serde_json::to_string(&persistent).unwrap();
+        assert!(serialized_some.contains("expires_at_unix"));
+        let decoded: StoredCookie = serde_json::from_str(&serialized_some).unwrap();
+        assert_eq!(decoded.expires_at_unix, Some(1_900_000_000));
     }
 }

@@ -951,6 +951,30 @@ fn clear_cf_clearance_cookie(
     }
 }
 
+fn current_unix_timestamp_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0)
+}
+
+fn webview_cookie_expires_at(is_session: bool, expires: f64) -> Option<i64> {
+    if is_session || !expires.is_finite() || expires <= 0.0 {
+        return None;
+    }
+    let floored = expires.floor();
+    if floored <= 0.0 {
+        return None;
+    }
+    if floored >= 253_402_300_800.0 {
+        // 超过 9999-12-31T23:59:59Z 的极大异常值钳位到安全上限，防止整型溢出
+        Some(253_402_300_799)
+    } else {
+        Some(floored as i64)
+    }
+}
+
 /// 将内存会话中的非 CF 过盾 Cookie 预注入到 WebView2 CookieManager，始终保持 `cf_clearance` 从 WebView2 单向流出。
 fn inject_cookies_into_webview(
     webview: &ICoreWebView2,
@@ -967,10 +991,14 @@ fn inject_cookies_into_webview(
         return;
     };
 
+    let now_unix = current_unix_timestamp_secs();
     let fallback_host = extract_host(site_origin);
     let mut injected = 0_usize;
     for c in cookies {
         if c.name.trim().is_empty() || c.value.is_empty() {
+            continue;
+        }
+        if c.expires_at_unix.is_some_and(|exp| exp <= now_unix) {
             continue;
         }
         let lower_name = c.name.trim().to_ascii_lowercase();
@@ -1008,6 +1036,9 @@ fn inject_cookies_into_webview(
         };
         let _ = unsafe { cookie.SetIsSecure(c.secure) };
         let _ = unsafe { cookie.SetIsHttpOnly(c.http_only) };
+        if let Some(exp) = c.expires_at_unix {
+            let _ = unsafe { cookie.SetExpires(exp as f64) };
+        }
         if unsafe { cookie_mgr.AddOrUpdateCookie(&cookie) }.is_ok() {
             injected += 1;
         }
@@ -1037,6 +1068,8 @@ fn read_cookie_list(list: &ICoreWebView2CookieList, fallback_domain: &str) -> Ve
         let mut path_pw = PWSTR::null();
         let mut secure = windows_core::BOOL(0);
         let mut http_only = windows_core::BOOL(0);
+        let mut is_session = windows_core::BOOL(1);
+        let mut expires = -1.0_f64;
 
         if unsafe { cookie.Name(&mut name_pw) }.is_err()
             || unsafe { cookie.Value(&mut value_pw) }.is_err()
@@ -1047,6 +1080,8 @@ fn read_cookie_list(list: &ICoreWebView2CookieList, fallback_domain: &str) -> Ve
         let _ = unsafe { cookie.Path(&mut path_pw) };
         let _ = unsafe { cookie.IsSecure(&mut secure) };
         let _ = unsafe { cookie.IsHttpOnly(&mut http_only) };
+        let is_session_ok = unsafe { cookie.IsSession(&mut is_session) }.is_ok();
+        let expires_ok = unsafe { cookie.Expires(&mut expires) }.is_ok();
 
         let name = take_pwstr(name_pw);
         let value = take_pwstr(value_pw);
@@ -1056,6 +1091,12 @@ fn read_cookie_list(list: &ICoreWebView2CookieList, fallback_domain: &str) -> Ve
         if name.is_empty() {
             continue;
         }
+
+        let expires_at_unix = if is_session_ok && expires_ok {
+            webview_cookie_expires_at(is_session.as_bool(), expires)
+        } else {
+            None
+        };
 
         out.push(StoredCookie {
             name,
@@ -1072,6 +1113,7 @@ fn read_cookie_list(list: &ICoreWebView2CookieList, fallback_domain: &str) -> Ve
             },
             secure: secure.as_bool(),
             http_only: http_only.as_bool(),
+            expires_at_unix,
         });
     }
     out
@@ -1206,5 +1248,24 @@ extern "system" fn auth_window_proc(
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::webview_cookie_expires_at;
+
+    #[test]
+    fn converts_webview2_cookie_expiry_safely() {
+        assert_eq!(webview_cookie_expires_at(true, 1_800_000_000.0), None);
+        assert_eq!(webview_cookie_expires_at(false, -1.0), None);
+        assert_eq!(webview_cookie_expires_at(false, 0.0), None);
+        assert_eq!(webview_cookie_expires_at(false, 0.5), None);
+        assert_eq!(webview_cookie_expires_at(false, f64::NAN), None);
+        assert_eq!(webview_cookie_expires_at(false, f64::INFINITY), None);
+        assert_eq!(
+            webview_cookie_expires_at(false, 1_800_000_123.75),
+            Some(1_800_000_123)
+        );
     }
 }

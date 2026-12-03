@@ -5,6 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use chrono::{DateTime, NaiveDateTime, Utc};
 use linuxdo_core::credentials::{
     PersistedSession, StoredCookie, eco_slot_key_for_cookie, is_eco_cookie,
 };
@@ -12,7 +13,7 @@ use serde::Deserialize;
 use tracing::{debug, error, info, warn};
 use url::Url;
 use wreq::{
-    Client, Method,
+    Client, Method, Uri,
     header::{
         ACCEPT, ACCEPT_ENCODING, ACCEPT_LANGUAGE, HeaderMap, HeaderValue, LOCATION, ORIGIN,
         OrigHeaderMap, REFERER, USER_AGENT,
@@ -22,32 +23,32 @@ use wreq_util::{Emulation, Platform, Profile};
 
 use crate::{
     api_models::{
-        BookmarkEntry, ChatChannelItem, ChatMessagesPage, ChatSearchPage, CreatePostOutcome,
-        CurrentUser, FollowingFeedPage, GlobalSearchResult, GroupDirectoryPage, HashtagCandidate,
-        MentionGroupCandidate, MentionUserCandidate, MessageBusEvent, MyChatChannels,
-        NotificationListData, PostBoost, PostPoll, PostRevisionDetail, PreloadedHomeSnapshot,
-        PreloadedSiteConfig,
-        ReactionToggleResult, SiteInfo, TopPeriod, TopicAiSummary, TopicDetailData,
-        TopicFeedFilter, TopicListPage, TopicPost, TrustLevelProgress, UploadResult,
-        UserActionItem, UserBadgeItem, UserCardInfo, UserProfile, UserSummaryStats,
-        parse_browse_chat_channels_json, parse_chat_messages_json, parse_chat_search_json,
-        parse_connect_trust_level_html, parse_create_chat_thread_json, parse_create_post_response,
-        parse_current_session_json, parse_following_feed_json, parse_global_search_json,
-        parse_groups_json, parse_hashtags_search_json, parse_mention_search_json,
-        parse_message_bus_events, parse_my_chat_channels_json, parse_notifications_json,
-        parse_poll_only_response_json, parse_poll_vote_response_json, parse_post_boost_json,
-        parse_post_replies_json, parse_post_revision_json, parse_post_stream_json,
-        parse_preloaded_home_html, parse_preloaded_site_config_html, parse_reaction_toggle_json,
-        parse_single_post_json,
-        parse_site_info_json, parse_topic_ai_summary_value, parse_topic_detail_json,
-        parse_topic_list_json, parse_upload_result_json, parse_user_actions_json,
-        parse_user_badges_json, parse_user_bookmarks_json, parse_user_card_json,
-        parse_user_profile_json, parse_user_summary_json,
+        BookmarkEntry, ChatChannelItem, ChatMessagesPage, ChatSearchPage, CreatePostOutcome, CurrentUser, FollowingFeedPage, GlobalSearchResult, GroupDirectoryPage,
+        HashtagCandidate, MentionGroupCandidate, MentionUserCandidate, MessageBusEvent,
+        MyChatChannels, NotificationListData, PostBoost, PostPoll, PostRevisionDetail,
+        PreloadedHomeSnapshot, PreloadedSiteConfig, ReactionToggleResult, SiteInfo, TopPeriod,
+        TopicAiSummary, TopicDetailData, TopicFeedFilter, TopicListPage, TopicPost,
+        TrustLevelProgress, UploadResult, UserActionItem, UserBadgeItem, UserCardInfo,
+        UserProfile, UserSummaryStats, parse_browse_chat_channels_json, parse_chat_messages_json,
+        parse_chat_search_json, parse_connect_trust_level_html, parse_create_chat_thread_json,
+        parse_create_post_response, parse_current_session_json, parse_following_feed_json,
+        parse_global_search_json, parse_groups_json, parse_hashtags_search_json,
+        parse_mention_search_json, parse_message_bus_events, parse_my_chat_channels_json,
+        parse_notifications_json, parse_poll_only_response_json, parse_poll_vote_response_json,
+        parse_post_boost_json, parse_post_replies_json, parse_post_revision_json,
+        parse_post_stream_json, parse_preloaded_home_html, parse_preloaded_site_config_html,
+        parse_reaction_toggle_json, parse_single_post_json, parse_site_info_json,
+        parse_topic_ai_summary_value, parse_topic_detail_json, parse_topic_list_json,
+        parse_upload_result_json, parse_user_actions_json, parse_user_badges_json,
+        parse_user_bookmarks_json, parse_user_card_json, parse_user_profile_json,
+        parse_user_summary_json,
     },
     cf::is_cf_challenge,
     cookie_store::SharedCookieStore,
     error::DiscourseError,
-    scheduler::{RateLimitConfig, RequestPriority, RequestScheduler, SchedulerPermit},
+    scheduler::{
+        RateLimitConfig, RateLimitScope, RequestPriority, RequestScheduler, SchedulerPermit,
+    },
 };
 
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
@@ -470,23 +471,59 @@ impl DiscourseClient {
         self.inner.scheduler.is_cf_verifying()
     }
 
-    /// 查询当前是否处于过盾校验或 429 后台限流退避期。
+    /// 查询主站作用域当前是否处于过盾校验或 429 限流退避期。
     pub fn is_cf_or_rate_limited(&self) -> bool {
         self.inner.scheduler.is_cf_or_rate_limited()
     }
 
-    /// 返回当前 Cloudflare 429 速率质询剩余冷却时长。
+    /// 查询指定作用域当前是否处于（主站过盾校验或）429 限流退避期。
+    pub fn is_cf_or_rate_limited_for_scope(&self, scope: &RateLimitScope) -> bool {
+        self.inner
+            .scheduler
+            .is_cf_or_rate_limited_for_scope(scope)
+    }
+
+    /// 查询指定 URL 所属目标作用域是否处于限流退避期。
+    pub fn is_cf_or_rate_limited_for_url(&self, url: &str) -> bool {
+        self.inner
+            .scheduler
+            .is_cf_or_rate_limited_for_scope(&self.scope_for_url(url))
+    }
+
+    /// 返回主站当前 Cloudflare 429 速率质询剩余冷却时长。
     pub fn cf_rate_challenge_remaining(&self) -> Duration {
         self.inner.scheduler.cf_rate_challenge_remaining()
     }
 
-    /// 当图片等静态资源命中 429 时同步通知全局调度器进入限流退避期。
-    pub fn report_media_rate_limit(&self, retry_after_secs: Option<u64>) {
-        if self.has_cf_clearance() {
-            let _ = self.inner.scheduler.report_cf_rate_challenge(retry_after_secs);
-        } else {
-            self.inner.scheduler.report_rate_limited(retry_after_secs);
-        }
+    /// 返回指定作用域当前 Cloudflare 429 速率质询剩余冷却时长。
+    pub fn cf_rate_challenge_remaining_for_scope(&self, scope: &RateLimitScope) -> Duration {
+        self.inner
+            .scheduler
+            .cf_rate_challenge_remaining_for_scope(scope)
+    }
+
+    /// 返回指定 URL 所属目标作用域当前 Cloudflare 429 速率质询剩余冷却时长。
+    pub fn cf_rate_challenge_remaining_for_url(&self, url: &str) -> Duration {
+        self.inner
+            .scheduler
+            .cf_rate_challenge_remaining_for_scope(&self.scope_for_url(url))
+    }
+
+    /// 计算给定请求 URL 对应的限流作用域（同主站归 `Main`，跨主机按规范化 host 分桶）。
+    pub fn scope_for_url(&self, url: &str) -> RateLimitScope {
+        RateLimitScope::from_url(url, &self.base_url())
+    }
+
+    /// 计算媒体资源经过 CDN 重写后的实际目标限流作用域。
+    pub fn media_scope_for_url(&self, url: &str) -> RateLimitScope {
+        let cdn_cfg = self
+            .inner
+            .media_cdn
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let (target_url, _) = rewrite_media_url_with_cdn(url, &self.base_url(), &cdn_cfg);
+        self.scope_for_url(&target_url)
     }
 
     /// 设置主站静态资源与 S3 上传图的 CDN 域名配置。
@@ -549,6 +586,17 @@ impl DiscourseClient {
     /// 为必须直连主站的媒体请求申请与主站 API 共享的调度许可。
     pub async fn acquire_main_media_permit(&self) -> Result<SchedulerPermit, DiscourseError> {
         self.inner.scheduler.acquire_media_permit().await
+    }
+
+    /// 为指定 URL 所属目标作用域申请媒体调度许可。
+    pub async fn acquire_media_permit_for_url(
+        &self,
+        url: &str,
+    ) -> Result<SchedulerPermit, DiscourseError> {
+        self.inner
+            .scheduler
+            .acquire_media_permit_for_scope(self.scope_for_url(url))
+            .await
     }
 
     fn http(&self) -> Client {
@@ -654,11 +702,27 @@ impl DiscourseClient {
     }
 
     pub fn has_auth_token(&self) -> bool {
-        self.inner.cookie_store.has_auth_token()
+        if let Ok(uri) = format!("{}/", self.base_url()).parse::<Uri>() {
+            self.inner.cookie_store.has_auth_token_for_uri(&uri)
+        } else {
+            self.inner.cookie_store.has_auth_token()
+        }
     }
 
     pub fn has_cf_clearance(&self) -> bool {
-        self.inner.cookie_store.has_cf_clearance()
+        if let Ok(uri) = format!("{}/", self.base_url()).parse::<Uri>() {
+            self.inner.cookie_store.has_cf_clearance_for_uri(&uri)
+        } else {
+            self.inner.cookie_store.has_cf_clearance()
+        }
+    }
+
+    /// 判断对指定目标 URL 是否持有有效且可发送的 `cf_clearance`。
+    pub fn has_cf_clearance_for_url(&self, url: &str) -> bool {
+        url.trim()
+            .parse::<Uri>()
+            .ok()
+            .is_some_and(|uri| self.inner.cookie_store.has_cf_clearance_for_uri(&uri))
     }
 
     pub fn auth_cookie_version(&self) -> u64 {
@@ -823,14 +887,11 @@ impl DiscourseClient {
         parse_current_session_json(&text).map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
-    /// 刷新并缓存 Discourse CSRF Token（带 429 冷却短路与失败冷却，跳过调度队列防止写前死锁）。
+    /// 刷新并缓存 Discourse CSRF Token（发包前统一检查 `Main` 桶冷却准入与失败冷却，跳过调度队列防止写前死锁）。
     pub async fn refresh_csrf_token(&self) -> Result<String, DiscourseError> {
-        let cf_rem = self.inner.scheduler.cf_rate_challenge_remaining();
-        if !cf_rem.is_zero() {
-            return Err(DiscourseError::RateLimited {
-                retry_after_secs: Some(cf_rem.as_secs().max(1)),
-            });
-        }
+        self.inner
+            .scheduler
+            .check_direct_admission_for_scope(&RateLimitScope::Main, RequestPriority::Normal)?;
         if self.inner.scheduler.is_cf_verifying() {
             return Err(DiscourseError::RateLimited {
                 retry_after_secs: Some(5),
@@ -849,11 +910,13 @@ impl DiscourseClient {
             *guard = None;
         }
 
-        self.inner.scheduler.record_direct_request();
+        self.inner
+            .scheduler
+            .record_direct_request_for_scope(&RateLimitScope::Main);
         let url = format!("{}/session/csrf", self.base_url());
         let http = self.http();
         let res = self
-            .send_request_once_with_client(&http, Method::GET, &url, None, None, &[])
+            .send_request_once_with_client(&http, Method::GET, &url, None, None, &[], None)
             .await;
 
         let (_status, text) = match res {
@@ -897,6 +960,10 @@ impl DiscourseClient {
         }
 
         let csrf = self.refresh_csrf_token().await?;
+        self.inner
+            .scheduler
+            .check_direct_admission_for_scope(&RateLimitScope::Main, RequestPriority::Normal)?;
+
         let url = format!("{}/session/otp/{trimmed}", self.base_url());
         let ua = self
             .inner
@@ -906,7 +973,9 @@ impl DiscourseClient {
             .unwrap_or_else(|_| DEFAULT_USER_AGENT.to_string());
 
         let accept_lang = self.accept_language();
-        self.inner.scheduler.record_direct_request();
+        self.inner
+            .scheduler
+            .record_direct_request_for_scope(&RateLimitScope::Main);
         let http_no_redirect = self.http_no_redirect();
         let mut builder = apply_browser_identity_headers(
             http_no_redirect.post(&url),
@@ -933,6 +1002,7 @@ impl DiscourseClient {
             .await
             .map_err(|e| DiscourseError::Network(e.to_string()))?;
 
+        let final_url = resp.uri().to_string();
         let status = resp.status().as_u16();
         let meta = extract_response_meta(&resp);
         let text = resp
@@ -940,41 +1010,33 @@ impl DiscourseClient {
             .await
             .map_err(|e| DiscourseError::Network(e.to_string()))?;
 
-        let safe_url = sanitize_url_for_log(&url);
-        if let Some(err) = self.classify_cf_challenge_error(
+        if let Some(err) = self.classify_response_challenge_or_rate_limit(
             &Method::POST,
-            &safe_url,
             &url,
+            &final_url,
             status,
             &meta,
             &text,
+            None,
         ) {
             return Err(err);
         }
 
         if ((200..400).contains(&status)) && self.has_auth_token() {
-            debug!(status, "OTP 兑换真实会话成功");
+            let final_host = extract_url_host(&final_url).unwrap_or("");
+            let route_template = extract_route_template(&final_url);
+            let scope = self.scope_for_url(&final_url);
+            debug!(
+                url = %sanitize_url_for_log(&final_url),
+                final_host,
+                route_template = %route_template,
+                scope = %scope.label(),
+                status,
+                "OTP 兑换真实会话成功"
+            );
             return Ok(());
         }
 
-        if status == 429 {
-            self.inner.scheduler.report_rate_limited(meta.retry_after);
-            let preview = summarize_body_for_log(&text);
-            warn!(
-                method = "POST",
-                url = %safe_url,
-                cf_mitigated = ?meta.cf_mitigated,
-                content_type = ?meta.content_type,
-                retry_after = ?meta.retry_after,
-                cf_ray = ?meta.cf_ray,
-                server = ?meta.server,
-                body_preview = %preview,
-                "OTP 接口触发 429 速率限制"
-            );
-            return Err(DiscourseError::RateLimited {
-                retry_after_secs: meta.retry_after,
-            });
-        }
         if status == 401 || status == 403 || (300..400).contains(&status) {
             return Err(DiscourseError::Unauthorized);
         }
@@ -2924,26 +2986,30 @@ impl DiscourseClient {
         let use_cookies = is_exact_main_host(&target_url, &self.base_url());
 
         let first_res = self
-            .fetch_raw_resource_once(&target_url, use_cookies, &cdn_cfg)
+            .fetch_raw_resource_once(&target_url, use_cookies, &cdn_cfg, None)
             .await;
 
         let retry_fallback = match &first_res {
             Err(_) => used_cdn,
             Ok((status, _, _)) => used_cdn && matches!(*status, 403 | 404 | 500..=599),
         };
-        if retry_fallback
-            && !self.is_cf_or_rate_limited()
-            && let Ok(_permit) = self.inner.scheduler.acquire_media_permit().await
-        {
-            debug!(
-                cdn_url = %sanitize_url_for_log(&target_url),
-                origin_url = %sanitize_url_for_log(url),
-                "CDN 媒体拉取未成功，已获调度许可并回退原地址重试一次"
-            );
-            let fallback_cookies = is_exact_main_host(url, &self.base_url());
-            return self
-                .fetch_raw_resource_once(url, fallback_cookies, &cdn_cfg)
-                .await;
+        if retry_fallback {
+            let fallback_scope = self.scope_for_url(url);
+            if !self.is_cf_or_rate_limited_for_scope(&fallback_scope)
+                && let Ok(permit) = self.acquire_media_permit_for_url(url).await
+            {
+                debug!(
+                    cdn_url = %sanitize_url_for_log(&target_url),
+                    origin_url = %sanitize_url_for_log(url),
+                    scope = %fallback_scope.label(),
+                    permit_wait_ms = permit.wait_ms(),
+                    "CDN 媒体拉取未成功，已获调度许可并回退原地址重试一次"
+                );
+                let fallback_cookies = is_exact_main_host(url, &self.base_url());
+                return self
+                    .fetch_raw_resource_once(url, fallback_cookies, &cdn_cfg, Some(&permit))
+                    .await;
+            }
         }
         first_res
     }
@@ -2953,7 +3019,13 @@ impl DiscourseClient {
         target_url: &str,
         use_cookies: bool,
         cdn_cfg: &MediaCdnConfig,
+        permit: Option<&SchedulerPermit>,
     ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), DiscourseError> {
+        let req_scope = self.scope_for_url(target_url);
+        self.inner
+            .scheduler
+            .check_direct_admission_for_scope(&req_scope, RequestPriority::Low)?;
+
         let ua = self
             .inner
             .user_agent
@@ -3001,11 +3073,17 @@ impl DiscourseClient {
         let resp = match req.send().await {
             Ok(resp) => resp,
             Err(err) => {
-                warn!(url = %sanitize_url_for_log(target_url), "二进制资源请求失败: {err}");
+                warn!(
+                    url = %sanitize_url_for_log(target_url),
+                    scope = %req_scope.label(),
+                    "二进制资源请求失败: {err}"
+                );
                 return Err(DiscourseError::Network(err.to_string()));
             }
         };
+        let final_url = resp.uri().to_string();
         let status = resp.status().as_u16();
+        let meta = extract_response_meta(&resp);
         let headers: Vec<(String, String)> = resp
             .headers()
             .iter()
@@ -3018,10 +3096,74 @@ impl DiscourseClient {
         let bytes = match resp.bytes().await {
             Ok(b) => b.to_vec(),
             Err(err) => {
-                warn!(url = %sanitize_url_for_log(target_url), status, "读取二进制资源失败: {err}");
+                warn!(
+                    url = %sanitize_url_for_log(&final_url),
+                    status,
+                    "读取二进制资源失败: {err}"
+                );
                 return Err(DiscourseError::Network(err.to_string()));
             }
         };
+
+        let final_host = extract_url_host(&final_url).unwrap_or("");
+        let route_template = extract_route_template(&final_url);
+        let final_scope = self.scope_for_url(&final_url);
+        let permit_wait_ms = permit.map(SchedulerPermit::wait_ms);
+        let granted_at_unix_ms = permit.map(SchedulerPermit::granted_at_unix_ms);
+
+        if status == 429 {
+            let prefix_len = bytes.len().min(8192);
+            let body_prefix = String::from_utf8_lossy(&bytes[..prefix_len]);
+            let _ = self.classify_response_challenge_or_rate_limit(
+                &Method::GET,
+                target_url,
+                &final_url,
+                status,
+                &meta,
+                &body_prefix,
+                permit,
+            );
+        } else if (matches!(status, 403 | 503) || meta.cf_mitigated.is_some())
+            && is_cf_challenge(
+                status,
+                meta.cf_mitigated.as_deref(),
+                meta.content_type.as_deref(),
+                &String::from_utf8_lossy(&bytes[..bytes.len().min(8192)]),
+            )
+        {
+            let body_prefix = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]);
+            let preview = summarize_body_for_log(&body_prefix);
+            warn!(
+                method = "GET",
+                url = %sanitize_url_for_log(&final_url),
+                final_host,
+                route_template = %route_template,
+                scope = %final_scope.label(),
+                cooldown_source = "media_cf_challenge",
+                ?permit_wait_ms,
+                ?granted_at_unix_ms,
+                status,
+                cf_mitigated = ?meta.cf_mitigated,
+                content_type = ?meta.content_type,
+                cf_ray = ?meta.cf_ray,
+                server = ?meta.server,
+                body_preview = %preview,
+                "媒体资源命中 Cloudflare 拦截"
+            );
+        } else if (200..300).contains(&status) {
+            debug!(
+                method = "GET",
+                url = %sanitize_url_for_log(&final_url),
+                final_host,
+                route_template = %route_template,
+                scope = %final_scope.label(),
+                ?permit_wait_ms,
+                ?granted_at_unix_ms,
+                status,
+                bytes = bytes.len(),
+                "媒体资源请求完成"
+            );
+        }
 
         Ok((status, headers, bytes))
     }
@@ -3032,6 +3174,13 @@ impl DiscourseClient {
         url: &str,
     ) -> Result<(Vec<u8>, Option<String>), DiscourseError> {
         let (status, headers, bytes) = self.fetch_raw_resource(url).await?;
+        if status == 429 {
+            let retry_after_secs = headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+                .and_then(|(_, v)| parse_retry_after_secs(v));
+            return Err(DiscourseError::RateLimited { retry_after_secs });
+        }
         if !(200..300).contains(&status) {
             return Err(DiscourseError::HttpStatus {
                 status,
@@ -3115,8 +3264,14 @@ impl DiscourseClient {
         allowed_non_2xx: &[u16],
         priority: Option<RequestPriority>,
     ) -> Result<(u16, String), DiscourseError> {
-        let _permit = match priority {
-            Some(p) => Some(self.inner.scheduler.acquire(p).await?),
+        let req_scope = self.scope_for_url(url);
+        let permit = match priority {
+            Some(p) => Some(
+                self.inner
+                    .scheduler
+                    .acquire_for_scope(req_scope.clone(), p)
+                    .await?,
+            ),
             None => None,
         };
 
@@ -3140,15 +3295,25 @@ impl DiscourseClient {
                 extra_headers.as_ref(),
                 payload,
                 allowed_non_2xx,
+                permit.as_ref(),
             )
             .await;
 
+        // 写操作（High）仅在非冷却/非过盾期允许对 403 BAD CSRF 重放一次，命中 RateLimited 绝不自动重放
         if let Err(DiscourseError::HttpStatus {
             status: 403,
             ref body_preview,
         }) = first_res
             && body_preview.to_ascii_uppercase().contains("BAD CSRF")
-            && self.inner.scheduler.cf_rate_challenge_remaining().is_zero()
+            && self
+                .inner
+                .scheduler
+                .cf_rate_challenge_remaining_for_scope(&req_scope)
+                .is_zero()
+            && !self
+                .inner
+                .scheduler
+                .is_cf_or_rate_limited_for_scope(&req_scope)
             && !self.inner.scheduler.is_cf_verifying()
             && let Some(replay_payload) = retry_payload.take()
         {
@@ -3163,6 +3328,7 @@ impl DiscourseClient {
                     debug!(
                         method = %method,
                         url = %sanitize_url_for_log(url),
+                        scope = %req_scope.label(),
                         "写请求命中 403 BAD CSRF，已刷新 CSRF Token 并自动重放一次"
                     );
                     return self
@@ -3173,6 +3339,7 @@ impl DiscourseClient {
                             extra_headers.as_ref(),
                             replay_payload,
                             allowed_non_2xx,
+                            permit.as_ref(),
                         )
                         .await;
                 }
@@ -3180,6 +3347,7 @@ impl DiscourseClient {
                     warn!(
                         method = %method,
                         url = %sanitize_url_for_log(url),
+                        scope = %req_scope.label(),
                         "写请求命中 403 BAD CSRF 且刷新 CSRF 失败: {refresh_err}"
                     );
                     return first_res;
@@ -3199,6 +3367,7 @@ impl DiscourseClient {
         extra_headers: Option<&HeaderMap>,
         payload: Option<RequestPayload>,
         allowed_non_2xx: &[u16],
+        permit: Option<&SchedulerPermit>,
     ) -> Result<(u16, String), DiscourseError> {
         let ua = self
             .inner
@@ -3335,15 +3504,17 @@ impl DiscourseClient {
             None => {}
         }
 
-        let safe_url = sanitize_url_for_log(url);
+        let safe_req_url = sanitize_url_for_log(url);
         let resp = match builder.send().await {
             Ok(resp) => resp,
             Err(err) => {
-                error!(method = %method, url = %safe_url, timeout = err.is_timeout(), "HTTP 请求发送失败: {err}");
+                error!(method = %method, url = %safe_req_url, timeout = err.is_timeout(), "HTTP 请求发送失败: {err}");
                 return Err(DiscourseError::Network(err.to_string()));
             }
         };
 
+        let final_url = resp.uri().to_string();
+        let safe_url = sanitize_url_for_log(&final_url);
         let status = resp.status().as_u16();
         let meta = extract_response_meta(&resp);
 
@@ -3355,110 +3526,193 @@ impl DiscourseClient {
             }
         };
 
-        if let Some(err) = self.classify_cf_challenge_error(
+        if let Some(err) = self.classify_response_challenge_or_rate_limit(
             &method,
-            &safe_url,
             url,
+            &final_url,
             status,
             &meta,
             &text,
+            permit,
         ) {
             return Err(err);
         }
 
+        let final_host = extract_url_host(&final_url).unwrap_or("");
+        let route_template = extract_route_template(&final_url);
+        let final_scope = self.scope_for_url(&final_url);
+        let permit_wait_ms = permit.map(SchedulerPermit::wait_ms);
+        let granted_at_unix_ms = permit.map(SchedulerPermit::granted_at_unix_ms);
+
         if (200..300).contains(&status) || allowed_non_2xx.contains(&status) {
-            debug!(method = %method, url = %safe_url, status, "Discourse 请求完成");
+            debug!(
+                method = %method,
+                url = %safe_url,
+                final_host,
+                route_template = %route_template,
+                scope = %final_scope.label(),
+                ?permit_wait_ms,
+                ?granted_at_unix_ms,
+                status,
+                "Discourse 请求完成"
+            );
             return Ok((status, text));
         }
 
         if status == 401 {
-            warn!(method = %method, url = %safe_url, "接口返回 401 Unauthorized");
-            return Err(DiscourseError::Unauthorized);
-        }
-        if status == 429 {
-            self.inner.scheduler.report_rate_limited(meta.retry_after);
-            let preview = summarize_body_for_log(&text);
             warn!(
                 method = %method,
                 url = %safe_url,
-                cf_mitigated = ?meta.cf_mitigated,
-                content_type = ?meta.content_type,
-                retry_after = ?meta.retry_after,
-                cf_ray = ?meta.cf_ray,
-                server = ?meta.server,
-                body_preview = %preview,
-                "接口触发 429 速率限制"
+                final_host,
+                route_template = %route_template,
+                scope = %final_scope.label(),
+                "接口返回 401 Unauthorized"
             );
-            return Err(DiscourseError::RateLimited {
-                retry_after_secs: meta.retry_after,
-            });
+            return Err(DiscourseError::Unauthorized);
         }
 
         let preview: String = text.chars().take(180).collect();
-        warn!(method = %method, url = %safe_url, status, body_preview = %preview, "Discourse 返回非 2xx HTTP 状态");
+        warn!(
+            method = %method,
+            url = %safe_url,
+            final_host,
+            route_template = %route_template,
+            scope = %final_scope.label(),
+            status,
+            body_preview = %preview,
+            "Discourse 返回非 2xx HTTP 状态"
+        );
         Err(DiscourseError::HttpStatus {
             status,
             body_preview: preview,
         })
     }
 
-    /// 区分普通 CF 挑战（403/503/无证 429）与持证挑战型 429，防止 429 惩罚窗内反复过盾。
-    fn classify_cf_challenge_error(
+    /// 统一 HTTP 429 与 Cloudflare 挑战响应分类器（全路径收敛入口）。
+    ///
+    /// 策略纠偏：所有 `status == 429` 且命中 `cf::is_cf_challenge` 的响应一律走对应目标桶的挑战型
+    /// 429 冷却并返回 `DiscourseError::RateLimited`，绝不返回 `CfChallenge` 触发自动过盾；
+    /// 自动过盾仅保留给 403/503 等门禁型挑战。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn classify_response_challenge_or_rate_limit(
         &self,
         method: &Method,
-        safe_url: &str,
-        raw_url: &str,
+        request_url: &str,
+        final_url: &str,
         status: u16,
         meta: &ResponseMeta,
         body: &str,
+        permit: Option<&SchedulerPermit>,
     ) -> Option<DiscourseError> {
-        if !is_cf_challenge(
+        let effective_url = if final_url.trim().is_empty() {
+            request_url
+        } else {
+            final_url
+        };
+        let safe_url = sanitize_url_for_log(effective_url);
+        let final_host = extract_url_host(effective_url).unwrap_or("");
+        let route_template = extract_route_template(effective_url);
+        let scope = self.scope_for_url(effective_url);
+        let permit_wait_ms = permit.map(SchedulerPermit::wait_ms);
+        let granted_at_unix_ms = permit.map(SchedulerPermit::granted_at_unix_ms);
+
+        let is_cf = is_cf_challenge(
             status,
             meta.cf_mitigated.as_deref(),
             meta.content_type.as_deref(),
             body,
-        ) {
-            return None;
-        }
+        );
         let preview = summarize_body_for_log(body);
-        if status == 429 && self.has_cf_clearance() {
-            let wait = self.inner.scheduler.report_cf_rate_challenge(meta.retry_after);
-            let wait_secs = wait.as_secs().max(1);
+
+        if is_cf {
+            if status == 429 {
+                let wait = self
+                    .inner
+                    .scheduler
+                    .report_cf_rate_challenge_for_scope(&scope, meta.retry_after);
+                let wait_secs = ceil_duration_secs(wait);
+                warn!(
+                    method = %method,
+                    url = %safe_url,
+                    final_host,
+                    route_template = %route_template,
+                    scope = %scope.label(),
+                    cooldown_source = "cf_challenge_429",
+                    wait_secs,
+                    ?permit_wait_ms,
+                    ?granted_at_unix_ms,
+                    cf_mitigated = ?meta.cf_mitigated,
+                    content_type = ?meta.content_type,
+                    retry_after = ?meta.retry_after,
+                    cf_ray = ?meta.cf_ray,
+                    server = ?meta.server,
+                    body_preview = %preview,
+                    "请求命中 Cloudflare 429 速率质询，进入目标作用域冷却"
+                );
+                return Some(DiscourseError::RateLimited {
+                    retry_after_secs: Some(wait_secs),
+                });
+            }
+
             warn!(
                 method = %method,
                 url = %safe_url,
-                wait_secs,
+                final_host,
+                route_template = %route_template,
+                scope = %scope.label(),
+                cooldown_source = "cf_challenge_gate",
+                ?permit_wait_ms,
+                ?granted_at_unix_ms,
+                status,
                 cf_mitigated = ?meta.cf_mitigated,
                 content_type = ?meta.content_type,
                 retry_after = ?meta.retry_after,
                 cf_ray = ?meta.cf_ray,
                 server = ?meta.server,
                 body_preview = %preview,
-                "请求命中 Cloudflare 429 速率质询（已持 cf_clearance），进入冷却并暂停后台请求"
+                "请求命中 Cloudflare 门禁挑战"
+            );
+            return Some(DiscourseError::CfChallenge {
+                url: effective_url.to_string(),
+                status,
+            });
+        }
+
+        if status == 429 {
+            let wait = self
+                .inner
+                .scheduler
+                .report_rate_limited_for_scope(&scope, meta.retry_after);
+            let wait_secs = ceil_duration_secs(wait);
+            let cooldown_source = if meta.retry_after.is_some() {
+                "http_429_retry_after"
+            } else {
+                "http_429_default"
+            };
+            warn!(
+                method = %method,
+                url = %safe_url,
+                final_host,
+                route_template = %route_template,
+                scope = %scope.label(),
+                cooldown_source,
+                wait_secs,
+                ?permit_wait_ms,
+                ?granted_at_unix_ms,
+                cf_mitigated = ?meta.cf_mitigated,
+                content_type = ?meta.content_type,
+                retry_after = ?meta.retry_after,
+                cf_ray = ?meta.cf_ray,
+                server = ?meta.server,
+                body_preview = %preview,
+                "接口触发 429 速率限制，进入目标作用域冷却"
             );
             return Some(DiscourseError::RateLimited {
                 retry_after_secs: Some(wait_secs),
             });
         }
-        if status == 429 {
-            self.inner.scheduler.report_rate_limited(meta.retry_after);
-        }
-        warn!(
-            method = %method,
-            url = %safe_url,
-            status,
-            cf_mitigated = ?meta.cf_mitigated,
-            content_type = ?meta.content_type,
-            retry_after = ?meta.retry_after,
-            cf_ray = ?meta.cf_ray,
-            server = ?meta.server,
-            body_preview = %preview,
-            "请求命中 Cloudflare 挑战"
-        );
-        Some(DiscourseError::CfChallenge {
-            url: raw_url.to_string(),
-            status,
-        })
+
+        None
     }
 
     /// 导出当前 CookieStore 中属于 Linux.do 生态关联子站及 Connect 的 Cookie（含父域 `.linux.do` 上的生态会话）。
@@ -3517,11 +3771,13 @@ impl DiscourseClient {
         apply_browser_identity_headers(builder, &ua, &lang, priority)
     }
 
-    pub(crate) async fn acquire_scheduler_permit_for_tier3(
+    pub(crate) async fn acquire_scheduler_permit_for_url(
         &self,
+        url: &str,
         priority: RequestPriority,
     ) -> Result<SchedulerPermit, DiscourseError> {
-        self.inner.scheduler.acquire(priority).await
+        let scope = self.scope_for_url(url);
+        self.inner.scheduler.acquire_for_scope(scope, priority).await
     }
 
     pub(crate) fn build_external_client_for_tier3(
@@ -3657,11 +3913,14 @@ impl DiscourseClient {
         if let Some(body) = json_body {
             builder = builder.json(body);
         }
-        let _permit = self.inner.scheduler.acquire(RequestPriority::Normal).await?;
+        let permit = self
+            .acquire_scheduler_permit_for_url(raw_url, RequestPriority::Normal)
+            .await?;
         let resp = builder
             .send()
             .await
             .map_err(|e| DiscourseError::Network(e.to_string()))?;
+        let final_url = resp.uri().to_string();
         let status = resp.status().as_u16();
         let location = resp
             .headers()
@@ -3675,33 +3934,38 @@ impl DiscourseClient {
             .map_err(|e| DiscourseError::Network(e.to_string()))?;
 
         if !(300..400).contains(&status)
-            && let Some(err) =
-                self.check_tier3_cf_challenge(&method, raw_url, status, &meta, &text)
+            && let Some(err) = self.classify_response_challenge_or_rate_limit(
+                &method,
+                raw_url,
+                &final_url,
+                status,
+                &meta,
+                &text,
+                Some(&permit),
+            )
         {
             return Err(err);
         }
         if status == 401 {
             return Err(DiscourseError::Unauthorized);
         }
-        if status == 429 {
-            self.inner.scheduler.report_rate_limited(meta.retry_after);
-            let safe_url = sanitize_url_for_log(raw_url);
-            let preview = summarize_body_for_log(&text);
-            warn!(
-                method = %method,
-                url = %safe_url,
-                cf_mitigated = ?meta.cf_mitigated,
-                content_type = ?meta.content_type,
-                retry_after = ?meta.retry_after,
-                cf_ray = ?meta.cf_ray,
-                server = ?meta.server,
-                body_preview = %preview,
-                "Tier3 请求触发 429 速率限制"
-            );
-            return Err(DiscourseError::RateLimited {
-                retry_after_secs: meta.retry_after,
-            });
-        }
+
+        let safe_url = sanitize_url_for_log(&final_url);
+        let final_host = extract_url_host(&final_url).unwrap_or("");
+        let route_template = extract_route_template(&final_url);
+        let final_scope = self.scope_for_url(&final_url);
+        debug!(
+            method = %method,
+            url = %safe_url,
+            final_host,
+            route_template = %route_template,
+            scope = %final_scope.label(),
+            permit_wait_ms = permit.wait_ms(),
+            granted_at_unix_ms = permit.granted_at_unix_ms(),
+            status,
+            has_location = location.is_some(),
+            "Tier3 无重定向请求完成"
+        );
         Ok((status, location, text))
     }
 
@@ -3772,16 +4036,26 @@ impl DiscourseClient {
         )))
     }
 
-    pub(crate) fn check_tier3_cf_challenge(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn classify_tier3_response(
         &self,
         method: &Method,
         raw_url: &str,
+        final_url: &str,
         status: u16,
         meta: &ResponseMeta,
         text: &str,
+        permit: Option<&SchedulerPermit>,
     ) -> Option<DiscourseError> {
-        let safe_url = sanitize_url_for_log(raw_url);
-        self.classify_cf_challenge_error(method, &safe_url, raw_url, status, meta, text)
+        self.classify_response_challenge_or_rate_limit(
+            method,
+            raw_url,
+            final_url,
+            status,
+            meta,
+            text,
+            permit,
+        )
     }
 }
 
@@ -3913,16 +4187,372 @@ fn rewrite_media_url_with_cdn(
     (trimmed.to_string(), false)
 }
 
-pub(crate) fn sanitize_url_for_log(raw: &str) -> String {
+fn ceil_duration_secs(dur: Duration) -> u64 {
+    dur.as_secs()
+        .saturating_add(u64::from(dur.subsec_nanos() > 0))
+        .max(1)
+}
+
+pub(crate) fn extract_url_host(raw: &str) -> Option<&str> {
+    let after_scheme = raw.split_once("://").map(|(_, rest)| rest).unwrap_or(raw);
+    let authority = after_scheme.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next()?;
+    let host = if host_port.starts_with('[') {
+        host_port.split(']').next().map(|h| h.trim_start_matches('['))
+    } else {
+        host_port.split(':').next()
+    };
+    host.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn redact_sensitive_path(path: &str) -> String {
+    let clean = path.split(['?', '#']).next().unwrap_or(path);
+    if clean.is_empty() {
+        return String::new();
+    }
+    let leading_slash = clean.starts_with('/');
+    let trailing_slash = clean.len() > 1 && clean.ends_with('/');
+    let mut segs: Vec<String> = clean
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+
+    let mut i = 0;
+    while i < segs.len() {
+        if i + 2 < segs.len()
+            && ((segs[i].eq_ignore_ascii_case("oauth2")
+                && segs[i + 1].eq_ignore_ascii_case("approve"))
+                || (segs[i].eq_ignore_ascii_case("session")
+                    && segs[i + 1].eq_ignore_ascii_case("otp")))
+        {
+            segs[i + 2] = "{redacted}".to_string();
+        } else if i + 2 < segs.len()
+            && segs[i].eq_ignore_ascii_case("message-bus")
+            && segs[i + 2].eq_ignore_ascii_case("poll")
+        {
+            segs[i + 1] = "{redacted}".to_string();
+        }
+        i += 1;
+    }
+
+    if segs.is_empty() {
+        return if leading_slash {
+            "/".to_string()
+        } else {
+            String::new()
+        };
+    }
+    let joined = segs.join("/");
+    match (leading_slash, trailing_slash) {
+        (true, true) => format!("/{joined}/"),
+        (true, false) => format!("/{joined}"),
+        (false, true) => format!("{joined}/"),
+        (false, false) => joined,
+    }
+}
+
+/// 对日志中的 URL 剥离 Query 参数并对 OAuth/OTP/MessageBus 敏感路径段脱敏。
+pub fn sanitize_url_for_log(raw: &str) -> String {
     match Url::parse(raw) {
-        Ok(u) => format!("{}://{}{}", u.scheme(), u.host_str().unwrap_or(""), u.path()),
-        Err(_) => raw.split('?').next().unwrap_or(raw).to_string(),
+        Ok(u) => {
+            let redacted_path = redact_sensitive_path(u.path());
+            match u.port() {
+                Some(port) => format!(
+                    "{}://{}:{}{}",
+                    u.scheme(),
+                    u.host_str().unwrap_or(""),
+                    port,
+                    redacted_path
+                ),
+                None => format!(
+                    "{}://{}{}",
+                    u.scheme(),
+                    u.host_str().unwrap_or(""),
+                    redacted_path
+                ),
+            }
+        }
+        Err(_) => {
+            let no_query = raw.split(['?', '#']).next().unwrap_or(raw);
+            redact_sensitive_path(no_query)
+        }
+    }
+}
+
+fn is_ascii_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_digits_json(s: &str) -> bool {
+    s.strip_suffix(".json").is_some_and(is_ascii_digits)
+}
+
+/// 将请求路径规整为稳定可聚合的路由模板（隐藏用户名、令牌与动态 ID）。
+pub fn normalize_route_template(path: &str) -> String {
+    let clean = path.split(['?', '#']).next().unwrap_or(path).trim();
+    let segs: Vec<&str> = clean
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segs.is_empty() {
+        return "/".to_string();
+    }
+
+    match segs.as_slice() {
+        ["user-badges", file] => {
+            if file.ends_with(".json") {
+                "/user-badges/{username}.json".to_string()
+            } else {
+                "/user-badges/{username}".to_string()
+            }
+        }
+        ["u", seg] => {
+            if seg.ends_with(".json") {
+                "/u/{username}.json".to_string()
+            } else {
+                "/u/{username}".to_string()
+            }
+        }
+        ["u", "search", rest @ ..] => {
+            if rest.is_empty() {
+                "/u/search".to_string()
+            } else {
+                format!("/u/search/{}", rest.join("/"))
+            }
+        }
+        ["u", _, rest @ ..] => {
+            if rest == ["summary.json"] {
+                "/u/{username}/summary.json".to_string()
+            } else if rest == ["card.json"] {
+                "/u/{username}/card.json".to_string()
+            } else if rest == ["bookmarks.json"] {
+                "/u/{username}/bookmarks.json".to_string()
+            } else {
+                format!("/u/{{username}}/{}", rest.join("/"))
+            }
+        }
+        ["t", single] => {
+            if single.ends_with(".json") {
+                "/t/{id}.json".to_string()
+            } else {
+                "/t/{id}".to_string()
+            }
+        }
+        ["t", first, second] => {
+            if *second == "posts.json" {
+                "/t/{id}/posts.json".to_string()
+            } else if *second == "notifications" {
+                "/t/{id}/notifications".to_string()
+            } else if is_ascii_digits(first) && is_digits_json(second) {
+                "/t/{id}/{post_number}.json".to_string()
+            } else if is_digits_json(second) {
+                "/t/{slug}/{id}.json".to_string()
+            } else {
+                "/t/{slug}/{id}".to_string()
+            }
+        }
+        ["t", _, id_seg, tail] if is_ascii_digits(id_seg) => {
+            if *tail == "posts.json" {
+                "/t/{slug}/{id}/posts.json".to_string()
+            } else if is_digits_json(tail) {
+                "/t/{slug}/{id}/{post_number}.json".to_string()
+            } else {
+                format!("/t/{{slug}}/{{id}}/{tail}")
+            }
+        }
+        ["posts", file] => {
+            if file.ends_with(".json") {
+                "/posts/{id}.json".to_string()
+            } else {
+                "/posts/{id}".to_string()
+            }
+        }
+        ["posts", _, "replies.json"] => "/posts/{id}/replies.json".to_string(),
+        ["posts", _, "revisions", rev] => {
+            if *rev == "latest.json" {
+                "/posts/{id}/revisions/latest.json".to_string()
+            } else if rev.ends_with(".json") {
+                "/posts/{id}/revisions/{rev}.json".to_string()
+            } else {
+                "/posts/{id}/revisions/{rev}".to_string()
+            }
+        }
+        ["post_actions", _] => "/post_actions/{id}".to_string(),
+        ["bookmarks", file] => {
+            if file.ends_with(".json") {
+                "/bookmarks/{id}.json".to_string()
+            } else {
+                "/bookmarks/{id}".to_string()
+            }
+        }
+        ["drafts", file] => {
+            if file.ends_with(".json") {
+                "/drafts/{draft_key}.json".to_string()
+            } else {
+                "/drafts/{draft_key}".to_string()
+            }
+        }
+        ["follow", "posts", _] => "/follow/posts/{username}.json".to_string(),
+        ["follow", _] => "/follow/{username}".to_string(),
+        ["user_badges", _, "toggle_favorite"] => "/user_badges/{id}/toggle_favorite".to_string(),
+        ["groups", _, action @ ("join.json" | "leave.json")] => {
+            format!("/groups/{{id}}/{action}")
+        }
+        [
+            "topics",
+            kind @ ("created-by" | "private-messages" | "private-messages-sent"),
+            _,
+        ] => format!("/topics/{kind}/{{username}}.json"),
+        ["c", _, _, _, "l", filter] => format!("/c/{{parent}}/{{slug}}/{{id}}/l/{filter}"),
+        ["c", _, _, "l", filter] => format!("/c/{{slug}}/{{id}}/l/{filter}"),
+        ["tag", _, "l", filter] => format!("/tag/{{tag}}/l/{filter}"),
+        ["session", "otp", _] => "/session/otp/{token}".to_string(),
+        ["oauth2", "approve", _] => "/oauth2/approve/{token}".to_string(),
+        ["message-bus", _, "poll"] => "/message-bus/{client_id}/poll".to_string(),
+        [
+            "discourse-reactions",
+            "posts",
+            _,
+            "custom-reactions",
+            _,
+            "toggle.json",
+        ] => "/discourse-reactions/posts/{post_id}/custom-reactions/{reaction}/toggle.json"
+            .to_string(),
+        ["discourse-boosts", "posts", _, "boosts.json"] => {
+            "/discourse-boosts/posts/{post_id}/boosts.json".to_string()
+        }
+        ["discourse-boosts", "boosts", _] => "/discourse-boosts/boosts/{boost_id}.json".to_string(),
+        ["discourse-ai", "summarization", "t", _] => {
+            "/discourse-ai/summarization/t/{topic_id}".to_string()
+        }
+        ["chat", "api", "channels", _, "messages"] => {
+            "/chat/api/channels/{channel_id}/messages".to_string()
+        }
+        ["chat", "api", "channels", _, "read"] => {
+            "/chat/api/channels/{channel_id}/read".to_string()
+        }
+        ["chat", "api", "channels", _, "threads"] => {
+            "/chat/api/channels/{channel_id}/threads".to_string()
+        }
+        ["chat", "api", "channels", _, "threads", _, "messages"] => {
+            "/chat/api/channels/{channel_id}/threads/{thread_id}/messages".to_string()
+        }
+        ["chat", "api", "channels", _, "memberships", "me"] => {
+            "/chat/api/channels/{channel_id}/memberships/me".to_string()
+        }
+        ["chat", "api", "channels", _, "memberships", "me", "follows"] => {
+            "/chat/api/channels/{channel_id}/memberships/me/follows".to_string()
+        }
+        ["chat", cid] if is_ascii_digits(cid) => "/chat/{channel_id}".to_string(),
+        ["chat", _, "react", _] => "/chat/{channel_id}/react/{message_id}".to_string(),
+        ["api", "v1", "projects", seg] if *seg != "received" => {
+            "/api/v1/projects/{project_id}".to_string()
+        }
+        ["user_avatar", ..] => "/user_avatar/{...}".to_string(),
+        ["letter_avatar", ..] => "/letter_avatar/{...}".to_string(),
+        ["letter_avatar_proxy", ..] => "/letter_avatar_proxy/{...}".to_string(),
+        ["external_avatar", ..] => "/external_avatar/{...}".to_string(),
+        ["uploads", ..] => "/uploads/{...}".to_string(),
+        _ => {
+            let normalized: Vec<&str> = segs
+                .iter()
+                .map(|s| {
+                    if is_ascii_digits(s) {
+                        "{id}"
+                    } else if is_digits_json(s) {
+                        "{id}.json"
+                    } else {
+                        *s
+                    }
+                })
+                .collect();
+            format!("/{}", normalized.join("/"))
+        }
+    }
+}
+
+pub(crate) fn extract_route_template(raw_url: &str) -> String {
+    match Url::parse(raw_url) {
+        Ok(u) => normalize_route_template(u.path()),
+        Err(_) => normalize_route_template(raw_url),
     }
 }
 
 pub(crate) fn summarize_body_for_log(body: &str) -> String {
     let normalized: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
     normalized.chars().take(120).collect()
+}
+
+/// 解析 RFC 9110 HTTP-date（IMF-fixdate / RFC 2822、RFC 850 及常见 Cookie 连字符变体、asctime）。
+pub(crate) fn parse_http_date_utc(raw: &str) -> Option<DateTime<Utc>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc2822(trimmed) {
+        return Some(dt.with_timezone(&Utc));
+    }
+
+    let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some((prefix, tz)) = collapsed.rsplit_once(' ')
+        && matches!(
+            tz.to_ascii_uppercase().as_str(),
+            "GMT" | "UTC" | "+0000" | "-0000"
+        )
+    {
+        for fmt in [
+            "%a, %d %b %Y %H:%M:%S",
+            "%A, %d-%b-%y %H:%M:%S",
+            "%A, %d-%b-%Y %H:%M:%S",
+            "%a, %d-%b-%Y %H:%M:%S",
+            "%a, %d-%b-%y %H:%M:%S",
+        ] {
+            if let Ok(naive) = NaiveDateTime::parse_from_str(prefix.trim(), fmt) {
+                return Some(naive.and_utc());
+            }
+        }
+    }
+
+    for fmt in ["%a %b %e %H:%M:%S %Y", "%a %b %d %H:%M:%S %Y"] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(&collapsed, fmt) {
+            return Some(naive.and_utc());
+        }
+    }
+
+    None
+}
+
+/// 按注入时间基准解析 `Retry-After`（便于确定性单测）。
+pub fn parse_retry_after_secs_at(raw: &str, now: DateTime<Utc>) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let secs = trimmed.parse::<u64>().ok()?;
+        return if secs == 0 { None } else { Some(secs) };
+    }
+    let target = parse_http_date_utc(trimmed)?;
+    let diff = target.signed_duration_since(now);
+    if diff <= chrono::TimeDelta::zero() {
+        return None;
+    }
+    let secs = diff.num_seconds();
+    let extra = i64::from(diff.subsec_nanos() > 0);
+    let rounded = secs.saturating_add(extra);
+    if rounded <= 0 {
+        None
+    } else {
+        u64::try_from(rounded).ok()
+    }
+}
+
+/// 解析 HTTP `Retry-After` 请求头（支持非负整数秒与 RFC 9110 HTTP-date；`0` 或不晚于当前时间返回 `None`）。
+pub fn parse_retry_after_secs(raw: &str) -> Option<u64> {
+    parse_retry_after_secs_at(raw, Utc::now())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -3947,7 +4577,7 @@ pub(crate) fn extract_response_meta(resp: &wreq::Response) -> ResponseMeta {
         .headers()
         .get("retry-after")
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok());
+        .and_then(parse_retry_after_secs);
     let cf_ray = header_str("cf-ray");
     let server = header_str("server");
     ResponseMeta {
@@ -4084,6 +4714,188 @@ mod tests {
     }
 
     #[test]
+    fn parses_retry_after_integers_and_rfc9110_http_dates() {
+        let now = chrono::DateTime::parse_from_rfc3339("2023-11-14T22:13:20Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(parse_retry_after_secs_at("0", now), None);
+        assert_eq!(parse_retry_after_secs_at(" 420 ", now), Some(420));
+        assert_eq!(parse_retry_after_secs_at("", now), None);
+        assert_eq!(parse_retry_after_secs_at("not-a-date", now), None);
+
+        // RFC 2822 / IMF-fixdate：2023-11-14T22:15:25Z = now + 125s
+        assert_eq!(
+            parse_retry_after_secs_at("Tue, 14 Nov 2023 22:15:25 GMT", now),
+            Some(125)
+        );
+        // 等于或早于当前时间返回 None
+        assert_eq!(
+            parse_retry_after_secs_at("Tue, 14 Nov 2023 22:13:20 GMT", now),
+            None
+        );
+        assert_eq!(
+            parse_retry_after_secs_at("Tue, 14 Nov 2023 22:10:00 GMT", now),
+            None
+        );
+
+        // 亚秒级基准时间向上取整至 1 秒，不因截断变 0
+        let subsec_now = chrono::DateTime::parse_from_rfc3339("2023-11-14T22:13:19.600Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            parse_retry_after_secs_at("Tue, 14 Nov 2023 22:13:20 GMT", subsec_now),
+            Some(1)
+        );
+
+        // RFC 850 格式
+        assert_eq!(
+            parse_retry_after_secs_at("Tuesday, 14-Nov-23 22:14:20 GMT", now),
+            Some(60)
+        );
+
+        // asctime() 格式（含单数日期双空格）
+        assert_eq!(
+            parse_retry_after_secs_at("Tue Nov 14 22:14:50 2023", now),
+            Some(90)
+        );
+        let single_day_now = chrono::DateTime::parse_from_rfc3339("2023-11-05T08:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            parse_retry_after_secs_at("Sun Nov  5 08:02:00 2023", single_day_now),
+            Some(120)
+        );
+    }
+
+    #[test]
+    fn sanitizes_sensitive_paths_and_normalizes_route_templates() {
+        assert_eq!(
+            sanitize_url_for_log(
+                "https://connect.linux.do/oauth2/approve/secret_9f1c?sig=1&ts=2"
+            ),
+            "https://connect.linux.do/oauth2/approve/{redacted}"
+        );
+        assert_eq!(
+            sanitize_url_for_log("https://linux.do/session/otp/deadbeef1234?next=/"),
+            "https://linux.do/session/otp/{redacted}"
+        );
+        assert_eq!(
+            sanitize_url_for_log(
+                "https://ping.ldstatic.com/message-bus/0123456789abcdef/poll?seq=7"
+            ),
+            "https://ping.ldstatic.com/message-bus/{redacted}/poll"
+        );
+        assert_eq!(
+            sanitize_url_for_log("/session/otp/rawtoken99?foo=bar"),
+            "/session/otp/{redacted}"
+        );
+
+        assert_eq!(
+            normalize_route_template("/user-badges/Neo_01.json"),
+            "/user-badges/{username}.json"
+        );
+        assert_eq!(
+            normalize_route_template("/u/Neo_01/summary.json"),
+            "/u/{username}/summary.json"
+        );
+        assert_eq!(
+            normalize_route_template("/u/search/users.json"),
+            "/u/search/users.json"
+        );
+        assert_eq!(
+            normalize_route_template("/t/rust-async-guide/3282217.json"),
+            "/t/{slug}/{id}.json"
+        );
+        assert_eq!(
+            normalize_route_template("/t/rust-async-guide/3282217/5.json"),
+            "/t/{slug}/{id}/{post_number}.json"
+        );
+        assert_eq!(
+            normalize_route_template("/message-bus/0123456789abcdef/poll"),
+            "/message-bus/{client_id}/poll"
+        );
+    }
+
+    #[test]
+    fn cf_challenge_429_always_cools_down_even_without_cf_clearance() {
+        let client = DiscourseClient::new("https://linux.do").unwrap();
+        assert!(!client.has_cf_clearance());
+
+        let meta = ResponseMeta {
+            cf_mitigated: Some("challenge".to_string()),
+            content_type: Some("text/html; charset=utf-8".to_string()),
+            retry_after: None,
+            cf_ray: Some("ray-1".to_string()),
+            server: Some("cloudflare".to_string()),
+        };
+        let body = "<html><title>Just a moment...</title><script>window.cf_chl_opt={};</script></html>";
+
+        // 无 cf_clearance 时收到挑战型 429：也必须走冷却返回 RateLimited，绝不返回 CfChallenge
+        let err = client
+            .classify_response_challenge_or_rate_limit(
+                &Method::GET,
+                "https://linux.do/user-badges/alice.json",
+                "https://linux.do/user-badges/alice.json",
+                429,
+                &meta,
+                body,
+                None,
+            )
+            .expect("应返回错误");
+        assert!(matches!(
+            err,
+            DiscourseError::RateLimited {
+                retry_after_secs: Some(60)
+            }
+        ));
+        assert!(client.is_cf_or_rate_limited());
+        assert!(client.cf_rate_challenge_remaining() > Duration::ZERO);
+
+        // 活跃窗口内再次收到携带更长 HTTP-date 的挑战型 429：延长同一窗口且不升档
+        let future_date = (Utc::now() + chrono::Duration::seconds(420))
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string();
+        let meta_ext = ResponseMeta {
+            retry_after: parse_retry_after_secs(&future_date),
+            ..meta.clone()
+        };
+        let err_ext = client
+            .classify_response_challenge_or_rate_limit(
+                &Method::GET,
+                "https://linux.do/latest.json",
+                "https://linux.do/latest.json",
+                429,
+                &meta_ext,
+                body,
+                None,
+            )
+            .expect("应返回延长后的 RateLimited");
+        assert!(matches!(
+            err_ext,
+            DiscourseError::RateLimited {
+                retry_after_secs: Some(s)
+            } if (410..=420).contains(&s)
+        ));
+
+        // 403/503 门禁型挑战继续返回 CfChallenge
+        let err_403 = client
+            .classify_response_challenge_or_rate_limit(
+                &Method::GET,
+                "https://linux.do/latest.json",
+                "https://linux.do/latest.json",
+                403,
+                &meta,
+                body,
+                None,
+            )
+            .expect("403 CF 应返回 CfChallenge");
+        assert!(matches!(
+            err_403,
+            DiscourseError::CfChallenge { status: 403, .. }
+        ));
+    }
+
+    #[test]
     fn builds_matching_chromium_client_hints_for_edge_158() {
         let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.4370.45";
         let hints = build_client_hints(ua).expect("Edge 158 UA 应生成 Client Hints");
@@ -4150,6 +4962,7 @@ mod tests {
             path: "/".to_string(),
             secure: true,
             http_only: true,
+            expires_at_unix: None,
         }]);
         assert!(client.has_eco_cookies(crate::tier3_services::EcoServiceKind::Ldc));
         assert_eq!(client.export_eco_cookies().len(), 1);
@@ -4168,6 +4981,7 @@ mod tests {
                 path: "/".to_string(),
                 secure: true,
                 http_only: true,
+                expires_at_unix: None,
             }],
         });
         assert!(client.has_auth_token());
@@ -4177,5 +4991,357 @@ mod tests {
         assert_eq!(client.base_url(), "https://idcflare.com");
         assert!(!client.has_auth_token());
         assert!(!client.has_eco_cookies(crate::tier3_services::EcoServiceKind::Ldc));
+    }
+
+    async fn spawn_mock_http_server<F>(
+        bind_host: &str,
+        handler: F,
+    ) -> (
+        u16,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    )
+    where
+        F: Fn(usize, String) -> std::pin::Pin<Box<dyn std::future::Future<Output = (u16, Vec<(&'static str, String)>, String)> + Send>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind(format!("{bind_host}:0"))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter_c = Arc::clone(&counter);
+        let handler = Arc::new(handler);
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let idx = counter_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let h = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req_line = String::from_utf8_lossy(&buf[..n])
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    let (status, headers, body) = h(idx, req_line).await;
+                    let reason = match status {
+                        200 => "OK",
+                        403 => "Forbidden",
+                        429 => "Too Many Requests",
+                        _ => "Status",
+                    };
+                    let mut raw = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        body.len()
+                    );
+                    for (k, v) in headers {
+                        raw.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    raw.push_str("\r\n");
+                    raw.push_str(&body);
+                    let _ = stream.write_all(raw.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (port, counter, handle)
+    }
+
+    #[test]
+    fn mock_http_verifies_queue_eviction_recovery_no_write_replay_and_media_classification() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (port, hits, server) = spawn_mock_http_server("127.0.0.1", |idx, req_line| {
+                Box::pin(async move {
+                    if req_line.starts_with("GET /site.json") && idx == 0 {
+                        // 首请求故意阻塞 80ms 让队列积压，再返回 CF 挑战型 429
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        return (
+                            429,
+                            vec![
+                                ("Content-Type", "text/html; charset=utf-8".to_string()),
+                                ("Retry-After", "90".to_string()),
+                            ],
+                            "<html><title>Just a moment...</title><script>window.cf_chl_opt={};</script></html>".to_string(),
+                        );
+                    }
+                    if req_line.starts_with("GET /user-badges/alice.json") {
+                        return (
+                            200,
+                            vec![("Content-Type", "application/json".to_string())],
+                            r#"{"badges":[],"user_badges":[]}"#.to_string(),
+                        );
+                    }
+                    if req_line.starts_with("POST /posts.json") {
+                        // 写请求遇到 429
+                        return (
+                            429,
+                            vec![
+                                ("Content-Type", "application/json".to_string()),
+                                ("Retry-After", "45".to_string()),
+                            ],
+                            r#"{"errors":["too many requests"]}"#.to_string(),
+                        );
+                    }
+                    if req_line.starts_with("GET /user_avatar/plain.png") {
+                        // 普通媒体 429（非 CF 挑战）
+                        return (
+                            429,
+                            vec![
+                                ("Content-Type", "text/plain".to_string()),
+                                ("Retry-After", "25".to_string()),
+                            ],
+                            "rate limited by origin".to_string(),
+                        );
+                    }
+                    if req_line.starts_with("GET /user_avatar/cf.png") {
+                        // CF 挑战型媒体 429（text/html + cf_chl_opt）
+                        return (
+                            429,
+                            vec![
+                                ("Content-Type", "text/html; charset=utf-8".to_string()),
+                                ("Retry-After", "70".to_string()),
+                            ],
+                            "<html><title>Just a moment...</title><script>window.cf_chl_opt={};</script></html>".to_string(),
+                        );
+                    }
+                    (200, vec![("Content-Type", "application/json".to_string())], "{}".to_string())
+                })
+            })
+            .await;
+
+            let base = format!("http://127.0.0.1:{port}");
+            let client = DiscourseClient::new(&base).unwrap();
+            client.set_rate_limit(RateLimitConfig {
+                max_concurrent: 1,
+                max_per_window: 10,
+                window_seconds: 2,
+            });
+            client.apply_session(&PersistedSession {
+                site_origin: base.clone(),
+                username: Some("alice".to_string()),
+                user_agent: DEFAULT_USER_AGENT.to_string(),
+                csrf_token: Some("csrf-ok".to_string()),
+                accept_language: None,
+                cookies: vec![StoredCookie {
+                    name: "cf_clearance".to_string(),
+                    value: "cf_val".to_string(),
+                    domain: "127.0.0.1".to_string(),
+                    path: "/".to_string(),
+                    secure: false,
+                    http_only: true,
+                    expires_at_unix: None,
+                }],
+            });
+
+            // 1. 先排队后收到 429：首请求占并发=1，Normal(徽章) 与 Low(频道) 排队后必须被清退不漏发
+            let c1 = client.clone();
+            let c2 = client.clone();
+            let c3 = client.clone();
+            let f_site = tokio::spawn(async move { c1.fetch_site_info().await });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let f_badges = tokio::spawn(async move { c2.fetch_user_badges("alice").await });
+            let f_chat = tokio::spawn(async move { c3.fetch_my_chat_channels().await });
+
+            let r_site = f_site.await.unwrap();
+            let r_badges = f_badges.await.unwrap();
+            let r_chat = f_chat.await.unwrap();
+
+            assert!(matches!(
+                r_site,
+                Err(DiscourseError::RateLimited {
+                    retry_after_secs: Some(90)
+                })
+            ));
+            assert!(matches!(
+                r_badges,
+                Err(DiscourseError::RateLimited {
+                    retry_after_secs: Some(s)
+                }) if (85..=90).contains(&s)
+            ));
+            assert!(matches!(
+                r_chat,
+                Err(DiscourseError::RateLimited {
+                    retry_after_secs: Some(s)
+                }) if (85..=90).contains(&s)
+            ));
+            assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+            // 冷却期内直发路径（refresh_csrf_token / redeem_otp）与写操作（create_reply）同样被拦，0 请求到达服务端
+            assert!(matches!(
+                client.refresh_csrf_token().await,
+                Err(DiscourseError::RateLimited { .. })
+            ));
+            assert!(matches!(
+                client.redeem_otp("abcdef01").await,
+                Err(DiscourseError::RateLimited { .. })
+            ));
+            assert!(matches!(
+                client.create_reply(100, "hello", None, None).await,
+                Err(DiscourseError::RateLimited { .. })
+            ));
+            assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+            // 2. 冷却到期进入恢复期后：Normal(徽章) 可按节奏重试并成功
+            client
+                .inner
+                .scheduler
+                .force_enter_recovery_for_test(&crate::scheduler::RateLimitScope::Main, 10);
+            assert_eq!(client.cf_rate_challenge_remaining(), Duration::ZERO);
+            let badges_ok = client.fetch_user_badges("alice").await;
+            assert!(badges_ok.is_ok(), "恢复期 Normal 徽章请求应重试成功: {badges_ok:?}");
+            let rec_start = Instant::now();
+            let badges_ok_2 = client.fetch_user_badges("alice").await;
+            assert!(badges_ok_2.is_ok(), "恢复期连续 Normal 请求应按节奏通过: {badges_ok_2:?}");
+            assert!(rec_start.elapsed() >= Duration::from_millis(850));
+            assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+            // 3. 非冷却期的高优写操作遇到 429：直接返回错误且绝不自动重放（只发 1 次 POST）
+            client.inner.scheduler.reset_rate_limit_state();
+            let write_res = client.create_reply(100, "reply body", None, None).await;
+            assert!(matches!(
+                write_res,
+                Err(DiscourseError::RateLimited {
+                    retry_after_secs: Some(45)
+                })
+            ));
+            assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 4);
+
+            // 4. 媒体 429 精确分类：
+            //    (a) 持有 cf_clearance 时非 CF 挑战媒体 429 不得误计为挑战型冷却
+            client.inner.scheduler.reset_rate_limit_state();
+            let media_url = format!("{base}/user_avatar/plain.png");
+            let (m_status, _, _) = client.fetch_raw_resource(&media_url).await.unwrap();
+            assert_eq!(m_status, 429);
+            assert!(client.is_cf_or_rate_limited());
+            assert_eq!(client.cf_rate_challenge_remaining(), Duration::ZERO);
+
+            //    (b) 带 CF 挑战正文片段的媒体 429 精确走挑战型冷却
+            client.inner.scheduler.reset_rate_limit_state();
+            let media_cf_url = format!("{base}/user_avatar/cf.png");
+            let (m_cf_status, _, _) = client.fetch_raw_resource(&media_cf_url).await.unwrap();
+            assert_eq!(m_cf_status, 429);
+            assert!(client.cf_rate_challenge_remaining() > Duration::from_secs(60));
+
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn mock_http_verifies_cross_target_scope_isolation_and_message_bus_same_origin() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            // 主站监听 127.0.0.1，生态/独立 MessageBus 监听 localhost（不同 host -> 不同 RateLimitScope）
+            let (port_main, main_hits, srv_main) =
+                spawn_mock_http_server("127.0.0.1", |_idx, req_line| {
+                    Box::pin(async move {
+                        if req_line.starts_with("GET /site.json") {
+                            return (
+                                200,
+                                vec![("Content-Type", "application/json".to_string())],
+                                r#"{"categories":[],"default_archetype":"regular"}"#.to_string(),
+                            );
+                        }
+                        if req_line.starts_with("POST /message-bus/") {
+                            return (
+                                200,
+                                vec![("Content-Type", "application/json".to_string())],
+                                "[]".to_string(),
+                            );
+                        }
+                        (200, vec![("Content-Type", "application/json".to_string())], "{}".to_string())
+                    })
+                })
+                .await;
+
+            let (port_eco, eco_hits, srv_eco) =
+                spawn_mock_http_server("127.0.0.1", |idx, _req_line| {
+                    Box::pin(async move {
+                        if idx == 0 {
+                            return (
+                                429,
+                                vec![
+                                    ("Content-Type", "application/json".to_string()),
+                                    ("Retry-After", "60".to_string()),
+                                ],
+                                r#"{"error":"eco rate limited"}"#.to_string(),
+                            );
+                        }
+                        (
+                            200,
+                            vec![("Content-Type", "application/json".to_string())],
+                            r#"{"data":{"username":"alice","available_balance":"10"}}"#.to_string(),
+                        )
+                    })
+                })
+                .await;
+
+            let main_base = format!("http://127.0.0.1:{port_main}");
+            let eco_origin = format!("http://localhost:{port_eco}");
+            let eco_url = format!("{eco_origin}/api/v1/oauth/user-info");
+            let client = DiscourseClient::new(&main_base).unwrap();
+
+            // 1. localhost 生态域返回 429 -> 仅冷却 Host("localhost")，绝不误伤 Main(127.0.0.1)
+            let eco_res = client
+                .get_ecosystem_json_with_session(&eco_url, &eco_origin)
+                .await;
+            assert!(matches!(
+                eco_res,
+                Err(DiscourseError::RateLimited {
+                    retry_after_secs: Some(60)
+                })
+            ));
+            assert!(client.is_cf_or_rate_limited_for_url(&eco_url));
+            assert!(!client.is_cf_or_rate_limited());
+
+            // 再次请求 localhost 被本地冷却直接拒绝（eco_hits 保持 1）
+            let eco_res2 = client
+                .get_ecosystem_json_with_session(&eco_url, &eco_origin)
+                .await;
+            assert!(matches!(eco_res2, Err(DiscourseError::RateLimited { .. })));
+            assert_eq!(eco_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+            // 主站请求与同源 MessageBus 仍正常放行
+            let site_res = client.fetch_site_info().await;
+            assert!(site_res.is_ok(), "生态域 429 不得误伤主站: {site_res:?}");
+            let mb_same_origin = client
+                .poll_message_bus_with_config(
+                    "cid123",
+                    &[("/topic/1".to_string(), -1)],
+                    1,
+                    None,
+                    None,
+                )
+                .await;
+            assert!(mb_same_origin.is_ok());
+            assert_eq!(main_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+            // 2. 反过来：Main 触发冷却后，同源 MessageBus 受阻，但不同 host 的外部目标不受误伤
+            let _ = client.inner.scheduler.report_cf_rate_challenge(Some(60));
+            assert!(client.is_cf_or_rate_limited());
+            let mb_blocked = client
+                .poll_message_bus_with_config(
+                    "cid123",
+                    &[("/topic/1".to_string(), -1)],
+                    2,
+                    None,
+                    None,
+                )
+                .await;
+            assert!(matches!(mb_blocked, Err(DiscourseError::RateLimited { .. })));
+            assert_eq!(main_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+            srv_main.abort();
+            srv_eco.abort();
+        });
     }
 }

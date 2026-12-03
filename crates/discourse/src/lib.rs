@@ -35,13 +35,15 @@ pub use api_models::{
     resolve_composer_min_length, resolve_site_url, resolve_topic_title_limits,
 };
 pub use cf::is_cf_challenge;
-pub use client::DiscourseClient;
+pub use client::{
+    DiscourseClient, normalize_route_template, parse_retry_after_secs, sanitize_url_for_log,
+};
 pub use cookie_store::SharedCookieStore;
 pub use error::DiscourseError;
 pub use message_bus::{MessageBusCommand, MessageBusHandle, spawn_message_bus};
 pub use mock::{filter_topics, generate_mock_dataset};
 pub use models::{CategoryDef, PostReply, TopicSummary};
-pub use scheduler::{RateLimitConfig, RequestPriority, RequestScheduler};
+pub use scheduler::{RateLimitConfig, RateLimitScope, RequestPriority, RequestScheduler};
 pub use tier3_services::{
     AiChatMessage, AiCompletionRequest, CdkAccountInfo, CdkProjectDetail, CdkReceivedItem,
     EcoOAuthPrepared, EcoServiceKind, LdStoreCategory, LdStoreProduct, LdStoreProductPage,

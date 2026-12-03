@@ -18,7 +18,7 @@ use futures::future::BoxFuture;
 use gpui_kit::http_client::{
     AsyncBody, HttpClient, Method, Request, Response, StatusCode, Url, http::HeaderValue,
 };
-use linuxdo_discourse::DiscourseClient;
+use linuxdo_discourse::{DiscourseClient, parse_retry_after_secs};
 use linuxdo_media::{DiskMediaCache, MAX_CACHEABLE_MEDIA_BYTES};
 use tokio::{
     runtime::Runtime,
@@ -116,13 +116,12 @@ impl Drop for InFlightGuard {
     }
 }
 
-/// 判断响应头中是否包含 `Retry-After` 秒数。
-fn parse_retry_after_secs(headers: &[(String, String)]) -> Option<u64> {
+/// 判断响应头中是否包含 `Retry-After`（统一复用 `linuxdo_discourse::parse_retry_after_secs`）。
+fn extract_retry_after_secs(headers: &[(String, String)]) -> Option<u64> {
     headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
-        .and_then(|(_, v)| v.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
+        .and_then(|(_, v)| parse_retry_after_secs(v))
 }
 
 /// 判断目标 URI 是否指向 Discourse 主站或同根域名资源（单测保留基线校验）。
@@ -314,10 +313,11 @@ impl HttpClient for DiscourseGpuiHttpClient {
                 }
 
                 let hits_main_origin = discourse.will_media_hit_main_origin(&uri_str);
-                if hits_main_origin
-                    && (discourse.is_cf_verifying() || discourse.is_cf_or_rate_limited())
+                let media_scope = discourse.media_scope_for_url(&uri_str);
+                if (hits_main_origin && discourse.is_cf_verifying())
+                    || discourse.is_cf_or_rate_limited_for_scope(&media_scope)
                 {
-                    let _ = tx.send(Err("正在等待 Cloudflare 验证或风控退避，暂停加载主站图片".to_string()));
+                    let _ = tx.send(Err("目标站点处于 Cloudflare 验证或 429 退避期，暂停加载媒体资源".to_string()));
                     return;
                 }
 
@@ -401,16 +401,13 @@ impl HttpClient for DiscourseGpuiHttpClient {
                                 cache_for_write.put(&write_url, &mime, &write_bytes);
                             });
                         } else if status == 429 {
-                            let retry_after = parse_retry_after_secs(&headers);
+                            let retry_after = extract_retry_after_secs(&headers);
                             warn!(
                                 hits_main_origin,
                                 retry_after = ?retry_after,
                                 url = %uri_str.split('?').next().unwrap_or(&uri_str),
                                 "媒体资源请求触发 HTTP 429"
                             );
-                            if hits_main_origin {
-                                discourse.report_media_rate_limit(retry_after);
-                            }
                             record_media_cooldown(
                                 &failed_cooldown,
                                 &uri_str,
@@ -476,8 +473,8 @@ impl HttpClient for DiscourseGpuiHttpClient {
 #[cfg(test)]
 mod tests {
     use super::{
-        image_concurrency_cap, infer_cacheable_mime, is_same_site_origin,
-        should_forward_response_header,
+        extract_retry_after_secs, image_concurrency_cap, infer_cacheable_mime,
+        is_same_site_origin, should_forward_response_header,
     };
 
     #[test]
@@ -533,5 +530,13 @@ mod tests {
         assert_eq!(image_concurrency_cap(2), 2);
         assert_eq!(image_concurrency_cap(3), 2);
         assert_eq!(image_concurrency_cap(10), 2);
+        assert_eq!(
+            extract_retry_after_secs(&[("Retry-After".into(), "420".into())]),
+            Some(420)
+        );
+        assert_eq!(
+            extract_retry_after_secs(&[("retry-after".into(), "0".into())]),
+            None
+        );
     }
 }
