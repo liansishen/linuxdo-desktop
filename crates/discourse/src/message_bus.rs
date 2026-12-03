@@ -27,14 +27,16 @@ pub struct MessageBusContextSnapshot {
     pub site_origin: String,
     pub user_id: Option<u64>,
     pub session_epoch: u64,
+    pub credential_epoch: u64,
 }
 
 impl MessageBusContextSnapshot {
-    /// 判断本次轮询快照是否与当前活跃上下文完全一致（站点、用户与世代号均未漂移）。
+    /// 判断本次轮询快照是否与当前活跃上下文完全一致（站点、用户、会话世代与凭据代次均未漂移）。
     pub fn matches_current(&self, current: &Self) -> bool {
         self.site_origin == current.site_origin
             && self.user_id == current.user_id
             && self.session_epoch == current.session_epoch
+            && self.credential_epoch == current.credential_epoch
     }
 }
 
@@ -48,6 +50,13 @@ pub enum MessageBusCommand {
         user_id: Option<u64>,
         site_origin: String,
         session_epoch: u64,
+    },
+    /// 切换或续授当前登录用户会话，显式绑定来源站点、会话世代与独立的凭据代次。
+    SetUserSession {
+        user_id: Option<u64>,
+        site_origin: String,
+        session_epoch: u64,
+        credential_epoch: u64,
     },
     /// 切换当前阅读话题频道（`Some(topic_id)` 订阅 `/topic/{topic_id}`，`None` 退订）。
     SetTopic(Option<u64>),
@@ -69,6 +78,15 @@ pub enum MessageBusCommand {
         site_origin: String,
         user_id: Option<u64>,
         session_epoch: u64,
+    },
+    /// 带来源站点、用户、会话世代与凭据代次完整上下文校验地更新 MessageBus 长轮询配置（过期或旧凭据回包直接丢弃）。
+    ConfigureWithFullContext {
+        long_polling_base_url: Option<String>,
+        shared_session_key: Option<String>,
+        site_origin: String,
+        user_id: Option<u64>,
+        session_epoch: u64,
+        credential_epoch: u64,
     },
     /// 切换社区站点时清空全部订阅、轮询光标与退避状态。
     ResetForSiteSwitch,
@@ -104,6 +122,22 @@ impl MessageBusHandle {
             user_id,
             site_origin: site_origin.into(),
             session_epoch,
+        });
+    }
+
+    /// 更新当前已登录用户 ID，并原子绑定来源站点 origin、会话世代与独立的凭据代次。
+    pub fn set_user_session(
+        &self,
+        user_id: Option<u64>,
+        site_origin: impl Into<String>,
+        session_epoch: u64,
+        credential_epoch: u64,
+    ) {
+        let _ = self.cmd_tx.send(MessageBusCommand::SetUserSession {
+            user_id,
+            site_origin: site_origin.into(),
+            session_epoch,
+            credential_epoch,
         });
     }
 
@@ -158,6 +192,26 @@ impl MessageBusHandle {
             site_origin: site_origin.into(),
             user_id,
             session_epoch,
+        });
+    }
+
+    /// 带来源站点、用户、会话世代与凭据代次完整校验地同步预加载长轮询配置；若上下文或凭据代次已过期则自动忽略。
+    pub fn configure_with_full_context(
+        &self,
+        long_polling_base_url: Option<String>,
+        shared_session_key: Option<String>,
+        site_origin: impl Into<String>,
+        user_id: Option<u64>,
+        session_epoch: u64,
+        credential_epoch: u64,
+    ) {
+        let _ = self.cmd_tx.send(MessageBusCommand::ConfigureWithFullContext {
+            long_polling_base_url,
+            shared_session_key,
+            site_origin: site_origin.into(),
+            user_id,
+            session_epoch,
+            credential_epoch,
         });
     }
 
@@ -262,9 +316,11 @@ struct MessageBusRuntimeConfig {
 struct MessageBusLoopContext {
     site_origin: String,
     user_id: Option<u64>,
-    /// 工作区经 `SetUserWithEpoch` / `SwitchSiteContext` 传入的外部会话世代（默认 0，严格原样保存并透传，绝不私自修改）。
+    /// 工作区经 `SetUserWithEpoch` / `SetUserSession` / `SwitchSiteContext` 传入的外部会话世代（默认 0，严格原样保存并透传，绝不私自修改）。
     external_session_epoch: u64,
-    /// 后台轮询循环内部单调自增代次：仅用于判定轮询期间是否收到过站点/用户控制指令以拦截在途过期回包。
+    /// 同站同 UID 下独立的凭据代次（续授或重登录同号时推进，用于退役旧轮询与旧 `shared_session_key`）。
+    credential_epoch: u64,
+    /// 后台轮询循环内部单调自增代次：仅用于判定轮询期间是否收到过站点/用户/凭据控制指令以拦截在途过期回包。
     internal_poll_gen: u64,
     site_epoch: u64,
     user_epoch: u64,
@@ -278,6 +334,7 @@ impl MessageBusLoopContext {
             site_origin: normalize_site_origin(initial_origin),
             user_id: None,
             external_session_epoch: 0,
+            credential_epoch: 0,
             internal_poll_gen: 0,
             site_epoch: 0,
             user_epoch: 0,
@@ -291,6 +348,7 @@ impl MessageBusLoopContext {
             site_origin: self.site_origin.clone(),
             user_id: self.user_id,
             session_epoch: self.external_session_epoch,
+            credential_epoch: self.credential_epoch,
         }
     }
 
@@ -298,6 +356,7 @@ impl MessageBusLoopContext {
         self.site_origin == other.site_origin
             && self.user_id == other.user_id
             && self.external_session_epoch == other.external_session_epoch
+            && self.credential_epoch == other.credential_epoch
             && self.internal_poll_gen == other.internal_poll_gen
             && self.site_epoch == other.site_epoch
             && self.user_epoch == other.user_epoch
@@ -378,7 +437,8 @@ fn apply_command_internal(
 ) -> bool {
     match cmd {
         MessageBusCommand::SetUser(user_id)
-        | MessageBusCommand::SetUserWithEpoch { user_id, .. } => {
+        | MessageBusCommand::SetUserWithEpoch { user_id, .. }
+        | MessageBusCommand::SetUserSession { user_id, .. } => {
             let prev_uid = existing_notification_user_id(channels);
             if user_id.is_none() || prev_uid != user_id {
                 runtime_config.shared_session_key = None;
@@ -405,6 +465,11 @@ fn apply_command_internal(
             shared_session_key,
         }
         | MessageBusCommand::ConfigureWithContext {
+            long_polling_base_url,
+            shared_session_key,
+            ..
+        }
+        | MessageBusCommand::ConfigureWithFullContext {
             long_polling_base_url,
             shared_session_key,
             ..
@@ -488,10 +553,12 @@ fn apply_command_with_delay_and_config(
         MessageBusCommand::ResumeAfterCf => Some(RESUME_AFTER_CF_DELAY),
         MessageBusCommand::SetUser(_)
         | MessageBusCommand::SetUserWithEpoch { .. }
+        | MessageBusCommand::SetUserSession { .. }
         | MessageBusCommand::SetTopic(_)
         | MessageBusCommand::SetChatChannel(_) => Some(CHANNEL_CHANGE_DEBOUNCE),
         MessageBusCommand::Configure { .. }
         | MessageBusCommand::ConfigureWithContext { .. }
+        | MessageBusCommand::ConfigureWithFullContext { .. }
         | MessageBusCommand::SetPausedForAccountSwitch(_)
         | MessageBusCommand::Stop
         | MessageBusCommand::ResetForSiteSwitch
@@ -619,6 +686,9 @@ struct MessageBusLoopState {
     fail_count: u32,
     consecutive_404: u32,
     context: MessageBusLoopContext,
+    /// 同站同 UID 因旧凭据 401 暂退订时保留的非负可信游标 `(site_origin, user_id, {channel -> cursor})`，
+    /// 供同 UID 更新 `credential_epoch` 恢复时回填而非退回 `-1`；真正换号/登出/切站即清空。
+    suspended_trusted_cursors: Option<(String, u64, HashMap<String, i64>)>,
 }
 
 impl MessageBusLoopState {
@@ -635,6 +705,7 @@ impl MessageBusLoopState {
             fail_count: 0,
             consecutive_404: 0,
             context: MessageBusLoopContext::new(initial_origin),
+            suspended_trusted_cursors: None,
         }
     }
 
@@ -648,6 +719,7 @@ impl MessageBusLoopState {
         self.seq = 0;
         self.fail_count = 0;
         self.consecutive_404 = 0;
+        self.suspended_trusted_cursors = None;
     }
 
     fn should_suspend_account_notifications(&self) -> bool {
@@ -714,9 +786,135 @@ impl MessageBusLoopState {
             self.context.site_origin = normalized;
             self.context.site_epoch = self.context.site_epoch.wrapping_add(1);
             self.context.user_epoch = self.context.user_epoch.wrapping_add(1);
+            self.context.credential_epoch = 0;
             self.context.internal_poll_gen = self.context.internal_poll_gen.wrapping_add(1);
             self.reset_transport_state();
         }
+    }
+
+    fn apply_user_session_command(
+        &mut self,
+        user_id: Option<u64>,
+        site_origin: String,
+        session_epoch: u64,
+        credential_epoch: u64,
+    ) {
+        let next_origin = normalize_site_origin(&site_origin);
+        let origin_changed = !next_origin.is_empty() && next_origin != self.context.site_origin;
+        if origin_changed {
+            self.reset_transport_state();
+            self.context.site_origin = next_origin.clone();
+            self.context.site_epoch = self.context.site_epoch.wrapping_add(1);
+        }
+        if !next_origin.is_empty() {
+            self.context.explicit_origin_managed = true;
+            self.context.pending_origin_sync = false;
+        }
+        self.context.internal_poll_gen = self.context.internal_poll_gen.wrapping_add(1);
+
+        let identity_changed = origin_changed || user_id != self.context.user_id;
+        let epoch_changed = session_epoch != self.context.external_session_epoch
+            || credential_epoch != self.context.credential_epoch;
+        let any_changed = identity_changed || epoch_changed;
+
+        if identity_changed || user_id.is_none() {
+            self.suspended_trusted_cursors = None;
+        }
+        if user_id.is_none() || any_changed {
+            self.runtime_config.shared_session_key = None;
+            self.fail_count = 0;
+            self.consecutive_404 = 0;
+            self.wait_until = None;
+            self.context.user_id = user_id;
+            self.context.user_epoch = self.context.user_epoch.wrapping_add(1);
+        }
+        self.context.external_session_epoch = session_epoch;
+        self.context.credential_epoch = credential_epoch;
+        self.sync_awaiting_shared_session_key_on_user_change(user_id.is_none() || any_changed);
+
+        apply_command_with_delay_and_config(
+            MessageBusCommand::SetUserSession {
+                user_id,
+                site_origin: next_origin,
+                session_epoch,
+                credential_epoch,
+            },
+            &mut self.channels,
+            &mut self.paused_by_cf,
+            &mut self.stopped,
+            &mut self.wait_until,
+            &mut self.runtime_config,
+        );
+
+        // 若此前同站同 UID 因旧凭据 401 暂退订过个人频道，此处从暂存非负可信游标恢复，避免退回 -1
+        if !identity_changed
+            && let Some(uid) = user_id
+            && let Some((saved_origin, saved_uid, saved_cursors)) =
+                self.suspended_trusted_cursors.take()
+            && saved_origin == self.context.site_origin
+            && saved_uid == uid
+        {
+            for (ch, saved_cursor) in saved_cursors {
+                if saved_cursor >= 0
+                    && let Some(cur) = self.channels.get_mut(&ch)
+                    && *cur < saved_cursor
+                {
+                    *cur = saved_cursor;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_configure_with_context(
+        &mut self,
+        long_polling_base_url: Option<String>,
+        shared_session_key: Option<String>,
+        site_origin: String,
+        user_id: Option<u64>,
+        session_epoch: u64,
+        credential_epoch: u64,
+        client_origin: Option<&str>,
+    ) {
+        self.sync_origin_if_needed(client_origin);
+        let expected_ctx = MessageBusContextSnapshot {
+            site_origin: normalize_site_origin(&site_origin),
+            user_id,
+            session_epoch,
+            credential_epoch,
+        };
+        let current_ctx = self.context.snapshot();
+        if !expected_ctx.matches_current(&current_ctx) {
+            debug!(
+                config_origin = %expected_ctx.site_origin,
+                current_origin = %current_ctx.site_origin,
+                config_user_id = ?expected_ctx.user_id,
+                current_user_id = ?current_ctx.user_id,
+                config_session_epoch = expected_ctx.session_epoch,
+                current_session_epoch = current_ctx.session_epoch,
+                config_credential_epoch = expected_ctx.credential_epoch,
+                current_credential_epoch = current_ctx.credential_epoch,
+                "丢弃过期、跨上下文或旧凭据代次的 MessageBus Configure 配置回填"
+            );
+            return;
+        }
+        let was_awaiting = self.runtime_config.awaiting_shared_session_key;
+        apply_command_with_delay_and_config(
+            MessageBusCommand::ConfigureWithFullContext {
+                long_polling_base_url,
+                shared_session_key,
+                site_origin: expected_ctx.site_origin,
+                user_id,
+                session_epoch,
+                credential_epoch,
+            },
+            &mut self.channels,
+            &mut self.paused_by_cf,
+            &mut self.stopped,
+            &mut self.wait_until,
+            &mut self.runtime_config,
+        );
+        self.refresh_awaiting_shared_session_key_after_configure(was_awaiting);
     }
 
     fn dispatch_command(&mut self, cmd: MessageBusCommand, client_origin: Option<&str>) {
@@ -731,11 +929,13 @@ impl MessageBusLoopState {
                     &mut self.runtime_config,
                 );
                 self.paused_for_account_switch = false;
+                self.suspended_trusted_cursors = None;
                 self.client_id = generate_client_id();
                 self.seq = 0;
                 self.fail_count = 0;
                 self.consecutive_404 = 0;
                 self.context.user_id = None;
+                self.context.credential_epoch = 0;
                 self.context.site_epoch = self.context.site_epoch.wrapping_add(1);
                 self.context.user_epoch = self.context.user_epoch.wrapping_add(1);
                 self.context.internal_poll_gen = self.context.internal_poll_gen.wrapping_add(1);
@@ -759,6 +959,7 @@ impl MessageBusLoopState {
                     &mut self.runtime_config,
                 );
                 self.paused_for_account_switch = false;
+                self.suspended_trusted_cursors = None;
                 self.client_id = generate_client_id();
                 self.seq = 0;
                 self.fail_count = 0;
@@ -772,6 +973,7 @@ impl MessageBusLoopState {
                     self.context.pending_origin_sync = true;
                 }
                 self.context.user_id = None;
+                self.context.credential_epoch = 0;
                 self.context.site_epoch = self.context.site_epoch.wrapping_add(1);
                 self.context.user_epoch = self.context.user_epoch.wrapping_add(1);
                 self.context.internal_poll_gen = self.context.internal_poll_gen.wrapping_add(1);
@@ -782,44 +984,19 @@ impl MessageBusLoopState {
                 site_origin,
                 session_epoch,
             } => {
-                let next_origin = normalize_site_origin(&site_origin);
-                let origin_changed =
-                    !next_origin.is_empty() && next_origin != self.context.site_origin;
-                if origin_changed {
-                    self.reset_transport_state();
-                    self.context.site_origin = next_origin.clone();
-                    self.context.site_epoch = self.context.site_epoch.wrapping_add(1);
-                }
-                if !next_origin.is_empty() {
-                    self.context.explicit_origin_managed = true;
-                    self.context.pending_origin_sync = false;
-                }
-                self.context.internal_poll_gen = self.context.internal_poll_gen.wrapping_add(1);
-                let user_or_epoch_changed = origin_changed
-                    || user_id != self.context.user_id
-                    || session_epoch != self.context.external_session_epoch;
-                if user_id.is_none() || user_or_epoch_changed {
-                    self.runtime_config.shared_session_key = None;
-                }
-                if user_or_epoch_changed {
-                    self.context.user_id = user_id;
-                    self.context.user_epoch = self.context.user_epoch.wrapping_add(1);
-                }
-                self.context.external_session_epoch = session_epoch;
-                self.sync_awaiting_shared_session_key_on_user_change(
-                    user_id.is_none() || user_or_epoch_changed,
-                );
-                apply_command_with_delay_and_config(
-                    MessageBusCommand::SetUserWithEpoch {
-                        user_id,
-                        site_origin: next_origin,
-                        session_epoch,
-                    },
-                    &mut self.channels,
-                    &mut self.paused_by_cf,
-                    &mut self.stopped,
-                    &mut self.wait_until,
-                    &mut self.runtime_config,
+                self.apply_user_session_command(user_id, site_origin, session_epoch, 0);
+            }
+            MessageBusCommand::SetUserSession {
+                user_id,
+                site_origin,
+                session_epoch,
+                credential_epoch,
+            } => {
+                self.apply_user_session_command(
+                    user_id,
+                    site_origin,
+                    session_epoch,
+                    credential_epoch,
                 );
             }
             MessageBusCommand::SetUser(user_id) => {
@@ -828,6 +1005,7 @@ impl MessageBusLoopState {
                 let user_changed = user_id != self.context.user_id;
                 if user_id.is_none() || user_changed {
                     self.runtime_config.shared_session_key = None;
+                    self.suspended_trusted_cursors = None;
                 }
                 if user_changed {
                     self.context.user_id = user_id;
@@ -861,41 +1039,33 @@ impl MessageBusLoopState {
                 user_id,
                 session_epoch,
             } => {
-                self.sync_origin_if_needed(client_origin);
-                let expected_ctx = MessageBusContextSnapshot {
-                    site_origin: normalize_site_origin(&site_origin),
+                self.apply_configure_with_context(
+                    long_polling_base_url,
+                    shared_session_key,
+                    site_origin,
                     user_id,
                     session_epoch,
-                };
-                let current_ctx = self.context.snapshot();
-                if !expected_ctx.matches_current(&current_ctx) {
-                    debug!(
-                        config_origin = %expected_ctx.site_origin,
-                        current_origin = %current_ctx.site_origin,
-                        config_user_id = ?expected_ctx.user_id,
-                        current_user_id = ?current_ctx.user_id,
-                        config_session_epoch = expected_ctx.session_epoch,
-                        current_session_epoch = current_ctx.session_epoch,
-                        "丢弃过期或跨上下文的 MessageBus ConfigureWithContext 配置回填"
-                    );
-                    return;
-                }
-                let was_awaiting = self.runtime_config.awaiting_shared_session_key;
-                apply_command_with_delay_and_config(
-                    MessageBusCommand::ConfigureWithContext {
-                        long_polling_base_url,
-                        shared_session_key,
-                        site_origin: expected_ctx.site_origin,
-                        user_id,
-                        session_epoch,
-                    },
-                    &mut self.channels,
-                    &mut self.paused_by_cf,
-                    &mut self.stopped,
-                    &mut self.wait_until,
-                    &mut self.runtime_config,
+                    0,
+                    client_origin,
                 );
-                self.refresh_awaiting_shared_session_key_after_configure(was_awaiting);
+            }
+            MessageBusCommand::ConfigureWithFullContext {
+                long_polling_base_url,
+                shared_session_key,
+                site_origin,
+                user_id,
+                session_epoch,
+                credential_epoch,
+            } => {
+                self.apply_configure_with_context(
+                    long_polling_base_url,
+                    shared_session_key,
+                    site_origin,
+                    user_id,
+                    session_epoch,
+                    credential_epoch,
+                    client_origin,
+                );
             }
             MessageBusCommand::Configure {
                 long_polling_base_url,
@@ -983,6 +1153,20 @@ impl MessageBusLoopState {
             }
             Err(DiscourseError::Unauthorized) => {
                 if !self.should_suspend_account_notifications() {
+                    if let Some(uid) = self.context.user_id {
+                        let saved: HashMap<String, i64> = self
+                            .channels
+                            .iter()
+                            .filter(|(ch, cursor)| {
+                                is_account_notification_channel(ch) && **cursor >= 0
+                            })
+                            .map(|(ch, cursor)| (ch.clone(), *cursor))
+                            .collect();
+                        if !saved.is_empty() {
+                            self.suspended_trusted_cursors =
+                                Some((self.context.site_origin.clone(), uid, saved));
+                        }
+                    }
                     debug!("MessageBus 收到 401，已移除通知频道订阅");
                     self.channels.retain(|ch, _| !is_account_notification_channel(ch));
                 } else {
@@ -1493,21 +1677,25 @@ mod tests {
             site_origin: "https://idcflare.com".to_string(),
             user_id: Some(42),
             session_epoch: 2,
+            credential_epoch: 0,
         };
         let stale_site = MessageBusContextSnapshot {
             site_origin: "https://linux.do".to_string(),
             user_id: Some(42),
             session_epoch: 2,
+            credential_epoch: 0,
         };
         let stale_user = MessageBusContextSnapshot {
             site_origin: "https://idcflare.com".to_string(),
             user_id: Some(84),
             session_epoch: 2,
+            credential_epoch: 0,
         };
         let stale_epoch = MessageBusContextSnapshot {
             site_origin: "https://idcflare.com".to_string(),
             user_id: Some(42),
             session_epoch: 1,
+            credential_epoch: 0,
         };
 
         let sample_events = vec![
@@ -2877,6 +3065,412 @@ mod tests {
                 last_req.body.contains("%2Fnotification-alert%2F88=-1")
                     || last_req.body.contains("/notification-alert/88=-1"),
                 "等待期间未推进匿名游标，恢复后应仍以 -1 起始: {}",
+                last_req.body
+            );
+
+            handle.stop();
+            poll_srv.abort();
+            main_srv.abort();
+        });
+    }
+
+    #[test]
+    fn same_uid_credential_epoch_update_retires_old_polls_and_keys_while_preserving_trusted_cursors()
+    {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (event_tx, mut event_rx) = futures_mpsc::unbounded();
+            let mut state = MessageBusLoopState::new(
+                "ffffffffffffffffffffffffffffffff".to_string(),
+                "https://linux.do",
+            );
+
+            // 1. 登录 UID=42 (session_epoch=1, credential_epoch=1) 并配置跨域键 key-cred-1
+            state.dispatch_command(
+                MessageBusCommand::SetUserSession {
+                    user_id: Some(42),
+                    site_origin: "https://linux.do".to_string(),
+                    session_epoch: 1,
+                    credential_epoch: 1,
+                },
+                Some("https://linux.do"),
+            );
+            state.dispatch_command(
+                MessageBusCommand::ConfigureWithFullContext {
+                    long_polling_base_url: Some("https://poll.linux.do".to_string()),
+                    shared_session_key: Some("key-cred-1".to_string()),
+                    site_origin: "https://linux.do".to_string(),
+                    user_id: Some(42),
+                    session_epoch: 1,
+                    credential_epoch: 1,
+                },
+                Some("https://linux.do"),
+            );
+            assert!(!state.runtime_config.awaiting_shared_session_key);
+
+            // 推进同 UID 个人通知游标到非负可信位点 150 / 42
+            let ctx_cred_1 = state.context.clone();
+            let _ = state.process_poll_outcome_if_current(
+                Ok(vec![
+                    MessageBusEvent {
+                        channel: "/notification/42".to_string(),
+                        message_id: 150,
+                        data: serde_json::json!({"unread_notifications": 1}),
+                        ..Default::default()
+                    },
+                    MessageBusEvent {
+                        channel: "/notification-alert/42".to_string(),
+                        message_id: 42,
+                        data: serde_json::json!({"topic_id": 11, "post_number": 2}),
+                        ..Default::default()
+                    },
+                ]),
+                &ctx_cred_1,
+                &event_tx,
+            );
+            assert_eq!(state.channels.get("/notification/42"), Some(&150));
+            assert_eq!(state.channels.get("/notification-alert/42"), Some(&42));
+            while event_rx.try_recv().is_ok() {}
+
+            // 模拟旧凭据失效期间曾触发过 404 冷却与 401 退订
+            state.consecutive_404 = 2;
+            state.fail_count = 3;
+            state.wait_until = Some(tokio::time::Instant::now() + Duration::from_secs(1800));
+            let _ = state.process_poll_outcome_if_current(
+                Err(DiscourseError::Unauthorized),
+                &ctx_cred_1,
+                &event_tx,
+            );
+            assert!(!state.channels.contains_key("/notification/42"));
+
+            // 2. 同站同 UID 续授新凭据（session_epoch 保持 1 不变，credential_epoch 推进为 2）
+            state.dispatch_command(
+                MessageBusCommand::SetUserSession {
+                    user_id: Some(42),
+                    site_origin: "https://linux.do".to_string(),
+                    session_epoch: 1,
+                    credential_epoch: 2,
+                },
+                Some("https://linux.do"),
+            );
+            assert_eq!(state.context.credential_epoch, 2);
+            assert!(state.context.internal_poll_gen > ctx_cred_1.internal_poll_gen);
+            assert_eq!(state.runtime_config.shared_session_key, None);
+            assert!(state.runtime_config.awaiting_shared_session_key);
+            assert_eq!(state.fail_count, 0);
+            assert_eq!(state.consecutive_404, 0);
+            assert!(
+                state
+                    .wait_until
+                    .is_none_or(|t| t <= tokio::time::Instant::now() + Duration::from_secs(2))
+            );
+            // 同 UID 非负可信游标完整保留，绝不跌回 -1
+            assert_eq!(state.channels.get("/notification/42"), Some(&150));
+            assert_eq!(state.channels.get("/notification-alert/42"), Some(&42));
+            assert!(
+                !state
+                    .active_poll_channels()
+                    .iter()
+                    .any(|(ch, _)| is_account_notification_channel(ch))
+            );
+
+            // 3. 旧凭据代次 (credential_epoch=1) 遗留的轮询结果与旧配置回包必须全部被拦截
+            let stale_poll = state.process_poll_outcome_if_current(
+                Ok(vec![MessageBusEvent {
+                    channel: "/notification-alert/42".to_string(),
+                    message_id: 999,
+                    data: serde_json::json!({"topic_id": 99}),
+                    ..Default::default()
+                }]),
+                &ctx_cred_1,
+                &event_tx,
+            );
+            assert!(stale_poll.is_none());
+            assert!(event_rx.try_recv().is_err());
+            assert_eq!(state.channels.get("/notification-alert/42"), Some(&42));
+
+            state.dispatch_command(
+                MessageBusCommand::ConfigureWithFullContext {
+                    long_polling_base_url: Some("https://poll.linux.do".to_string()),
+                    shared_session_key: Some("key-cred-1-late".to_string()),
+                    site_origin: "https://linux.do".to_string(),
+                    user_id: Some(42),
+                    session_epoch: 1,
+                    credential_epoch: 1,
+                },
+                Some("https://linux.do"),
+            );
+            assert_eq!(state.runtime_config.shared_session_key, None);
+            assert!(state.runtime_config.awaiting_shared_session_key);
+
+            // 未带 credential_epoch 的旧式 ConfigureWithContext（隐含 0）也必须被拒
+            state.dispatch_command(
+                MessageBusCommand::ConfigureWithContext {
+                    long_polling_base_url: Some("https://poll.linux.do".to_string()),
+                    shared_session_key: Some("key-legacy-0".to_string()),
+                    site_origin: "https://linux.do".to_string(),
+                    user_id: Some(42),
+                    session_epoch: 1,
+                },
+                Some("https://linux.do"),
+            );
+            assert_eq!(state.runtime_config.shared_session_key, None);
+            assert!(state.runtime_config.awaiting_shared_session_key);
+
+            // 4. 同 UID 新凭据代次 (credential_epoch=2) 的配置到达后立即恢复，并保留原游标 150 / 42
+            state.dispatch_command(
+                MessageBusCommand::ConfigureWithFullContext {
+                    long_polling_base_url: Some("https://poll.linux.do".to_string()),
+                    shared_session_key: Some("key-cred-2".to_string()),
+                    site_origin: "https://linux.do".to_string(),
+                    user_id: Some(42),
+                    session_epoch: 1,
+                    credential_epoch: 2,
+                },
+                Some("https://linux.do"),
+            );
+            assert!(!state.runtime_config.awaiting_shared_session_key);
+            assert_eq!(
+                state.runtime_config.shared_session_key.as_deref(),
+                Some("key-cred-2")
+            );
+            let active_resumed: HashMap<String, i64> =
+                state.active_poll_channels().into_iter().collect();
+            assert_eq!(active_resumed.get("/notification/42"), Some(&150));
+            assert_eq!(active_resumed.get("/notification-alert/42"), Some(&42));
+
+            // 再次同 UID 直接更新 credential_epoch=3（未经过 401）：同样清键等待并保留既有游标
+            state.dispatch_command(
+                MessageBusCommand::SetUserSession {
+                    user_id: Some(42),
+                    site_origin: "https://linux.do".to_string(),
+                    session_epoch: 1,
+                    credential_epoch: 3,
+                },
+                Some("https://linux.do"),
+            );
+            assert_eq!(state.runtime_config.shared_session_key, None);
+            assert!(state.runtime_config.awaiting_shared_session_key);
+            assert_eq!(state.channels.get("/notification/42"), Some(&150));
+            assert_eq!(state.channels.get("/notification-alert/42"), Some(&42));
+
+            // 5. 真正换人（UID=88）时按正常新身份重置频道游标为 -1
+            state.dispatch_command(
+                MessageBusCommand::SetUserSession {
+                    user_id: Some(88),
+                    site_origin: "https://linux.do".to_string(),
+                    session_epoch: 2,
+                    credential_epoch: 1,
+                },
+                Some("https://linux.do"),
+            );
+            assert_eq!(state.channels.get("/notification/42"), None);
+            assert_eq!(state.channels.get("/notification/88"), Some(&-1));
+            assert_eq!(state.channels.get("/notification-alert/88"), Some(&-1));
+        });
+    }
+
+    #[test]
+    fn spawn_message_bus_same_uid_credential_epoch_update_resumes_from_preserved_cursor() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU8, Ordering},
+        };
+        use futures::StreamExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Debug, Clone)]
+        struct RecordedCrossReq {
+            headers_lower: String,
+            body: String,
+        }
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let main_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let main_port = main_listener.local_addr().unwrap().port();
+            let poll_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let poll_port = poll_listener.local_addr().unwrap().port();
+
+            let main_origin = format!("http://127.0.0.1:{main_port}");
+            let poll_origin = format!("http://localhost:{poll_port}");
+
+            let recorded = Arc::new(std::sync::Mutex::new(Vec::<RecordedCrossReq>::new()));
+            let recorded_c = Arc::clone(&recorded);
+            let phase = Arc::new(AtomicU8::new(0));
+            let phase_c = Arc::clone(&phase);
+
+            let (cred1_done_tx, cred1_done_rx) = tokio::sync::oneshot::channel::<()>();
+            let cred1_done_tx = Arc::new(std::sync::Mutex::new(Some(cred1_done_tx)));
+            let (cred2_done_tx, cred2_done_rx) = tokio::sync::oneshot::channel::<()>();
+            let cred2_done_tx = Arc::new(std::sync::Mutex::new(Some(cred2_done_tx)));
+
+            let poll_srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = poll_listener.accept().await else {
+                        break;
+                    };
+                    let rec = Arc::clone(&recorded_c);
+                    let ph = phase_c.load(Ordering::SeqCst);
+                    let c1_tx = Arc::clone(&cred1_done_tx);
+                    let c2_tx = Arc::clone(&cred2_done_tx);
+
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let mut expected_total: Option<usize> = None;
+                        loop {
+                            let n = stream.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if expected_total.is_none()
+                                && let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]);
+                                let content_len = hdr_str
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (k, v) = line.split_once(':')?;
+                                        k.trim()
+                                            .eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                expected_total = Some(hdr_end + 4 + content_len);
+                            }
+                            if let Some(total) = expected_total
+                                && buf.len() >= total
+                            {
+                                break;
+                            }
+                        }
+                        let raw_req = String::from_utf8_lossy(&buf).to_string();
+                        let (hdr_part, body_part) =
+                            raw_req.split_once("\r\n\r\n").unwrap_or((&raw_req, ""));
+                        let hdr_lower = hdr_part.to_ascii_lowercase();
+                        if let Ok(mut g) = rec.lock() {
+                            g.push(RecordedCrossReq {
+                                headers_lower: hdr_lower.clone(),
+                                body: body_part.to_string(),
+                            });
+                        }
+
+                        let body = if ph == 0 {
+                            if let Ok(mut g) = c1_tx.lock()
+                                && let Some(tx) = g.take()
+                            {
+                                let _ = tx.send(());
+                            }
+                            r#"[{"channel":"/notification-alert/42","message_id":30,"data":{"topic_id":500,"post_number":1}}]"#
+                        } else if hdr_lower.contains("x-shared-session-key: key_cred_2") {
+                            if let Ok(mut g) = c2_tx.lock()
+                                && let Some(tx) = g.take()
+                            {
+                                let _ = tx.send(());
+                            }
+                            r#"[{"channel":"/notification-alert/42","message_id":31,"data":{"topic_id":500,"post_number":2}}]"#
+                        } else {
+                            r#"[]"#
+                        };
+                        let raw = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(raw.as_bytes()).await;
+                    });
+                }
+            });
+
+            let main_srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = main_listener.accept().await else {
+                        break;
+                    };
+                    let _ = stream.shutdown().await;
+                }
+            });
+
+            let client = DiscourseClient::new(&main_origin).unwrap();
+            let (handle, mut event_rx) = spawn_message_bus(&rt, client);
+
+            // 1. 凭据代次 1：收到 message_id=30，建立同 UID 可信游标
+            handle.set_user_session(Some(42), &main_origin, 1, 1);
+            handle.configure_with_full_context(
+                Some(poll_origin.clone()),
+                Some("key_cred_1".to_string()),
+                &main_origin,
+                Some(42),
+                1,
+                1,
+            );
+            tokio::time::timeout(Duration::from_secs(5), cred1_done_rx)
+                .await
+                .expect("凭据代次 1 应发起轮询")
+                .unwrap();
+            let ev1 = tokio::time::timeout(Duration::from_secs(5), event_rx.next())
+                .await
+                .expect("应收到凭据代次 1 事件")
+                .unwrap();
+            assert_eq!(ev1.message_id, 30);
+
+            // 2. 同 UID 更新 credential_epoch=2（session_epoch 仍为 1）：清旧键、暂停个人频道，拒绝旧配置
+            phase.store(1, Ordering::SeqCst);
+            let count_before_switch = recorded.lock().unwrap().len();
+            handle.set_user_session(Some(42), &main_origin, 1, 2);
+            handle.configure_with_full_context(
+                Some(poll_origin.clone()),
+                Some("key_cred_1_late".to_string()),
+                &main_origin,
+                Some(42),
+                1,
+                1,
+            );
+
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            {
+                let reqs = recorded.lock().unwrap();
+                assert_eq!(
+                    reqs.len(),
+                    count_before_switch,
+                    "新凭据代次 shared_session_key 就绪前绝不得以旧键或匿名发起个人频道轮询: {reqs:?}"
+                );
+            }
+
+            // 3. 收到匹配 credential_epoch=2 的新配置后立即恢复，且请求体携带原可信游标 30 而非 -1
+            handle.configure_with_full_context(
+                Some(poll_origin),
+                Some("key_cred_2".to_string()),
+                &main_origin,
+                Some(42),
+                1,
+                2,
+            );
+            tokio::time::timeout(Duration::from_secs(5), cred2_done_rx)
+                .await
+                .expect("收到凭据代次 2 新配置后应立即恢复轮询")
+                .unwrap();
+            let ev2 = tokio::time::timeout(Duration::from_secs(5), event_rx.next())
+                .await
+                .expect("应收到凭据代次 2 新提醒")
+                .unwrap();
+            assert_eq!(ev2.message_id, 31);
+            assert_eq!(ev2.user_id, Some(42));
+            assert_eq!(ev2.session_epoch, 1);
+
+            let last_req = recorded.lock().unwrap().last().cloned().unwrap();
+            assert!(
+                last_req.headers_lower.contains("x-shared-session-key: key_cred_2"),
+                "恢复后应携带新凭据键 key_cred_2: {}",
+                last_req.headers_lower
+            );
+            assert!(
+                last_req.body.contains("%2Fnotification-alert%2F42=30")
+                    || last_req.body.contains("/notification-alert/42=30"),
+                "同 UID 更新 credential_epoch 后恢复轮询必须保留原可信游标 30，绝不重置为 -1: {}",
                 last_req.body
             );
 

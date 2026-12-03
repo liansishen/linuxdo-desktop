@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, RwLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -53,7 +53,6 @@ pub struct SharedCookieStore {
     auth_version: AtomicU64,
     eco_version: AtomicU64,
     seq_counter: Arc<AtomicU64>,
-    recorded_mutations: Option<Mutex<Vec<SequencedCookieMutation>>>,
 }
 
 impl Default for SharedCookieStore {
@@ -69,12 +68,11 @@ impl SharedCookieStore {
             auth_version: AtomicU64::new(0),
             eco_version: AtomicU64::new(0),
             seq_counter: Arc::new(AtomicU64::new(1)),
-            recorded_mutations: None,
         }
     }
 
     /// 从已有 Cookie 列表创建独立隔离快照存储器（不与主存储共享提交序列，绝不回写主存储）。
-    pub(crate) fn from_snapshot(cookies: Vec<StoredCookie>, record_mutations: bool) -> Self {
+    pub(crate) fn from_snapshot(cookies: Vec<StoredCookie>) -> Self {
         Self {
             state: RwLock::new(CookieStoreState {
                 cookies,
@@ -84,7 +82,6 @@ impl SharedCookieStore {
             auth_version: AtomicU64::new(0),
             eco_version: AtomicU64::new(0),
             seq_counter: Arc::new(AtomicU64::new(1)),
-            recorded_mutations: record_mutations.then(|| Mutex::new(Vec::new())),
         }
     }
 
@@ -102,7 +99,6 @@ impl SharedCookieStore {
             auth_version: AtomicU64::new(0),
             eco_version: AtomicU64::new(0),
             seq_counter,
-            recorded_mutations: Some(Mutex::new(Vec::new())),
         }
     }
 
@@ -124,17 +120,6 @@ impl SharedCookieStore {
     /// 分配单调递增因果序号（从 1 开始）。
     pub(crate) fn allocate_seq(&self) -> u64 {
         self.seq_counter.fetch_add(1, Ordering::SeqCst)
-    }
-
-    /// 取出当前作用域期间已捕获并带因果序号的 `Set-Cookie` 变更列表。
-    pub(crate) fn take_recorded_mutations(&self) -> Vec<SequencedCookieMutation> {
-        let Some(ref lock) = self.recorded_mutations else {
-            return Vec::new();
-        };
-        match lock.lock() {
-            Ok(mut guard) => std::mem::take(&mut *guard),
-            Err(_) => Vec::new(),
-        }
     }
 
     /// 仅当某变更的因果序号严格更新于目标键最新序号（且大于整库重置基线）时才应用到本存储，防止逆序覆写。
@@ -392,12 +377,28 @@ impl SharedCookieStore {
             .unwrap_or(false)
     }
 
+    pub(crate) fn set_cookies_with_seq_and_mutations(
+        &self,
+        cookie_headers: &mut dyn Iterator<Item = &HeaderValue>,
+        uri: &Uri,
+        collect_mutations: bool,
+    ) -> (u64, Vec<SequencedCookieMutation>) {
+        self.set_cookies_at_with_seq_and_mutations(
+            cookie_headers,
+            uri,
+            Utc::now().timestamp(),
+            collect_mutations,
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_cookies_with_seq(
         &self,
         cookie_headers: &mut dyn Iterator<Item = &HeaderValue>,
         uri: &Uri,
     ) -> u64 {
-        self.set_cookies_at_with_seq(cookie_headers, uri, Utc::now().timestamp())
+        self.set_cookies_with_seq_and_mutations(cookie_headers, uri, false)
+            .0
     }
 
     pub(crate) fn set_cookies_at(
@@ -406,17 +407,18 @@ impl SharedCookieStore {
         uri: &Uri,
         now_unix: i64,
     ) {
-        let _ = self.set_cookies_at_with_seq(cookie_headers, uri, now_unix);
+        let _ = self.set_cookies_at_with_seq_and_mutations(cookie_headers, uri, now_unix, false);
     }
 
-    pub(crate) fn set_cookies_at_with_seq(
+    pub(crate) fn set_cookies_at_with_seq_and_mutations(
         &self,
         cookie_headers: &mut dyn Iterator<Item = &HeaderValue>,
         uri: &Uri,
         now_unix: i64,
-    ) -> u64 {
+        collect_mutations: bool,
+    ) -> (u64, Vec<SequencedCookieMutation>) {
         let Some(host) = uri.host() else {
-            return 0;
+            return (0, Vec::new());
         };
         let mut auth_changed = false;
         let mut eco_changed = false;
@@ -424,7 +426,7 @@ impl SharedCookieStore {
         let mut recorded = Vec::new();
         {
             let Ok(mut guard) = self.state.write() else {
-                return 0;
+                return (0, Vec::new());
             };
 
             for header_val in cookie_headers {
@@ -454,16 +456,10 @@ impl SharedCookieStore {
                 auth_changed |= a;
                 eco_changed |= e;
                 max_seq = max_seq.max(seq);
-                if self.recorded_mutations.is_some() {
+                if collect_mutations {
                     recorded.push(SequencedCookieMutation { seq, mutation });
                 }
             }
-        }
-        if !recorded.is_empty()
-            && let Some(ref rec_lock) = self.recorded_mutations
-            && let Ok(mut rec_guard) = rec_lock.lock()
-        {
-            rec_guard.extend(recorded);
         }
         if auth_changed {
             self.auth_version.fetch_add(1, Ordering::Relaxed);
@@ -471,7 +467,7 @@ impl SharedCookieStore {
         if eco_changed {
             self.eco_version.fetch_add(1, Ordering::Relaxed);
         }
-        max_seq
+        (max_seq, recorded)
     }
 
     pub(crate) fn cookies_at(&self, uri: &Uri, version: Version, now_unix: i64) -> Cookies {
@@ -1037,9 +1033,9 @@ mod tests {
 
         // 写作用域快照先收到旧响应头（seq 较小），主存储随后收到更新响应头（seq 较大）
         let old_h = HeaderValue::from_static("_t=tok_old; Path=/; HttpOnly; Secure");
-        let old_seq = snap.set_cookies_with_seq(&mut [old_h].iter(), &url);
+        let (old_seq, stale_mutations) =
+            snap.set_cookies_with_seq_and_mutations(&mut [old_h].iter(), &url, true);
         assert!(old_seq > 0);
-        let stale_mutations = snap.take_recorded_mutations();
 
         let new_h = HeaderValue::from_static("_t=tok_new; Path=/; HttpOnly; Secure");
         let new_seq = main.set_cookies_with_seq(&mut [new_h].iter(), &url);
@@ -1061,8 +1057,8 @@ mod tests {
             Arc::clone(main.seq_counter()),
         );
         let stale_set = HeaderValue::from_static("_t=tok_resurrect; Path=/; HttpOnly; Secure");
-        old_snap_2.set_cookies_with_seq(&mut [stale_set].iter(), &url);
-        let resurrect_mutations = old_snap_2.take_recorded_mutations();
+        let (_, resurrect_mutations) =
+            old_snap_2.set_cookies_with_seq_and_mutations(&mut [stale_set].iter(), &url, true);
 
         let del_h = HeaderValue::from_static("_t=; Max-Age=0; Path=/");
         main.set_cookies(&mut [del_h].iter(), &url);
@@ -1076,8 +1072,8 @@ mod tests {
             Arc::clone(main.seq_counter()),
         );
         let pre_reset_h = HeaderValue::from_static("_t=tok_pre_reset; Path=/; HttpOnly; Secure");
-        pre_reset_snap.set_cookies_with_seq(&mut [pre_reset_h].iter(), &url);
-        let pre_reset_mutations = pre_reset_snap.take_recorded_mutations();
+        let (_, pre_reset_mutations) =
+            pre_reset_snap.set_cookies_with_seq_and_mutations(&mut [pre_reset_h].iter(), &url, true);
 
         main.replace_all(vec![StoredCookie {
             name: "_t".to_string(),
@@ -1110,7 +1106,7 @@ mod tests {
         assert!(main_next > 25);
         assert_eq!(main_keys, 1);
 
-        let isolated = SharedCookieStore::from_snapshot(main.export_all(), false);
+        let isolated = SharedCookieStore::from_snapshot(main.export_all());
         assert_eq!(isolated.seq_watermarks(), (1, 0, 0));
 
         let rotated = HeaderValue::from_static("_t=tok_isolated_new; Path=/; HttpOnly; Secure");

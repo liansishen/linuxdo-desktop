@@ -49,7 +49,7 @@ use crate::{
         parse_user_summary_json,
     },
     cf::is_cf_challenge,
-    cookie_store::SharedCookieStore,
+    cookie_store::{SequencedCookieMutation, SharedCookieStore},
     error::DiscourseError,
     scheduler::{
         RateLimitConfig, RateLimitScope, RequestPriority, RequestScheduler, SchedulerPermit,
@@ -65,9 +65,16 @@ const BROWSER_ACCEPT_ENCODING: &str = "gzip, deflate, br, zstd";
 const CSRF_FAILURE_COOLDOWN: Duration = Duration::from_secs(15);
 const WRITE_REQUEST_TIMEOUT: Duration = Duration::from_secs(75);
 
+#[derive(Clone)]
+struct WriteSyncCommitTarget {
+    inner: Arc<ClientInner>,
+    sync_ctx: WriteSyncContext,
+}
+
 struct CookieScopeContext {
     store: Arc<SharedCookieStore>,
     last_header_seq: Arc<AtomicU64>,
+    write_sync_target: Option<WriteSyncCommitTarget>,
 }
 
 tokio::task_local! {
@@ -80,12 +87,25 @@ struct RoutingCookieStore {
 
 impl wreq::cookie::CookieStore for RoutingCookieStore {
     fn set_cookies(&self, cookie_headers: &mut dyn Iterator<Item = &HeaderValue>, uri: &Uri) {
-        if let Ok((store, last_seq)) = COOKIE_STORE_OVERRIDE
-            .try_with(|ctx| (Arc::clone(&ctx.store), Arc::clone(&ctx.last_header_seq)))
-        {
-            let max_seq = store.set_cookies_with_seq(cookie_headers, uri);
+        if let Ok((store, last_seq, write_sync_target)) = COOKIE_STORE_OVERRIDE.try_with(|ctx| {
+            (
+                Arc::clone(&ctx.store),
+                Arc::clone(&ctx.last_header_seq),
+                ctx.write_sync_target.clone(),
+            )
+        }) {
+            let (max_seq, mutations) = store.set_cookies_with_seq_and_mutations(
+                cookie_headers,
+                uri,
+                write_sync_target.is_some(),
+            );
             if max_seq > 0 {
-                last_seq.store(max_seq, Ordering::SeqCst);
+                last_seq.fetch_max(max_seq, Ordering::SeqCst);
+            }
+            if !mutations.is_empty()
+                && let Some(target) = write_sync_target
+            {
+                commit_write_scope_mutations_to_main(&target.inner, &target.sync_ctx, &mutations);
             }
         } else {
             self.default_store.set_cookies(cookie_headers, uri);
@@ -628,10 +648,7 @@ impl DiscourseClient {
         gen_guard: &u64,
         sync_ctx: &WriteSyncContext,
     ) -> bool {
-        *gen_guard == sync_ctx.expected_gen
-            && self.inner.active_session_epoch.load(Ordering::SeqCst)
-                == sync_ctx.expected_session_epoch
-            && self.scheduler_main_base_url() == sync_ctx.expected_origin
+        write_sync_matches_inner_locked(&self.inner, gen_guard, sync_ctx)
     }
 
     fn capture_direct_sync_context(&self) -> Option<WriteSyncContext> {
@@ -644,25 +661,6 @@ impl DiscourseClient {
             expected_session_epoch: self.inner.active_session_epoch.load(Ordering::SeqCst),
             expected_origin: self.current_origin(),
         })
-    }
-
-    fn sync_write_scope_headers_to_main(&self) {
-        let Some(sync_ctx) = self.write_sync_context() else {
-            return;
-        };
-        let mutations = self.cookie_store().take_recorded_mutations();
-        if mutations.is_empty() {
-            return;
-        }
-        let Ok(gen_guard) = self.inner.session_mutation_lock.lock() else {
-            return;
-        };
-        if !self.write_sync_matches_main_locked(&gen_guard, sync_ctx) {
-            return;
-        }
-        self.inner
-            .cookie_store
-            .apply_sequenced_mutations_if_newer(&mutations);
     }
 
     fn commit_main_csrf_under_lock(
@@ -793,9 +791,14 @@ impl DiscourseClient {
         builder: wreq::RequestBuilder,
         last_header_seq: Arc<AtomicU64>,
     ) -> Result<wreq::Response, wreq::Error> {
+        let write_sync_target = self.write_sync_context().map(|sync_ctx| WriteSyncCommitTarget {
+            inner: Arc::clone(&self.inner),
+            sync_ctx: sync_ctx.clone(),
+        });
         let ctx = CookieScopeContext {
             store: Arc::clone(self.cookie_store()),
             last_header_seq,
+            write_sync_target,
         };
         COOKIE_STORE_OVERRIDE.scope(ctx, builder.send()).await
     }
@@ -1080,7 +1083,6 @@ impl DiscourseClient {
                 (
                     Arc::new(SharedCookieStore::from_snapshot(
                         pinned.cookie_store.export_all(),
-                        false,
                     )),
                     CsrfTokenState {
                         token: csrf_raw.token,
@@ -1140,7 +1142,7 @@ impl DiscourseClient {
         } else {
             // 独立序列源的隔离仓只继承 Cookie 与令牌字符串，本地 CSRF 水位归零从 0 起步。
             (
-                Arc::new(SharedCookieStore::from_snapshot(cookies, false)),
+                Arc::new(SharedCookieStore::from_snapshot(cookies)),
                 CsrfTokenState {
                     token: csrf_raw.token,
                     seq: 0,
@@ -4358,7 +4360,6 @@ impl DiscourseClient {
         {
             Ok(resp) => resp,
             Err(err) => {
-                let _ = self.cookie_store().take_recorded_mutations();
                 let mapped = map_wreq_send_error(err);
                 error!(
                     method = %method,
@@ -4371,13 +4372,12 @@ impl DiscourseClient {
             }
         };
 
-        // 在刚收到响应头（读取响应正文前）立即分配/锚定因果序号，并按主会话代次同步提交写作用域的 Set-Cookie，
-        // 避免延迟至 Drop 时被迟到响应逆序覆盖。
+        // 响应头已在 `RoutingCookieStore::set_cookies` 中当场按单请求局部提取并原子同步回主存储；
+        // 此处锚定用于后续 CSRF 提交校验的因果序号。
         let mut response_seq = header_seq.load(Ordering::SeqCst);
         if response_seq == 0 {
             response_seq = self.cookie_store().allocate_seq();
         }
-        self.sync_write_scope_headers_to_main();
 
         let final_url = resp.uri().to_string();
         let safe_url = sanitize_url_for_log(&final_url);
@@ -4968,6 +4968,40 @@ impl<'a> PinnedWriteScope<'a> {
     fn client(&self) -> &DiscourseClient {
         self.client.as_ref()
     }
+}
+
+fn write_sync_matches_inner_locked(
+    inner: &ClientInner,
+    gen_guard: &u64,
+    sync_ctx: &WriteSyncContext,
+) -> bool {
+    let current_origin = inner
+        .base_url
+        .read()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+    *gen_guard == sync_ctx.expected_gen
+        && inner.active_session_epoch.load(Ordering::SeqCst) == sync_ctx.expected_session_epoch
+        && current_origin == sync_ctx.expected_origin
+}
+
+fn commit_write_scope_mutations_to_main(
+    inner: &ClientInner,
+    sync_ctx: &WriteSyncContext,
+    mutations: &[SequencedCookieMutation],
+) {
+    if mutations.is_empty() {
+        return;
+    }
+    let Ok(gen_guard) = inner.session_mutation_lock.lock() else {
+        return;
+    };
+    if !write_sync_matches_inner_locked(inner, &gen_guard, sync_ctx) {
+        return;
+    }
+    inner
+        .cookie_store
+        .apply_sequenced_mutations_if_newer(mutations);
 }
 
 fn is_write_method(method: &Method) -> bool {
@@ -8104,6 +8138,351 @@ mod tests {
             write_b_site.refresh_csrf_token().await.unwrap();
             assert_eq!(client.current_origin(), other_site);
             assert_eq!(client.export_session(&None).csrf_token, None);
+
+            srv.abort();
+        });
+    }
+
+    #[test]
+    fn mock_http_parallel_pinned_write_requests_preserve_cookie_renewal_when_peer_fails() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let base = format!("http://127.0.0.1:{port}");
+
+            let (a_headers_sent_tx, a_headers_sent_rx) = tokio::sync::oneshot::channel::<()>();
+            let (release_a_body_tx, release_a_body_rx) = tokio::sync::oneshot::channel::<()>();
+            let a_headers_sent_tx = Arc::new(Mutex::new(Some(a_headers_sent_tx)));
+            let release_a_body_rx = Arc::new(tokio::sync::Mutex::new(Some(release_a_body_rx)));
+
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let a_hdr_tx = Arc::clone(&a_headers_sent_tx);
+                    let a_body_rx = Arc::clone(&release_a_body_rx);
+
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let mut expected_total: Option<usize> = None;
+                        loop {
+                            let n = stream.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if expected_total.is_none()
+                                && let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]);
+                                let content_len = hdr_str
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (k, v) = line.split_once(':')?;
+                                        k.trim()
+                                            .eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                expected_total = Some(hdr_end + 4 + content_len);
+                            }
+                            if let Some(total) = expected_total
+                                && buf.len() >= total
+                            {
+                                break;
+                            }
+                        }
+                        let raw_req = String::from_utf8_lossy(&buf).to_string();
+                        let req_line = raw_req.lines().next().unwrap_or("");
+                        if req_line.starts_with("PUT /notifications/mark-read") {
+                            // 请求 A：先仅写出含 _t_new 轮换的响应头，暂缓写出响应体，等待并行请求 B 失败后再放行
+                            let head = "HTTP/1.1 200 OK\r\nSet-Cookie: _t=tok_parallel_a_new; Path=/; HttpOnly\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(head.as_bytes()).await;
+                            let _ = stream.flush().await;
+                            if let Ok(mut g) = a_hdr_tx.lock()
+                                && let Some(tx) = g.take()
+                            {
+                                let _ = tx.send(());
+                            }
+                            let rx = a_body_rx.lock().await.take();
+                            if let Some(rx) = rx {
+                                let _ = rx.await;
+                            }
+                            let _ = stream.write_all(b"{}").await;
+                            let _ = stream.flush().await;
+                        } else if req_line.starts_with("POST /topics/timings") {
+                            // 请求 B：直接断开 TCP 模拟网络失败
+                            drop(stream);
+                        }
+                    });
+                }
+            });
+
+            let client = DiscourseClient::new(&base).unwrap();
+            client.apply_session(&PersistedSession {
+                site_origin: base.clone(),
+                username: Some("alice".to_string()),
+                user_agent: DEFAULT_USER_AGENT.to_string(),
+                csrf_token: Some("csrf-init".to_string()),
+                accept_language: None,
+                cookies: vec![StoredCookie {
+                    name: "_t".to_string(),
+                    value: "tok_init".to_string(),
+                    domain: "127.0.0.1".to_string(),
+                    path: "/".to_string(),
+                    secure: false,
+                    http_only: true,
+                    expires_at_unix: None,
+                }],
+            });
+
+            let epoch = client.active_session_epoch();
+            let auth_ver_before = client.auth_cookie_version();
+            // 两条并发冻结写请求共享同一写客户端（同一隔离仓）
+            let shared_pinned_write = client.pinned_write_client_for_session(epoch);
+            let write_a = shared_pinned_write.clone();
+            let write_b = shared_pinned_write;
+
+            let task_a = tokio::spawn(async move { write_a.mark_notifications_read(None).await });
+
+            tokio::time::timeout(Duration::from_secs(5), a_headers_sent_rx)
+                .await
+                .expect("请求 A 响应头应已发出")
+                .unwrap();
+            // 留出短暂窗口让 wreq 收完响应头并触发 set_cookies（此时请求 A 仍未收到响应体）
+            tokio::time::sleep(Duration::from_millis(60)).await;
+
+            // 在请求 A 尚未读完响应体期间，同仓并行请求 B 网络失败
+            let err_b = write_b
+                .report_timings(10, 500, &[(101, 500)])
+                .await
+                .expect_err("请求 B 应返回网络错误");
+            assert!(err_b.is_write_outcome_uncertain());
+
+            // 放行请求 A 响应体
+            let _ = release_a_body_tx.send(());
+            task_a
+                .await
+                .unwrap()
+                .expect("请求 A 应正常完成而不受并行请求 B 失败污染");
+
+            assert!(client.auth_cookie_version() > auth_ver_before);
+            let main_cookies = client.cookie_store().export_all();
+            assert!(
+                main_cookies
+                    .iter()
+                    .any(|c| c.name == "_t" && c.value == "tok_parallel_a_new"),
+                "同仓并行请求 B 失败绝不得清空或丢弃请求 A 的 _t 轮换提交: {main_cookies:?}"
+            );
+
+            srv.abort();
+        });
+    }
+
+    #[test]
+    fn mock_http_upload_composer_bytes_syncs_cookie_rotation_only_before_session_switch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let base = format!("http://127.0.0.1:{port}");
+
+            let upload_hits = Arc::new(AtomicUsize::new(0));
+            let (race_seen_tx, race_seen_rx) = tokio::sync::oneshot::channel::<()>();
+            let (race_go_tx, race_go_rx) = tokio::sync::oneshot::channel::<()>();
+            let race_seen_tx = Arc::new(Mutex::new(Some(race_seen_tx)));
+            let race_go_rx = Arc::new(tokio::sync::Mutex::new(Some(race_go_rx)));
+
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let hits_c = Arc::clone(&upload_hits);
+                    let seen_tx = Arc::clone(&race_seen_tx);
+                    let go_rx = Arc::clone(&race_go_rx);
+
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let mut expected_total: Option<usize> = None;
+                        loop {
+                            let n = stream.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if expected_total.is_none()
+                                && let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]);
+                                let content_len = hdr_str
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (k, v) = line.split_once(':')?;
+                                        k.trim()
+                                            .eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                expected_total = Some(hdr_end + 4 + content_len);
+                            }
+                            if let Some(total) = expected_total
+                                && buf.len() >= total
+                            {
+                                break;
+                            }
+                        }
+                        let raw_req = String::from_utf8_lossy(&buf).to_string();
+                        let req_line = raw_req.lines().next().unwrap_or("");
+                        if req_line.starts_with("POST /uploads.json") {
+                            let idx = hits_c.fetch_add(1, Ordering::SeqCst);
+                            let (new_t, new_sess) = if idx == 0 {
+                                ("tok_a_upload_renewed", "sess_a_upload_renewed")
+                            } else {
+                                if let Ok(mut g) = seen_tx.lock()
+                                    && let Some(tx) = g.take()
+                                {
+                                    let _ = tx.send(());
+                                }
+                                let rx = go_rx.lock().await.take();
+                                if let Some(rx) = rx {
+                                    let _ = rx.await;
+                                }
+                                ("tok_a_upload_stale", "sess_a_upload_stale")
+                            };
+                            let body = r#"{"id":99,"url":"/uploads/default/original/1X/pic.png","short_url":"upload://pic.png","original_filename":"pic.png","width":64,"height":64}"#;
+                            let raw = format!(
+                                "HTTP/1.1 200 OK\r\nSet-Cookie: _t={new_t}; Path=/; HttpOnly\r\nSet-Cookie: _forum_session={new_sess}; Path=/; HttpOnly\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(raw.as_bytes()).await;
+                        }
+                    });
+                }
+            });
+
+            let client = DiscourseClient::new(&base).unwrap();
+            client.apply_session(&PersistedSession {
+                site_origin: base.clone(),
+                username: Some("alice".to_string()),
+                user_agent: DEFAULT_USER_AGENT.to_string(),
+                csrf_token: Some("csrf-a-upload".to_string()),
+                accept_language: None,
+                cookies: vec![
+                    StoredCookie {
+                        name: "_t".to_string(),
+                        value: "tok_a_init".to_string(),
+                        domain: "127.0.0.1".to_string(),
+                        path: "/".to_string(),
+                        secure: false,
+                        http_only: true,
+                        expires_at_unix: None,
+                    },
+                    StoredCookie {
+                        name: "_forum_session".to_string(),
+                        value: "sess_a_init".to_string(),
+                        domain: "127.0.0.1".to_string(),
+                        path: "/".to_string(),
+                        secure: false,
+                        http_only: true,
+                        expires_at_unix: None,
+                    },
+                ],
+            });
+
+            // (a) 未切号：经由 pinned_write_client_for_session 调用 upload_composer_bytes，轮换后的 _t / _forum_session 同步回主仓
+            let epoch_a = client.active_session_epoch();
+            let write_a_upload = client.pinned_write_client_for_session(epoch_a);
+            let ver_before = client.auth_cookie_version();
+            let uploaded = write_a_upload
+                .upload_composer_bytes("pic.png", "image/png", b"png-bytes".to_vec())
+                .await
+                .expect("未切号上传应成功");
+            assert_eq!(uploaded.id, Some(99));
+            assert!(client.auth_cookie_version() > ver_before);
+            let main_after_a = client.cookie_store().export_all();
+            assert!(
+                main_after_a
+                    .iter()
+                    .any(|c| c.name == "_t" && c.value == "tok_a_upload_renewed"),
+                "未切号时上传响应轮换的 _t 必须同步回主仓: {main_after_a:?}"
+            );
+            assert!(
+                main_after_a
+                    .iter()
+                    .any(|c| c.name == "_forum_session" && c.value == "sess_a_upload_renewed"),
+                "未切号时上传响应轮换的 _forum_session 必须同步回主仓: {main_after_a:?}"
+            );
+
+            // (b) 上传在途切号到 bob：旧写客户端上传响应轮换的 _t 仅保留在旧隔离仓内，绝不写入新主仓
+            let write_a_race = client.pinned_write_client_for_session(client.active_session_epoch());
+            let write_a_race_c = write_a_race.clone();
+            let race_task = tokio::spawn(async move {
+                write_a_race_c
+                    .upload_composer_bytes("pic2.png", "image/png", b"png-bytes-2".to_vec())
+                    .await
+            });
+
+            tokio::time::timeout(Duration::from_secs(5), race_seen_rx)
+                .await
+                .expect("在途上传应已到达服务端")
+                .unwrap();
+
+            client.apply_session(&PersistedSession {
+                site_origin: base.clone(),
+                username: Some("bob".to_string()),
+                user_agent: DEFAULT_USER_AGENT.to_string(),
+                csrf_token: Some("csrf-b-active".to_string()),
+                accept_language: None,
+                cookies: vec![StoredCookie {
+                    name: "_t".to_string(),
+                    value: "tok_b_active".to_string(),
+                    domain: "127.0.0.1".to_string(),
+                    path: "/".to_string(),
+                    secure: false,
+                    http_only: true,
+                    expires_at_unix: None,
+                }],
+            });
+
+            let _ = race_go_tx.send(());
+            race_task
+                .await
+                .unwrap()
+                .expect("切号后旧上传仍应在自身隔离作用域内返回成功");
+
+            assert!(
+                write_a_race
+                    .cookie_store()
+                    .export_all()
+                    .iter()
+                    .any(|c| c.name == "_t" && c.value == "tok_a_upload_stale")
+            );
+            let main_after_b = client.cookie_store().export_all();
+            assert!(
+                main_after_b
+                    .iter()
+                    .any(|c| c.name == "_t" && c.value == "tok_b_active")
+            );
+            assert!(
+                !main_after_b
+                    .iter()
+                    .any(|c| c.value.contains("tok_a_upload_stale")
+                        || c.value.contains("sess_a_upload_stale")),
+                "切号后旧上传轮换绝不得污染 bob 新会话: {main_after_b:?}"
+            );
 
             srv.abort();
         });
