@@ -63,6 +63,29 @@ pub(crate) fn compute_popup_position(
     (x.clamp(margin, max_x), y.clamp(margin, max_y))
 }
 
+/// 计算站点切换菜单浮层在主内容区（34px 标题栏下方）的对齐位置：
+/// 水平方向固定对齐 `titlebar-site-switch-btn` 左缘附近（不随左侧导航栏展开/收起偏移），
+/// 垂直方向紧贴标题栏下沿并钳位到当前视口安全范围内。
+pub(crate) fn compute_site_menu_popover_position(
+    overlay_w: f32,
+    overlay_h: f32,
+    is_macos: bool,
+) -> (f32, f32) {
+    const POPOVER_W: f32 = 248.0;
+    const POPOVER_EST_H: f32 = 176.0;
+    const MARGIN: f32 = 8.0;
+    const TOP_OFFSET: f32 = 4.0;
+    // `views/mod.rs` 中 `titlebar-site-switch-btn` 位于标题栏左侧：
+    // TitleBar 左内边距（非 macOS 12px / macOS 80px）+ 18px 图标 + 8px 间距 + ~118px 标题 + 8px 间距 ≈ 164px（macOS ≈ 232px）
+    let anchor_x: f32 = if is_macos { 226.0 } else { 158.0 };
+    let max_x = (overlay_w - POPOVER_W - MARGIN).max(MARGIN);
+    let max_y = (overlay_h - POPOVER_EST_H - MARGIN).max(TOP_OFFSET);
+    (
+        anchor_x.clamp(MARGIN, max_x),
+        TOP_OFFSET.clamp(TOP_OFFSET, max_y),
+    )
+}
+
 impl WorkspaceView {
     /// 按需叠加在主工作区容器内的所有浮层。
     pub(crate) fn render_overlays(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -77,7 +100,7 @@ impl WorkspaceView {
         }
 
         if self.site_menu_open {
-            layers.push(self.render_site_menu_overlay(&palette, cx));
+            layers.push(self.render_site_menu_overlay(&palette, overlay_w, overlay_h, cx));
         }
 
         if self.drawer_open {
@@ -215,9 +238,12 @@ impl WorkspaceView {
     fn render_site_menu_overlay(
         &self,
         palette: &ClaudePalette,
+        overlay_w: f32,
+        overlay_h: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let left_offset = self.rail_width() + px(8.);
+        let (left_px, top_px) =
+            compute_site_menu_popover_position(overlay_w, overlay_h, cfg!(target_os = "macos"));
         div()
             .id("site-menu-backdrop")
             .occlude()
@@ -236,8 +262,8 @@ impl WorkspaceView {
                     .id("site-menu-popover")
                     .occlude()
                     .absolute()
-                    .left(left_offset)
-                    .top(px(46.))
+                    .left(px(left_px))
+                    .top(px(top_px))
                     .w(px(248.))
                     .p_1p5()
                     .gap_1()
@@ -2595,7 +2621,7 @@ impl WorkspaceView {
 
 #[cfg(test)]
 mod tests {
-    use super::compute_popup_position;
+    use super::{compute_popup_position, compute_site_menu_popover_position};
 
     #[test]
     fn computes_dynamic_popup_position_with_edge_flip_and_clamp() {
@@ -2618,6 +2644,29 @@ mod tests {
         assert_eq!(
             compute_popup_position(20.0, 10.0, 222.0, 180.0, 200.0, 160.0, 8.0),
             (8.0, 8.0)
+        );
+    }
+
+    #[test]
+    fn computes_site_menu_popover_position_under_titlebar_and_clamps_to_viewport() {
+        // 常规窗口：始终锚定在标题栏站点切换按钮正下方，不随左侧栏宽度偏移
+        assert_eq!(
+            compute_site_menu_popover_position(1280.0, 766.0, false),
+            (158.0, 4.0)
+        );
+        assert_eq!(
+            compute_site_menu_popover_position(1280.0, 766.0, true),
+            (226.0, 4.0)
+        );
+        // 窄窗口：向右钳位确保 248px 浮层不溢出右侧边界
+        assert_eq!(
+            compute_site_menu_popover_position(320.0, 400.0, false),
+            (64.0, 4.0)
+        );
+        // 极小视口：安全退回最小边距
+        assert_eq!(
+            compute_site_menu_popover_position(200.0, 160.0, false),
+            (8.0, 4.0)
         );
     }
 }

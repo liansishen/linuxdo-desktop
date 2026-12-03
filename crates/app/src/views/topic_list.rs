@@ -1,8 +1,8 @@
 //! 中栏 Master 话题列表面板（对齐图 1 紧凑卡片 + 变高自适应行 + 已读/未读高对比度 + 触底无感自动翻页）。
 
 use gpui_kit::{
-    AnyElement, Context, ElementId, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Stateful, StatefulInteractiveElement as _, Styled, Window, Div,
+    AnyElement, Context, Div, ElementId, Hsla, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Stateful, StatefulInteractiveElement as _, Styled, Window,
     assets::IconName as LucideIcon,
     component::{
         Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
@@ -24,7 +24,7 @@ use linuxdo_richtext::apply_pangu_spacing;
 use super::components::{format_compact_count, render_round_avatar};
 use crate::{
     theme::{ClaudePalette, resolve_category_color},
-    workspace::{CfVerifyPhase, SettingsCategory, WorkspaceView},
+    workspace::{CfVerifyPhase, SettingsCategory, WorkspaceTabKind, WorkspaceView},
 };
 
 /// 判定帖子列表卡片是否应展示为“全楼层已读”次要灰色样式。
@@ -33,6 +33,58 @@ pub(crate) fn is_topic_fully_read(topic: &TopicListItem) -> bool {
         && topic.unread_posts == 0
         && topic.new_posts == 0
         && topic.last_read_post_number.unwrap_or(0) >= topic.posts_count.max(1)
+}
+
+/// 解析话题卡片的背景色、标题颜色与左侧选中指示条可见性。
+/// 全楼层已读时即使当前仍选中，标题也立即使用灰色 `palette.text_muted`，
+/// 同时保留 `palette.accent_soft` 背景和左侧 `palette.accent` 竖条区分选中态。
+pub(crate) fn resolve_topic_card_chrome(
+    palette: &ClaudePalette,
+    is_selected: bool,
+    dim_read: bool,
+) -> (Hsla, Hsla, bool) {
+    let card_bg = if is_selected {
+        palette.accent_soft
+    } else {
+        palette.surface1
+    };
+    let title_color = if dim_read {
+        palette.text_muted
+    } else {
+        palette.text_primary
+    };
+    (card_bg, title_color, is_selected)
+}
+
+/// 判定从话题列表点击卡片时，是否应优先切回已打开且缓存的标签页以保留阅读位置。
+/// 仅当目标不是当前正显示的话题、已存在于 `open_tabs` 与 `topic_detail_cache`，
+/// 且并非要跳转到缓存窗口之外的未读新楼层或指定目标楼层时返回 `true`。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn should_switch_to_cached_topic_tab(
+    is_current_topic: bool,
+    in_open_tabs: bool,
+    cached_post_range: Option<(u32, u32)>,
+    has_unread: bool,
+    topic_posts_count: u32,
+    last_read_post_number: Option<u32>,
+    jump_post: Option<u32>,
+) -> bool {
+    if is_current_topic || !in_open_tabs {
+        return false;
+    }
+    let Some((cached_first, cached_last)) = cached_post_range else {
+        return false;
+    };
+    if let Some(target_post) = jump_post {
+        return target_post >= cached_first && target_post <= cached_last;
+    }
+    if !has_unread {
+        return true;
+    }
+    let required_unread_post = last_read_post_number
+        .map(|lr| lr.saturating_add(1).min(topic_posts_count.max(1)))
+        .unwrap_or(1);
+    required_unread_post >= cached_first && required_unread_post <= cached_last
 }
 
 impl WorkspaceView {
@@ -614,6 +666,8 @@ impl WorkspaceView {
 
         let palette = *cx.global::<ClaudePalette>();
         let topic_id = topic.id;
+        let topic_posts_count = topic.posts_count;
+        let topic_last_read = topic.last_read_post_number;
         let jump_post = topic.jump_post_number;
         let card_dom_seed = (topic_id as usize)
             .wrapping_mul(10_000)
@@ -621,7 +675,7 @@ impl WorkspaceView {
         let is_selected = self.selected_topic_id == Some(topic_id);
         let has_unread = topic.unseen || topic.unread_posts > 0 || topic.new_posts > 0;
         let is_fully_read = is_topic_fully_read(topic);
-        let dim_read = is_fully_read && !is_selected;
+        let dim_read = is_fully_read;
         let category = self.category_map.get(&topic.category_id);
         let compact_density = self.app_settings.compact_card_density;
 
@@ -645,7 +699,45 @@ impl WorkspaceView {
         )
         .on_click(cx.listener(move |view, _, window, cx| {
             view.focus_workspace_root(window, cx);
-            view.select_topic(topic_id, jump_post, cx);
+            let target_kind = WorkspaceTabKind::Topic(topic_id);
+            let is_current_topic = view.selected_topic_id == Some(topic_id)
+                && view.active_tab.as_ref() == Some(&target_kind);
+            let in_open_tabs = view.open_tabs.iter().any(|t| t.kind == target_kind);
+            let cached = view.topic_detail_cache.get(&topic_id);
+            let cached_post_range = cached.and_then(|c| {
+                Some((
+                    c.rendered_posts.first()?.post.post_number,
+                    c.rendered_posts.last()?.post.post_number,
+                ))
+            });
+            let live_topic = view.topics.iter().find(|t| t.id == topic_id);
+            let live_has_unread = live_topic
+                .map(|t| t.unseen || t.unread_posts > 0 || t.new_posts > 0)
+                .unwrap_or(has_unread);
+            let live_posts_count = live_topic.map(|t| t.posts_count).unwrap_or(topic_posts_count);
+            let live_last_read = live_topic
+                .and_then(|t| t.last_read_post_number)
+                .or(topic_last_read);
+            let effective_last_read = match (
+                live_last_read,
+                cached.and_then(|c| c.data.last_read_post_number),
+            ) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            if should_switch_to_cached_topic_tab(
+                is_current_topic,
+                in_open_tabs,
+                cached_post_range,
+                live_has_unread,
+                live_posts_count,
+                effective_last_read,
+                jump_post,
+            ) {
+                view.switch_workspace_tab(target_kind, cx);
+            } else {
+                view.select_topic(topic_id, jump_post, cx);
+            }
         }));
 
         div()
@@ -713,6 +805,8 @@ pub(crate) fn render_topic_card_visual(
     let show_any_stats = settings.show_topic_stats_views
         || settings.show_topic_stats_likes
         || settings.show_topic_stats_replies;
+    let (card_bg, title_color, show_selected_bar) =
+        resolve_topic_card_chrome(palette, is_selected, dim_read);
 
     v_flex()
         .id(dom_id)
@@ -721,12 +815,8 @@ pub(crate) fn render_topic_card_visual(
         .when(compact_density, |c| c.gap_2().px_3().py_2p5())
         .when(!compact_density, |c| c.gap_2p5().px_3p5().py_3p5())
         .rounded(px(10.))
-        .bg(if is_selected {
-            palette.accent_soft
-        } else {
-            palette.surface1
-        })
-        .when(is_selected, |card| {
+        .bg(card_bg)
+        .when(show_selected_bar, |card| {
             card.child(
                 div()
                     .absolute()
@@ -799,11 +889,7 @@ pub(crate) fn render_topic_card_visual(
                                 .max_h(px(title_line_h * 2.0))
                                 .overflow_hidden()
                                 .when(!dim_read, |el| el.font_semibold())
-                                .text_color(if dim_read {
-                                    palette.text_muted
-                                } else {
-                                    palette.text_primary
-                                })
+                                .text_color(title_color)
                                 .child(display_title),
                         ),
                 )
@@ -1071,4 +1157,164 @@ pub(crate) fn render_topic_card_visual(
                         ),
                 ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use linuxdo_discourse::TopicListItem;
+
+    use super::{
+        is_topic_fully_read, resolve_topic_card_chrome, should_switch_to_cached_topic_tab,
+    };
+    use crate::theme::ClaudePalette;
+
+    fn sample_topic(posts_count: u32, last_read: Option<u32>, unread: u32) -> TopicListItem {
+        TopicListItem {
+            id: 42,
+            title: "测试帖子".to_string(),
+            slug: "test-topic".to_string(),
+            category_id: 1,
+            posts_count,
+            reply_count: posts_count.saturating_sub(1),
+            views: 100,
+            like_count: 5,
+            excerpt: None,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            last_posted_at: "2026-01-01T01:00:00Z".to_string(),
+            author_username: "tester".to_string(),
+            author_name: Some("Tester".to_string()),
+            author_avatar_url: None,
+            last_poster_username: None,
+            pinned: false,
+            closed: false,
+            archived: false,
+            unseen: false,
+            unread_posts: unread,
+            new_posts: 0,
+            last_read_post_number: last_read,
+            has_accepted_answer: false,
+            tags: Vec::new(),
+            jump_post_number: None,
+        }
+    }
+
+    #[test]
+    fn fully_read_topic_dims_even_when_selected_and_keeps_selection_chrome() {
+        let fully_read = sample_topic(12, Some(12), 0);
+        assert!(is_topic_fully_read(&fully_read));
+
+        let unread = sample_topic(12, Some(10), 2);
+        assert!(!is_topic_fully_read(&unread));
+
+        for dark in [false, true] {
+            let palette = ClaudePalette::resolve(dark);
+            let (bg, title_color, show_bar) =
+                resolve_topic_card_chrome(&palette, true, is_topic_fully_read(&fully_read));
+            assert_eq!(bg, palette.accent_soft);
+            assert_eq!(title_color, palette.text_muted);
+            assert!(show_bar);
+
+            let (bg_unread, title_unread, show_bar_unread) =
+                resolve_topic_card_chrome(&palette, true, is_topic_fully_read(&unread));
+            assert_eq!(bg_unread, palette.accent_soft);
+            assert_eq!(title_unread, palette.text_primary);
+            assert!(show_bar_unread);
+        }
+    }
+
+    #[test]
+    fn switches_to_cached_topic_tab_only_when_safe_to_preserve_reading_position() {
+        // 已打开且已缓存、无未读、且不是当前正在看的标签页 -> 优先切回保留滚动位置
+        assert!(should_switch_to_cached_topic_tab(
+            false,
+            true,
+            Some((1, 20)),
+            false,
+            20,
+            Some(20),
+            None,
+        ));
+
+        // 未读楼层起点仍在缓存区间内（例如读到第 10 楼、缓存含 1..=20） -> 切回保留阅读位置
+        assert!(should_switch_to_cached_topic_tab(
+            false,
+            true,
+            Some((1, 20)),
+            true,
+            30,
+            Some(10),
+            None,
+        ));
+
+        // 列表带 jump_post 且落入缓存范围内 -> 切回标签页（由切回逻辑增量检查新回复）
+        assert!(should_switch_to_cached_topic_tab(
+            false,
+            true,
+            Some((1, 20)),
+            true,
+            25,
+            Some(15),
+            Some(18),
+        ));
+
+        // 明确要跳转到缓存外新楼层（21 > 20） -> 回退 select_topic 重新定位
+        assert!(!should_switch_to_cached_topic_tab(
+            false,
+            true,
+            Some((1, 20)),
+            true,
+            25,
+            Some(20),
+            None,
+        ));
+        assert!(!should_switch_to_cached_topic_tab(
+            false,
+            true,
+            Some((1, 20)),
+            true,
+            25,
+            Some(20),
+            Some(24),
+        ));
+
+        // 缓存窗口未覆盖前序目标楼层（例如缓存仅 21..=40 但 jump_post = 5） -> 回退 select_topic
+        assert!(!should_switch_to_cached_topic_tab(
+            false,
+            true,
+            Some((21, 40)),
+            false,
+            40,
+            Some(40),
+            Some(5),
+        ));
+
+        // 当前正选中该标签页、未在 open_tabs、或无缓存 -> 回退 select_topic
+        assert!(!should_switch_to_cached_topic_tab(
+            true,
+            true,
+            Some((1, 20)),
+            false,
+            20,
+            Some(20),
+            None,
+        ));
+        assert!(!should_switch_to_cached_topic_tab(
+            false,
+            false,
+            Some((1, 20)),
+            false,
+            20,
+            Some(20),
+            None,
+        ));
+        assert!(!should_switch_to_cached_topic_tab(
+            false,
+            true,
+            None,
+            false,
+            20,
+            Some(20),
+            None,
+        ));
+    }
 }
