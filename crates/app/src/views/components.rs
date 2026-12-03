@@ -1,8 +1,10 @@
-//! 公共桌面 UI 原语：真圆形头像、板块图标映射与紧凑数字缩写。
+//! 公共桌面 UI 原语：真圆形头像、站点 Favicon、板块图标映射与紧凑数字缩写。
+
+use std::sync::{Arc, OnceLock};
 
 use gpui_kit::{
-    AnyElement, AnyView, App, FontWeight, Hsla, IntoElement, ObjectFit, ParentElement as _,
-    Pixels, SharedString, StyleRefinement, Styled, StyledImage as _, Window,
+    AnyElement, AnyView, App, FontWeight, Hsla, Image, ImageFormat, IntoElement, ObjectFit,
+    ParentElement as _, Pixels, SharedString, StyleRefinement, Styled, StyledImage as _, Window,
     assets::IconName as LucideIcon,
     component::{
         Icon, StyledExt as _,
@@ -11,9 +13,48 @@ use gpui_kit::{
     },
     div, img, px, rgb,
 };
+use linuxdo_core::ForumSite;
 use linuxdo_discourse::SiteCategory;
 
 use crate::theme::ClaudePalette;
+
+/// 返回内置站点 Favicon 缓存句柄（零运行时网络请求）。
+pub(crate) fn site_favicon_image(site: ForumSite) -> Arc<Image> {
+    static LINUXDO_FAVICON: OnceLock<Arc<Image>> = OnceLock::new();
+    static IDCFLARE_FAVICON: OnceLock<Arc<Image>> = OnceLock::new();
+    match site {
+        ForumSite::LinuxDo => LINUXDO_FAVICON.get_or_init(|| {
+            Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../../assets/sites/linuxdo.png").to_vec(),
+            ))
+        }),
+        ForumSite::IdcFlare => IDCFLARE_FAVICON.get_or_init(|| {
+            Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../../assets/sites/idcflare.png").to_vec(),
+            ))
+        }),
+    }
+    .clone()
+}
+
+/// 渲染指定尺寸的圆形站点 Favicon（内嵌 PNG 资源，切换站点即时生效）。
+pub(crate) fn render_site_favicon(site: ForumSite, size: Pixels) -> AnyElement {
+    div()
+        .w(size)
+        .h(size)
+        .flex_shrink_0()
+        .rounded_full()
+        .overflow_hidden()
+        .child(
+            img(site_favicon_image(site))
+                .size_full()
+                .rounded_full()
+                .object_fit(ObjectFit::Cover),
+        )
+        .into_any_element()
+}
 
 /// 构造复用于自定义可点击图标元素（`div().id(...)`）的纯文本悬浮提示闭包。
 pub(crate) fn build_text_tooltip(

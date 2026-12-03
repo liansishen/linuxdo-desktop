@@ -18,7 +18,10 @@ use linuxdo_core::ForumSite;
 use linuxdo_discourse::{DEFAULT_FLAG_REASONS, TopicFeedFilter};
 
 use super::{
-    components::{build_text_tooltip, render_category_mark_or_square, render_round_avatar},
+    components::{
+        build_text_tooltip, render_category_mark_or_square, render_round_avatar,
+        render_site_favicon,
+    },
     detail::{QUICK_REACTIONS, render_reaction_glyph},
 };
 use crate::{
@@ -280,26 +283,15 @@ impl WorkspaceView {
                                     .min_w_0()
                                     .child(
                                         div()
-                                            .w(px(28.))
-                                            .h(px(28.))
-                                            .flex_shrink_0()
-                                            .rounded(px(7.))
-                                            .bg(if active {
-                                                palette.accent
+                                            .p(px(1.5))
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(if active {
+                                                palette.accent.opacity(0.65)
                                             } else {
-                                                palette.surface2
+                                                rgba(0x00000000).into()
                                             })
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_size(px(11.))
-                                            .font_bold()
-                                            .text_color(if active {
-                                                palette.on_accent
-                                            } else {
-                                                palette.text_secondary
-                                            })
-                                            .child(site.short_badge()),
+                                            .child(render_site_favicon(site, px(26.))),
                                     )
                                     .child(
                                         v_flex()

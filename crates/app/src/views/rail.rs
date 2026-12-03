@@ -8,7 +8,9 @@ use gpui_kit::{
     div, prelude::FluentBuilder as _, px, rgba,
 };
 
-use super::components::{build_text_tooltip, render_category_icon, render_round_avatar};
+use super::components::{
+    build_text_tooltip, render_category_icon, render_round_avatar, render_site_favicon,
+};
 use crate::{
     theme::{ClaudePalette, resolve_category_color},
     workspace::{CfVerifyPhase, WorkspaceTabKind, WorkspaceView},
@@ -104,17 +106,10 @@ impl WorkspaceView {
                                     .items_center()
                                     .gap_2()
                                     .min_w_0()
-                                    .child(
-                                        div()
-                                            .px_1p5()
-                                            .py(px(2.))
-                                            .rounded(px(5.))
-                                            .bg(palette.accent_soft)
-                                            .text_size(px(11.))
-                                            .font_bold()
-                                            .text_color(palette.accent)
-                                            .child(self.active_site.short_badge()),
-                                    )
+                                    .child(render_site_favicon(
+                                        self.active_site,
+                                        if expanded { px(20.) } else { px(24.) },
+                                    ))
                                     .when(expanded, |row| {
                                         row.child(
                                             div()

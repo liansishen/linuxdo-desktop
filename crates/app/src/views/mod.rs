@@ -16,27 +16,20 @@ pub mod tier2_overlays;
 pub mod tier3_tools;
 pub mod topic_list;
 
-use std::sync::{Arc, OnceLock};
-
 use gpui_kit::{
-    Context, Image, ImageFormat, InteractiveElement as _, IntoElement, MouseButton, ObjectFit,
-    ParentElement as _, Styled, StyledImage as _, div, img, prelude::FluentBuilder as _, px,
+    Context, InteractiveElement as _, IntoElement, MouseButton, ObjectFit, ParentElement as _,
+    StatefulInteractiveElement as _, Styled, StyledImage as _, div, img,
+    prelude::FluentBuilder as _, px, rgba,
     assets::IconName as LucideIcon,
-    component::{Disableable as _, IconName, Sizable as _, StyledExt as _, TitleBar, button::{Button, ButtonVariants as _}, h_flex},
+    component::{
+        Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, TitleBar,
+        button::{Button, ButtonVariants as _},
+        h_flex,
+    },
 };
 
+use self::components::{build_text_tooltip, render_site_favicon, site_favicon_image};
 use crate::{theme::ClaudePalette, workspace::{CfVerifyPhase, WorkspaceView}};
-
-fn titlebar_app_logo() -> Arc<Image> {
-    static LOGO: OnceLock<Arc<Image>> = OnceLock::new();
-    LOGO.get_or_init(|| {
-        Arc::new(Image::from_bytes(
-            ImageFormat::Png,
-            include_bytes!("../../assets/app_icon.png").to_vec(),
-        ))
-    })
-    .clone()
-}
 
 impl WorkspaceView {
     /// 极简窗口标题栏（34px）：左侧品牌与轻量全局状态胶囊，右侧保留快速刷新并防拖拽穿透。
@@ -80,7 +73,7 @@ impl WorkspaceView {
                                 .rounded_full()
                                 .overflow_hidden()
                                 .child(
-                                    img(titlebar_app_logo())
+                                    img(site_favicon_image(self.active_site))
                                         .size_full()
                                         .rounded_full()
                                         .object_fit(ObjectFit::Cover),
@@ -99,21 +92,37 @@ impl WorkspaceView {
                                     cx.stop_propagation();
                                 })
                                 .child(
-                                    Button::new("titlebar-site-switch-btn")
-                                        .ghost()
-                                        .small()
-                                        .label(format!(
-                                            "{} · {}",
-                                            self.active_site.short_badge(),
+                                    h_flex()
+                                        .id("titlebar-site-switch-btn")
+                                        .h(px(24.))
+                                        .px_1p5()
+                                        .gap_1()
+                                        .items_center()
+                                        .rounded(px(6.))
+                                        .cursor_pointer()
+                                        .bg(if self.site_menu_open {
+                                            palette.accent_soft
+                                        } else {
+                                            rgba(0x00000000).into()
+                                        })
+                                        .hover(|s| s.bg(palette.surface2))
+                                        .tooltip(build_text_tooltip(format!(
+                                            "当前站点：{} ({})，点击切换站点",
+                                            self.active_site.display_name(),
                                             self.active_site.host()
-                                        ))
-                                        .tooltip("切换社区站点（LINUX DO / IDC Flare）")
+                                        )))
                                         .on_click(cx.listener(|view, _, _, cx| {
                                             let next = !view.site_menu_open;
                                             view.close_floating_overlays_only();
                                             view.site_menu_open = next;
                                             cx.notify();
-                                        })),
+                                        }))
+                                        .child(render_site_favicon(self.active_site, px(16.)))
+                                        .child(
+                                            Icon::new(IconName::ChevronDown)
+                                                .size(px(11.))
+                                                .text_color(palette.text_muted),
+                                        ),
                                 ),
                         )
                         .when_some(state_badge, |row, (label, is_alert)| {

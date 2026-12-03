@@ -20,7 +20,7 @@ use linuxdo_core::{
 use linuxdo_discourse::{SiteCategory, TopicListItem};
 use linuxdo_richtext::apply_pangu_spacing;
 
-use super::topic_list::render_topic_card_visual;
+use super::{components::render_site_favicon, topic_list::render_topic_card_visual};
 use crate::{
     theme::ClaudePalette,
     workspace::{CfVerifyPhase, SettingsCategory, ShortcutAction, WorkspaceView},
@@ -539,25 +539,7 @@ impl WorkspaceView {
                                                     h_flex()
                                                         .items_center()
                                                         .gap_2()
-                                                        .child(
-                                                            div()
-                                                                .px_2()
-                                                                .py(px(2.))
-                                                                .rounded(px(6.))
-                                                                .bg(if active {
-                                                                    palette.accent
-                                                                } else {
-                                                                    palette.surface2
-                                                                })
-                                                                .text_size(px(11.))
-                                                                .font_bold()
-                                                                .text_color(if active {
-                                                                    palette.on_accent
-                                                                } else {
-                                                                    palette.text_secondary
-                                                                })
-                                                                .child(site.short_badge()),
-                                                        )
+                                                        .child(render_site_favicon(site, px(24.)))
                                                         .child(
                                                             v_flex()
                                                                 .gap(px(1.))
