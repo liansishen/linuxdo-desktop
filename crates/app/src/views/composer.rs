@@ -774,8 +774,14 @@ impl WorkspaceView {
                                 .selectable(true)
                                 .on_link_click({
                                     let weak = weak_view.clone();
-                                    move |url, _event, _window, cx| {
-                                        Self::handle_post_link_click(url.as_ref(), &weak, cx);
+                                    move |url, event, _window, cx| {
+                                        let mode = super::detail::classify_post_link_click(event);
+                                        Self::handle_post_link_click_with_mode(
+                                            url.as_ref(),
+                                            &weak,
+                                            mode,
+                                            cx,
+                                        );
                                     }
                                 })
                                 .into_any_element()

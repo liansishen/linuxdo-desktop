@@ -29,7 +29,14 @@ use gpui_kit::{
 };
 
 use self::components::{build_text_tooltip, render_site_favicon, site_favicon_image};
-use crate::{theme::ClaudePalette, workspace::{CfVerifyPhase, WorkspaceView}};
+use crate::{
+    theme::ClaudePalette,
+    workspace::{
+        CfVerifyPhase, DailyScoreDeltaKind, WorkspaceView, format_signed_delta,
+        format_signed_delta_compact, format_signed_f64_delta, format_signed_score_compact,
+        format_signed_score_full,
+    },
+};
 
 impl WorkspaceView {
     /// 极简窗口标题栏（34px）：左侧品牌与轻量全局状态胶囊，右侧保留快速刷新并防拖拽穿透。
@@ -53,6 +60,13 @@ impl WorkspaceView {
                 }
             }
         };
+
+        let show_score_pill = self.app_settings.show_titlebar_score_pill
+            && self.last_viewport_width >= 760.0;
+        let score_summary = show_score_pill
+            .then(|| self.current_user_score_summary())
+            .flatten();
+        let show_delta_badge = self.last_viewport_width >= 900.0;
 
         TitleBar::new().child(
             h_flex()
@@ -154,6 +168,105 @@ impl WorkspaceView {
                         // 阻止标题栏右侧与导航按钮点击向上冒泡到 TitleBar Drag 区域（防止 Win32 HTCAPTION 吞松开事件）
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
+                        })
+                        .when_some(score_summary, |row, summary| {
+                            let score_text = format_signed_score_compact(summary.score);
+                            let delta_badge = show_delta_badge
+                                .then_some(summary.daily_delta.as_ref())
+                                .flatten()
+                                .map(|d| {
+                                    let color = if d.delta > 0 {
+                                        palette.success
+                                    } else if d.delta < 0 {
+                                        palette.error
+                                    } else {
+                                        palette.text_muted
+                                    };
+                                    (format_signed_delta_compact(d.delta), color)
+                                });
+                            let mut tooltip_lines = vec![format!(
+                                "当前社区积分：{}",
+                                format_signed_score_full(summary.score)
+                            )];
+                            if let Some(delta) = summary.daily_delta.as_ref() {
+                                let d_line = match delta.kind {
+                                    DailyScoreDeltaKind::SincePreviousRecordedDay { days_gap } => {
+                                        let prefix = if days_gap == 1 {
+                                            "较昨日变化".to_string()
+                                        } else if let Some(ref ref_date) = delta.reference_date {
+                                            format!("自上次观测（{ref_date}，间隔 {days_gap} 天）")
+                                        } else {
+                                            format!("自上次观测（间隔 {days_gap} 天）")
+                                        };
+                                        format!("{prefix}：{}", format_signed_delta(delta.delta))
+                                    }
+                                    DailyScoreDeltaKind::SinceTodayFirstObservation => {
+                                        format!(
+                                            "自今日首次观测：{}",
+                                            format_signed_delta(delta.delta)
+                                        )
+                                    }
+                                };
+                                tooltip_lines.push(d_line);
+                            } else {
+                                tooltip_lines
+                                    .push("今日首次本地观测，尚无前期对比基准".to_string());
+                            }
+                            if let (Some(cb), Some(gain)) = (
+                                summary.ldc_community_balance,
+                                summary.ldc_unsettled_gain,
+                            ) {
+                                tooltip_lines.push(format!(
+                                    "LDC 社区已结算余额：{cb:.2} · 未结算参考收益：{}",
+                                    format_signed_f64_delta(gain)
+                                ));
+                            }
+                            tooltip_lines.push("点击查看个人主页与近 7 日积分变化".to_string());
+                            let tooltip_text = tooltip_lines.join("\n");
+
+                            row.child(
+                                h_flex()
+                                    .id("titlebar-score-pill-btn")
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap_1()
+                                    .h(px(22.))
+                                    .px_2()
+                                    .rounded_full()
+                                    .bg(palette.surface2.opacity(0.75))
+                                    .border_1()
+                                    .border_color(palette.border.opacity(0.65))
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(palette.surface2)
+                                            .border_color(palette.accent.opacity(0.5))
+                                    })
+                                    .tooltip(build_text_tooltip(tooltip_text))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_profile_panel(None, cx);
+                                    }))
+                                    .child(
+                                        Icon::new(LucideIcon::Trophy)
+                                            .size(px(11.5))
+                                            .text_color(palette.accent),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_semibold()
+                                            .text_color(palette.text_primary)
+                                            .child(score_text),
+                                    )
+                                    .when_some(delta_badge, |pill, (badge_text, badge_color)| {
+                                        pill.child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .font_semibold()
+                                                .text_color(badge_color)
+                                                .child(badge_text),
+                                        )
+                                    }),
+                            )
                         })
                         .child(
                             Button::new("titlebar-ai-drawer-btn")

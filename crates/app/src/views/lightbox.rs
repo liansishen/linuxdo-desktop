@@ -1,9 +1,9 @@
 //! 原生图片缩放灯箱与引用原楼预览弹窗（Stage 2）。
 
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ObjectFit, ParentElement as _, ScrollEvent, StatefulInteractiveElement as _,
-    Styled, StyledImage as _,
+    AnyElement, Context, ImageSource, InteractiveElement as _, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _, ScrollEvent,
+    StatefulInteractiveElement as _, Styled, StyledImage as _,
     assets::IconName as LucideIcon,
     component::{
         Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
@@ -278,7 +278,7 @@ impl WorkspaceView {
                         .p_4()
                         .child({
                             let rendered_img = match rotated_arc {
-                                Some(arc) => img(arc),
+                                Some(arc) => img(ImageSource::Render(arc)),
                                 None => img(img_url),
                             };
                             let styled_img = if zoom == 100 {

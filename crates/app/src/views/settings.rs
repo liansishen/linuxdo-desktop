@@ -1252,6 +1252,7 @@ impl WorkspaceView {
                         false,
                         false,
                         true,
+                        None,
                     ))
                     .into_any_element(),
                 v_flex()
@@ -1406,6 +1407,16 @@ impl WorkspaceView {
                     palette,
                     cx.listener(|view, _, _, cx| {
                         view.toggle_reading_rail(cx);
+                    }),
+                ),
+                Self::render_toggle_row(
+                    "set-titlebar-score-pill-btn",
+                    "在窗口标题栏显示社区积分胶囊",
+                    "在窗口顶部标题栏右侧展示当前社区积分与增长徽章（窄窗口下自动收敛，点击直达个人主页）",
+                    s.show_titlebar_score_pill,
+                    palette,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_titlebar_score_pill(cx);
                     }),
                 ),
                 Self::render_toggle_row(

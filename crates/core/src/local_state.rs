@@ -1,8 +1,10 @@
 //! 本地浏览历史、稍后阅读队列与多账号索引持久化。
 
 use std::{
+    collections::BTreeMap,
     fs,
     path::Path,
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -19,6 +21,44 @@ pub const MAX_LOCAL_ENTRIES: usize = 100;
 
 /// 本地全站搜索历史默认最大保留条目数。
 pub const MAX_SEARCH_HISTORY: usize = 20;
+
+/// 社区积分每日历史快照最大保留天数。
+pub const MAX_DAILY_SCORE_DAYS: usize = 30;
+
+/// 单日社区积分快照（按自然日 `YYYY-MM-DD` 记录首末观测）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DailyScoreSnapshot {
+    pub date: String,
+    pub start_score: i64,
+    pub latest_score: i64,
+    #[serde(default)]
+    pub updated_at_epoch: i64,
+}
+
+/// 生成按账号数字 `user_id` 隔离积分历史的存储键。
+pub fn score_history_key_for_uid(user_id: u64) -> String {
+    format!("uid:{user_id}")
+}
+
+fn is_valid_iso_date(date: &str) -> bool {
+    let bytes = date.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    if !bytes[..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let Ok(month) = date[5..7].parse::<u32>() else {
+        return false;
+    };
+    let Ok(day) = date[8..10].parse::<u32>() else {
+        return false;
+    };
+    (1..=12).contains(&month) && (1..=31).contains(&day)
+}
 
 /// 单条本地浏览历史记录。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +178,10 @@ pub struct LocalAppState {
     pub search_history: Vec<String>,
     #[serde(default)]
     pub downloads: Vec<DownloadRecord>,
+    #[serde(default)]
+    pub daily_score_history: BTreeMap<String, Vec<DailyScoreSnapshot>>,
+    #[serde(default)]
+    pub ldc_bound_user_id: Option<u64>,
 }
 
 /// 获取当前 Unix 秒级时间戳。
@@ -263,7 +307,85 @@ impl LocalAppState {
         self.downloads
             .retain(|d| matches!(d.status, DownloadStatus::Downloading));
     }
+
+    /// 记录当前账号在某个本地自然日（`YYYY-MM-DD`）的社区积分观测，按日期升序维护并裁剪近 30 天；仅发生变更时返回 `true`。
+    pub fn record_daily_score_observation(
+        &mut self,
+        user_id: u64,
+        local_date: &str,
+        score: i64,
+        observed_at_epoch: i64,
+    ) -> bool {
+        let trimmed_date = local_date.trim();
+        if user_id == 0 || !is_valid_iso_date(trimmed_date) {
+            return false;
+        }
+        let key = score_history_key_for_uid(user_id);
+        let list = self.daily_score_history.entry(key).or_default();
+        list.retain(|item| is_valid_iso_date(&item.date));
+        list.sort_by(|a, b| a.date.cmp(&b.date));
+
+        let changed = if let Some(existing) = list.iter_mut().find(|item| item.date == trimmed_date) {
+            if existing.latest_score != score {
+                existing.latest_score = score;
+                existing.updated_at_epoch = observed_at_epoch;
+                true
+            } else {
+                false
+            }
+        } else {
+            list.push(DailyScoreSnapshot {
+                date: trimmed_date.to_string(),
+                start_score: score,
+                latest_score: score,
+                updated_at_epoch: observed_at_epoch,
+            });
+            list.sort_by(|a, b| a.date.cmp(&b.date));
+            true
+        };
+
+        if list.len() > MAX_DAILY_SCORE_DAYS {
+            let excess = list.len() - MAX_DAILY_SCORE_DAYS;
+            list.drain(..excess);
+        }
+        changed
+    }
+
+    /// 获取当前账号指定自然日序列的积分增量（无当日样本或无基准则返回 `None`，绝不把缺失伪造为 `0`）。
+    pub fn recent_daily_score_entries(
+        &self,
+        user_id: u64,
+        recent_dates: &[String],
+    ) -> Vec<(String, Option<i64>)> {
+        let key = score_history_key_for_uid(user_id);
+        let history = self
+            .daily_score_history
+            .get(&key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        recent_dates
+            .iter()
+            .map(|date| {
+                let delta = history
+                    .iter()
+                    .position(|snap| snap.date == *date)
+                    .and_then(|pos| {
+                        let snap = &history[pos];
+                        if pos > 0 {
+                            Some(snap.latest_score - history[pos - 1].latest_score)
+                        } else if snap.latest_score != snap.start_score {
+                            Some(snap.latest_score - snap.start_score)
+                        } else {
+                            None
+                        }
+                    });
+                (date.clone(), delta)
+            })
+            .collect()
+    }
 }
+
+static LOCAL_STATE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 从指定路径读取本地状态。
 pub fn load_local_state_from(path: &Path) -> Result<LocalAppState> {
@@ -282,11 +404,22 @@ pub fn save_local_state_to(path: &Path, state: &LocalAppState) -> Result<()> {
             .with_context(|| format!("创建状态目录失败: {}", parent.display()))?;
     }
     let json = serde_json::to_string_pretty(state).context("序列化本地状态失败")?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, json.as_bytes())
-        .with_context(|| format!("写入临时状态文件失败: {}", tmp.display()))?;
-    fs::rename(&tmp, path)
-        .with_context(|| format!("替换本地状态文件失败: {}", path.display()))?;
+    let seq = LOCAL_STATE_TMP_SEQ
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_add(1);
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("local_state.json");
+    let tmp = path.with_file_name(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
+    if let Err(err) = fs::write(&tmp, json.as_bytes()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("写入临时状态文件失败: {}", tmp.display()));
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("替换本地状态文件失败: {}", path.display()));
+    }
     Ok(())
 }
 
@@ -404,5 +537,56 @@ mod tests {
         assert_eq!(dl_st.downloads[0].id, "d1");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daily_score_history_records_preserves_start_handles_clock_rollback_and_caps_30_days() {
+        let mut st = LocalAppState::default();
+        // 首日：初次 100，同日上升到 115，保留 start_score = 100
+        assert!(st.record_daily_score_observation(42, "2026-11-01", 100, 1000));
+        assert!(!st.record_daily_score_observation(42, "2026-11-01", 100, 1010));
+        assert!(st.record_daily_score_observation(42, "2026-11-01", 115, 1020));
+        // 次日保持 115（真正 +0）
+        assert!(st.record_daily_score_observation(42, "2026-11-02", 115, 2000));
+        // 跨越缺档到 11-04（上升至 130）
+        assert!(st.record_daily_score_observation(42, "2026-11-04", 130, 3000));
+        // 模拟时钟回拨插入早先 10-30（维持升序且不混淆已有条目）
+        assert!(st.record_daily_score_observation(42, "2026-10-30", 90, 3100));
+
+        let recent = st.recent_daily_score_entries(
+            42,
+            &[
+                "2026-10-30".to_string(),
+                "2026-11-01".to_string(),
+                "2026-11-02".to_string(),
+                "2026-11-03".to_string(),
+                "2026-11-04".to_string(),
+            ],
+        );
+        assert_eq!(
+            recent,
+            vec![
+                ("2026-10-30".to_string(), None),
+                ("2026-11-01".to_string(), Some(25)), // 115 - 90
+                ("2026-11-02".to_string(), Some(0)),  // 真 0，不与缺失混淆
+                ("2026-11-03".to_string(), None),     // 缺样本严格为 None
+                ("2026-11-04".to_string(), Some(15)), // 130 - 115
+            ]
+        );
+
+        // 写入 35 天验证最多只保留最近 30 天
+        for day in 1..=35u32 {
+            let date = format!("2026-12-{day:02}");
+            if day <= 31 {
+                st.record_daily_score_observation(42, &date, 200 + day as i64, 5000 + day as i64);
+            } else {
+                let jan = format!("2027-01-{:02}", day - 31);
+                st.record_daily_score_observation(42, &jan, 200 + day as i64, 5000 + day as i64);
+            }
+        }
+        let stored = st.daily_score_history.get(&score_history_key_for_uid(42)).unwrap();
+        assert_eq!(stored.len(), MAX_DAILY_SCORE_DAYS);
+        assert_eq!(stored.first().unwrap().date, "2026-12-06");
+        assert_eq!(stored.last().unwrap().date, "2027-01-04");
     }
 }

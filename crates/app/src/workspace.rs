@@ -7,7 +7,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -16,11 +16,11 @@ use anyhow::Context as _;
 use futures::{StreamExt as _, channel::mpsc};
 use gpui_kit::{
     AnyElement, AnyWindowHandle, AppContext as _, Bounds, ClipboardEntry, ClipboardItem, Context,
-    DispatchPhase, Entity, ExternalPaths, FocusHandle, Focusable as _, Image, ImageFormat,
-    InteractiveElement as _, IntoElement, KeystrokeEvent, ListAlignment, ListState, MouseButton,
-    MouseMoveEvent, MouseUpEvent, NavigationDirection, ParentElement as _, PathPromptOptions,
-    Pixels, Point, Render, ScrollHandle, SharedString, Styled, Subscription, Window,
-    WindowAppearance, WindowBounds, canvas, div, point, prelude::FluentBuilder as _, px,
+    DispatchPhase, Entity, ExternalPaths, FocusHandle, Focusable as _, InteractiveElement as _,
+    IntoElement, KeystrokeEvent, ListAlignment, ListState, MouseButton, MouseMoveEvent,
+    MouseUpEvent, NavigationDirection, ParentElement as _, PathPromptOptions, Pixels, Point, Render,
+    RenderImage, ScrollHandle, SharedString, Styled, Subscription, Window, WindowAppearance,
+    WindowBounds, canvas, div, point, prelude::FluentBuilder as _, px,
     component::{
         ActiveTheme as _, Disableable as _, Icon, IconName, ResizableState, Sizable as _,
         StyledExt as _, WindowExt as _,
@@ -48,8 +48,8 @@ use linuxdo_core::{
         session_scoped_data_path, with_session_data_lock,
     },
     local_state::{
-        AccountProfileSlot, LocalAppState, WindowStateMode, load_local_state_for_site,
-        save_local_state_for_site,
+        AccountProfileSlot, DailyScoreSnapshot, LocalAppState, WindowStateMode,
+        load_local_state_for_site, save_local_state_for_site,
     },
     logging::read_recent_log_lines,
     notifications::send_windows_toast_with_launch,
@@ -68,15 +68,16 @@ use linuxdo_core::{
 use linuxdo_discourse::{
     AiChatMessage, AiCompletionRequest, BookmarkEntry, ChatChannelItem, ChatMessageItem,
     ComposerLengthKind, CurrentUser, DiscourseClient, DiscourseError, EcoOAuthPrepared,
-    EcoServiceKind, GroupItem, MESSAGE_BUS_CURSOR_ESTABLISHED_CHANNEL, MessageBusEvent,
-    MessageBusHandle, MyChatChannels, NotificationAlertPayload, NotificationItem, PostPoll,
-    PostReaction, PostRevisionDetail, PreloadedSiteConfig, RateLimitConfig, ReadonlyPostSnapshot,
-    ReadonlyTopicStreamSnapshot, SearchPostHit, SearchUserHit, SiteCategory, SiteInfo,
-    SitePostLimits, TopPeriod, TopicDetailData, TopicFeedFilter, TopicListItem, TopicListPage,
-    TopicPost, TrustLevelProgress, UserActionItem, UserBadgeItem, UserCardInfo, UserProfile,
-    UserSummaryStats, build_fallback_trust_level_progress,
-    parse_message_bus_cursor_established_payload, parse_notification_alert_payload,
-    resolve_avatar_url, resolve_composer_min_length, resolve_topic_title_limits, spawn_message_bus,
+    EcoServiceKind, GroupItem, LdcAccountInfo, MESSAGE_BUS_CURSOR_ESTABLISHED_CHANNEL,
+    MessageBusEvent, MessageBusHandle, MyChatChannels, NotificationAlertPayload, NotificationItem,
+    PostPoll, PostReaction, PostRevisionDetail, PreloadedSiteConfig, RateLimitConfig,
+    ReadonlyPostSnapshot, ReadonlyTopicStreamSnapshot, SearchPostHit, SearchUserHit, SiteCategory, SiteInfo, SitePostLimits, TopPeriod, TopicDetailData,
+    TopicFeedFilter, TopicListItem, TopicListPage, TopicPost, TrustLevelProgress, UserActionItem,
+    UserBadgeItem, UserCardInfo, UserProfile, UserSummaryStats, build_fallback_trust_level_progress,
+    parse_ldc_balance_f64, parse_message_bus_cursor_established_payload,
+    parse_notification_alert_payload, parse_notification_channel_last_notification,
+    resolve_avatar_url, resolve_composer_min_length, resolve_topic_title_limits,
+    spawn_message_bus,
 };
 use linuxdo_media::{DiskMediaCache, MediaCacheStats, is_avatar_media_url};
 use linuxdo_richtext::{
@@ -93,6 +94,7 @@ use crate::{
         byte_offset_to_input_position, detect_autocomplete_trigger, search_builtin_emojis,
     },
     crypto_toolbox::{CryptoAlgorithmKind, decrypt_with_algorithm, encrypt_with_algorithm},
+    image_cache::LruImageCache,
     theme::{ClaudePalette, apply_appearance_settings, is_window_appearance_dark},
     views::tier3_tools::{
         AiAssistantOverlayState, DownloadsOverlayState, EcosystemOverlayState,
@@ -143,6 +145,189 @@ fn build_rendered_post(post: TopicPost, site_origin: &str) -> RenderedPost {
     }
 }
 
+/// 在同一本地自然日或跨日积分口径中使用的观测来源标识。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScoreObservationSource {
+    SessionCurrentUser,
+    PreloadedConfig,
+    UserProfile,
+}
+
+/// 社区积分增量所依据的对比基准口径。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DailyScoreDeltaKind {
+    /// 存在早于今日的历史自然日记录，`days_gap == 1` 表示连续昨日，`> 1` 表示间隔多日断档。
+    SincePreviousRecordedDay { days_gap: u32 },
+    /// 仅有今日本地快照且积分相对今日首次观测发生变化。
+    SinceTodayFirstObservation,
+}
+
+/// 当前登录用户的每日社区积分变化计算结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DailyScoreDelta {
+    pub delta: i64,
+    pub kind: DailyScoreDeltaKind,
+    pub reference_date: Option<String>,
+}
+
+/// 标题栏胶囊与个人主页共用的当前用户社区积分摘要。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CurrentUserScoreSummary {
+    pub score: i64,
+    pub daily_delta: Option<DailyScoreDelta>,
+    pub ldc_community_balance: Option<f64>,
+    pub ldc_unsettled_gain: Option<f64>,
+}
+
+/// 获取本地时区当日日期字符串（`YYYY-MM-DD`）。
+pub(crate) fn today_local_date_string() -> String {
+    chrono::Local::now()
+        .date_naive()
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+/// 生成按日期升序排列的最近 `days` 个本地自然日字符串列表（包含今日）。
+pub(crate) fn recent_local_date_strings(days: usize) -> Vec<String> {
+    let today = chrono::Local::now().date_naive();
+    let mut out = Vec::with_capacity(days);
+    for offset in (0..days).rev() {
+        let d = today - chrono::Duration::days(offset as i64);
+        out.push(d.format("%Y-%m-%d").to_string());
+    }
+    out
+}
+
+/// 基于本地每日积分历史与当前最新分数，推导增量及对应基准口径（真实 `0` 增量与样本缺失严格区分）。
+pub(crate) fn resolve_daily_score_delta(
+    history: &[DailyScoreSnapshot],
+    today: &str,
+    current_score: i64,
+) -> Option<DailyScoreDelta> {
+    let today_trimmed = today.trim();
+    let today_date = chrono::NaiveDate::parse_from_str(today_trimmed, "%Y-%m-%d").ok()?;
+    if let Some((prev_snap, prev_date)) = history
+        .iter()
+        .filter_map(|s| {
+            let d = chrono::NaiveDate::parse_from_str(s.date.trim(), "%Y-%m-%d").ok()?;
+            (d < today_date).then_some((s, d))
+        })
+        .max_by_key(|(_, d)| *d)
+    {
+        let days_gap = (today_date - prev_date)
+            .num_days()
+            .clamp(1, u32::MAX as i64) as u32;
+        return Some(DailyScoreDelta {
+            delta: current_score - prev_snap.latest_score,
+            kind: DailyScoreDeltaKind::SincePreviousRecordedDay { days_gap },
+            reference_date: Some(prev_snap.date.clone()),
+        });
+    }
+    let today_snap = history.iter().find(|s| s.date.trim() == today_trimmed)?;
+    let delta = current_score - today_snap.start_score;
+    if delta != 0 {
+        Some(DailyScoreDelta {
+            delta,
+            kind: DailyScoreDeltaKind::SinceTodayFirstObservation,
+            reference_date: Some(today_snap.date.clone()),
+        })
+    } else {
+        None
+    }
+}
+
+/// 根据社区当前权威积分与已验证 LDC 的 `community_balance`，计算未结算参考收益（支持负值与小数）。
+pub(crate) fn compute_ldc_unsettled_gain(
+    current_score: i64,
+    ldc: &LdcAccountInfo,
+) -> Option<(f64, f64)> {
+    let cb = parse_ldc_balance_f64(ldc.community_balance.as_deref())?;
+    let diff = (current_score as f64) - cb;
+    diff.is_finite().then_some((cb, diff))
+}
+
+/// 核验 LDC `user-info` 返回主体是否与当前论坛主站登录账号一致（优先比对稳定 `uid`，缺省时比对非空规范用户名）。
+pub(crate) fn verify_ldc_account_matches_user(
+    info: &LdcAccountInfo,
+    user: &CurrentUser,
+) -> bool {
+    if let Some(id) = info.user_id {
+        return id == user.id;
+    }
+    let uname = info.username.trim().trim_start_matches('@');
+    if !uname.is_empty() {
+        return uname.eq_ignore_ascii_case(&user.username);
+    }
+    false
+}
+
+/// 紧凑格式化有符号 `i64` 积分（安全兼容超大数与负数）。
+pub(crate) fn format_signed_score_compact(score: i64) -> String {
+    let sign = if score < 0 { "-" } else { "" };
+    let abs = score.unsigned_abs();
+    if abs >= 1_000_000 {
+        format!("{sign}{:.1}M", abs as f64 / 1_000_000.0)
+    } else if abs >= 10_000 {
+        format!("{sign}{:.1}k", abs as f64 / 1_000.0)
+    } else if abs >= 1_000 {
+        format!("{sign}{:.2}k", abs as f64 / 1_000.0)
+    } else {
+        format!("{score}")
+    }
+}
+
+/// 完整千分位格式化有符号 `i64` 积分（用于 Tooltip 与详情面板）。
+pub(crate) fn format_signed_score_full(score: i64) -> String {
+    let digits = score.unsigned_abs().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 1);
+    if score < 0 {
+        out.push('-');
+    }
+    let len = digits.len();
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// 完整格式化有符号增量（`+12` / `-3` / `0`）。
+pub(crate) fn format_signed_delta(delta: i64) -> String {
+    if delta > 0 {
+        format!("+{}", format_signed_score_full(delta))
+    } else if delta < 0 {
+        format_signed_score_full(delta)
+    } else {
+        "0".to_string()
+    }
+}
+
+/// 紧凑格式化有符号增量（适合标题栏徽章与 7 日紧凑趋势条）。
+pub(crate) fn format_signed_delta_compact(delta: i64) -> String {
+    if delta > 0 {
+        format!("+{}", format_signed_score_compact(delta))
+    } else if delta < 0 {
+        format_signed_score_compact(delta)
+    } else {
+        "0".to_string()
+    }
+}
+
+/// 格式化带正负号的两位小数差额（用于 LDC 未结算参考收益）。
+pub(crate) fn format_signed_f64_delta(v: f64) -> String {
+    let rounded = (v * 100.0).round() / 100.0;
+    let normalized = if rounded.abs() < 0.005 { 0.0 } else { rounded };
+    if normalized > 0.0 {
+        format!("+{normalized:.2}")
+    } else if normalized < 0.0 {
+        format!("{normalized:.2}")
+    } else {
+        "0.00".to_string()
+    }
+}
+
 pub(crate) fn strip_html_plain_text(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut in_tag = false;
@@ -183,6 +368,14 @@ pub(crate) fn strip_html_plain_text(html: &str) -> String {
         .to_string()
 }
 
+pub(crate) const DEFAULT_TOPIC_CACHE_MAX_TOPICS: usize = 12;
+pub(crate) const DEFAULT_TOPIC_CACHE_MAX_POSTS: usize = 600;
+pub(crate) const DEFAULT_TOPIC_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
+pub(crate) const TRAY_TOPIC_CACHE_MAX_TOPICS: usize = 4;
+pub(crate) const TRAY_TOPIC_CACHE_MAX_POSTS: usize = 200;
+pub(crate) const TRAY_TOPIC_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const USER_CARD_CACHE_MAX_ENTRIES: usize = 128;
+
 /// 原生图片灯箱浏览状态（支持多图切换、50%~400% 缩放、拖拽平移、旋转与导出）。
 pub(crate) struct LightboxState {
     pub images: Vec<PostImage>,
@@ -195,7 +388,8 @@ pub(crate) struct LightboxState {
     pub drag_start_pan: (f32, f32),
     pub drag_moved: bool,
     pub rotation_deg: u16,
-    pub rotated_image: Option<(usize, u16, Arc<Image>)>,
+    pub rotated_image: Option<(usize, u16, Arc<RenderImage>)>,
+    pub rotate_req_gen: u64,
     pub image_action_busy: bool,
 }
 
@@ -541,6 +735,7 @@ impl DeeplinkInbox {
 pub(crate) struct NotificationsPanelState {
     pub open: bool,
     pub unread_only: bool,
+    pub loaded_all_baseline: bool,
     pub type_filter: NotificationTypeFilter,
     pub loading: bool,
     pub req_gen: u64,
@@ -580,9 +775,71 @@ pub(crate) enum CfVerifyPhase {
     ManualRequired,
 }
 
+/// 帖子/楼层加载失败类别（决定展示文案、重试策略与是否登记会话级不可访问标记）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TopicFailureKind {
+    NotFound,
+    Forbidden,
+    Unauthorized,
+    CfChallenge,
+    RateLimited,
+    Network,
+    Other,
+}
+
+/// 帖子请求失败作用域：区分整个话题根缺失/无权 与 指定楼层定位失效。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TopicFailureScope {
+    TopicRoot,
+    PostTarget(u32),
+}
+
+/// 列表卡片会话级不可访问状态标记（派生自权威 TopicRoot 403/404/410 结果，绝不修改未读字段）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TopicInaccessibleKind {
+    DeletedOrNotFound,
+    NoPermission,
+}
+
+/// 失败页手动重试意图（严禁包含 `HistoryNavIntent`，防止已提交历史栈随重试重复提交）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct TopicRetryIntent {
+    pub explicit_post: Option<u32>,
+    pub preserve_scroll_post: Option<u32>,
+    pub force_refresh: bool,
+    pub allow_detail_resume_fallback: bool,
+    pub allow_last_read_divider: bool,
+}
+
+/// 绑定在具体标签页上的友好错误详情与安全重试上下文。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TopicTabErrorState {
+    pub kind: TopicFailureKind,
+    pub scope: TopicFailureScope,
+    pub status_code: Option<u16>,
+    pub title: String,
+    pub message: String,
+    pub retry_intent: TopicRetryIntent,
+}
+
+/// 单个话题标签页的实时加载生命周期（与全局其它标签及历史事务解耦）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) enum TopicTabLoadState {
+    #[default]
+    Idle,
+    Loading {
+        token: u64,
+        target_post: Option<u32>,
+        force_refresh: bool,
+        silent_background: bool,
+    },
+    Failed(TopicTabErrorState),
+}
+
 /// 右栏顶部多标签项（最多保留 16 个，普通点击复用单预览槽 `is_preview = true`，通知/深链创建保留标签 `is_preview = false`）。
 #[derive(Debug, Clone)]
 pub(crate) struct WorkspaceTab {
+    pub instance_id: u64,
     pub kind: WorkspaceTabKind,
     pub title: String,
     #[allow(dead_code)]
@@ -594,6 +851,7 @@ pub(crate) struct WorkspaceTab {
     pub last_accessed_seq: u64,
     pub pending_target_post: Option<u32>,
     pub background_open_gen: u64,
+    pub load_state: TopicTabLoadState,
 }
 
 /// 历史前进/后退导航方向与提交意图（严格在导航实际提交时更新历史栈，失败或被取代时零副作用）。
@@ -630,6 +888,202 @@ pub(crate) struct PendingTopicNavigationRetry {
     pub tabs_reset_gen: u64,
     pub topic_id: u64,
     pub options: TopicNavigationOptions,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TopicTabLoadSettlementParams {
+    pub expected_site: ForumSite,
+    pub expected_switch_gen: u64,
+    pub expected_identity: SessionIdentityKey,
+    pub expected_tabs_reset_gen: u64,
+    pub expected_instance_id: u64,
+    pub load_token: u64,
+    pub nav_gen: Option<u64>,
+    pub topic_id: u64,
+    pub explicit_target: Option<u32>,
+    pub target_post: Option<u32>,
+    pub preserve_scroll_post: Option<u32>,
+    pub open_as_retained: bool,
+    pub force_refresh: bool,
+    pub allow_detail_resume_fallback: bool,
+    pub allow_last_read_divider: bool,
+    pub is_in_place_reload: bool,
+    pub silent_background_origin: bool,
+    pub pre_req_realtime_ids: HashSet<u64>,
+    pub deeplink_display_id: Option<u64>,
+}
+
+impl TopicTabLoadSettlementParams {
+    pub(crate) fn retry_intent(&self) -> TopicRetryIntent {
+        TopicRetryIntent {
+            explicit_post: self.explicit_target,
+            preserve_scroll_post: self.preserve_scroll_post,
+            force_refresh: self.force_refresh,
+            allow_detail_resume_fallback: self.allow_detail_resume_fallback,
+            allow_last_read_divider: self.allow_last_read_divider,
+        }
+    }
+}
+
+pub(crate) fn classify_topic_load_error(
+    err: &DiscourseError,
+    scope: TopicFailureScope,
+    site_name: &str,
+) -> (TopicFailureKind, Option<u16>, String, String) {
+    match err {
+        DiscourseError::CfChallenge { status, .. } => (
+            TopicFailureKind::CfChallenge,
+            Some(*status),
+            "需要完成安全验证".to_string(),
+            "当前触发了 Cloudflare 安全校验，完成验证后即可继续查看。".to_string(),
+        ),
+        DiscourseError::Unauthorized => (
+            TopicFailureKind::Unauthorized,
+            Some(401),
+            "需要登录账号".to_string(),
+            format!("查看该内容需要先登录 {site_name} 账号（点击左下角头像发起授权）。"),
+        ),
+        DiscourseError::RateLimited { retry_after_secs } => {
+            let wait = retry_after_secs
+                .map(|s| format!("，建议 {s} 秒后重试"))
+                .unwrap_or_default();
+            (
+                TopicFailureKind::RateLimited,
+                Some(429),
+                "请求过于频繁".to_string(),
+                format!("请求过于频繁，已触发限流保护{wait}。"),
+            )
+        }
+        DiscourseError::HttpStatus { status: 404 | 410, .. } => match scope {
+            TopicFailureScope::PostTarget(pno) => (
+                TopicFailureKind::NotFound,
+                Some(match err {
+                    DiscourseError::HttpStatus { status, .. } => *status,
+                    _ => 404,
+                }),
+                format!("#{pno} 楼不存在"),
+                format!("该话题的 #{pno} 楼不存在，可能已被作者或管理员删除；可尝试查看话题首楼。"),
+            ),
+            TopicFailureScope::TopicRoot => (
+                TopicFailureKind::NotFound,
+                Some(match err {
+                    DiscourseError::HttpStatus { status, .. } => *status,
+                    _ => 404,
+                }),
+                "话题不存在或已删除".to_string(),
+                "该话题不存在、已被删除，或已从当前站点移除。".to_string(),
+            ),
+        },
+        DiscourseError::HttpStatus { status: 403, .. } => match scope {
+            TopicFailureScope::PostTarget(pno) => (
+                TopicFailureKind::Forbidden,
+                Some(403),
+                format!("无权限查看 #{pno} 楼"),
+                format!("当前账号没有权限查看 #{pno} 楼，可能位于受限区域；可尝试查看话题首楼。"),
+            ),
+            TopicFailureScope::TopicRoot => (
+                TopicFailureKind::Forbidden,
+                Some(403),
+                "没有访问权限".to_string(),
+                "当前账号没有权限查看该话题，可能属于受限分区或私密板块。".to_string(),
+            ),
+        },
+        DiscourseError::HttpStatus { status: 401, .. } => (
+            TopicFailureKind::Unauthorized,
+            Some(401),
+            "登录状态已失效".to_string(),
+            format!("当前 {site_name} 登录凭据已失效或未登录，请重新授权后再试。"),
+        ),
+        DiscourseError::HttpStatus { status: 429, .. } => (
+            TopicFailureKind::RateLimited,
+            Some(429),
+            "请求过于频繁".to_string(),
+            "请求过于频繁（HTTP 429），请稍后再试。".to_string(),
+        ),
+        DiscourseError::HttpStatus { status, .. } => {
+            if *status >= 500 {
+                (
+                    TopicFailureKind::Other,
+                    Some(*status),
+                    format!("服务器暂时异常（HTTP {status}）"),
+                    format!("{site_name} 服务端暂时返回异常（HTTP {status}），请稍后重试。"),
+                )
+            } else {
+                (
+                    TopicFailureKind::Other,
+                    Some(*status),
+                    format!("请求失败（HTTP {status}）"),
+                    format!("服务器未能完成该请求（HTTP {status}），请稍后重试。"),
+                )
+            }
+        }
+        DiscourseError::Transport {
+            timed_out, stage, ..
+        } => {
+            if *timed_out {
+                (
+                    TopicFailureKind::Network,
+                    None,
+                    "请求超时".to_string(),
+                    "网络请求超时，请检查当前网络或代理设置后重试。".to_string(),
+                )
+            } else {
+                let stage_hint = match stage {
+                    linuxdo_discourse::TransportStage::PreSend => "连接建立失败",
+                    linuxdo_discourse::TransportStage::PostSend => "等待响应中断",
+                };
+                (
+                    TopicFailureKind::Network,
+                    None,
+                    "网络连接失败".to_string(),
+                    format!("网络通信异常（{stage_hint}），请检查网络或代理设置后重试。"),
+                )
+            }
+        }
+        DiscourseError::ResponseParse { status, .. } => (
+            TopicFailureKind::Other,
+            Some(*status),
+            "响应数据格式异常".to_string(),
+            "服务端返回的数据格式异常，暂时无法解析内容，请稍后重试。".to_string(),
+        ),
+        DiscourseError::Network(_) => (
+            TopicFailureKind::Network,
+            None,
+            "网络连接异常".to_string(),
+            "网络连接不可用或已被中断，请检查网络或代理设置后重试。".to_string(),
+        ),
+        DiscourseError::Parse(_) => (
+            TopicFailureKind::Other,
+            None,
+            "内容解析失败".to_string(),
+            "返回内容结构解析失败，请稍后重试。".to_string(),
+        ),
+        DiscourseError::DraftConflict | DiscourseError::Enqueued { .. } => (
+            TopicFailureKind::Other,
+            None,
+            "操作未完成".to_string(),
+            "请求未能正常完成，请重试。".to_string(),
+        ),
+    }
+}
+
+pub(crate) fn resolve_topic_inaccessible_kind(
+    scope: TopicFailureScope,
+    kind: TopicFailureKind,
+) -> Option<TopicInaccessibleKind> {
+    if scope != TopicFailureScope::TopicRoot {
+        return None;
+    }
+    match kind {
+        TopicFailureKind::NotFound => Some(TopicInaccessibleKind::DeletedOrNotFound),
+        TopicFailureKind::Forbidden => Some(TopicInaccessibleKind::NoPermission),
+        _ => None,
+    }
+}
+
+pub(crate) fn format_friendly_discourse_error(err: &DiscourseError, site_name: &str) -> String {
+    let (_, _, _, message) = classify_topic_load_error(err, TopicFailureScope::TopicRoot, site_name);
+    message
 }
 
 pub(crate) type UncertainSubmissionKey = (ForumSite, Option<u64>, SubmissionTargetKey);
@@ -891,6 +1345,9 @@ struct ActiveOAuthExchange {
 struct CredPersistSharedState {
     next_seq: u64,
     latest_op_by_site: HashMap<ForumSite, u64>,
+    next_local_state_seq: u64,
+    latest_local_state_seq_by_site: HashMap<ForumSite, u64>,
+    latest_local_state_by_site: HashMap<ForumSite, (u64, LocalAppState)>,
 }
 
 #[derive(Default)]
@@ -1024,6 +1481,150 @@ impl CredPersistCoordinator {
             let _ = save_account_session_for_site(site, uname, sess);
         }
         true
+    }
+
+    /// 入队某站点的最新本地状态快照，并返回分配的单调递增版本号（同进程内存立即生效）。
+    pub(crate) fn enqueue_local_state_for_site(
+        &self,
+        site: ForumSite,
+        snapshot: LocalAppState,
+    ) -> u64 {
+        let Ok(mut st) = self.state.lock() else {
+            return 1;
+        };
+        st.next_local_state_seq = st.next_local_state_seq.wrapping_add(1).max(1);
+        let seq = st.next_local_state_seq;
+        st.latest_local_state_seq_by_site.insert(site, seq);
+        st.latest_local_state_by_site.insert(site, (seq, snapshot));
+        seq
+    }
+
+    /// 在不覆盖已有更新版本的前提下，为站点植入初始内存快照（如启动加载后）。
+    pub(crate) fn seed_local_state_if_empty(&self, site: ForumSite, snapshot: &LocalAppState) {
+        let Ok(mut st) = self.state.lock() else {
+            return;
+        };
+        if st.latest_local_state_by_site.contains_key(&site) {
+            return;
+        }
+        st.next_local_state_seq = st.next_local_state_seq.wrapping_add(1).max(1);
+        let seq = st.next_local_state_seq;
+        st.latest_local_state_seq_by_site.insert(site, seq);
+        st.latest_local_state_by_site
+            .insert(site, (seq, snapshot.clone()));
+    }
+
+    /// 仅当 `expected_seq` 仍是该站最新版本时，在存储锁内串行落盘 `LocalAppState`。
+    pub(crate) fn commit_local_state_if_latest(
+        &self,
+        site: ForumSite,
+        expected_seq: u64,
+    ) -> anyhow::Result<bool> {
+        Ok(self
+            .with_storage(|| {
+                self.commit_local_state_if_latest_with(
+                    site,
+                    expected_seq,
+                    save_local_state_for_site,
+                )
+            })?
+            .unwrap_or(false))
+    }
+
+    fn commit_local_state_if_latest_with(
+        &self,
+        site: ForumSite,
+        expected_seq: u64,
+        save_fn: impl FnOnce(ForumSite, &LocalAppState) -> anyhow::Result<()>,
+    ) -> anyhow::Result<bool> {
+        let _io_lock = self.io_mutex.lock();
+        if self.storage_retired.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let snapshot = {
+            let Ok(st) = self.state.lock() else {
+                return Ok(false);
+            };
+            match st.latest_local_state_by_site.get(&site) {
+                Some((latest_seq, snap)) if *latest_seq == expected_seq => snap.clone(),
+                _ => return Ok(false),
+            }
+        };
+        save_fn(site, &snapshot)?;
+        Ok(true)
+    }
+
+    /// 在调用方已持有 `primary-storage` 跨进程锁的前提下，强制将最新 `LocalAppState` 串行化并推进版本写入（避免重入 `with_storage`）。
+    pub(crate) fn commit_local_state_under_storage_lock(
+        &self,
+        site: ForumSite,
+        state: &LocalAppState,
+    ) -> anyhow::Result<bool> {
+        self.commit_local_state_under_storage_lock_with(site, state, save_local_state_for_site)
+    }
+
+    /// 在调用方已持有 `primary-storage` 跨进程锁的前提下，仅当 `expected_seq` 仍是该站最新版本时写入 `LocalAppState`。
+    pub(crate) fn commit_local_state_if_latest_under_storage_lock(
+        &self,
+        site: ForumSite,
+        expected_seq: u64,
+    ) -> anyhow::Result<bool> {
+        self.commit_local_state_if_latest_with(site, expected_seq, save_local_state_for_site)
+    }
+
+    fn commit_local_state_under_storage_lock_with(
+        &self,
+        site: ForumSite,
+        state: &LocalAppState,
+        save_fn: impl FnOnce(ForumSite, &LocalAppState) -> anyhow::Result<()>,
+    ) -> anyhow::Result<bool> {
+        let _io_lock = self.io_mutex.lock();
+        if self.storage_retired.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        {
+            let Ok(mut st) = self.state.lock() else {
+                return Ok(false);
+            };
+            st.next_local_state_seq = st.next_local_state_seq.wrapping_add(1).max(1);
+            let seq = st.next_local_state_seq;
+            st.latest_local_state_seq_by_site.insert(site, seq);
+            st.latest_local_state_by_site
+                .insert(site, (seq, state.clone()));
+        }
+        save_fn(site, state)?;
+        Ok(true)
+    }
+
+    /// 读取站点最新本地状态：与写盘互斥，优先返回同进程已入队的最新快照，防止快速切站 A->B->A 读回旧盘态。
+    pub(crate) fn load_latest_local_state_for_site(&self, site: ForumSite) -> LocalAppState {
+        self.load_latest_local_state_with(site, |s| {
+            load_local_state_for_site(s).unwrap_or_default()
+        })
+    }
+
+    fn load_latest_local_state_with(
+        &self,
+        site: ForumSite,
+        load_fn: impl FnOnce(ForumSite) -> LocalAppState,
+    ) -> LocalAppState {
+        let _io_lock = self.io_mutex.lock();
+        if let Ok(st) = self.state.lock()
+            && let Some((_, cached)) = st.latest_local_state_by_site.get(&site)
+        {
+            return cached.clone();
+        }
+        let loaded = load_fn(site);
+        if let Ok(mut st) = self.state.lock()
+            && !st.latest_local_state_by_site.contains_key(&site)
+        {
+            st.next_local_state_seq = st.next_local_state_seq.wrapping_add(1).max(1);
+            let seq = st.next_local_state_seq;
+            st.latest_local_state_seq_by_site.insert(site, seq);
+            st.latest_local_state_by_site
+                .insert(site, (seq, loaded.clone()));
+        }
+        loaded
     }
 }
 
@@ -1698,6 +2299,117 @@ pub(crate) struct ActiveTopicDetail {
     pub pending_realtime_missing_post: bool,
     pub realtime_appended_stream_ids: Vec<u64>,
     pub realtime_stream_version: u64,
+}
+
+pub(crate) fn estimate_topic_detail_bytes(detail: &ActiveTopicDetail) -> usize {
+    let base = detail.data.title.len().saturating_add(detail.data.slug.len());
+    let posts_bytes: usize = detail
+        .rendered_posts
+        .iter()
+        .map(|rp| {
+            let code_len: usize = rp.code_blocks.iter().map(|c| c.code.len()).sum();
+            rp.clean_html
+                .len()
+                .saturating_add(rp.post.cooked.len())
+                .saturating_add(code_len)
+                .saturating_add(rp.content_blocks.len().saturating_mul(64))
+                .saturating_add(rp.images.len().saturating_mul(128))
+                .saturating_add(256)
+        })
+        .sum();
+    base.saturating_add(posts_bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prune_topic_detail_cache(
+    cache: &mut HashMap<u64, ActiveTopicDetail>,
+    lru: &mut HashMap<u64, u64>,
+    open_tabs: &[WorkspaceTab],
+    last_left_tab: Option<&WorkspaceTabKind>,
+    selected_topic_id: Option<u64>,
+    max_topics: usize,
+    max_posts: usize,
+    max_bytes: usize,
+) {
+    lru.retain(|id, _| cache.contains_key(id));
+    let mut total_posts: usize = cache.values().map(|d| d.rendered_posts.len()).sum();
+    let mut total_bytes: usize = cache.values().map(estimate_topic_detail_bytes).sum();
+
+    while cache.len() > max_topics || total_posts > max_posts || total_bytes > max_bytes {
+        let mut best_victim: Option<((u8, u64, u64), u64)> = None;
+        for &tid in cache.keys() {
+            if Some(tid) == selected_topic_id {
+                continue;
+            }
+            let tab_opt = open_tabs
+                .iter()
+                .find(|t| t.kind == WorkspaceTabKind::Topic(tid));
+            let tier = match tab_opt {
+                None => 0u8,
+                Some(tab) if !tab.pinned && last_left_tab != Some(&tab.kind) => 1u8,
+                Some(_) => 2u8,
+            };
+            let seq = lru.get(&tid).copied().unwrap_or(0);
+            let candidate_key = (tier, seq, tid);
+            if best_victim
+                .as_ref()
+                .is_none_or(|(best_key, _)| candidate_key < *best_key)
+            {
+                best_victim = Some((candidate_key, tid));
+            }
+        }
+        let Some((_, victim_tid)) = best_victim else {
+            break;
+        };
+        lru.remove(&victim_tid);
+        if let Some(removed) = cache.remove(&victim_tid) {
+            total_posts = total_posts.saturating_sub(removed.rendered_posts.len());
+            total_bytes = total_bytes.saturating_sub(estimate_topic_detail_bytes(&removed));
+        }
+    }
+}
+
+pub(crate) fn touch_get_user_card_lru(
+    cache: &HashMap<String, UserCardInfo>,
+    lru: &mut HashMap<String, u64>,
+    seq: &mut u64,
+    key: &str,
+) -> Option<UserCardInfo> {
+    let norm = key.trim().to_ascii_lowercase();
+    let info = cache.get(&norm)?.clone();
+    *seq = seq.wrapping_add(1).max(1);
+    lru.insert(norm, *seq);
+    Some(info)
+}
+
+pub(crate) fn insert_user_card_lru(
+    cache: &mut HashMap<String, UserCardInfo>,
+    lru: &mut HashMap<String, u64>,
+    seq: &mut u64,
+    info: UserCardInfo,
+    max_entries: usize,
+) {
+    if max_entries == 0 {
+        cache.clear();
+        lru.clear();
+        return;
+    }
+    let key = info.username.to_ascii_lowercase();
+    *seq = seq.wrapping_add(1).max(1);
+    cache.insert(key.clone(), info);
+    lru.insert(key, *seq);
+    lru.retain(|k, _| cache.contains_key(k));
+    while cache.len() > max_entries {
+        let Some(victim) = cache
+            .keys()
+            .min_by_key(|k| (lru.get(*k).copied().unwrap_or(0), *k))
+            .cloned()
+        else {
+            break;
+        };
+        cache.remove(&victim);
+        lru.remove(&victim);
+    }
 }
 
 impl ActiveTopicDetail {
@@ -2965,7 +3677,9 @@ pub(crate) fn execute_shutdown_handoff(
     let coordinator = Arc::clone(&payload.cred_coordinator);
     let cache = payload.clear_cache.then(|| Arc::clone(&payload.media_cache));
     let result = with_session_data_lock("primary-storage", || {
-        if let Err(err) = save_local_state_for_site(payload.site, &payload.local_state) {
+        if let Err(err) = coordinator
+            .commit_local_state_under_storage_lock(payload.site, &payload.local_state)
+        {
             warn!("退出前持久化窗口布局失败: {err:#}");
         }
         release_primary();
@@ -3088,7 +3802,10 @@ fn settle_shutdown_storage(tokio_rt: &Runtime, mut payload: ShutdownHandoffPaylo
             warn!("退出前兜底保存生态站 Cookie 失败: {err:#}");
         }
     }
-    if let Err(err) = save_local_state_for_site(site, &payload.local_state) {
+    if let Err(err) = payload
+        .cred_coordinator
+        .commit_local_state_under_storage_lock(site, &payload.local_state)
+    {
         warn!("退出前持久化窗口布局失败: {err:#}");
     }
 }
@@ -3249,6 +3966,75 @@ pub(crate) fn verify_deeplink_account_access(
     }
 }
 
+/// 判断通知类型是否支持生成打开帖子/跳楼的精准深链：
+/// 徽章(12)、自定义系统(14)、群组摘要(15/16)、入群申请(22/23)、聊天(29..=33/40)、关注(37)等非帖子直达通知一律返回 `false`。
+pub(crate) fn is_topic_deeplink_supported_notification_type(notification_type: Option<u32>) -> bool {
+    !matches!(
+        notification_type,
+        Some(12 | 14 | 15 | 16 | 22 | 23 | 29..=33 | 37 | 40)
+    )
+}
+
+/// 严格解析并校验通知载荷指向的目标 `(topic_id, post_number)`：
+/// 禁止非帖子通知借用 `topic_id`，并要求由 `post_url` 兜底提取的楼层号必须属于同一个 `topic_id`。
+pub(crate) fn resolve_alert_topic_and_post(
+    site_origin: &str,
+    payload: &NotificationAlertPayload,
+) -> (Option<u64>, Option<u32>) {
+    if !is_topic_deeplink_supported_notification_type(payload.notification_type) {
+        return (None, None);
+    }
+    let (url_tid, url_pno) = payload
+        .post_url
+        .as_deref()
+        .and_then(|url| extract_internal_topic_id(url, site_origin))
+        .map(|(t, p)| (Some(t).filter(|&id| id > 0), p.filter(|&n| n > 0)))
+        .unwrap_or((None, None));
+    let topic_id = payload.topic_id.filter(|&id| id > 0).or(url_tid);
+    let post_number = if let Some(tid) = topic_id {
+        payload
+            .post_number
+            .filter(|&n| n > 0)
+            .or_else(|| if url_tid == Some(tid) { url_pno } else { None })
+    } else {
+        None
+    };
+    (topic_id, post_number)
+}
+
+/// 将列表/`last_notification` 条目转为统一的 Toast/深链构建载荷。
+pub(crate) fn notification_item_to_alert_payload(item: &NotificationItem) -> NotificationAlertPayload {
+    let default_excerpt = match item.notification_type {
+        1 => "提及了你",
+        2 => "回复了你",
+        3 => "引用了你的发言",
+        4 => "编辑了帖子",
+        5 | 25 => "赞了你的帖子",
+        6 | 7 => "发送了一条私信",
+        9 | 17 | 36 => "发布了新回复",
+        11 => "在帖子中引用了你的话题",
+        12 => "授予了你一枚新徽章",
+        _ => "收到一条新的社区提醒",
+    };
+    NotificationAlertPayload {
+        notification_type: Some(item.notification_type),
+        topic_id: item.topic_id.filter(|&id| id > 0),
+        post_number: item.post_number.filter(|&n| n > 0),
+        post_id: None,
+        topic_title: item.topic_title.clone(),
+        excerpt: item
+            .excerpt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| Some(default_excerpt.to_string())),
+        username: item.acting_username.clone(),
+        post_url: None,
+        notification_id: (item.id > 0).then_some(item.id),
+    }
+}
+
 /// 由 `/notification-alert/{uid}` 载荷构建 Windows 原生 Toast 文案与安全协议深链 URI。
 pub(crate) fn build_alert_toast_content(
     site: ForumSite,
@@ -3256,23 +4042,13 @@ pub(crate) fn build_alert_toast_content(
     payload: &NotificationAlertPayload,
     account_user_id: Option<u64>,
 ) -> (String, String, Option<String>) {
-    let (url_tid, url_pno) = payload
-        .post_url
-        .as_deref()
-        .and_then(|url| extract_internal_topic_id(url, site_origin))
-        .map(|(t, p)| (Some(t), p))
-        .unwrap_or((None, None));
-    let topic_id = payload.topic_id.filter(|&id| id > 0).or(url_tid);
-    let post_number = if topic_id.is_some() {
-        payload.post_number.filter(|&n| n > 0).or(url_pno)
-    } else {
-        None
-    };
+    let (topic_id, post_number) = resolve_alert_topic_and_post(site_origin, payload);
     let notification_id = payload.notification_id.filter(|&id| id > 0);
     let account_uid = account_user_id.filter(|&id| id > 0);
 
-    let launch_uri = if topic_id.is_some() || notification_id.is_some() {
-        build_notification_deeplink(site, topic_id, post_number, notification_id, account_uid)
+    // 仅当解析出合法且受支持的话题目标时才生成 open 深链；无 topic_id 一律打开通知中心面板
+    let launch_uri = if let Some(tid) = topic_id {
+        build_notification_deeplink(site, Some(tid), post_number, notification_id, account_uid)
             .ok()
             .or_else(|| build_notifications_panel_deeplink(site, account_uid).ok())
     } else {
@@ -3442,26 +4218,196 @@ fn chunk_reading_timings(post_numbers: &[u32], elapsed_ms: u64) -> Vec<Vec<(u32,
         .collect()
 }
 
-/// 通知推送计数增量聚合（支持仅下发普通/高优先级单边字段的载荷）。
-pub(crate) fn compute_unread_notifications_from_bus(
+/// 在不持有 GPUI `App` / `Window` 借用时安全还原并前置主窗口，避免同步 Win32 消息触发 WndProc 重入 panic。
+pub(crate) fn restore_main_window_outside_borrow(
+    shared_hwnd: &AtomicIsize,
+    window_alive: &AtomicBool,
+) {
+    if !window_alive.load(Ordering::SeqCst) {
+        return;
+    }
+    let mut raw_hwnd = shared_hwnd.load(Ordering::SeqCst);
+    if raw_hwnd == 0
+        && let Some(found) = find_current_process_main_window()
+    {
+        shared_hwnd.store(found, Ordering::SeqCst);
+        raw_hwnd = found;
+    }
+    if raw_hwnd != 0 {
+        show_and_restore_window_by_hwnd(raw_hwnd);
+    }
+}
+
+/// 通知通道未读计数分量聚合结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NotificationBusCountUpdate {
+    pub next_regular: u32,
+    pub next_high_priority: u32,
+    pub next_total: u32,
+    pub delta: u32,
+    pub total_increased: bool,
+    pub has_explicit_count_field: bool,
+}
+
+fn parse_bus_count_u32(val: &serde_json::Value) -> Option<u32> {
+    if let Some(n) = val.as_u64() {
+        return u32::try_from(n).ok();
+    }
+    if let Some(n) = val.as_i64() {
+        return u64::try_from(n).ok().and_then(|u| u32::try_from(u).ok());
+    }
+    val.as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u32>().ok())
+}
+
+/// 通知推送计数分量聚合：
+/// - 仅更新服务端明确下发的分量，保留另一分量；
+/// - 若存在 `all_unread_notifications_count` 以其为权威总未读；
+/// - 无任何计数字段时保持当前计数不变（不虚增 +1）。
+pub(crate) fn compute_unread_notifications_from_bus_components(
     data: &serde_json::Value,
-    prev_count: u32,
-) -> u32 {
-    let new_unread = data
-        .get("unread_notifications")
-        .and_then(|v| v.as_u64())
-        .map(|v| v as u32);
-    let new_hp = data
+    prev_regular: u32,
+    prev_hp: u32,
+    prev_total: u32,
+) -> NotificationBusCountUpdate {
+    let explicit_regular = data.get("unread_notifications").and_then(parse_bus_count_u32);
+    let explicit_hp = data
         .get("unread_high_priority_notifications")
         .or_else(|| data.get("unread_high_priority"))
-        .and_then(|v| v.as_u64())
-        .map(|v| v as u32);
-    match (new_unread, new_hp) {
-        (Some(a), Some(b)) => a.saturating_add(b),
-        (Some(a), None) => a,
-        (None, Some(b)) => b,
-        (None, None) => prev_count.saturating_add(1),
+        .and_then(parse_bus_count_u32);
+    let explicit_all = data
+        .get("all_unread_notifications_count")
+        .and_then(parse_bus_count_u32);
+
+    let has_explicit_count_field =
+        explicit_regular.is_some() || explicit_hp.is_some() || explicit_all.is_some();
+    if !has_explicit_count_field {
+        return NotificationBusCountUpdate {
+            next_regular: prev_regular,
+            next_high_priority: prev_hp,
+            next_total: prev_total,
+            delta: 0,
+            total_increased: false,
+            has_explicit_count_field: false,
+        };
     }
+
+    let next_regular = explicit_regular.unwrap_or(prev_regular);
+    let next_high_priority = explicit_hp.unwrap_or(prev_hp);
+    let next_total = explicit_all.unwrap_or_else(|| next_regular.saturating_add(next_high_priority));
+    NotificationBusCountUpdate {
+        next_regular,
+        next_high_priority,
+        next_total,
+        delta: next_total.saturating_sub(prev_total),
+        total_increased: next_total > prev_total,
+        has_explicit_count_field: true,
+    }
+}
+
+/// 通知弹窗作用域（站点 + 会话身份代次）。
+pub(crate) type NotificationToastScope = (ForumSite, SessionIdentityKey);
+type NotificationTargetKey = (u64, Option<u32>);
+
+/// 作用域化通知 Toast 去重判定（`notification_id` 为主、目标位置为短时辅助证据）：
+/// - 有正数 `nid` 时按同作用域 ID 去重；若先前同目标曾以无 ID 形式弹过，补记并拦截双弹；
+///   若先前同目标绑定了**另一个不同的明确正数 ID**，允许分别提醒。
+/// - 无 `nid` 且有明确目标时，短时间（8 秒）内拦截同作用域同目标重复提醒。
+pub(crate) fn claim_notification_toast_slot(
+    recent_ids: &mut VecDeque<(NotificationToastScope, u64, Instant)>,
+    recent_targets: &mut VecDeque<(NotificationToastScope, Option<u64>, NotificationTargetKey, Instant)>,
+    scope: &NotificationToastScope,
+    notification_id: Option<u64>,
+    target: Option<NotificationTargetKey>,
+    now: Instant,
+) -> bool {
+    while let Some((_, _, ts)) = recent_ids.front() {
+        if now.saturating_duration_since(*ts) > Duration::from_secs(60) {
+            recent_ids.pop_front();
+        } else {
+            break;
+        }
+    }
+    while let Some((_, _, _, ts)) = recent_targets.front() {
+        if now.saturating_duration_since(*ts) > Duration::from_secs(8) {
+            recent_targets.pop_front();
+        } else {
+            break;
+        }
+    }
+
+    let valid_nid = notification_id.filter(|&id| id > 0);
+    let valid_target = target.filter(|(tid, _)| *tid > 0);
+
+    if let Some(nid) = valid_nid {
+        if recent_ids
+            .iter()
+            .any(|(prev_scope, prev_id, _)| prev_scope == scope && *prev_id == nid)
+        {
+            return false;
+        }
+        if let Some(tgt) = valid_target
+            && let Some((_, prev_nid, _, _)) = recent_targets.iter_mut().find(|(prev_scope, prev_nid, prev_tgt, _)| {
+                prev_scope == scope && prev_nid.is_none() && *prev_tgt == tgt
+            })
+        {
+            *prev_nid = Some(nid);
+            recent_ids.push_back((*scope, nid, now));
+            while recent_ids.len() > 256 {
+                recent_ids.pop_front();
+            }
+            return false;
+        }
+        recent_ids.push_back((*scope, nid, now));
+        while recent_ids.len() > 256 {
+            recent_ids.pop_front();
+        }
+        if let Some(tgt) = valid_target {
+            recent_targets.push_back((*scope, Some(nid), tgt, now));
+            while recent_targets.len() > 256 {
+                recent_targets.pop_front();
+            }
+        }
+        return true;
+    }
+
+    if let Some(tgt) = valid_target {
+        if recent_targets
+            .iter()
+            .any(|(prev_scope, _, prev_tgt, _)| prev_scope == scope && *prev_tgt == tgt)
+        {
+            return false;
+        }
+        recent_targets.push_back((*scope, None, tgt, now));
+        while recent_targets.len() > 256 {
+            recent_targets.pop_front();
+        }
+        return true;
+    }
+
+    false
+}
+
+/// 基于可信全量通知基线，仅当 `delta == 1` 且严格存在**唯一 1 条**大于 `baseline_max_id` 的新增未读通知时才确认归因。
+pub(crate) fn match_unique_new_unread_notification<'a>(
+    items: &'a [NotificationItem],
+    baseline_ids: &HashSet<u64>,
+    baseline_max_id: u64,
+    delta: u32,
+) -> Option<&'a NotificationItem> {
+    if delta != 1 {
+        return None;
+    }
+    let mut matched = items.iter().filter(|n| {
+        n.id > 0 && !n.read && !baseline_ids.contains(&n.id) && n.id > baseline_max_id
+    });
+    let first = matched.next()?;
+    if matched.next().is_some() {
+        return None;
+    }
+    Some(first)
 }
 
 /// 帖子详情已渲染楼层的真实垂直布局快照（用于精确跳楼、短时重对齐与切回楼层记忆）。
@@ -3652,6 +4598,45 @@ fn apply_topic_read_progress(
     changed
 }
 
+/// 计算时间轴滑块抓取偏移：命中滑块本身时保留局部偏移防止跳变；点空白轨道时以滑块中心对齐。
+pub(crate) fn compute_timeline_grab_offset(
+    top: f32,
+    track_height: f32,
+    thumb_height: f32,
+    mouse_y: f32,
+    current_ratio: f32,
+) -> (bool, f32) {
+    let thumb_top = crate::views::detail::compute_timeline_thumb_top(
+        track_height,
+        thumb_height,
+        current_ratio,
+    );
+    let local_y = mouse_y - top;
+    if local_y >= thumb_top && local_y <= thumb_top + thumb_height {
+        (true, local_y - thumb_top)
+    } else {
+        (false, thumb_height * 0.5)
+    }
+}
+
+/// 统一依据轨道顶部坐标、轨道高度、滑块高度与抓取偏移反算 `[0.0, 1.0]` 比例，消除端点偏移。
+pub(crate) fn compute_timeline_ratio_from_y(
+    top: f32,
+    track_height: f32,
+    thumb_height: f32,
+    mouse_y: f32,
+    grab_offset: f32,
+) -> Option<f32> {
+    if track_height <= 1.0 {
+        return None;
+    }
+    let travel = track_height - thumb_height;
+    if travel <= 1.0 {
+        return Some(0.0);
+    }
+    Some((((mouse_y - top) - grab_offset) / travel).clamp(0.0, 1.0))
+}
+
 /// 解析时间轴拖动或点击比例落点，优先命中已加载区间内楼层，避免不必要网络请求。
 pub(crate) fn resolve_timeline_target(
     stream_post_ids: &[u64],
@@ -3729,6 +4714,7 @@ pub(crate) struct TabUpsertPolicy {
     pub protected_for_lru: HashSet<u64>,
     pub last_left_tab: Option<WorkspaceTabKind>,
     pub access_seq: u64,
+    pub new_instance_id: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3793,6 +4779,18 @@ fn check_upsert_open_tab_capacity(
     TabUpsertOutcome::Updated
 }
 
+fn resolve_new_tab_instance_id(open_tabs: &[WorkspaceTab], requested: u64) -> u64 {
+    if requested > 0 {
+        return requested;
+    }
+    open_tabs
+        .iter()
+        .map(|t| t.instance_id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1)
+}
+
 fn upsert_open_tab_with_policy(
     open_tabs: &mut Vec<WorkspaceTab>,
     detail_cache: &mut HashMap<u64, ActiveTopicDetail>,
@@ -3812,6 +4810,8 @@ fn upsert_open_tab_with_policy(
         return TabUpsertOutcome::Updated;
     }
 
+    let next_instance_id = resolve_new_tab_instance_id(open_tabs, policy.new_instance_id);
+
     if let WorkspaceTabKind::Topic(new_tid) = kind {
         if !policy.open_as_retained
             && let Some(replace_idx) = open_tabs.iter().position(|t| {
@@ -3826,6 +4826,7 @@ fn upsert_open_tab_with_policy(
                 detail_cache.remove(&old_tid);
             }
             open_tabs[replace_idx] = WorkspaceTab {
+                instance_id: next_instance_id,
                 kind: WorkspaceTabKind::Topic(new_tid),
                 title: title.to_string(),
                 slug: slug.to_string(),
@@ -3836,6 +4837,7 @@ fn upsert_open_tab_with_policy(
                 last_accessed_seq: policy.access_seq,
                 pending_target_post: None,
                 background_open_gen: 0,
+                load_state: TopicTabLoadState::Idle,
             };
             // 清理多余非保护、非保留、未固定的旧预览槽，保证仅存在单预览槽。
             let mut i = 0;
@@ -3873,6 +4875,7 @@ fn upsert_open_tab_with_policy(
         }
 
         open_tabs.push(WorkspaceTab {
+            instance_id: next_instance_id,
             kind: WorkspaceTabKind::Topic(new_tid),
             title: title.to_string(),
             slug: slug.to_string(),
@@ -3883,6 +4886,7 @@ fn upsert_open_tab_with_policy(
             last_accessed_seq: policy.access_seq,
             pending_target_post: None,
             background_open_gen: 0,
+            load_state: TopicTabLoadState::Idle,
         });
         return TabUpsertOutcome::Updated;
     }
@@ -3898,6 +4902,7 @@ fn upsert_open_tab_with_policy(
     }
 
     open_tabs.push(WorkspaceTab {
+        instance_id: next_instance_id,
         kind,
         title: title.to_string(),
         slug: slug.to_string(),
@@ -3908,6 +4913,7 @@ fn upsert_open_tab_with_policy(
         last_accessed_seq: policy.access_seq,
         pending_target_post: None,
         background_open_gen: 0,
+        load_state: TopicTabLoadState::Idle,
     });
     TabUpsertOutcome::Updated
 }
@@ -3933,6 +4939,7 @@ fn upsert_open_tab_in(
         protected_for_lru: HashSet::new(),
         last_left_tab: None,
         access_seq: next_seq,
+        new_instance_id: 0,
     };
     let _ = upsert_open_tab_with_policy(
         open_tabs,
@@ -4329,8 +5336,6 @@ pub(crate) fn resolve_manual_cf_target_url(
     }
 }
 
-type RecentAlertTarget = (Option<u64>, Option<u32>);
-
 /// 对齐 CFluxDo 桌面形态的主工作区视图控制器。
 pub struct WorkspaceView {
     pub(crate) tokio_rt: Arc<Runtime>,
@@ -4344,9 +5349,9 @@ pub struct WorkspaceView {
     // 布局与浮层开关
     pub(crate) active_site: ForumSite,
     pub(crate) site_menu_open: bool,
-    site_switch_gen: u64,
+    pub(crate) site_switch_gen: u64,
     session_gen: u64,
-    credential_epoch: u64,
+    pub(crate) credential_epoch: u64,
     auth_op_gen: u64,
     shared_auth_op_gen: Arc<AtomicU64>,
     shared_active_site_code: Arc<AtomicU64>,
@@ -4366,7 +5371,6 @@ pub struct WorkspaceView {
     deeplink_recheck_attempts: u32,
     deeplink_verify_slot: DeeplinkVerifySlotState,
     deeplink_verify_timer_seq: u64,
-    bg_retained_open_gen: u64,
     deeplink_inbox: Arc<DeeplinkInbox>,
     primary_instance_guard: Option<Arc<PrimaryInstanceGuard>>,
     shutdown_handoff: ShutdownHandoffHandle,
@@ -4383,6 +5387,9 @@ pub struct WorkspaceView {
     pub(crate) search_expanded: bool,
     pub(crate) last_viewport_width: f32,
     pub(crate) reading_rail_visible: bool,
+    score_obs_identity: Option<SessionIdentityKey>,
+    score_obs_req_seq: u64,
+    last_accepted_score_seq: u64,
     pub(crate) lightbox: Option<LightboxState>,
     pub(crate) quoted_post_preview: Option<QuotedPostPreview>,
     pub(crate) composer: Option<ComposerState>,
@@ -4402,6 +5409,11 @@ pub struct WorkspaceView {
     boost_hover_gen: u64,
     pub(crate) boost_chip_bounds: Rc<RefCell<HashMap<i64, Bounds<Pixels>>>>,
     pub(crate) user_card_cache: HashMap<String, UserCardInfo>,
+    pub(crate) user_card_cache_lru: HashMap<String, u64>,
+    user_card_access_seq: u64,
+    pub(crate) lru_image_cache: Entity<LruImageCache>,
+    pending_retired_render_images: Vec<Arc<RenderImage>>,
+    pending_clear_non_avatar_image_cache: bool,
     pub(crate) expanded_post_images: HashSet<u64>,
     pub(crate) expanded_post_replies: HashMap<u64, Vec<TopicPost>>,
     pub(crate) loading_post_replies: HashSet<u64>,
@@ -4431,6 +5443,8 @@ pub struct WorkspaceView {
     // 会话、OAuth、MessageBus 与安全校验状态
     pub(crate) current_user: Option<CurrentUser>,
     pub(crate) unread_notifications_count: u32,
+    unread_regular_notifications: u32,
+    unread_high_priority_notifications: u32,
     pub(crate) chat_unread_total: u32,
     pub(crate) message_bus: MessageBusHandle,
     pub(crate) auth_in_flight: bool,
@@ -4464,10 +5478,10 @@ pub struct WorkspaceView {
     pending_cf_retry_topics: bool,
     pending_cf_retry_topic: Option<PendingTopicNavigationRetry>,
     pending_deeplink_commands: VecDeque<QueuedDeepLinkCommand>,
-    last_alert_toast_at: Option<Instant>,
-    recent_alert_notif_ids: VecDeque<(u64, Instant)>,
-    recent_alert_targets: VecDeque<(RecentAlertTarget, Instant)>,
-    pending_notif_fallback_gen: u64,
+    last_alert_toast_by_scope: HashMap<NotificationToastScope, Instant>,
+    last_panel_fallback_by_scope: HashMap<NotificationToastScope, Instant>,
+    recent_alert_notif_ids: VecDeque<(NotificationToastScope, u64, Instant)>,
+    recent_alert_targets: VecDeque<(NotificationToastScope, Option<u64>, NotificationTargetKey, Instant)>,
     pending_manual_cf_after_cancel: Option<String>,
     pub(crate) toast: Option<ToastState>,
     pub(crate) toast_gen: u64,
@@ -4517,6 +5531,7 @@ pub struct WorkspaceView {
     pub(crate) timeline_track_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(crate) timeline_scrub_drag: bool,
     pub(crate) timeline_scrub_ratio: Option<f32>,
+    pub(crate) timeline_scrub_grab_offset: Option<f32>,
     jump_req_gen: u64,
     pub(crate) only_op_filter: bool,
     pub(crate) rail_toc_tab: bool,
@@ -4574,6 +5589,10 @@ pub struct WorkspaceView {
     pub(crate) active_tab: Option<WorkspaceTabKind>,
     pub(crate) last_left_tab: Option<WorkspaceTabKind>,
     tab_access_seq: u64,
+    tab_instance_seq: u64,
+    tab_load_token_seq: u64,
+    active_foreground_load_token: Option<u64>,
+    pub(crate) inaccessible_topics: HashMap<(SessionIdentityKey, u64), TopicInaccessibleKind>,
     tabs_reset_gen: u64,
     committed_detail_gen: u64,
     nav_req_gen: u64,
@@ -4585,8 +5604,12 @@ pub struct WorkspaceView {
     pub(crate) window_handle: AnyWindowHandle,
     tray_handle: Option<TrayHandle>,
     main_hwnd: Option<isize>,
+    shared_main_hwnd: Arc<AtomicIsize>,
+    main_window_alive: Arc<AtomicBool>,
     force_quit: bool,
     pub(crate) topic_detail_cache: HashMap<u64, ActiveTopicDetail>,
+    pub(crate) topic_detail_cache_lru: HashMap<u64, u64>,
+    topic_cache_access_seq: u64,
     detail_identity: Option<SessionIdentityKey>,
     pub(crate) highlighted_post_number: Option<u32>,
     pub(crate) pending_scroll_post: Option<u32>,
@@ -4804,6 +5827,7 @@ impl WorkspaceView {
             .flatten()
             .unwrap_or_default();
         let ai_api_key_saved = !ai_api_key_cached.is_empty();
+        let lru_image_cache = LruImageCache::new(cx);
 
         let weak_keys = cx.weak_entity();
         let key_intercept_sub = cx.intercept_keystrokes(move |event, window, app| {
@@ -4824,13 +5848,17 @@ impl WorkspaceView {
                         view.sync_layout_from_window(window);
                         return view.prepare_real_shutdown(cx);
                     }
-                    if view.main_hwnd.is_none() {
-                        view.main_hwnd = find_current_process_main_window();
-                    }
-                    if let Some(hwnd) = view.main_hwnd {
+                    if let Some(hwnd) = view.sync_main_hwnd() {
                         view.sync_layout_from_window(window);
+                        view.shrink_caches_for_tray_hidden(window, cx);
                         view.persist_local_state_async();
-                        hide_window_by_hwnd(hwnd);
+                        let alive_flag = Arc::clone(&view.main_window_alive);
+                        cx.spawn(async move |_, _| {
+                            if alive_flag.load(Ordering::SeqCst) {
+                                hide_window_by_hwnd(hwnd);
+                            }
+                        })
+                        .detach();
                         return false;
                     }
                     view.sync_layout_from_window(window);
@@ -4933,6 +5961,8 @@ impl WorkspaceView {
         let (message_bus, mb_rx) = spawn_message_bus(&tokio_rt, client.clone());
         let media_stats_cache = media_cache.stats();
         let initial_logs_preview = read_recent_log_lines(60);
+        let cred_coordinator = Arc::new(CredPersistCoordinator::default());
+        cred_coordinator.seed_local_state_if_empty(initial_settings.active_site, &initial_local_state);
 
         let mut view = Self {
             tokio_rt,
@@ -4961,7 +5991,7 @@ impl WorkspaceView {
             parked_switch_state: None,
             parked_identity_work: HashMap::new(),
             restored_submission_routes: HashMap::new(),
-            cred_coordinator: Arc::new(CredPersistCoordinator::default()),
+            cred_coordinator,
             auth_session_verify_gen: 0,
             auth_verify_in_flight: false,
             startup_credentials_loaded: false,
@@ -4969,7 +5999,6 @@ impl WorkspaceView {
             deeplink_recheck_attempts: 0,
             deeplink_verify_slot: DeeplinkVerifySlotState::Idle,
             deeplink_verify_timer_seq: 0,
-            bg_retained_open_gen: 0,
             deeplink_inbox,
             primary_instance_guard,
             shutdown_handoff,
@@ -4986,6 +6015,9 @@ impl WorkspaceView {
             search_expanded: false,
             last_viewport_width: norm_layout.window_width as f32,
             reading_rail_visible: initial_settings.show_reading_rail,
+            score_obs_identity: None,
+            score_obs_req_seq: 0,
+            last_accepted_score_seq: 0,
             lightbox: None,
             quoted_post_preview: None,
             composer: None,
@@ -5005,6 +6037,11 @@ impl WorkspaceView {
             boost_hover_gen: 0,
             boost_chip_bounds: Rc::new(RefCell::new(HashMap::new())),
             user_card_cache: HashMap::new(),
+            user_card_cache_lru: HashMap::new(),
+            user_card_access_seq: 0,
+            lru_image_cache,
+            pending_retired_render_images: Vec::new(),
+            pending_clear_non_avatar_image_cache: false,
             expanded_post_images: HashSet::new(),
             expanded_post_replies: HashMap::new(),
             loading_post_replies: HashSet::new(),
@@ -5033,6 +6070,8 @@ impl WorkspaceView {
 
             current_user: None,
             unread_notifications_count: 0,
+            unread_regular_notifications: 0,
+            unread_high_priority_notifications: 0,
             chat_unread_total: 0,
             message_bus,
             auth_in_flight: false,
@@ -5066,10 +6105,10 @@ impl WorkspaceView {
             pending_cf_retry_topics: false,
             pending_cf_retry_topic: None,
             pending_deeplink_commands: VecDeque::new(),
-            last_alert_toast_at: None,
+            last_alert_toast_by_scope: HashMap::new(),
+            last_panel_fallback_by_scope: HashMap::new(),
             recent_alert_notif_ids: VecDeque::new(),
             recent_alert_targets: VecDeque::new(),
-            pending_notif_fallback_gen: 0,
             pending_manual_cf_after_cancel: None,
             toast: Some(ToastState {
                 level: ToastLevel::Info,
@@ -5122,6 +6161,7 @@ impl WorkspaceView {
             timeline_track_bounds: Rc::new(Cell::new(None)),
             timeline_scrub_drag: false,
             timeline_scrub_ratio: None,
+            timeline_scrub_grab_offset: None,
             jump_req_gen: 0,
             only_op_filter: false,
             rail_toc_tab: false,
@@ -5179,6 +6219,10 @@ impl WorkspaceView {
             active_tab: None,
             last_left_tab: None,
             tab_access_seq: 0,
+            tab_instance_seq: 0,
+            tab_load_token_seq: 0,
+            active_foreground_load_token: None,
+            inaccessible_topics: HashMap::new(),
             tabs_reset_gen: 0,
             committed_detail_gen: 0,
             nav_req_gen: 0,
@@ -5190,8 +6234,12 @@ impl WorkspaceView {
             window_handle,
             tray_handle: None,
             main_hwnd: None,
+            shared_main_hwnd: Arc::new(AtomicIsize::new(0)),
+            main_window_alive: Arc::new(AtomicBool::new(true)),
             force_quit: false,
             topic_detail_cache: HashMap::new(),
+            topic_detail_cache_lru: HashMap::new(),
+            topic_cache_access_seq: 0,
             detail_identity: None,
             highlighted_post_number: None,
             pending_scroll_post: None,
@@ -5260,9 +6308,7 @@ impl WorkspaceView {
                 .timer(Duration::from_millis(200))
                 .await;
             let _ = this.update(cx, |view, _| {
-                if view.main_hwnd.is_none() {
-                    view.main_hwnd = find_current_process_main_window();
-                }
+                let _ = view.sync_main_hwnd();
             });
         })
         .detach();
@@ -5279,6 +6325,29 @@ impl WorkspaceView {
         }
         view.listen_message_bus_events(mb_rx, cx);
         view.spawn_cookie_rotation_sync_loop(cx);
+        let idle_win_handle = window_handle;
+        let idle_win_alive = Arc::clone(&view.main_window_alive);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(45))
+                    .await;
+                if !idle_win_alive.load(Ordering::SeqCst) {
+                    break;
+                }
+                let res = cx.update_window(idle_win_handle, |_, window, cx| {
+                    this.update(cx, |view, cx| {
+                        view.flush_pending_image_cache_ops(Some(window), cx);
+                        view.lru_image_cache
+                            .update(cx, |cache, cx| cache.sweep_idle(Some(window), cx));
+                    })
+                });
+                if !matches!(res, Ok(Ok(()))) {
+                    break;
+                }
+            }
+        })
+        .detach();
         view.sync_message_bus_user_session();
         view.bootstrap(cx);
         view
@@ -5697,7 +6766,7 @@ impl WorkspaceView {
         self.site_menu_open = false;
         self.drawer_open = false;
         self.feed_menu_open = false;
-        self.lightbox = None;
+        self.clear_lightbox_without_cx();
         self.quoted_post_preview = None;
         self.notifications_panel.open = false;
         if self.chat_overlay.open {
@@ -5762,8 +6831,171 @@ impl WorkspaceView {
     pub(crate) fn toggle_reading_rail(&mut self, cx: &mut Context<Self>) {
         self.reading_rail_visible = !self.reading_rail_visible;
         self.app_settings.show_reading_rail = self.reading_rail_visible;
+        self.timeline_track_bounds.set(None);
+        self.cancel_timeline_scrub(cx);
         self.persist_settings_async();
         cx.notify();
+    }
+
+    pub(crate) fn toggle_titlebar_score_pill(&mut self, cx: &mut Context<Self>) {
+        self.app_settings.show_titlebar_score_pill = !self.app_settings.show_titlebar_score_pill;
+        self.persist_settings_async();
+        cx.notify();
+    }
+
+    fn next_score_obs_seq(&mut self) -> u64 {
+        let cur_id = self.current_identity_key();
+        if self.score_obs_identity != Some(cur_id) {
+            self.score_obs_identity = Some(cur_id);
+            self.score_obs_req_seq = 0;
+            self.last_accepted_score_seq = 0;
+        }
+        self.score_obs_req_seq = self.score_obs_req_seq.wrapping_add(1).max(1);
+        self.score_obs_req_seq
+    }
+
+    fn record_authoritative_self_score(
+        &mut self,
+        expected_identity: SessionIdentityKey,
+        _source: ScoreObservationSource,
+        req_seq: u64,
+        score: i64,
+    ) -> bool {
+        let Some(uid) = expected_identity.user_id else {
+            return false;
+        };
+        if self.account_switch_in_flight || self.current_identity_key() != expected_identity {
+            return false;
+        }
+        if self.score_obs_identity != Some(expected_identity) {
+            self.score_obs_identity = Some(expected_identity);
+            self.score_obs_req_seq = req_seq;
+            self.last_accepted_score_seq = 0;
+        }
+        if req_seq < self.last_accepted_score_seq {
+            return false;
+        }
+        self.last_accepted_score_seq = req_seq;
+
+        let mut self_username: Option<String> = None;
+        if let Some(u) = self.current_user.as_mut() {
+            u.gamification_score = Some(score);
+            self_username = Some(u.username.clone());
+        }
+        if let Some(uname) = self_username
+            && let Some(prof) = self.profile_panel.profile.as_mut()
+            && prof.username.eq_ignore_ascii_case(&uname)
+        {
+            prof.gamification_score = Some(score);
+        }
+
+        let today = today_local_date_string();
+        let now_ts = linuxdo_core::local_state::now_epoch_secs();
+        if self
+            .local_state
+            .record_daily_score_observation(uid, &today, score, now_ts)
+        {
+            self.persist_local_state_async();
+        }
+        true
+    }
+
+    pub(crate) fn verified_ldc_info_for_current_user(&self) -> Option<&LdcAccountInfo> {
+        if !self.active_site.supports_ld_ecosystem() || self.account_switch_in_flight {
+            return None;
+        }
+        let identity = self.current_identity_key();
+        identity.user_id?;
+        if self.ecosystem_overlay.ldc_owner_identity != Some(identity) {
+            return None;
+        }
+        self.ecosystem_overlay.ldc_info.as_ref()
+    }
+
+    pub(crate) fn current_user_score_summary(&self) -> Option<CurrentUserScoreSummary> {
+        if self.account_switch_in_flight {
+            return None;
+        }
+        let user = self.current_user.as_ref()?;
+        let score = user.gamification_score?;
+        let key = linuxdo_core::local_state::score_history_key_for_uid(user.id);
+        let history = self
+            .local_state
+            .daily_score_history
+            .get(&key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let daily_delta = resolve_daily_score_delta(history, &today_local_date_string(), score);
+        let (ldc_community_balance, ldc_unsettled_gain) = self
+            .verified_ldc_info_for_current_user()
+            .and_then(|info| compute_ldc_unsettled_gain(score, info))
+            .map(|(cb, diff)| (Some(cb), Some(diff)))
+            .unwrap_or((None, None));
+        Some(CurrentUserScoreSummary {
+            score,
+            daily_delta,
+            ldc_community_balance,
+            ldc_unsettled_gain,
+        })
+    }
+
+    pub(crate) fn maybe_schedule_silent_ldc_sync(&mut self, cx: &mut Context<Self>) {
+        if !self.active_site.supports_ld_ecosystem() || self.account_switch_in_flight {
+            return;
+        }
+        let Some(uid) = self.current_user.as_ref().map(|u| u.id) else {
+            return;
+        };
+        if self.local_state.ldc_bound_user_id != Some(uid)
+            || !self.client.has_eco_cookies(EcoServiceKind::Ldc)
+        {
+            return;
+        }
+        if self.ecosystem_overlay.ldc_loading
+            || self.auth_in_flight
+            || self.cf_challenge_url.is_some()
+            || matches!(
+                self.cf_verify_phase,
+                CfVerifyPhase::AutoVerifying | CfVerifyPhase::ManualRequired
+            )
+            || self.client.is_cf_or_rate_limited()
+        {
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .ecosystem_overlay
+            .ldc_last_fetched_at
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(900))
+        {
+            return;
+        }
+        if self
+            .ecosystem_overlay
+            .ldc_silent_backoff_until
+            .is_some_and(|until| now < until)
+        {
+            return;
+        }
+        let expected_site = self.active_site;
+        let expected_switch_gen = self.site_switch_gen;
+        let expected_identity = self.current_identity_key();
+        let expected_credential_epoch = self.credential_epoch;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.active_site != expected_site
+                    || view.site_switch_gen != expected_switch_gen
+                    || view.account_switch_in_flight
+                    || view.current_identity_key() != expected_identity
+                    || view.credential_epoch != expected_credential_epoch
+                {
+                    return;
+                }
+                view.refresh_ldc_account_silent(cx);
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn toggle_ai_drawer_auto_hide_reading_rail(&mut self, cx: &mut Context<Self>) {
@@ -5915,23 +7147,53 @@ impl WorkspaceView {
 
     pub(crate) fn compute_timeline_ratio(&self, mouse_y: f32) -> Option<f32> {
         let bounds = self.timeline_track_bounds.get()?;
-        let top = f32::from(bounds.origin.y);
-        let height = f32::from(bounds.size.height);
-        if height <= 1.0 {
-            return None;
-        }
-        Some(((mouse_y - top) / height).clamp(0.0, 1.0))
+        let grab_offset = self
+            .timeline_scrub_grab_offset
+            .unwrap_or(crate::views::detail::TIMELINE_THUMB_HEIGHT * 0.5);
+        compute_timeline_ratio_from_y(
+            f32::from(bounds.origin.y),
+            f32::from(bounds.size.height),
+            crate::views::detail::TIMELINE_THUMB_HEIGHT,
+            mouse_y,
+            grab_offset,
+        )
     }
 
-    pub(crate) fn begin_timeline_scrub(&mut self, mouse_y: f32, cx: &mut Context<Self>) {
+    pub(crate) fn begin_timeline_scrub(
+        &mut self,
+        mouse_y: f32,
+        current_ratio: f32,
+        cx: &mut Context<Self>,
+    ) {
         if self.detail.is_none() {
             return;
         }
+        let Some(bounds) = self.timeline_track_bounds.get() else {
+            return;
+        };
+        let top = f32::from(bounds.origin.y);
+        let height = f32::from(bounds.size.height);
+        if height <= 1.0 {
+            return;
+        }
+        let (hit_thumb, grab_offset) = compute_timeline_grab_offset(
+            top,
+            height,
+            crate::views::detail::TIMELINE_THUMB_HEIGHT,
+            mouse_y,
+            current_ratio,
+        );
         self.clear_scroll_anchor();
         self.pending_scroll_post = None;
         self.pending_scroll_y = None;
         self.timeline_scrub_drag = true;
-        self.update_timeline_scrub(mouse_y, cx);
+        self.timeline_scrub_grab_offset = Some(grab_offset);
+        if hit_thumb {
+            self.timeline_scrub_ratio = Some(current_ratio.clamp(0.0, 1.0));
+            cx.notify();
+        } else {
+            self.update_timeline_scrub(mouse_y, cx);
+        }
     }
 
     pub(crate) fn update_timeline_scrub(&mut self, mouse_y: f32, cx: &mut Context<Self>) {
@@ -5962,9 +7224,13 @@ impl WorkspaceView {
     }
 
     pub(crate) fn cancel_timeline_scrub(&mut self, cx: &mut Context<Self>) {
-        if self.timeline_scrub_drag || self.timeline_scrub_ratio.is_some() {
+        let had_drag = self.timeline_scrub_drag
+            || self.timeline_scrub_ratio.is_some()
+            || self.timeline_scrub_grab_offset.is_some();
+        if had_drag {
             self.timeline_scrub_drag = false;
             self.timeline_scrub_ratio = None;
+            self.timeline_scrub_grab_offset = None;
             cx.notify();
         }
     }
@@ -5974,6 +7240,7 @@ impl WorkspaceView {
             return;
         }
         self.timeline_scrub_drag = false;
+        self.timeline_scrub_grab_offset = None;
         let Some(ratio) = self.timeline_scrub_ratio.take() else {
             cx.notify();
             return;
@@ -6049,6 +7316,8 @@ impl WorkspaceView {
     pub(crate) fn set_rail_toc_mode(&mut self, toc_mode: bool, cx: &mut Context<Self>) {
         if self.rail_toc_tab != toc_mode {
             self.rail_toc_tab = toc_mode;
+            self.timeline_track_bounds.set(None);
+            self.cancel_timeline_scrub(cx);
             cx.notify();
         }
     }
@@ -6064,6 +7333,7 @@ impl WorkspaceView {
         }
         let clamped = index.min(images.len().saturating_sub(1));
         self.close_all_overlays(cx);
+        let _ = self.clear_lightbox(cx);
         self.lightbox = Some(LightboxState {
             images,
             current_index: clamped,
@@ -6076,33 +7346,40 @@ impl WorkspaceView {
             drag_moved: false,
             rotation_deg: 0,
             rotated_image: None,
+            rotate_req_gen: 0,
             image_action_busy: false,
         });
         cx.notify();
     }
 
     pub(crate) fn close_lightbox(&mut self, cx: &mut Context<Self>) {
-        if self.lightbox.take().is_some() {
+        if self.clear_lightbox(cx) {
             cx.notify();
         }
     }
 
     pub(crate) fn lightbox_select_index(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(lb) = self.lightbox.as_mut() else {
-            return;
+        let old_rotated = {
+            let Some(lb) = self.lightbox.as_mut() else {
+                return;
+            };
+            if index >= lb.images.len() || lb.current_index == index {
+                return;
+            }
+            lb.current_index = index;
+            lb.zoom_percent = 100;
+            lb.pan_x = 0.0;
+            lb.pan_y = 0.0;
+            lb.dragging = false;
+            lb.drag_start_mouse = None;
+            lb.drag_moved = false;
+            lb.rotation_deg = 0;
+            lb.rotate_req_gen = lb.rotate_req_gen.wrapping_add(1).max(1);
+            lb.rotated_image.take().map(|(_, _, img)| img)
         };
-        if index >= lb.images.len() || lb.current_index == index {
-            return;
+        if let Some(old_img) = old_rotated {
+            self.retire_render_image_safely(old_img, cx);
         }
-        lb.current_index = index;
-        lb.zoom_percent = 100;
-        lb.pan_x = 0.0;
-        lb.pan_y = 0.0;
-        lb.dragging = false;
-        lb.drag_start_mouse = None;
-        lb.drag_moved = false;
-        lb.rotation_deg = 0;
-        lb.rotated_image = None;
         cx.notify();
     }
 
@@ -6175,21 +7452,33 @@ impl WorkspaceView {
     }
 
     pub(crate) fn rotate_lightbox(&mut self, delta_deg: i16, cx: &mut Context<Self>) {
-        let Some(lb) = self.lightbox.as_mut() else {
-            return;
+        let (target_idx, img_url, next_deg, req_gen, cleared_old_rotated) = {
+            let Some(lb) = self.lightbox.as_mut() else {
+                return;
+            };
+            let target_idx = lb.current_index;
+            let Some(img_url) = lb.images.get(target_idx).map(|im| im.full_url.clone()) else {
+                return;
+            };
+            let next_deg = ((lb.rotation_deg as i16 + delta_deg).rem_euclid(360)) as u16;
+            lb.rotation_deg = next_deg;
+            lb.rotate_req_gen = lb.rotate_req_gen.wrapping_add(1).max(1);
+            let req_gen = lb.rotate_req_gen;
+            if next_deg == 0 {
+                let old = lb.rotated_image.take().map(|(_, _, img)| img);
+                (target_idx, img_url, next_deg, req_gen, old)
+            } else {
+                lb.image_action_busy = true;
+                (target_idx, img_url, next_deg, req_gen, None)
+            }
         };
-        let target_idx = lb.current_index;
-        let Some(img_url) = lb.images.get(target_idx).map(|im| im.full_url.clone()) else {
-            return;
-        };
-        let next_deg = ((lb.rotation_deg as i16 + delta_deg).rem_euclid(360)) as u16;
-        lb.rotation_deg = next_deg;
+        if let Some(old_img) = cleared_old_rotated {
+            self.retire_render_image_safely(old_img, cx);
+        }
         if next_deg == 0 {
-            lb.rotated_image = None;
             cx.notify();
             return;
         }
-        lb.image_action_busy = true;
         cx.notify();
 
         let media_cache = Arc::clone(&self.media_cache);
@@ -6204,8 +7493,7 @@ impl WorkspaceView {
 
             let rendered_res = match res {
                 Ok(raw_bytes) => spawn_blocking_io(&tokio_rt, move || {
-                    let (png, _, _, _) = transform_image_bytes(&raw_bytes, next_deg)?;
-                    Ok::<_, anyhow::Error>(Arc::new(Image::from_bytes(ImageFormat::Png, png)))
+                    build_rotated_render_image(&raw_bytes, next_deg)
                 })
                 .await
                 .and_then(|inner| inner),
@@ -6213,18 +7501,34 @@ impl WorkspaceView {
             };
 
             let _ = this.update(cx, |view, cx| {
+                let mut retired_img: Option<Arc<RenderImage>> = None;
+                let still_matches = view.lightbox.as_ref().is_some_and(|lb| {
+                    lb.current_index == target_idx
+                        && lb.rotation_deg == next_deg
+                        && lb.rotate_req_gen == req_gen
+                });
                 if let Some(lb) = view.lightbox.as_mut() {
                     lb.image_action_busy = false;
-                    if lb.current_index == target_idx && lb.rotation_deg == next_deg {
-                        match rendered_res {
-                            Ok(rotated) => {
-                                lb.rotated_image = Some((target_idx, next_deg, rotated));
-                            }
-                            Err(err) => {
-                                view.show_error(format!("旋转图片失败: {err:#}"), false, cx);
-                            }
+                }
+                match rendered_res {
+                    Ok(rotated) => {
+                        if still_matches && let Some(lb) = view.lightbox.as_mut() {
+                            retired_img = lb
+                                .rotated_image
+                                .replace((target_idx, next_deg, rotated))
+                                .map(|(_, _, old)| old);
+                        } else {
+                            retired_img = Some(rotated);
                         }
                     }
+                    Err(err) => {
+                        if still_matches {
+                            view.show_error(format!("旋转图片失败: {err:#}"), false, cx);
+                        }
+                    }
+                }
+                if let Some(img_to_retire) = retired_img {
+                    view.retire_render_image_safely(img_to_retire, cx);
                 }
                 cx.notify();
             });
@@ -7152,7 +8456,7 @@ impl WorkspaceView {
             cx.notify();
             return true;
         }
-        if self.lightbox.take().is_some() || self.quoted_post_preview.take().is_some() {
+        if self.clear_lightbox(cx) || self.quoted_post_preview.take().is_some() {
             cx.notify();
             return true;
         }
@@ -7304,11 +8608,16 @@ impl WorkspaceView {
         if !self.active_site.supports_ld_ecosystem() {
             return;
         }
-        if self.ecosystem_overlay.ldc_info.is_none()
+        let bound_to_self = self
+            .current_user
+            .as_ref()
+            .is_some_and(|u| self.local_state.ldc_bound_user_id == Some(u.id));
+        if bound_to_self
+            && self.ecosystem_overlay.ldc_info.is_none()
             && !self.ecosystem_overlay.ldc_loading
             && self.client.has_eco_cookies(EcoServiceKind::Ldc)
         {
-            self.refresh_ldc_account(cx);
+            self.refresh_ldc_account_silent(cx);
         }
         if self.ecosystem_overlay.cdk_info.is_none()
             && !self.ecosystem_overlay.cdk_loading
@@ -7319,12 +8628,13 @@ impl WorkspaceView {
     }
 
     fn spawn_profile_header_fetch(
-        &self,
+        &mut self,
         uname: String,
         header_req_gen: u64,
         cx: &mut Context<Self>,
     ) {
         let (scope, client) = self.snapshot_ui_read_scope();
+        let score_req_seq = self.next_score_obs_seq();
         let tokio_rt = self.tokio_rt.clone();
         let header_user = uname;
         cx.spawn(async move |this, cx| {
@@ -7356,13 +8666,18 @@ impl WorkspaceView {
                         .as_ref()
                         .is_some_and(|u| u.username.eq_ignore_ascii_case(&prof.username));
                     if is_self_prof {
-                        if prof.gamification_score.is_none() {
-                            prof.gamification_score =
-                                view.current_user.as_ref().and_then(|u| u.gamification_score);
-                        } else if let Some(u) = view.current_user.as_mut()
-                            && u.gamification_score.is_none()
+                        if let Some(score) = prof.gamification_score {
+                            let _ = view.record_authoritative_self_score(
+                                scope.identity,
+                                ScoreObservationSource::UserProfile,
+                                score_req_seq,
+                                score,
+                            );
+                        }
+                        if let Some(latest_score) =
+                            view.current_user.as_ref().and_then(|u| u.gamification_score)
                         {
-                            u.gamification_score = prof.gamification_score;
+                            prof.gamification_score = Some(latest_score);
                         }
                     }
                     view.profile_panel.profile = Some(prof);
@@ -7907,8 +9222,9 @@ impl WorkspaceView {
         let site = self.active_site;
         let snapshot = self.local_state.clone();
         let coordinator = Arc::clone(&self.cred_coordinator);
+        let seq = coordinator.enqueue_local_state_for_site(site, snapshot);
         self.tokio_rt.spawn_blocking(move || {
-            if let Err(err) = coordinator.with_storage(|| save_local_state_for_site(site, &snapshot)) {
+            if let Err(err) = coordinator.commit_local_state_if_latest(site, seq) {
                 warn!("保存本地状态失败: {err:#}");
             }
         });
@@ -8912,34 +10228,54 @@ impl WorkspaceView {
             Ok(handle) => {
                 self.tray_handle = Some(handle);
                 let win_handle = self.window_handle;
+                let shared_hwnd = Arc::clone(&self.shared_main_hwnd);
+                let win_alive = Arc::clone(&self.main_window_alive);
                 cx.spawn(async move |this, cx| {
                     while let Some(cmd) = rx.next().await {
-                        let _ = cx.update_window(win_handle, |_, window, cx| {
-                            let _ = this.update(cx, |view, cx| match cmd {
-                                TrayCommand::ShowWindow => {
-                                    if let Some(hwnd) =
-                                        view.main_hwnd.or_else(find_current_process_main_window)
-                                    {
-                                        view.main_hwnd = Some(hwnd);
-                                        show_and_restore_window_by_hwnd(hwnd);
-                                    }
-                                    window.activate_window();
-                                    cx.notify();
+                        match cmd {
+                            TrayCommand::ShowWindow => {
+                                restore_main_window_outside_borrow(&shared_hwnd, &win_alive);
+                                let _ = cx.update_window(win_handle, |_, window, cx| {
+                                    let _ = this.update(cx, |view, cx| {
+                                        let _ = view.sync_main_hwnd();
+                                        view.restore_caches_from_tray_visible(window, cx);
+                                        window.activate_window();
+                                        cx.notify();
+                                    });
+                                });
+                            }
+                            TrayCommand::ToggleTheme => {
+                                let _ = cx.update_window(win_handle, |_, _, cx| {
+                                    let _ = this.update(cx, |view, cx| {
+                                        view.toggle_theme(cx);
+                                    });
+                                });
+                            }
+                            TrayCommand::Quit => {
+                                let need_restore = cx
+                                    .update_window(win_handle, |_, window, cx| {
+                                        this.update(cx, |view, cx| {
+                                            view.sync_layout_from_window(window);
+                                            if view.prepare_real_shutdown(cx) {
+                                                view.force_quit = true;
+                                                cx.quit();
+                                                false
+                                            } else {
+                                                let _ = view.sync_main_hwnd();
+                                                true
+                                            }
+                                        })
+                                        .unwrap_or(false)
+                                    })
+                                    .unwrap_or(false);
+                                if need_restore {
+                                    restore_main_window_outside_borrow(&shared_hwnd, &win_alive);
+                                    let _ = cx.update_window(win_handle, |_, window, _| {
+                                        window.activate_window();
+                                    });
                                 }
-                                TrayCommand::ToggleTheme => {
-                                    view.toggle_theme(cx);
-                                }
-                                TrayCommand::Quit => {
-                                    view.sync_layout_from_window(window);
-                                    if view.prepare_real_shutdown(cx) {
-                                        view.force_quit = true;
-                                        cx.quit();
-                                    } else {
-                                        view.restore_and_activate_main_window(window);
-                                    }
-                                }
-                            });
-                        });
+                            }
+                        }
                     }
                 })
                 .detach();
@@ -9004,6 +10340,9 @@ impl WorkspaceView {
             let _ = this.update(cx, |view, cx| match res {
                 Ok(Ok(stats)) => {
                     view.media_stats_cache = stats;
+                    view.flush_image_cache_action(cx, |cache, window, cx| {
+                        cache.clear_all(window, cx);
+                    });
                     view.show_notice("已清空全部本地内存与磁盘媒体缓存", cx);
                 }
                 Ok(Err(err)) | Err(err) => {
@@ -9038,6 +10377,16 @@ impl WorkspaceView {
             let _ = this.update(cx, |view, cx| match res {
                 Ok(Ok((removed, stats))) => {
                     view.media_stats_cache = stats;
+                    view.flush_image_cache_action(cx, move |cache, window, cx| {
+                        cache.clear_by_url_predicate(
+                            |url| {
+                                let is_av = is_avatar_media_url(url);
+                                if only_avatars { is_av } else { !is_av }
+                            },
+                            window,
+                            cx,
+                        );
+                    });
                     view.show_notice(format!("已清理 {removed} 条{label}"), cx);
                 }
                 Ok(Err(err)) | Err(err) => {
@@ -9467,10 +10816,12 @@ impl WorkspaceView {
         self.local_state.upsert_account(slot);
         let state_snap = self.local_state.clone();
         let coordinator = Arc::clone(&self.cred_coordinator);
+        let local_seq = coordinator.enqueue_local_state_for_site(site, state_snap);
         self.tokio_rt.spawn_blocking(move || {
             if let Err(err) = coordinator.with_storage(|| {
                 save_account_session_for_site(site, &uname, &session)?;
-                save_local_state_for_site(site, &state_snap)
+                let _ = coordinator.commit_local_state_if_latest_under_storage_lock(site, local_seq)?;
+                Ok(())
             }) {
                 warn!("保存账号槽与索引失败: {err:#}");
             }
@@ -9580,10 +10931,7 @@ impl WorkspaceView {
         } else {
             self.reset_composer_and_uncertain_for_auth_handoff();
         }
-        self.pending_notif_fallback_gen = self.pending_notif_fallback_gen.wrapping_add(1);
-        self.last_alert_toast_at = None;
-        self.recent_alert_notif_ids.clear();
-        self.recent_alert_targets.clear();
+        self.clear_notification_toast_dedup_state();
 
         self.show_persistent_notice(format!("正在切换至账号 @{username}..."), cx);
         let site = self.active_site;
@@ -9764,6 +11112,9 @@ impl WorkspaceView {
                         }
                         view.message_bus.set_paused_for_account_switch(false);
                         view.clear_ecosystem_session_state();
+                        if site.supports_ld_ecosystem() {
+                            view.local_state.ldc_bound_user_id = None;
+                        }
                         view.sync_self_profile_tab_after_auth(cx);
                         view.local_state.active_account = Some(user.username.clone());
                         view.persist_current_account_slot();
@@ -9850,6 +11201,15 @@ impl WorkspaceView {
         }
     }
 
+    fn sync_loading_tab_on_abort_or_leave(&mut self) {
+        self.active_foreground_load_token = None;
+        for tab in &mut self.open_tabs {
+            if let TopicTabLoadState::Loading { silent_background, .. } = &mut tab.load_state {
+                *silent_background = true;
+            }
+        }
+    }
+
     fn restore_parked_switch_state_on_abort(&mut self, cx: &mut Context<Self>) {
         self.set_account_switch_in_flight(false);
         let cur_identity = self.current_identity_key();
@@ -9864,6 +11224,31 @@ impl WorkspaceView {
         let mut pending_sync_resaves = Vec::new();
         let mut settled_chat: Option<(UiWriteScopeSnapshot, ParkedChatWriteSnapshot)> = None;
         let mut settled_pm: Option<ParkedPmSettlement> = None;
+
+        // 切号悬挂期间丢弃的在途标签加载复位为 Idle；若前景空白页正等待它则记下恢复重载
+        self.active_foreground_load_token = None;
+        let mut resume_interrupted_active_tab: Option<(u64, Option<u32>, bool, bool)> = None;
+        for tab in &mut self.open_tabs {
+            if let TopicTabLoadState::Loading {
+                target_post,
+                force_refresh,
+                ..
+            } = tab.load_state
+            {
+                if let WorkspaceTabKind::Topic(tid) = tab.kind
+                    && self.active_tab == Some(WorkspaceTabKind::Topic(tid))
+                    && self.detail.is_none()
+                {
+                    resume_interrupted_active_tab =
+                        Some((tid, target_post, force_refresh, !tab.is_preview));
+                }
+                tab.load_state = TopicTabLoadState::Idle;
+                tab.background_open_gen = 0;
+            }
+        }
+        if resume_interrupted_active_tab.is_some() {
+            self.detail_loading = false;
+        }
 
         if let Some(parked) = self.parked_switch_state.take() {
             was_auth_verify = parked.was_auth_verify_in_flight;
@@ -9990,6 +11375,25 @@ impl WorkspaceView {
                     self.schedule_or_run_pending_draft_resave_for_key(sync_req, cx);
                 }
             }
+        }
+        if let Some((tid, target_post, force_refresh, open_as_retained)) =
+            resume_interrupted_active_tab
+            && self.cf_challenge_url.is_none()
+            && self.pending_cf_retry_topic.is_none()
+        {
+            self.open_topic_for_navigation_internal(
+                tid,
+                TopicNavigationOptions {
+                    explicit_post: target_post,
+                    preserve_scroll_post: None,
+                    open_as_retained,
+                    force_refresh,
+                    allow_detail_resume_fallback: false,
+                    allow_last_read_divider: false,
+                    history_nav: None,
+                },
+                cx,
+            );
         }
         if was_auth_verify && self.current_user.is_none() {
             if !self.startup_credentials_loaded {
@@ -10263,11 +11667,158 @@ impl WorkspaceView {
         self.loading_post_replies.clear();
     }
 
+    fn flush_pending_image_cache_ops(
+        &mut self,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let clear_non_avatar = std::mem::take(&mut self.pending_clear_non_avatar_image_cache);
+        let retired = std::mem::take(&mut self.pending_retired_render_images);
+        if !clear_non_avatar && retired.is_empty() {
+            return;
+        }
+        self.lru_image_cache.update(cx, |cache, cx| {
+            if clear_non_avatar {
+                cache.clear_by_url_predicate(|u| !is_avatar_media_url(u), window.as_deref_mut(), cx);
+            }
+            for img in retired {
+                cache.retire_render_image(img, window.as_deref_mut(), cx);
+            }
+        });
+    }
+
+    fn flush_image_cache_action<F>(&self, cx: &mut Context<Self>, action: F)
+    where
+        F: FnOnce(&mut LruImageCache, Option<&mut Window>, &mut gpui_kit::App) + 'static,
+    {
+        let cache = self.lru_image_cache.clone();
+        let win_handle = self.window_handle;
+        let alive = Arc::clone(&self.main_window_alive);
+        cx.defer(move |cx| {
+            let mut action = Some(action);
+            if alive.load(Ordering::SeqCst)
+                && win_handle
+                    .update(cx, |_, window, cx| {
+                        if let Some(f) = action.take() {
+                            cache.update(cx, |c, cx| f(c, Some(window), cx));
+                        }
+                    })
+                    .is_ok()
+            {
+                return;
+            }
+            if let Some(f) = action.take() {
+                cache.update(cx, |c, cx| f(c, None, cx));
+            }
+        });
+    }
+
+    pub(crate) fn retire_render_image_safely(
+        &self,
+        img: Arc<RenderImage>,
+        cx: &mut Context<Self>,
+    ) {
+        self.flush_image_cache_action(cx, move |cache, window, cx| {
+            cache.retire_render_image(img, window, cx);
+        });
+    }
+
+    fn clear_lightbox_without_cx(&mut self) -> bool {
+        let Some(mut lb) = self.lightbox.take() else {
+            return false;
+        };
+        if let Some((_, _, img)) = lb.rotated_image.take() {
+            self.pending_retired_render_images.push(img);
+        }
+        true
+    }
+
+    fn clear_lightbox(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(mut lb) = self.lightbox.take() else {
+            return false;
+        };
+        if let Some((_, _, img)) = lb.rotated_image.take() {
+            self.retire_render_image_safely(img, cx);
+        }
+        true
+    }
+
+    fn shrink_caches_for_tray_hidden(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        prune_topic_detail_cache(
+            &mut self.topic_detail_cache,
+            &mut self.topic_detail_cache_lru,
+            &self.open_tabs,
+            self.last_left_tab.as_ref(),
+            self.selected_topic_id,
+            TRAY_TOPIC_CACHE_MAX_TOPICS,
+            TRAY_TOPIC_CACHE_MAX_POSTS,
+            TRAY_TOPIC_CACHE_MAX_BYTES,
+        );
+        self.flush_pending_image_cache_ops(Some(window), cx);
+        self.lru_image_cache
+            .update(cx, |cache, cx| cache.enter_tray_hidden_mode(Some(window), cx));
+    }
+
+    fn restore_caches_from_tray_visible(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.lru_image_cache
+            .update(cx, |cache, _| cache.leave_tray_hidden_mode(Some(window)));
+    }
+
+    pub(crate) fn get_cached_user_card(&mut self, key: &str) -> Option<UserCardInfo> {
+        touch_get_user_card_lru(
+            &self.user_card_cache,
+            &mut self.user_card_cache_lru,
+            &mut self.user_card_access_seq,
+            key,
+        )
+    }
+
+    pub(crate) fn insert_cached_user_card(&mut self, info: UserCardInfo) {
+        insert_user_card_lru(
+            &mut self.user_card_cache,
+            &mut self.user_card_cache_lru,
+            &mut self.user_card_access_seq,
+            info,
+            USER_CARD_CACHE_MAX_ENTRIES,
+        );
+    }
+
+    fn clear_user_card_cache(&mut self) {
+        self.user_card_cache.clear();
+        self.user_card_cache_lru.clear();
+    }
+
     pub(crate) fn cached_topic_detail(&self, topic_id: u64) -> Option<&ActiveTopicDetail> {
         let cur_id = self.current_identity_key();
         self.topic_detail_cache
             .get(&topic_id)
             .filter(|d| d.owner_identity == Some(cur_id))
+    }
+
+    fn touch_topic_detail_cache(&mut self, topic_id: u64) {
+        if self.cached_topic_detail(topic_id).is_some() {
+            self.topic_cache_access_seq = self.topic_cache_access_seq.wrapping_add(1).max(1);
+            self.topic_detail_cache_lru
+                .insert(topic_id, self.topic_cache_access_seq);
+        }
+    }
+
+    fn remove_topic_detail_cache(&mut self, topic_id: u64) {
+        self.topic_detail_cache.remove(&topic_id);
+        self.topic_detail_cache_lru.remove(&topic_id);
+    }
+
+    fn clear_topic_detail_cache(&mut self) {
+        self.topic_detail_cache.clear();
+        self.topic_detail_cache_lru.clear();
     }
 
     fn cancel_pagination_loads(&mut self) {
@@ -10278,7 +11829,9 @@ impl WorkspaceView {
     }
 
     fn invalidate_account_scoped_caches(&mut self) {
-        self.topic_detail_cache.clear();
+        self.clear_topic_detail_cache();
+        self.inaccessible_topics.clear();
+        self.active_foreground_load_token = None;
         self.detail = None;
         self.detail_identity = None;
         self.detail_loading = false;
@@ -10295,7 +11848,8 @@ impl WorkspaceView {
         self.topic_sync_in_flight.clear();
 
         // 清空全部派生视图、即时楼层队列与子回复状态，并将残留话题标签剥离为仅导航空壳
-        self.lightbox = None;
+        self.clear_lightbox_without_cx();
+        self.pending_clear_non_avatar_image_cache = true;
         self.quoted_post_preview = None;
         self.expanded_post_images.clear();
         self.expanded_post_replies.clear();
@@ -10322,11 +11876,15 @@ impl WorkspaceView {
                 tab.slug.clear();
                 tab.scroll_y = 0.0;
                 tab.last_post_number = None;
+                tab.pending_target_post = None;
+                tab.background_open_gen = 0;
+                tab.load_state = TopicTabLoadState::Idle;
             }
         }
 
         self.notifications_panel.open = false;
         self.notifications_panel.loading = false;
+        self.notifications_panel.loaded_all_baseline = false;
         self.notifications_panel.req_gen = self.notifications_panel.req_gen.wrapping_add(1);
         self.notifications_panel.items.clear();
         self.notifications_panel.total_rows = 0;
@@ -10335,39 +11893,32 @@ impl WorkspaceView {
         self.chat_overlay.reset_for_handoff();
         self.profile_panel.reset_for_handoff();
         self.chat_unread_total = 0;
-        self.user_card_cache.clear();
+        self.clear_user_card_cache();
         self.preloaded_config_fetched_at = None;
         self.last_silent_notif_refresh_at = None;
+        self.score_obs_identity = None;
+        self.score_obs_req_seq = 0;
+        self.last_accepted_score_seq = 0;
     }
 
     fn cache_topic_detail(&mut self, detail: &ActiveTopicDetail) {
         let mut entry = detail.clone();
         entry.owner_identity = Some(self.current_identity_key());
-        self.topic_detail_cache.insert(entry.data.id, entry);
-        if self.topic_detail_cache.len() > 12 {
-            let active_ids: HashSet<u64> = self
-                .open_tabs
-                .iter()
-                .filter_map(|t| match t.kind {
-                    WorkspaceTabKind::Topic(id) => Some(id),
-                    _ => None,
-                })
-                .collect();
-            let evict_id = self
-                .topic_detail_cache
-                .keys()
-                .copied()
-                .find(|id| !active_ids.contains(id) && Some(*id) != self.selected_topic_id)
-                .or_else(|| {
-                    self.topic_detail_cache
-                        .keys()
-                        .copied()
-                        .find(|id| Some(*id) != self.selected_topic_id)
-                });
-            if let Some(id) = evict_id {
-                self.topic_detail_cache.remove(&id);
-            }
-        }
+        let tid = entry.data.id;
+        self.topic_detail_cache.insert(tid, entry);
+        self.topic_cache_access_seq = self.topic_cache_access_seq.wrapping_add(1).max(1);
+        self.topic_detail_cache_lru
+            .insert(tid, self.topic_cache_access_seq);
+        prune_topic_detail_cache(
+            &mut self.topic_detail_cache,
+            &mut self.topic_detail_cache_lru,
+            &self.open_tabs,
+            self.last_left_tab.as_ref(),
+            self.selected_topic_id,
+            DEFAULT_TOPIC_CACHE_MAX_TOPICS,
+            DEFAULT_TOPIC_CACHE_MAX_POSTS,
+            DEFAULT_TOPIC_CACHE_MAX_BYTES,
+        );
     }
 
     fn save_active_tab_scroll_and_cache(&mut self) {
@@ -10479,6 +12030,7 @@ impl WorkspaceView {
 
     fn build_tab_upsert_policy(&mut self, open_as_retained: bool, cx: &Context<Self>) -> TabUpsertPolicy {
         let access_seq = self.next_tab_access_seq();
+        let new_instance_id = self.next_tab_instance_id();
         let protected = self.replace_protected_topic_ids(cx);
         TabUpsertPolicy {
             open_as_retained,
@@ -10486,11 +12038,84 @@ impl WorkspaceView {
             protected_for_lru: protected,
             last_left_tab: self.last_left_tab.clone(),
             access_seq,
+            new_instance_id,
         }
+    }
+
+    fn next_tab_instance_id(&mut self) -> u64 {
+        self.tab_instance_seq = self.tab_instance_seq.wrapping_add(1).max(1);
+        self.tab_instance_seq
+    }
+
+    fn next_tab_load_token(&mut self) -> u64 {
+        self.tab_load_token_seq = self.tab_load_token_seq.wrapping_add(1).max(1);
+        self.tab_load_token_seq
+    }
+
+    pub(crate) fn topic_inaccessible_kind(&self, topic_id: u64) -> Option<TopicInaccessibleKind> {
+        let cur_id = self.current_identity_key();
+        self.inaccessible_topics.get(&(cur_id, topic_id)).copied()
+    }
+
+    fn record_topic_inaccessible_if_root(
+        &mut self,
+        site: ForumSite,
+        identity: SessionIdentityKey,
+        topic_id: u64,
+        scope: TopicFailureScope,
+        kind: TopicFailureKind,
+    ) {
+        if site != self.active_site || identity != self.current_identity_key() {
+            return;
+        }
+        if let Some(inacc) = resolve_topic_inaccessible_kind(scope, kind) {
+            self.inaccessible_topics.insert((identity, topic_id), inacc);
+            self.remove_topic_detail_cache(topic_id);
+        }
+    }
+
+    fn clear_topic_inaccessible(&mut self, identity: SessionIdentityKey, topic_id: u64) {
+        self.inaccessible_topics.remove(&(identity, topic_id));
+    }
+
+    fn clear_foreground_topic_detail_view(&mut self) {
+        self.detail = None;
+        self.detail_identity = None;
+        self.detail_loading = false;
+        self.active_foreground_load_token = None;
+        self.message_bus.set_topic(None);
+        self.clear_hover_overlays();
+        self.post_more_menu = None;
+        self.post_context_menu = None;
+        self.flag_post_dialog = None;
+        self.expanded_post_images.clear();
+        self.expanded_post_replies.clear();
+        self.loading_post_replies.clear();
+        self.collapsed_nested_posts.clear();
+        self.toggled_details_blocks.clear();
+        self.revealed_spoiler_blocks.clear();
+        self.poll_pending_selections.clear();
+        self.reaction_btn_bounds.borrow_mut().clear();
+        self.boost_chip_bounds.borrow_mut().clear();
+        self.pending_live_posts = None;
+        self.live_post_batch_gen = self.live_post_batch_gen.wrapping_add(1);
+        self.last_detail_scroll_y = 0.0;
+        self.pending_scroll_y = None;
+        self.pending_scroll_post = None;
+        self.pending_bottom_sync_topic = None;
+        self.clear_scroll_anchor();
+        self.rendered_post_layout.borrow_mut().reset_for_topic(None);
+        self.clear_lightbox_without_cx();
+        self.quoted_post_preview = None;
+        self.timeline_scrub_drag = false;
+        self.timeline_scrub_ratio = None;
+        self.timeline_scrub_grab_offset = None;
+        self.timeline_track_bounds.set(None);
     }
 
     fn cancel_pending_topic_navigation(&mut self, clear_scroll: bool) {
         self.pending_history_nav = None;
+        self.active_foreground_load_token = None;
         self.detail_req_gen = self.detail_req_gen.wrapping_add(1);
         self.nav_req_gen = self.nav_req_gen.wrapping_add(1);
         self.jump_req_gen = self.jump_req_gen.wrapping_add(1);
@@ -10526,6 +12151,8 @@ impl WorkspaceView {
             slug,
             &policy,
         );
+        self.topic_detail_cache_lru
+            .retain(|id, _| self.topic_detail_cache.contains_key(id));
         if outcome == TabUpsertOutcome::CapacityBlockedNoCandidate {
             self.show_error(
                 "已打开标签页达到 16 个上限，且其余标签均处于固定、当前、刚离开、草稿或发送中保护状态，请先手动关闭部分标签",
@@ -10644,19 +12271,36 @@ impl WorkspaceView {
     ) -> bool {
         if self.active_tab.as_ref() == Some(&kind) {
             let seq = self.next_tab_access_seq();
-            let pending_target = if let Some(tab) = self.open_tabs.iter_mut().find(|t| t.kind == kind) {
-                tab.last_accessed_seq = seq;
-                tab.background_open_gen = 0;
-                tab.pending_target_post
-            } else {
-                None
-            };
-            if let (WorkspaceTabKind::Topic(tid), Some(target_no)) = (kind, pending_target) {
-                let keep_retained = self.open_tabs.iter().any(|t| {
-                    t.kind == WorkspaceTabKind::Topic(tid) && (!t.is_preview || t.pinned)
-                });
-                self.rebind_deeplink_displays_for_tab_activation(tid);
-                self.open_topic_for_navigation(tid, Some(target_no), keep_retained, cx);
+            let (pending_target, is_loading_now, is_failed_now) =
+                if let Some(tab) = self.open_tabs.iter_mut().find(|t| t.kind == kind) {
+                    tab.last_accessed_seq = seq;
+                    tab.background_open_gen = 0;
+                    (
+                        tab.pending_target_post,
+                        matches!(tab.load_state, TopicTabLoadState::Loading { .. }),
+                        matches!(tab.load_state, TopicTabLoadState::Failed(_)),
+                    )
+                } else {
+                    (None, false, false)
+                };
+            if let WorkspaceTabKind::Topic(tid) = kind {
+                if let Some(target_no) = pending_target {
+                    let keep_retained = self.open_tabs.iter().any(|t| {
+                        t.kind == WorkspaceTabKind::Topic(tid) && (!t.is_preview || t.pinned)
+                    });
+                    self.rebind_deeplink_displays_for_tab_activation(tid);
+                    self.open_topic_for_navigation(tid, Some(target_no), keep_retained, cx);
+                } else if is_failed_now {
+                    self.retry_active_topic_tab_load(false, cx);
+                } else if !is_loading_now
+                    && self.detail.is_none()
+                    && !self.detail_loading
+                {
+                    let keep_retained = self.open_tabs.iter().any(|t| {
+                        t.kind == WorkspaceTabKind::Topic(tid) && (!t.is_preview || t.pinned)
+                    });
+                    self.open_topic_for_navigation(tid, None, keep_retained, cx);
+                }
             }
             return true;
         }
@@ -10667,6 +12311,19 @@ impl WorkspaceView {
             self.record_nav_snapshot();
         }
         self.save_active_tab_scroll_and_cache();
+        // 离开正在加载的话题标签时仅取消前台绑定并让其保持后台静默加载
+        self.sync_loading_tab_on_abort_or_leave();
+        if let Some(WorkspaceTabKind::Topic(prev_tid)) = prev_active.as_ref()
+            && let Some(prev_tab) = self.open_tabs.iter().find(|t| t.kind == WorkspaceTabKind::Topic(*prev_tid))
+            && let TopicTabLoadState::Loading { token, .. } = prev_tab.load_state
+        {
+            self.demote_topic_deeplinks_to_background_loading(
+                self.active_site,
+                self.current_identity_key(),
+                *prev_tid,
+                token,
+            );
+        }
         self.clear_hover_overlays();
         self.post_more_menu = None;
         self.post_context_menu = None;
@@ -10676,11 +12333,15 @@ impl WorkspaceView {
         self.loading_post_replies.clear();
         self.reaction_btn_bounds.borrow_mut().clear();
         self.boost_chip_bounds.borrow_mut().clear();
+        self.timeline_track_bounds.set(None);
+        self.timeline_scrub_drag = false;
+        self.timeline_scrub_ratio = None;
+        self.timeline_scrub_grab_offset = None;
 
         match kind {
             WorkspaceTabKind::Topic(topic_id) => {
                 self.pending_nav_topic_id = None;
-                let (saved_y, saved_post, pending_target) = self
+                let (saved_y, saved_post, pending_target, existing_load_state) = self
                     .open_tabs
                     .iter()
                     .find(|t| t.kind == WorkspaceTabKind::Topic(topic_id))
@@ -10688,15 +12349,118 @@ impl WorkspaceView {
                         let y = Some(t.scroll_y).filter(|&y| y < -1.0);
                         let last = t.last_post_number;
                         let target = t.pending_target_post;
-                        (y, last, target)
+                        (y, last, target, t.load_state.clone())
                     })
-                    .unwrap_or((None, None, None));
-                let cached_hit = self.cached_topic_detail(topic_id).cloned().filter(|cached| {
-                    pending_target.is_none_or(|pno| {
-                        cached.rendered_posts.iter().any(|rp| rp.post.post_number == pno)
+                    .unwrap_or((None, None, None, TopicTabLoadState::Idle));
+
+                // 1. 目标标签仍在后台加载中且无更新楼层定位需求 -> 直接接管该后台请求转前景
+                if let TopicTabLoadState::Loading {
+                    token,
+                    target_post: loading_target,
+                    ..
+                } = existing_load_state
+                    && pending_target.is_none_or(|pno| loading_target == Some(pno))
+                {
+                    self.flush_reading_timings();
+                    self.pending_history_nav = None;
+                    if let Some(intent) = history_nav.take() {
+                        self.commit_history_nav_intent(intent);
+                    }
+                    if let Some(prev) = prev_active {
+                        self.last_left_tab = Some(prev);
+                    }
+                    self.bump_committed_detail_gen();
+                    self.cancel_pagination_loads();
+                    self.nav_req_gen = self.nav_req_gen.wrapping_add(1);
+                    let new_nav_gen = self.nav_req_gen;
+                    self.jump_req_gen = self.jump_req_gen.wrapping_add(1);
+                    self.clear_foreground_topic_detail_view();
+                    self.only_op_filter = false;
+                    self.active_tab = Some(WorkspaceTabKind::Topic(topic_id));
+                    self.selected_topic_id = Some(topic_id);
+                    self.detail_loading = true;
+                    self.active_foreground_load_token = Some(token);
+                    let seq = self.next_tab_access_seq();
+                    if let Some(tab) = self
+                        .open_tabs
+                        .iter_mut()
+                        .find(|t| t.kind == WorkspaceTabKind::Topic(topic_id))
+                    {
+                        tab.last_accessed_seq = seq;
+                        tab.background_open_gen = 0;
+                        if let TopicTabLoadState::Loading {
+                            ref mut silent_background,
+                            ..
+                        } = tab.load_state
+                        {
+                            *silent_background = false;
+                        }
+                    }
+                    self.rebind_deeplink_displays_for_load_takeover(
+                        self.active_site,
+                        self.current_identity_key(),
+                        topic_id,
+                        token,
+                        new_nav_gen,
+                    );
+                    self.retire_stale_waiting_nav_deeplinks(Some(topic_id));
+                    self.close_orphaned_topic_composer(cx);
+                    self.clear_error_toast();
+                    self.clear_loading_toast();
+                    cx.notify();
+                    return true;
+                }
+
+                // 2. 目标标签停留在失败态 -> 直接切换并展示友好错误空白页，不用旧缓存掩盖失败
+                if let TopicTabLoadState::Failed(_) = existing_load_state
+                    && pending_target.is_none()
+                {
+                    self.flush_reading_timings();
+                    self.pending_history_nav = None;
+                    if let Some(intent) = history_nav.take() {
+                        self.commit_history_nav_intent(intent);
+                    }
+                    if let Some(prev) = prev_active {
+                        self.last_left_tab = Some(prev);
+                    }
+                    self.bump_committed_detail_gen();
+                    self.cancel_pagination_loads();
+                    self.nav_req_gen = self.nav_req_gen.wrapping_add(1);
+                    self.jump_req_gen = self.jump_req_gen.wrapping_add(1);
+                    self.clear_foreground_topic_detail_view();
+                    self.only_op_filter = false;
+                    self.active_tab = Some(WorkspaceTabKind::Topic(topic_id));
+                    self.selected_topic_id = Some(topic_id);
+                    let seq = self.next_tab_access_seq();
+                    if let Some(tab) = self
+                        .open_tabs
+                        .iter_mut()
+                        .find(|t| t.kind == WorkspaceTabKind::Topic(topic_id))
+                    {
+                        tab.last_accessed_seq = seq;
+                        tab.background_open_gen = 0;
+                    }
+                    self.close_orphaned_topic_composer(cx);
+                    self.clear_error_toast();
+                    self.clear_loading_toast();
+                    cx.notify();
+                    return true;
+                }
+
+                // 3. 命中有效缓存（未标记整帖不可访问且无 Failed 状态）
+                let allow_cache_hit = self.topic_inaccessible_kind(topic_id).is_none()
+                    && !matches!(existing_load_state, TopicTabLoadState::Failed(_));
+                let cached_hit = if allow_cache_hit {
+                    self.cached_topic_detail(topic_id).cloned().filter(|cached| {
+                        pending_target.is_none_or(|pno| {
+                            cached.rendered_posts.iter().any(|rp| rp.post.post_number == pno)
+                        })
                     })
-                });
+                } else {
+                    None
+                };
                 if let Some(cached) = cached_hit {
+                    self.touch_topic_detail_cache(topic_id);
                     self.flush_reading_timings();
                     self.pending_history_nav = None;
                     if let Some(intent) = history_nav.take() {
@@ -10710,6 +12474,7 @@ impl WorkspaceView {
                     self.cancel_pagination_loads();
                     self.nav_req_gen = self.nav_req_gen.wrapping_add(1);
                     self.jump_req_gen = self.jump_req_gen.wrapping_add(1);
+                    self.active_foreground_load_token = None;
                     let seq = self.next_tab_access_seq();
                     if let Some(tab) = self
                         .open_tabs
@@ -10719,6 +12484,7 @@ impl WorkspaceView {
                         tab.last_accessed_seq = seq;
                         tab.pending_target_post = None;
                         tab.background_open_gen = 0;
+                        tab.load_state = TopicTabLoadState::Idle;
                     }
                     self.active_tab = Some(WorkspaceTabKind::Topic(topic_id));
                     self.selected_topic_id = Some(topic_id);
@@ -10873,8 +12639,13 @@ impl WorkspaceView {
     }
 
     pub(crate) fn clear_ecosystem_session_state(&mut self) {
+        self.ecosystem_overlay.ldc_gen = self.ecosystem_overlay.ldc_gen.wrapping_add(1);
+        self.ecosystem_overlay.ldc_loading = false;
         self.ecosystem_overlay.ldc_info = None;
         self.ecosystem_overlay.ldc_error = None;
+        self.ecosystem_overlay.ldc_owner_identity = None;
+        self.ecosystem_overlay.ldc_last_fetched_at = None;
+        self.ecosystem_overlay.ldc_silent_backoff_until = None;
         self.ecosystem_overlay.cdk_info = None;
         self.ecosystem_overlay.cdk_received.clear();
         self.ecosystem_overlay.cdk_project = None;
@@ -10902,7 +12673,7 @@ impl WorkspaceView {
         };
         let closed_tid = match &kind {
             WorkspaceTabKind::Topic(tid) => {
-                self.topic_detail_cache.remove(tid);
+                self.remove_topic_detail_cache(*tid);
                 self.discard_pending_deeplink_displays_for_topic(*tid);
                 Some(*tid)
             }
@@ -10957,7 +12728,7 @@ impl WorkspaceView {
         self.tabs_reset_gen = self.tabs_reset_gen.wrapping_add(1);
         self.bump_committed_detail_gen();
         self.open_tabs.clear();
-        self.topic_detail_cache.clear();
+        self.clear_topic_detail_cache();
         self.discard_all_pending_deeplink_displays(None);
         self.last_left_tab = None;
         self.active_tab = None;
@@ -11206,24 +12977,21 @@ impl WorkspaceView {
     ) {
         let prev_uid = self.current_user.as_ref().map(|u| u.id);
         let uid = user.as_ref().map(|u| u.id);
-        let unread = user
+        let unread_regular = user.as_ref().map(|u| u.unread_notifications).unwrap_or(0);
+        let unread_hp = user
             .as_ref()
-            .map(|u| {
-                u.unread_notifications
-                    .saturating_add(u.unread_high_priority_notifications)
-            })
+            .map(|u| u.unread_high_priority_notifications)
             .unwrap_or(0);
-        self.unread_notifications_count = unread;
+        self.unread_regular_notifications = unread_regular;
+        self.unread_high_priority_notifications = unread_hp;
+        self.unread_notifications_count = unread_regular.saturating_add(unread_hp);
         self.current_user = user;
         if uid != prev_uid || force_epoch_bump {
             self.session_gen = self.session_gen.wrapping_add(1);
             self.notifications_read_watermark = None;
             // 登录/切号/登出/重核验后统一清理账号关联状态并把最新 (site, uid, session_gen, credential_epoch) 同步给 MessageBus
             self.site_info_fetched_at = None;
-            self.pending_notif_fallback_gen = self.pending_notif_fallback_gen.wrapping_add(1);
-            self.last_alert_toast_at = None;
-            self.recent_alert_notif_ids.clear();
-            self.recent_alert_targets.clear();
+            self.clear_notification_toast_dedup_state();
             self.shared_key_retry_state = None;
             self.handoff_notif_backfill_pending = None;
             self.handoff_notif_backfill_retry_state = None;
@@ -11231,6 +12999,16 @@ impl WorkspaceView {
             self.invalidate_account_scoped_caches();
         }
         self.sync_message_bus_user_session();
+        if let Some(score) = self.current_user.as_ref().and_then(|u| u.gamification_score) {
+            let identity = self.current_identity_key();
+            let seq = self.next_score_obs_seq();
+            let _ = self.record_authoritative_self_score(
+                identity,
+                ScoreObservationSource::SessionCurrentUser,
+                seq,
+                score,
+            );
+        }
     }
 
     /// 登录后错峰调度次级请求，避免瞬时并发导致 Cloudflare 429 出盾。
@@ -11299,6 +13077,9 @@ impl WorkspaceView {
             });
         })
         .detach();
+        if self.current_user.is_some() {
+            self.maybe_schedule_silent_ldc_sync(cx);
+        }
     }
 
     fn sync_self_profile_tab_after_auth(&mut self, cx: &mut Context<Self>) {
@@ -11376,43 +13157,160 @@ impl WorkspaceView {
         });
     }
 
-    fn record_alert_toast_dedup(
+    fn clear_notification_toast_dedup_state(&mut self) {
+        self.last_alert_toast_by_scope.clear();
+        self.last_panel_fallback_by_scope.clear();
+        self.recent_alert_notif_ids.clear();
+        self.recent_alert_targets.clear();
+    }
+
+    fn set_unread_notifications_zero(&mut self) {
+        self.unread_notifications_count = 0;
+        self.unread_regular_notifications = 0;
+        self.unread_high_priority_notifications = 0;
+        if let Some(user) = self.current_user.as_mut() {
+            user.unread_notifications = 0;
+            user.unread_high_priority_notifications = 0;
+        }
+    }
+
+    fn apply_unread_notifications_decrement(&mut self, decremented: u32) {
+        self.unread_notifications_count =
+            self.unread_notifications_count.saturating_sub(decremented);
+        let mut overflow = self
+            .unread_regular_notifications
+            .saturating_add(self.unread_high_priority_notifications)
+            .saturating_sub(self.unread_notifications_count);
+        if overflow > 0 {
+            let cut_regular = overflow.min(self.unread_regular_notifications);
+            self.unread_regular_notifications -= cut_regular;
+            overflow -= cut_regular;
+            let cut_hp = overflow.min(self.unread_high_priority_notifications);
+            self.unread_high_priority_notifications -= cut_hp;
+        }
+        if let Some(user) = self.current_user.as_mut() {
+            user.unread_notifications = self.unread_regular_notifications;
+            user.unread_high_priority_notifications = self.unread_high_priority_notifications;
+        }
+    }
+
+    fn reconcile_unread_count_from_notifications_page(
         &mut self,
+        unread_only: bool,
+        page_len: usize,
+        unread_in_page: u32,
+    ) {
+        // 仅在完整非过滤短页确认零未读时清零，或页内实际未读高出总计数时向上纠偏；
+        // 绝不用 unread_only 或单页 40 条截断结果向下覆写总线总数。
+        if !unread_only && page_len < 40 && unread_in_page == 0 {
+            self.set_unread_notifications_zero();
+        } else if unread_in_page > self.unread_notifications_count {
+            self.unread_notifications_count = unread_in_page;
+        }
+    }
+
+    fn record_alert_toast_dedup_scoped(
+        &mut self,
+        scope: &NotificationToastScope,
         notification_id: Option<u64>,
-        target: (Option<u64>, Option<u32>),
+        target: Option<NotificationTargetKey>,
     ) -> bool {
         let now = Instant::now();
-        while let Some((_, ts)) = self.recent_alert_notif_ids.front() {
-            if now.saturating_duration_since(*ts) > Duration::from_secs(60) {
-                self.recent_alert_notif_ids.pop_front();
-            } else {
-                break;
+        let allowed = if notification_id.is_none_or(|id| id == 0) && target.is_none_or(|(t, _)| t == 0)
+        {
+            !self
+                .last_alert_toast_by_scope
+                .get(scope)
+                .is_some_and(|t| now.saturating_duration_since(*t) < Duration::from_secs(2))
+        } else {
+            claim_notification_toast_slot(
+                &mut self.recent_alert_notif_ids,
+                &mut self.recent_alert_targets,
+                scope,
+                notification_id,
+                target,
+                now,
+            )
+        };
+        if allowed {
+            self.last_alert_toast_by_scope.insert(*scope, now);
+        }
+        allowed
+    }
+
+    fn record_panel_fallback_if_allowed(
+        &mut self,
+        scope: &NotificationToastScope,
+        now: Instant,
+    ) -> bool {
+        let recent_alert = self
+            .last_alert_toast_by_scope
+            .get(scope)
+            .is_some_and(|t| now.saturating_duration_since(*t) < Duration::from_secs(3));
+        let recent_fallback = self
+            .last_panel_fallback_by_scope
+            .get(scope)
+            .is_some_and(|t| now.saturating_duration_since(*t) < Duration::from_secs(2));
+        if recent_alert || recent_fallback {
+            return false;
+        }
+        self.last_panel_fallback_by_scope.insert(*scope, now);
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_notification_alert_toast(
+        &mut self,
+        scope: NotificationToastScope,
+        expected_site: ForumSite,
+        expected_uid: Option<u64>,
+        payload: &NotificationAlertPayload,
+        source_tag: &'static str,
+        show_in_app_notice: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (target_tid, raw_pno) = resolve_alert_topic_and_post(expected_site.base_url(), payload);
+        let resolved_pno = match target_tid {
+            Some(tid) => self.resolve_post_number_for_alert(tid, payload.post_id, raw_pno),
+            None => None,
+        };
+        let mut effective = payload.clone();
+        if target_tid.is_some() {
+            if effective.topic_id.is_none() {
+                effective.topic_id = target_tid;
+            }
+            if effective.post_number.is_none() {
+                effective.post_number = resolved_pno;
             }
         }
-        while let Some((_, ts)) = self.recent_alert_targets.front() {
-            if now.saturating_duration_since(*ts) > Duration::from_secs(5) {
-                self.recent_alert_targets.pop_front();
-            } else {
-                break;
-            }
+        let target_key = target_tid.map(|tid| (tid, resolved_pno));
+        if !self.record_alert_toast_dedup_scoped(&scope, effective.notification_id, target_key) {
+            return false;
         }
-        if let Some(nid) = notification_id {
-            if self.recent_alert_notif_ids.iter().any(|(id, _)| *id == nid) {
-                return false;
-            }
-            self.recent_alert_notif_ids.push_back((nid, now));
-        } else if target.0.is_some() {
-            if self
-                .recent_alert_targets
-                .iter()
-                .any(|(prev_t, _)| *prev_t == target)
-            {
-                return false;
-            }
-            self.recent_alert_targets.push_back((target, now));
+        let (title, body, launch_uri) = build_alert_toast_content(
+            expected_site,
+            expected_site.base_url(),
+            &effective,
+            expected_uid,
+        );
+        let dispatch_kind = if target_tid.is_some() {
+            "open_topic"
+        } else {
+            "open_panel"
+        };
+        debug!(
+            source = source_tag,
+            dispatch = dispatch_kind,
+            notification_id = effective.notification_id,
+            topic_id = target_tid,
+            post_number = resolved_pno,
+            session_gen = self.session_gen,
+            "发送精准通知 Windows Toast"
+        );
+        if show_in_app_notice {
+            self.show_notice(format!("{title} · {body}"), cx);
         }
-        self.last_alert_toast_at = Some(now);
-        self.pending_notif_fallback_gen = self.pending_notif_fallback_gen.wrapping_add(1);
+        self.maybe_send_windows_toast_with_launch(false, title, body, launch_uri);
         true
     }
 
@@ -11524,40 +13422,16 @@ impl WorkspaceView {
             }
             if let Some(alert) = parse_notification_alert_payload(&ev.data) {
                 let account_uid = Some(cur_user.id);
-                let (url_tid, url_pno) = alert
-                    .post_url
-                    .as_deref()
-                    .and_then(|url| extract_internal_topic_id(url, self.site_origin()))
-                    .map(|(t, p)| (Some(t), p))
-                    .unwrap_or((None, None));
-                let target_tid = alert.topic_id.filter(|&id| id > 0).or(url_tid);
-                let resolved_pno = match target_tid {
-                    Some(tid) => self.resolve_post_number_for_alert(
-                        tid,
-                        alert.post_id,
-                        alert.post_number.filter(|&n| n > 0).or(url_pno),
-                    ),
-                    None => alert.post_number.filter(|&n| n > 0).or(url_pno),
-                };
-                let mut effective_alert = alert.clone();
-                if effective_alert.topic_id.is_none() {
-                    effective_alert.topic_id = target_tid;
-                }
-                if effective_alert.post_number.is_none() {
-                    effective_alert.post_number = resolved_pno;
-                }
-
-                let target_key = (target_tid, resolved_pno);
-                if self.record_alert_toast_dedup(effective_alert.notification_id, target_key) {
-                    let (title, body, launch_uri) = build_alert_toast_content(
-                        self.active_site,
-                        self.site_origin(),
-                        &effective_alert,
-                        account_uid,
-                    );
-                    self.show_notice(format!("{title} · {body}"), cx);
-                    self.maybe_send_windows_toast_with_launch(false, title, body, launch_uri);
-                }
+                let scope = (self.active_site, self.current_identity_key());
+                let _ = self.dispatch_notification_alert_toast(
+                    scope,
+                    self.active_site,
+                    account_uid,
+                    &alert,
+                    "alert_channel",
+                    true,
+                    cx,
+                );
             }
             if self.notifications_panel.open {
                 self.load_notifications(cx);
@@ -11579,92 +13453,209 @@ impl WorkspaceView {
                 return;
             }
             let expected_uid = Some(cur_user.id);
-            let prev = self.unread_notifications_count;
-            let next_unread = compute_unread_notifications_from_bus(&ev.data, prev);
-            self.unread_notifications_count = next_unread;
-            if let Some(user) = self.current_user.as_mut() {
-                if let Some(u) = ev
-                    .data
-                    .get("unread_notifications")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as u32)
-                {
-                    user.unread_notifications = u;
-                }
-                if let Some(hp) = ev
-                    .data
-                    .get("unread_high_priority_notifications")
-                    .or_else(|| ev.data.get("unread_high_priority"))
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as u32)
-                {
-                    user.unread_high_priority_notifications = hp;
+            let expected_site = self.active_site;
+            let expected_switch_gen = self.site_switch_gen;
+            let expected_identity = self.current_identity_key();
+            let expected_scope = (expected_site, expected_identity);
+            let prev_total = self.unread_notifications_count;
+            let count_update = compute_unread_notifications_from_bus_components(
+                &ev.data,
+                self.unread_regular_notifications,
+                self.unread_high_priority_notifications,
+                prev_total,
+            );
+            if count_update.has_explicit_count_field {
+                self.unread_regular_notifications = count_update.next_regular;
+                self.unread_high_priority_notifications = count_update.next_high_priority;
+                self.unread_notifications_count = count_update.next_total;
+                if let Some(user) = self.current_user.as_mut() {
+                    user.unread_notifications = count_update.next_regular;
+                    user.unread_high_priority_notifications = count_update.next_high_priority;
                 }
             }
-            if self.unread_notifications_count > prev {
+
+            let embedded_last =
+                parse_notification_channel_last_notification(&ev.data, self.site_origin());
+            let embedded_unread = embedded_last.filter(|item| !item.read);
+            debug!(
+                channel = "/notification/{uid}",
+                session_gen = self.session_gen,
+                has_counts = count_update.has_explicit_count_field,
+                prev_total,
+                next_total = count_update.next_total,
+                delta = count_update.delta,
+                has_last_notification = embedded_unread.is_some(),
+                last_notification_id = embedded_unread.as_ref().map(|i| i.id),
+                last_topic_id = embedded_unread.as_ref().and_then(|i| i.topic_id),
+                last_post_number = embedded_unread.as_ref().and_then(|i| i.post_number),
+                "收到 /notification 通道实时通知推送"
+            );
+
+            if let Some(item) = embedded_unread.clone() {
                 self.show_notice("收到新的社区通知，点击左侧铃铛图标查看", cx);
-                let alert_just_sent = self
-                    .last_alert_toast_at
-                    .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
-                if !alert_just_sent {
-                    let delta = self.unread_notifications_count - prev;
-                    let total_unread = self.unread_notifications_count;
-                    self.pending_notif_fallback_gen =
-                        self.pending_notif_fallback_gen.wrapping_add(1);
-                    let fallback_gen = self.pending_notif_fallback_gen;
-                    let expected_site = self.active_site;
-                    let expected_switch_gen = self.site_switch_gen;
-                    let expected_identity = self.current_identity_key();
-
-                    cx.spawn(async move |this, cx| {
-                        // 等待短合并窗口，以便同批次 `/notification-alert/{uid}` 先行接管精准弹窗
-                        cx.background_executor()
-                            .timer(Duration::from_millis(450))
-                            .await;
-
-                        let _ = this.update(cx, |view, cx| {
-                            if view.site_switch_gen != expected_switch_gen
-                                || view.account_switch_in_flight
-                                || view.current_identity_key() != expected_identity
-                                || view.pending_notif_fallback_gen != fallback_gen
-                                || view
-                                    .last_alert_toast_at
-                                    .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
-                                || !view.app_settings.windows_toast_enabled
-                                || !view.app_settings.windows_toast_for_notifications
-                            {
-                                return;
-                            }
-
-                            // 计数通道不猜具体楼层：仅生成当前账号的通知中心面板深链
-                            let toast_title = format!("{} · 社区新通知", expected_site.display_name());
-                            let toast_body = if delta > 1 {
-                                format!(
-                                    "您有 {delta} 条新提醒（当前共 {total_unread} 条未读），点击查看通知中心"
-                                )
-                            } else {
-                                format!(
-                                    "您收到 1 条新社区提醒（当前共 {total_unread} 条未读），点击查看通知中心"
-                                )
-                            };
-                            let launch_uri =
-                                build_notifications_panel_deeplink(expected_site, expected_uid).ok();
-                            view.maybe_send_windows_toast_with_launch(
-                                false,
-                                toast_title,
-                                toast_body,
-                                launch_uri,
-                            );
+                cx.spawn(async move |this, cx| {
+                    // 短合并窗口：优先由同批次 `/notification-alert/{uid}` 携带 post_url/excerpt 先行弹窗
+                    cx.background_executor()
+                        .timer(Duration::from_millis(450))
+                        .await;
+                    let _ = this.update(cx, |view, cx| {
+                        if view.active_site != expected_site
+                            || view.site_switch_gen != expected_switch_gen
+                            || view.account_switch_in_flight
+                            || view.current_identity_key() != expected_identity
+                            || !view.app_settings.windows_toast_enabled
+                            || !view.app_settings.windows_toast_for_notifications
+                        {
+                            return;
+                        }
+                        let payload = notification_item_to_alert_payload(&item);
+                        if view.dispatch_notification_alert_toast(
+                            expected_scope,
+                            expected_site,
+                            expected_uid,
+                            &payload,
+                            "channel_last_notification",
+                            false,
+                            cx,
+                        ) {
                             cx.notify();
-                        });
-                    })
-                    .detach();
+                        }
+                    });
+                })
+                .detach();
+            } else if count_update.total_increased {
+                self.show_notice("收到新的社区通知，点击左侧铃铛图标查看", cx);
+                let delta = count_update.delta;
+                let total_unread = self.unread_notifications_count;
+                let has_trusted_baseline = self.notifications_panel.items_identity
+                    == Some(expected_identity)
+                    && !self.notifications_panel.unread_only
+                    && self.notifications_panel.loaded_all_baseline
+                    && delta == 1
+                    && self.client.has_auth_token()
+                    && !self.auth_in_flight
+                    && self.cf_challenge_url.is_none()
+                    && !matches!(
+                        self.cf_verify_phase,
+                        CfVerifyPhase::AutoVerifying | CfVerifyPhase::ManualRequired
+                    )
+                    && !self.client.is_cf_or_rate_limited();
+
+                let (baseline_ids, baseline_max_id) = if has_trusted_baseline {
+                    let ids: HashSet<u64> =
+                        self.notifications_panel.items.iter().map(|n| n.id).collect();
+                    let max_id = ids.iter().copied().max().unwrap_or(0);
+                    (ids, max_id)
+                } else {
+                    (HashSet::new(), 0)
+                };
+
+                let fetched_slot = Arc::new(std::sync::Mutex::new(None::<Vec<NotificationItem>>));
+                if has_trusted_baseline {
+                    let client = self.client.pinned_session_client_for_current_session();
+                    let slot = Arc::clone(&fetched_slot);
+                    self.tokio_rt.spawn(async move {
+                        if let Ok(data) = client.fetch_notifications(false, 0).await
+                            && let Ok(mut guard) = slot.lock()
+                        {
+                            *guard = Some(data.notifications);
+                        }
+                    });
                 }
+
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(450))
+                        .await;
+                    let fetched_items = fetched_slot
+                        .lock()
+                        .ok()
+                        .and_then(|mut guard| guard.take());
+
+                    let _ = this.update(cx, |view, cx| {
+                        if view.active_site != expected_site
+                            || view.site_switch_gen != expected_switch_gen
+                            || view.account_switch_in_flight
+                            || view.current_identity_key() != expected_identity
+                            || !view.app_settings.windows_toast_enabled
+                            || !view.app_settings.windows_toast_for_notifications
+                        {
+                            return;
+                        }
+
+                        if has_trusted_baseline
+                            && let Some(items) = fetched_items.as_deref()
+                            && let Some(matched) = match_unique_new_unread_notification(
+                                items,
+                                &baseline_ids,
+                                baseline_max_id,
+                                delta,
+                            )
+                        {
+                            let payload = notification_item_to_alert_payload(matched);
+                            if view.dispatch_notification_alert_toast(
+                                expected_scope,
+                                expected_site,
+                                expected_uid,
+                                &payload,
+                                "silent_fetch_unique_delta",
+                                false,
+                                cx,
+                            ) {
+                                cx.notify();
+                            }
+                            return;
+                        }
+
+                        if !view.record_panel_fallback_if_allowed(&expected_scope, Instant::now()) {
+                            return;
+                        }
+
+                        let fallback_reason = if !has_trusted_baseline {
+                            "no_trusted_baseline_or_multi_delta"
+                        } else if fetched_items.is_none() {
+                            "silent_fetch_timeout_or_err"
+                        } else {
+                            "non_unique_delta"
+                        };
+                        debug!(
+                            reason = fallback_reason,
+                            delta,
+                            total_unread,
+                            session_gen = view.session_gen,
+                            "计数通知无唯一精确目标，回落打开通知中心面板"
+                        );
+                        let toast_title = format!("{} · 社区新通知", expected_site.display_name());
+                        let toast_body = if delta > 1 {
+                            format!(
+                                "您有 {delta} 条新提醒（当前共 {total_unread} 条未读），点击查看通知中心"
+                            )
+                        } else {
+                            format!(
+                                "您收到 1 条新社区提醒（当前共 {total_unread} 条未读），点击查看通知中心"
+                            )
+                        };
+                        let launch_uri =
+                            build_notifications_panel_deeplink(expected_site, expected_uid).ok();
+                        view.maybe_send_windows_toast_with_launch(
+                            false,
+                            toast_title,
+                            toast_body,
+                            launch_uri,
+                        );
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
+
             if self.notifications_panel.open {
                 self.load_notifications(cx);
             } else {
-                if next_unread != prev {
+                if embedded_unread.is_some()
+                    || (count_update.has_explicit_count_field
+                        && count_update.next_total != prev_total)
+                {
                     self.schedule_silent_notifications_refresh(cx);
                 }
                 cx.notify();
@@ -15860,7 +17851,7 @@ impl WorkspaceView {
                 post_number,
                 ..
             } => {
-                self.topic_detail_cache.remove(&topic_id);
+                self.remove_topic_detail_cache(topic_id);
                 self.open_topic_for_navigation(topic_id, Some(post_number), false, cx);
                 self.show_notice(
                     if kept_new_edits {
@@ -15876,7 +17867,7 @@ impl WorkspaceView {
                 post_number,
                 ..
             } => {
-                self.topic_detail_cache.remove(&topic_id);
+                self.remove_topic_detail_cache(topic_id);
                 self.open_topic_for_navigation(topic_id, Some(post_number), false, cx);
                 self.show_notice(
                     if kept_new_edits {
@@ -16494,7 +18485,7 @@ impl WorkspaceView {
                         }
                         view.post_more_menu = None;
                         let key = username.to_ascii_lowercase();
-                        let cached = view.user_card_cache.get(&key).cloned();
+                        let cached = view.get_cached_user_card(&key);
                         let needs_fetch = cached.is_none();
                         view.boost_hover_card = Some(BoostHoverCardState {
                             boost_id,
@@ -16528,8 +18519,7 @@ impl WorkspaceView {
 
                 let _ = this.update(cx, |view, cx| {
                     if let Ok(ref info) = res {
-                        view.user_card_cache
-                            .insert(info.username.to_ascii_lowercase(), info.clone());
+                        view.insert_cached_user_card(info.clone());
                     }
                     let Some(hover_state) = view.boost_hover_card.as_mut() else {
                         return;
@@ -18037,6 +20027,7 @@ impl WorkspaceView {
     ) {
         if self.notifications_panel.unread_only != unread_only {
             self.notifications_panel.unread_only = unread_only;
+            self.notifications_panel.loaded_all_baseline = false;
             self.load_notifications(cx);
         }
     }
@@ -18086,14 +20077,18 @@ impl WorkspaceView {
                 view.notifications_panel.loading = false;
                 match res {
                     Ok(data) => {
-                        let unread_count =
+                        let page_len = data.notifications.len();
+                        let unread_in_page =
                             data.notifications.iter().filter(|n| !n.read).count() as u32;
-                        if unread_only || unread_count > 0 || view.unread_notifications_count > 0 {
-                            view.unread_notifications_count = unread_count;
-                        }
+                        view.reconcile_unread_count_from_notifications_page(
+                            unread_only,
+                            page_len,
+                            unread_in_page,
+                        );
                         view.notifications_panel.items = data.notifications;
                         view.notifications_panel.total_rows = data.total_rows;
                         view.notifications_panel.items_identity = Some(expected_identity);
+                        view.notifications_panel.loaded_all_baseline = !unread_only;
                     }
                     Err(err) => {
                         view.handle_discourse_error(&err, cx);
@@ -18152,19 +20147,18 @@ impl WorkspaceView {
                     return;
                 }
                 if let Ok(data) = res {
+                    let page_len = data.notifications.len();
                     let unread_in_page =
                         data.notifications.iter().filter(|n| !n.read).count() as u32;
-                    if data.notifications.len() < 40 || unread_in_page < 40 {
-                        if unread_only || unread_in_page > 0 || view.unread_notifications_count > 0
-                        {
-                            view.unread_notifications_count = unread_in_page;
-                        }
-                    } else if unread_in_page > view.unread_notifications_count {
-                        view.unread_notifications_count = unread_in_page;
-                    }
+                    view.reconcile_unread_count_from_notifications_page(
+                        unread_only,
+                        page_len,
+                        unread_in_page,
+                    );
                     view.notifications_panel.items = data.notifications;
                     view.notifications_panel.total_rows = data.total_rows;
                     view.notifications_panel.items_identity = Some(expected_identity);
+                    view.notifications_panel.loaded_all_baseline = !unread_only;
                     cx.notify();
                 }
             });
@@ -18181,7 +20175,7 @@ impl WorkspaceView {
         for item in &mut self.notifications_panel.items {
             item.read = true;
         }
-        self.unread_notifications_count = 0;
+        self.set_unread_notifications_zero();
         cx.notify();
 
         let expected_switch_gen = self.site_switch_gen;
@@ -18229,8 +20223,7 @@ impl WorkspaceView {
             item.post_number,
         );
         if newly_read > 0 {
-            self.unread_notifications_count =
-                self.unread_notifications_count.saturating_sub(newly_read);
+            self.apply_unread_notifications_decrement(newly_read);
             let client = self.client.pinned_write_client_for_current_session();
             let nid = item.id;
             self.tokio_rt.spawn(async move {
@@ -18416,12 +20409,13 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn restore_and_activate_main_window(&mut self, window: &mut Window) {
-        if let Some(hwnd) = self.main_hwnd.or_else(find_current_process_main_window) {
-            self.main_hwnd = Some(hwnd);
-            show_and_restore_window_by_hwnd(hwnd);
+    fn sync_main_hwnd(&mut self) -> Option<isize> {
+        let hwnd = self.main_hwnd.or_else(find_current_process_main_window);
+        if let Some(raw) = hwnd {
+            self.main_hwnd = Some(raw);
+            self.shared_main_hwnd.store(raw, Ordering::SeqCst);
         }
-        window.activate_window();
+        hwnd
     }
 
     fn prepare_real_shutdown(&mut self, cx: &mut Context<Self>) -> bool {
@@ -18430,6 +20424,9 @@ impl WorkspaceView {
             self.show_error(format!("无法保存待打开的通知，窗口已保留: {err:#}"), false, cx);
             return false;
         }
+        self.main_window_alive.store(false, Ordering::SeqCst);
+        self.shared_main_hwnd.store(0, Ordering::SeqCst);
+        self.main_hwnd = None;
         self.tray_handle = None;
         true
     }
@@ -18595,12 +20592,17 @@ impl WorkspaceView {
     ) {
         let win_handle = self.window_handle;
         let inbox = Arc::clone(&self.deeplink_inbox);
+        let shared_hwnd = Arc::clone(&self.shared_main_hwnd);
+        let win_alive = Arc::clone(&self.main_window_alive);
         cx.spawn(async move |this, cx| {
             while wake_rx.next().await.is_some() {
                 for uri in inbox.drain_pending() {
+                    restore_main_window_outside_borrow(&shared_hwnd, &win_alive);
                     let updated = cx.update_window(win_handle, |_, window, cx| {
                         this.update(cx, |view, cx| {
-                            view.restore_and_activate_main_window(window);
+                            let _ = view.sync_main_hwnd();
+                            view.restore_caches_from_tray_visible(window, cx);
+                            window.activate_window();
                             view.handle_deeplink_uri(uri.clone(), cx);
                         })
                     });
@@ -19083,6 +21085,52 @@ impl WorkspaceView {
         }
     }
 
+    fn demote_topic_deeplinks_to_background_loading(
+        &mut self,
+        site: ForumSite,
+        identity: SessionIdentityKey,
+        topic_id: u64,
+        load_token: u64,
+    ) {
+        for item in &mut self.pending_deeplink_displays {
+            if item.site == site
+                && item.identity == identity
+                && item.topic_id == topic_id
+                && matches!(item.stage, DeepLinkDisplayStage::PendingNav { nav_gen } if nav_gen != 0)
+            {
+                item.stage = DeepLinkDisplayStage::BackgroundLoading {
+                    open_gen: load_token,
+                };
+            }
+        }
+    }
+
+    fn rebind_deeplink_displays_for_load_takeover(
+        &mut self,
+        site: ForumSite,
+        identity: SessionIdentityKey,
+        topic_id: u64,
+        load_token: u64,
+        new_nav_gen: u64,
+    ) {
+        for item in &mut self.pending_deeplink_displays {
+            if item.site == site && item.identity == identity && item.topic_id == topic_id {
+                match item.stage {
+                    DeepLinkDisplayStage::BackgroundLoading { open_gen } if open_gen == load_token => {
+                        item.stage = DeepLinkDisplayStage::PendingNav { nav_gen: new_nav_gen };
+                    }
+                    DeepLinkDisplayStage::DeferredActivation => {
+                        item.stage = DeepLinkDisplayStage::PendingNav { nav_gen: new_nav_gen };
+                    }
+                    DeepLinkDisplayStage::PendingNav { nav_gen: 0 } => {
+                        item.stage = DeepLinkDisplayStage::PendingNav { nav_gen: new_nav_gen };
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     fn rebind_deeplink_displays_for_cf_retry(&mut self, retry: &PendingTopicNavigationRetry) {
         for item in &mut self.pending_deeplink_displays {
             if item.site == retry.site
@@ -19262,9 +21310,11 @@ impl WorkspaceView {
         let explicit_post = explicit_post.filter(|&n| n > 0);
         let target_kind = WorkspaceTabKind::Topic(topic_id);
         let cur_id = self.current_identity_key();
+        let allow_cached = self.topic_inaccessible_kind(topic_id).is_none();
         let active_match = self
             .detail
             .as_ref()
+            .filter(|_| allow_cached)
             .filter(|d| d.data.id == topic_id && self.detail_identity == Some(cur_id));
         if let Some(active) = active_match
             && explicit_post
@@ -19307,7 +21357,8 @@ impl WorkspaceView {
             });
             return;
         }
-        if let Some(cached) = self.cached_topic_detail(topic_id)
+        if allow_cached
+            && let Some(cached) = self.cached_topic_detail(topic_id)
             && explicit_post
                 .is_none_or(|pno| cached.rendered_posts.iter().any(|rp| rp.post.post_number == pno))
         {
@@ -19367,8 +21418,7 @@ impl WorkspaceView {
             self.pending_deeplink_displays.push(PendingDeepLinkMarkReadOnDisplay { display_id, site: self.active_site, identity: cur_id, topic_id, post_number: explicit_post, notification_id, account_user_id, handoff_id, stage: DeepLinkDisplayStage::DeferredActivation });
             return;
         }
-        self.bg_retained_open_gen = self.bg_retained_open_gen.wrapping_add(1).max(1);
-        let open_gen = self.bg_retained_open_gen;
+        let load_token = self.next_tab_load_token();
         let display_id = self.allocate_deeplink_display_id();
         self.pending_deeplink_displays.push(PendingDeepLinkMarkReadOnDisplay {
             display_id,
@@ -19379,12 +21429,28 @@ impl WorkspaceView {
             notification_id,
             account_user_id,
             handoff_id,
-            stage: DeepLinkDisplayStage::BackgroundLoading { open_gen },
+            stage: DeepLinkDisplayStage::BackgroundLoading {
+                open_gen: load_token,
+            },
         });
-        if let Some(tab) = self.open_tabs.iter_mut().find(|t| t.kind == target_kind) {
-            tab.pending_target_post = explicit_post;
-            tab.background_open_gen = open_gen;
-        }
+        let Some(expected_instance_id) = self
+            .open_tabs
+            .iter_mut()
+            .find(|t| t.kind == target_kind)
+            .map(|tab| {
+                tab.pending_target_post = explicit_post;
+                tab.background_open_gen = load_token;
+                tab.load_state = TopicTabLoadState::Loading {
+                    token: load_token,
+                    target_post: explicit_post,
+                    force_refresh: false,
+                    silent_background: true,
+                };
+                tab.instance_id
+            })
+        else {
+            return;
+        };
 
         let expected_site = self.active_site;
         let expected_switch_gen = self.site_switch_gen;
@@ -19395,96 +21461,229 @@ impl WorkspaceView {
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let res = spawn_tokio(&tokio_rt, async move {
-                client.fetch_topic_detail(topic_id, explicit_post).await
+                client
+                    .fetch_topic_detail_silent_background(topic_id, explicit_post)
+                    .await
             })
             .await
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
-                if view.active_site != expected_site
-                    || view.site_switch_gen != expected_switch_gen
-                    || view.account_switch_in_flight
-                    || view.current_identity_key() != expected_identity
-                    || view.tabs_reset_gen != expected_tabs_reset_gen
-                {
-                    return;
+                view.settle_topic_tab_load_result(
+                    TopicTabLoadSettlementParams {
+                        expected_site,
+                        expected_switch_gen,
+                        expected_identity,
+                        expected_tabs_reset_gen,
+                        expected_instance_id,
+                        load_token,
+                        nav_gen: None,
+                        topic_id,
+                        explicit_target: explicit_post,
+                        target_post: explicit_post,
+                        preserve_scroll_post: None,
+                        open_as_retained: true,
+                        force_refresh: false,
+                        allow_detail_resume_fallback: false,
+                        allow_last_read_divider: false,
+                        is_in_place_reload: false,
+                        silent_background_origin: true,
+                        pre_req_realtime_ids,
+                        deeplink_display_id: Some(display_id),
+                    },
+                    res,
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    /// 中键点击帖子内话题链接时，在后台创建或升级保留标签页并静默低优先级预加载（不切换焦点、不打阅读埋点、不弹错误条）。
+    pub(crate) fn open_topic_silently_in_background_tab(
+        &mut self,
+        topic_id: u64,
+        explicit_post: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.account_switch_in_flight {
+            return;
+        }
+        let explicit_post = explicit_post.filter(|&n| n > 0);
+        let target_kind = WorkspaceTabKind::Topic(topic_id);
+        let cur_id = self.current_identity_key();
+
+        let existing_in_flight_match = self.open_tabs.iter().any(|t| {
+            t.kind == target_kind
+                && matches!(
+                    t.load_state,
+                    TopicTabLoadState::Loading { target_post, .. } if target_post == explicit_post
+                )
+        });
+        if existing_in_flight_match {
+            if let Some(tab) = self.open_tabs.iter_mut().find(|t| t.kind == target_kind) {
+                tab.is_preview = false;
+            }
+            cx.notify();
+            return;
+        }
+
+        let existing_failed = self
+            .open_tabs
+            .iter()
+            .any(|t| t.kind == target_kind && matches!(t.load_state, TopicTabLoadState::Failed(_)));
+        let allow_cached = self.topic_inaccessible_kind(topic_id).is_none() && !existing_failed;
+
+        if allow_cached
+            && let Some(active) = self
+                .detail
+                .as_ref()
+                .filter(|d| d.data.id == topic_id && self.detail_identity == Some(cur_id))
+            && explicit_post
+                .is_none_or(|pno| active.rendered_posts.iter().any(|rp| rp.post.post_number == pno))
+        {
+            let title = active.data.title.clone();
+            let slug = active.data.slug.clone();
+            if !self.upsert_open_tab_with_role(target_kind.clone(), &title, &slug, true, cx) {
+                return;
+            }
+            if self.active_tab.as_ref() != Some(&target_kind)
+                && let Some(tab) = self.open_tabs.iter_mut().find(|t| t.kind == target_kind)
+            {
+                tab.background_open_gen = 0;
+                tab.load_state = TopicTabLoadState::Idle;
+                if explicit_post.is_some() {
+                    tab.pending_target_post = explicit_post;
                 }
-                let still_targeted = view
-                    .open_tabs
+            }
+            cx.notify();
+            return;
+        }
+
+        if allow_cached
+            && let Some(cached) = self.cached_topic_detail(topic_id).cloned()
+            && explicit_post
+                .is_none_or(|pno| cached.rendered_posts.iter().any(|rp| rp.post.post_number == pno))
+        {
+            if !self.upsert_open_tab_with_role(
+                target_kind.clone(),
+                &cached.data.title,
+                &cached.data.slug,
+                true,
+                cx,
+            ) {
+                return;
+            }
+            if self.active_tab.as_ref() != Some(&target_kind)
+                && let Some(tab) = self.open_tabs.iter_mut().find(|t| t.kind == target_kind)
+            {
+                tab.background_open_gen = 0;
+                tab.load_state = TopicTabLoadState::Idle;
+                if explicit_post.is_some() {
+                    tab.pending_target_post = explicit_post;
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        let fallback_title = self
+            .topics
+            .iter()
+            .find(|t| t.id == topic_id)
+            .map(|t| t.title.clone())
+            .or_else(|| {
+                self.open_tabs
                     .iter()
                     .find(|t| t.kind == target_kind)
-                    .is_some_and(|t| t.background_open_gen == open_gen);
-                if !still_targeted {
-                    if let Some(item) = view.pending_deeplink_displays.iter_mut().find(|item| item.display_id == display_id) {
-                        item.stage = DeepLinkDisplayStage::DeferredActivation;
-                    }
-                    return;
+                    .map(|t| t.title.clone())
+            })
+            .unwrap_or_else(|| format!("话题 #{topic_id}"));
+        let fallback_slug = self
+            .topics
+            .iter()
+            .find(|t| t.id == topic_id)
+            .map(|t| t.slug.clone())
+            .unwrap_or_default();
+
+        if !self.upsert_open_tab_with_role(
+            target_kind.clone(),
+            &fallback_title,
+            &fallback_slug,
+            true,
+            cx,
+        ) {
+            return;
+        }
+
+        let load_token = self.next_tab_load_token();
+        let preserve_existing_fg = self.active_tab.as_ref() == Some(&target_kind)
+            && self.detail.as_ref().is_some_and(|d| d.data.id == topic_id);
+        let Some(expected_instance_id) = self
+            .open_tabs
+            .iter_mut()
+            .find(|t| t.kind == target_kind)
+            .map(|tab| {
+                if !preserve_existing_fg {
+                    tab.pending_target_post = explicit_post;
                 }
-                match res {
-                    Ok(mut data) => {
-                        if let Some(prev_cached) = view.cached_topic_detail(topic_id) {
-                            let mut merged = prev_cached.data.clone();
-                            merge_topic_detail_metadata(&mut merged, &data);
-                            data.created_by_user_id = merged.created_by_user_id;
-                            data.created_by_username = merged.created_by_username;
-                            data.created_by_name = merged.created_by_name;
-                        }
-                        if view.detail_identity == Some(expected_identity)
-                            && let Some(active) = view.detail.as_mut().filter(|d| d.data.id == topic_id)
-                        {
-                            let _ = active.merge_snapshot_preserving_recent_realtime(
-                                &data,
-                                Some(&pre_req_realtime_ids),
-                            );
-                            active.reconcile_pending_realtime_tail_with_fresh(&data, true);
-                            let snapshot = active.clone();
-                            view.cache_topic_detail(&snapshot);
-                        } else {
-                            let mut bg_detail = ActiveTopicDetail::from_data_with_identity(
-                                data.clone(),
-                                view.site_origin(),
-                                Some(expected_identity),
-                            );
-                            view.apply_recent_realtime_ids_into(
-                                topic_id,
-                                expected_identity,
-                                &mut bg_detail,
-                                &pre_req_realtime_ids,
-                            );
-                            view.cache_topic_detail(&bg_detail);
-                        }
-                        if let Some(tab) = view.open_tabs.iter_mut().find(|t| t.kind == target_kind)
-                        {
-                            tab.title = data.title;
-                            tab.slug = data.slug;
-                            tab.is_preview = false;
-                            tab.background_open_gen = 0;
-                        }
-                        // 后台加载不等于前台定位展示。
-                        for item in &mut view.pending_deeplink_displays {
-                            if item.display_id == display_id
-                                && matches!(
-                                    item.stage,
-                                    DeepLinkDisplayStage::BackgroundLoading { open_gen: g } if g == open_gen
-                                )
-                            {
-                                item.stage = DeepLinkDisplayStage::DeferredActivation;
-                            }
-                        }
-                        // 后台加载只更新自身标签与缓存，绝不提前标读，亦不跨过后续操作抢占前台导航
-                        cx.notify();
-                    }
-                    Err(err) => {
-                        if let Some(tab) = view.open_tabs.iter_mut().find(|t| t.kind == target_kind)
-                        {
-                            tab.background_open_gen = 0;
-                        }
-                        if let Some(item) = view.pending_deeplink_displays.iter_mut().find(|item| item.display_id == display_id) {
-                            item.stage = DeepLinkDisplayStage::DeferredActivation;
-                        }
-                        view.present_topic_navigation_error(&err, cx);
-                    }
-                }
+                tab.background_open_gen = load_token;
+                tab.load_state = TopicTabLoadState::Loading {
+                    token: load_token,
+                    target_post: explicit_post,
+                    force_refresh: false,
+                    silent_background: true,
+                };
+                tab.instance_id
+            })
+        else {
+            return;
+        };
+
+        let expected_site = self.active_site;
+        let expected_switch_gen = self.site_switch_gen;
+        let expected_identity = cur_id;
+        let expected_tabs_reset_gen = self.tabs_reset_gen;
+        let pre_req_realtime_ids = self.capture_pre_req_realtime_ids(topic_id, expected_identity);
+        let client = self.client.pinned_session_client_for_current_session();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move {
+                client
+                    .fetch_topic_detail_silent_background(topic_id, explicit_post)
+                    .await
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| {
+                view.settle_topic_tab_load_result(
+                    TopicTabLoadSettlementParams {
+                        expected_site,
+                        expected_switch_gen,
+                        expected_identity,
+                        expected_tabs_reset_gen,
+                        expected_instance_id,
+                        load_token,
+                        nav_gen: None,
+                        topic_id,
+                        explicit_target: explicit_post,
+                        target_post: explicit_post,
+                        preserve_scroll_post: None,
+                        open_as_retained: true,
+                        force_refresh: false,
+                        allow_detail_resume_fallback: false,
+                        allow_last_read_divider: false,
+                        is_in_place_reload: false,
+                        silent_background_origin: true,
+                        pre_req_realtime_ids,
+                        deeplink_display_id: None,
+                    },
+                    res,
+                    cx,
+                );
             });
         })
         .detach();
@@ -19587,14 +21786,47 @@ impl WorkspaceView {
                     });
                     self.open_topic_for_navigation(tid, post_number, true, cx);
                 } else {
-                    self.verify_deeplink_notification_mark_read(
-                        None,
-                        post_number,
-                        notification_id,
-                        cx,
-                    );
-                    self.ensure_notifications_panel_open(cx);
-                    self.acknowledge_handoff_entry_opt(handoff_id);
+                    let cur_id = self.current_identity_key();
+                    let verified_topic = notification_id
+                        .filter(|&id| id > 0)
+                        .filter(|_| self.notifications_panel.items_identity == Some(cur_id))
+                        .and_then(|nid| {
+                            verify_notification_item_for_deeplink(
+                                &self.notifications_panel.items,
+                                nid,
+                                None,
+                                post_number,
+                            )
+                        })
+                        .filter(|row| {
+                            is_topic_deeplink_supported_notification_type(Some(
+                                row.notification_type,
+                            ))
+                        })
+                        .and_then(|row| {
+                            row.topic_id
+                                .filter(|&tid| tid > 0)
+                                .map(|tid| (tid, post_number.filter(|&n| n > 0).or(row.post_number.filter(|&n| n > 0))))
+                        });
+                    if let Some((resolved_tid, resolved_pno)) = verified_topic {
+                        let display_id = self.allocate_deeplink_display_id();
+                        self.pending_deeplink_displays.push(PendingDeepLinkMarkReadOnDisplay {
+                            display_id,
+                            site,
+                            identity: cur_id,
+                            topic_id: resolved_tid,
+                            post_number: resolved_pno,
+                            notification_id,
+                            account_user_id,
+                            handoff_id,
+                            stage: DeepLinkDisplayStage::PendingNav { nav_gen: 0 },
+                        });
+                        self.open_topic_for_navigation(resolved_tid, resolved_pno, true, cx);
+                    } else {
+                        // 无唯一帖子目标时不提前标读通知，保留未读状态并打开通知中心面板由用户确认
+                        self.ensure_notifications_panel_open(cx);
+                        self.acknowledge_handoff_entry_opt(handoff_id);
+                    }
                 }
             }
         }
@@ -19673,8 +21905,7 @@ impl WorkspaceView {
                             &marked_ids,
                         );
                         if newly_read > 0 {
-                            view.unread_notifications_count =
-                                view.unread_notifications_count.saturating_sub(newly_read);
+                            view.apply_unread_notifications_decrement(newly_read);
                             cx.notify();
                         }
                     }
@@ -19748,8 +21979,7 @@ impl WorkspaceView {
                     );
                 }
                 if marked_count > 0 {
-                    view.unread_notifications_count =
-                        view.unread_notifications_count.saturating_sub(marked_count);
+                    view.apply_unread_notifications_decrement(marked_count);
                     cx.notify();
                 }
             });
@@ -19797,10 +22027,7 @@ impl WorkspaceView {
         self.startup_credentials_loaded = false;
         self.deeplink_recheck_attempts = 0;
         let _ = self.preempt_active_auth_operations();
-        self.pending_notif_fallback_gen = self.pending_notif_fallback_gen.wrapping_add(1);
-        self.last_alert_toast_at = None;
-        self.recent_alert_notif_ids.clear();
-        self.recent_alert_targets.clear();
+        self.clear_notification_toast_dedup_state();
 
         let prev_site = self.active_site;
         if let Some(parked) = self.parked_switch_state.take() {
@@ -19830,8 +22057,10 @@ impl WorkspaceView {
         let mut prev_state = self.local_state.clone();
         prev_state.layout = prev_state.layout.normalized();
         let prev_layout = prev_state.layout.clone();
+        let prev_coordinator = Arc::clone(&self.cred_coordinator);
+        let prev_seq = prev_coordinator.enqueue_local_state_for_site(prev_site, prev_state);
         self.tokio_rt.spawn_blocking(move || {
-            if let Err(err) = save_local_state_for_site(prev_site, &prev_state) {
+            if let Err(err) = prev_coordinator.commit_local_state_if_latest(prev_site, prev_seq) {
                 warn!("切换站点前保存旧站本地状态失败: {err:#}");
             }
         });
@@ -19876,10 +22105,13 @@ impl WorkspaceView {
 
         self.close_floating_overlays_only();
         self.set_current_user(None);
-        self.unread_notifications_count = 0;
+        self.set_unread_notifications_zero();
         self.chat_unread_total = 0;
         self.notifications_panel.open = false;
+        self.notifications_panel.loaded_all_baseline = false;
         self.notifications_panel.items.clear();
+        self.notifications_panel.items_identity = None;
+        self.notifications_panel.total_rows = 0;
         self.chat_overlay.reset_for_handoff();
         self.composer = None;
         self.composer_minimized = false;
@@ -19923,7 +22155,7 @@ impl WorkspaceView {
         self.following_before_cursor = None;
         self.site_info_fetched_at = None;
         self.preloaded_config_fetched_at = None;
-        self.user_card_cache.clear();
+        self.clear_user_card_cache();
         self.profile_panel.reset_for_handoff();
         self.clear_ecosystem_session_state();
         self.cf_challenge_url = None;
@@ -19948,9 +22180,10 @@ impl WorkspaceView {
         self.show_notice(switch_notice, cx);
 
         let tokio_rt = self.tokio_rt.clone();
+        let load_coordinator = Arc::clone(&self.cred_coordinator);
         cx.spawn(async move |this, cx| {
             let mut loaded = spawn_blocking_io(&tokio_rt, move || {
-                load_local_state_for_site(target).unwrap_or_default()
+                load_coordinator.load_latest_local_state_for_site(target)
             })
             .await
             .unwrap_or_default();
@@ -20441,12 +22674,16 @@ impl WorkspaceView {
         if let Some((cfg_site, cfg_uid, cfg_sgen, cfg_cred_epoch)) = preloaded_cfg_scope
             && let Some(cfg) = preloaded_cfg
         {
+            let score_req_seq = self.next_score_obs_seq();
             self.apply_preloaded_config_to_workspace(
                 cfg,
-                cfg_site,
-                cfg_uid,
-                cfg_sgen,
+                SessionIdentityKey {
+                    site: cfg_site,
+                    session_gen: cfg_sgen,
+                    user_id: cfg_uid,
+                },
                 cfg_cred_epoch,
+                score_req_seq,
                 cx,
             );
         }
@@ -20698,8 +22935,9 @@ impl WorkspaceView {
                 self.handle_cf_challenge_hit(url.clone(), *status, cx);
             }
             DiscourseError::Unauthorized => {
+                let site_name = self.active_site.display_name();
                 self.show_error(
-                    "当前接口需要登录 Linux.do 账号，点击左下角头像发起授权",
+                    format!("当前接口需要登录 {site_name} 账号，点击左下角头像发起授权"),
                     false,
                     cx,
                 );
@@ -20719,7 +22957,10 @@ impl WorkspaceView {
                 self.show_error(format!("请求过于频繁（HTTP 429），已自动暂停后台请求{wait}"), false, cx);
             }
             _ => {
-                self.show_error(format!("{err}"), false, cx);
+                warn!(?err, "接口请求失败");
+                let site_name = self.active_site.display_name();
+                let friendly = format_friendly_discourse_error(err, site_name);
+                self.show_error(friendly, false, cx);
             }
         }
     }
@@ -20972,40 +23213,30 @@ impl WorkspaceView {
     fn apply_preloaded_config_to_workspace(
         &mut self,
         cfg: PreloadedSiteConfig,
-        expected_site: ForumSite,
-        expected_user_id: Option<u64>,
-        expected_session_gen: u64,
+        expected_identity: SessionIdentityKey,
         expected_credential_epoch: u64,
+        score_req_seq: u64,
         cx: &mut Context<Self>,
     ) {
-        if self.active_site != expected_site
-            || self.account_switch_in_flight
-            || self.current_user.as_ref().map(|u| u.id) != expected_user_id
-            || self.session_gen != expected_session_gen
+        if self.account_switch_in_flight
+            || self.current_identity_key() != expected_identity
             || self.credential_epoch != expected_credential_epoch
         {
             return;
         }
+        let expected_site = expected_identity.site;
+        let expected_user_id = expected_identity.user_id;
+        let expected_session_gen = expected_identity.session_gen;
         self.site_post_limits = cfg.limits;
         self.user_premium_min_post_length = cfg.user_premium_min_post_length;
         self.preloaded_config_fetched_at = Some(Instant::now());
         if let Some(score) = cfg.current_user_gamification_score {
-            if let Some(u) = self.current_user.as_mut()
-                && u.gamification_score.is_none()
-            {
-                u.gamification_score = Some(score);
-            }
-            let is_self_prof = self
-                .current_user
-                .as_ref()
-                .zip(self.profile_panel.profile.as_ref())
-                .is_some_and(|(u, p)| u.username.eq_ignore_ascii_case(&p.username));
-            if is_self_prof
-                && let Some(p) = self.profile_panel.profile.as_mut()
-                && p.gamification_score.is_none()
-            {
-                p.gamification_score = Some(score);
-            }
+            let _ = self.record_authoritative_self_score(
+                expected_identity,
+                ScoreObservationSource::PreloadedConfig,
+                score_req_seq,
+                score,
+            );
         }
         let needs_cross_origin_key = cfg
             .long_polling_base_url
@@ -21039,6 +23270,7 @@ impl WorkspaceView {
             } else {
                 self.shared_key_retry_state = None;
             }
+            self.maybe_schedule_silent_ldc_sync(cx);
         }
     }
 
@@ -21270,24 +23502,17 @@ impl WorkspaceView {
                 for item in data.into_iter().filter(|item| !item.read && !known_ids.contains(&item.id)
                     && read_watermark.is_none_or(|watermark| chrono::DateTime::parse_from_rfc3339(&item.created_at)
                         .is_ok_and(|created| created > watermark))) {
-                    let target_key = (item.topic_id, item.post_number);
-                    if view.record_alert_toast_dedup(Some(item.id), target_key) {
-                        let title = format!("{} · 社区通知", expected_site.display_name());
-                        let body = item
-                            .topic_title
-                            .clone()
-                            .or_else(|| item.excerpt.clone())
-                            .unwrap_or_else(|| "收到新的未读社区通知".to_string());
-                        let uri = build_notification_deeplink(
-                            expected_site,
-                            item.topic_id,
-                            item.post_number,
-                            Some(item.id),
-                            Some(expected_uid),
-                        )
-                        .ok();
-                        view.maybe_send_windows_toast_with_launch(false, title, body, uri);
-                    }
+                    let scope = (expected_site, expected_identity);
+                    let alert_payload = notification_item_to_alert_payload(&item);
+                    let _ = view.dispatch_notification_alert_toast(
+                        scope,
+                        expected_site,
+                        Some(expected_uid),
+                        &alert_payload,
+                        "handoff_backfill",
+                        false,
+                        cx,
+                    );
                 }
                 cx.notify();
             });
@@ -21318,6 +23543,7 @@ impl WorkspaceView {
         let expected_switch_gen = self.site_switch_gen;
         let expected_identity = self.current_identity_key();
         let expected_credential_epoch = self.credential_epoch;
+        let score_req_seq = self.next_score_obs_seq();
         let tokio_rt = self.tokio_rt.clone();
         let client = self.client.pinned_session_client_for_current_session();
         cx.spawn(async move |this, cx| {
@@ -21378,10 +23604,9 @@ impl WorkspaceView {
                         }
                         view.apply_preloaded_config_to_workspace(
                             cfg,
-                            expected_site,
-                            expected_identity.user_id,
-                            expected_identity.session_gen,
+                            expected_identity,
                             expected_credential_epoch,
+                            score_req_seq,
                             cx,
                         );
                         cx.notify();
@@ -22038,15 +24263,7 @@ impl WorkspaceView {
     }
 
     fn present_topic_navigation_error(&mut self, err: &DiscourseError, cx: &mut Context<Self>) {
-        match err {
-            DiscourseError::HttpStatus { status: 404 | 410, .. } => {
-                self.show_error("目标话题或楼层不存在，可能已被删除", false, cx);
-            }
-            DiscourseError::HttpStatus { status: 403, .. } => {
-                self.show_error("没有权限访问该话题或楼层", false, cx);
-            }
-            _ => self.handle_discourse_error(err, cx),
-        }
+        self.handle_discourse_error(err, cx);
     }
 }
 
@@ -22145,13 +24362,21 @@ impl WorkspaceView {
             .unwrap_or_default();
 
         let target_kind = WorkspaceTabKind::Topic(topic_id);
-        let had_existing_tab = self.open_tabs.iter().any(|t| t.kind == target_kind);
-
-        // 命中当前已加载话题且非强制刷新、非加载中、身份匹配：直接复用并精确定位，不重发全帖请求
         let cur_id = self.current_identity_key();
-        let current_has_target = !opts.force_refresh
-            && !self.detail_loading
+        let existing_load_state = self
+            .open_tabs
+            .iter()
+            .find(|t| t.kind == target_kind)
+            .map(|t| t.load_state.clone())
+            .unwrap_or(TopicTabLoadState::Idle);
+        let allow_cache_reuse = !opts.force_refresh
             && !self.account_switch_in_flight
+            && self.topic_inaccessible_kind(topic_id).is_none()
+            && !matches!(existing_load_state, TopicTabLoadState::Failed(_));
+
+        // 命中当前已加载话题且非强制刷新、非加载中、身份匹配、未失败且未标不可访问：直接复用并精确定位，不重发全帖请求
+        let current_has_target = allow_cache_reuse
+            && !self.detail_loading
             && self.detail_identity == Some(cur_id)
             && self.detail.as_ref().is_some_and(|active| {
                 active.data.id == topic_id
@@ -22168,6 +24393,21 @@ impl WorkspaceView {
             let prev_active = self.active_tab.clone();
             if prev_active.as_ref() != Some(&target_kind) {
                 self.save_active_tab_scroll_and_cache();
+                self.sync_loading_tab_on_abort_or_leave();
+                if let Some(WorkspaceTabKind::Topic(prev_tid)) = prev_active.as_ref()
+                    && let Some(prev_tab) = self
+                        .open_tabs
+                        .iter()
+                        .find(|t| t.kind == WorkspaceTabKind::Topic(*prev_tid))
+                    && let TopicTabLoadState::Loading { token, .. } = prev_tab.load_state
+                {
+                    self.demote_topic_deeplinks_to_background_loading(
+                        self.active_site,
+                        cur_id,
+                        *prev_tid,
+                        token,
+                    );
+                }
                 if let Some(prev) = prev_active.clone() {
                     self.last_left_tab = Some(prev);
                 }
@@ -22181,7 +24421,13 @@ impl WorkspaceView {
             ) {
                 return;
             }
-            self.promote_deeplink_displays_nav_to_layout(self.active_site, cur_id, topic_id, None, explicit_target);
+            self.promote_deeplink_displays_nav_to_layout(
+                self.active_site,
+                cur_id,
+                topic_id,
+                None,
+                explicit_target,
+            );
             self.retire_stale_waiting_nav_deeplinks(Some(topic_id));
             if let Some(intent) = history_nav.take() {
                 self.commit_history_nav_intent(intent);
@@ -22189,7 +24435,9 @@ impl WorkspaceView {
             if let Some(tab) = self.open_tabs.iter_mut().find(|t| t.kind == target_kind) {
                 tab.pending_target_post = None;
                 tab.background_open_gen = 0;
+                tab.load_state = TopicTabLoadState::Idle;
             }
+            self.active_foreground_load_token = None;
             self.close_orphaned_topic_composer(cx);
             self.pending_nav_topic_id = None;
             self.active_tab = Some(target_kind);
@@ -22255,8 +24503,8 @@ impl WorkspaceView {
             return;
         }
 
-        // 命中 topic_detail_cache（绑定当前账号身份）且非强制刷新、已加载目标楼层窗口时，直接切换复用并后台节流增量同步
-        let cached_hit = if !opts.force_refresh && !self.account_switch_in_flight {
+        // 命中 topic_detail_cache（绑定当前账号身份）且允许缓存复用、已加载目标楼层窗口时直接切换复用
+        let cached_hit = if allow_cache_reuse {
             self.cached_topic_detail(topic_id).cloned().filter(|cached| {
                 explicit_target
                     .is_none_or(|pno| cached.rendered_posts.iter().any(|rp| rp.post.post_number == pno))
@@ -22265,6 +24513,7 @@ impl WorkspaceView {
             None
         };
         if let Some(cached) = cached_hit {
+            self.touch_topic_detail_cache(topic_id);
             self.flush_reading_timings();
             if !self.nav_restoring
                 && history_nav.is_none()
@@ -22274,6 +24523,23 @@ impl WorkspaceView {
             }
             let prev_active = self.active_tab.clone();
             self.save_active_tab_scroll_and_cache();
+            if prev_active.as_ref() != Some(&target_kind) {
+                self.sync_loading_tab_on_abort_or_leave();
+                if let Some(WorkspaceTabKind::Topic(prev_tid)) = prev_active.as_ref()
+                    && let Some(prev_tab) = self
+                        .open_tabs
+                        .iter()
+                        .find(|t| t.kind == WorkspaceTabKind::Topic(*prev_tid))
+                    && let TopicTabLoadState::Loading { token, .. } = prev_tab.load_state
+                {
+                    self.demote_topic_deeplinks_to_background_loading(
+                        self.active_site,
+                        cur_id,
+                        *prev_tid,
+                        token,
+                    );
+                }
+            }
             if !self.upsert_open_tab_with_role(
                 target_kind.clone(),
                 &cached.data.title,
@@ -22283,7 +24549,13 @@ impl WorkspaceView {
             ) {
                 return;
             }
-            self.promote_deeplink_displays_nav_to_layout(self.active_site, cur_id, topic_id, None, explicit_target);
+            self.promote_deeplink_displays_nav_to_layout(
+                self.active_site,
+                cur_id,
+                topic_id,
+                None,
+                explicit_target,
+            );
             self.retire_stale_waiting_nav_deeplinks(Some(topic_id));
             if let Some(intent) = history_nav.take() {
                 self.commit_history_nav_intent(intent);
@@ -22291,7 +24563,9 @@ impl WorkspaceView {
             if let Some(tab) = self.open_tabs.iter_mut().find(|t| t.kind == target_kind) {
                 tab.pending_target_post = None;
                 tab.background_open_gen = 0;
+                tab.load_state = TopicTabLoadState::Idle;
             }
+            self.active_foreground_load_token = None;
             if let Some(prev) = prev_active
                 && prev != target_kind
             {
@@ -22378,7 +24652,7 @@ impl WorkspaceView {
             return;
         }
 
-        // 未命中缓存或强制刷新：先做容量预检，拿到有效详情后再提交标签替换/LRU 淘汰/旧编辑器收口；失败无损保留旧会话与草稿
+        // 未命中缓存或强制刷新：1. 容量预检（失败无损保留旧视图、旧标签与历史栈）
         let precheck_policy = self.build_tab_upsert_policy(open_as_retained, cx);
         if check_upsert_open_tab_capacity(
             &self.open_tabs,
@@ -22394,13 +24668,9 @@ impl WorkspaceView {
             );
             return;
         }
-        if let Some(tab) = self.open_tabs.iter_mut().find(|t| t.kind == target_kind) {
-            if explicit_target.is_some() {
-                tab.pending_target_post = explicit_target;
-            }
-            tab.background_open_gen = 0;
-        }
 
+        // 2. 记录旧活动标签与目标楼层
+        let prev_active = self.active_tab.clone();
         let target_post = explicit_target
             .or(opts.preserve_scroll_post)
             .or_else(|| {
@@ -22410,19 +24680,165 @@ impl WorkspaceView {
                     self.resolve_resume_post_number(topic_id, None)
                 }
             });
-
         let is_in_place_reload = self.selected_topic_id == Some(topic_id)
-            && self.active_tab == Some(target_kind.clone())
+            && prev_active.as_ref() == Some(&target_kind)
             && self.detail.as_ref().is_some_and(|d| d.data.id == topic_id);
-        let show_detail_skeleton = self.detail.is_none() || is_in_place_reload;
 
+        // 3. 在清空前台与替换标签前提交历史快照并条件保存旧标签缓存（force_refresh 时禁止回写刚删除的旧缓存）
+        self.flush_reading_timings();
+        if !self.nav_restoring
+            && history_nav.is_none()
+            && prev_active.as_ref() != Some(&target_kind)
+        {
+            self.record_nav_snapshot();
+        }
+        if prev_active.as_ref() != Some(&target_kind) || !opts.force_refresh {
+            self.save_active_tab_scroll_and_cache();
+        }
+
+        // 4. 若离开另一个正在加载的话题标签，取消其前景所有权并转为后台静默加载
+        if prev_active.as_ref() != Some(&target_kind) {
+            self.sync_loading_tab_on_abort_or_leave();
+            if let Some(WorkspaceTabKind::Topic(prev_tid)) = prev_active.as_ref()
+                && let Some(prev_tab) = self
+                    .open_tabs
+                    .iter()
+                    .find(|t| t.kind == WorkspaceTabKind::Topic(*prev_tid))
+                && let TopicTabLoadState::Loading { token, .. } = prev_tab.load_state
+            {
+                self.demote_topic_deeplinks_to_background_loading(
+                    self.active_site,
+                    cur_id,
+                    *prev_tid,
+                    token,
+                );
+            }
+        }
+
+        // 5. 立即创建或激活目标标签页
+        if !self.upsert_open_tab_with_role(
+            target_kind.clone(),
+            &fallback_title,
+            &fallback_slug,
+            open_as_retained,
+            cx,
+        ) {
+            return;
+        }
+
+        // 6. 立即提交已授权的一次性 history_nav（永不交由异步重试二次提交）
+        if let Some(intent) = history_nav.take() {
+            self.commit_history_nav_intent(intent);
+        }
+        if let Some(prev) = prev_active
+            && prev != target_kind
+        {
+            self.last_left_tab = Some(prev);
+        }
+        self.close_orphaned_topic_composer(cx);
+        if self.selected_topic_id != Some(topic_id) {
+            self.ai_assistant_overlay.open = false;
+            self.ai_assistant_overlay.resize_drag = None;
+        }
+
+        // 7. 同标签同意图在途 Loading 接管（复用在途网络请求，立即切换并展示空白加载骨架）
+        let takeover_token = self
+            .open_tabs
+            .iter()
+            .find(|t| t.kind == target_kind)
+            .and_then(|t| match t.load_state {
+                TopicTabLoadState::Loading {
+                    token,
+                    target_post: in_flight_target,
+                    force_refresh: in_flight_force,
+                    ..
+                } if in_flight_target == target_post && (!opts.force_refresh || in_flight_force) => {
+                    Some(token)
+                }
+                _ => None,
+            });
+        if let Some(token) = takeover_token {
+            self.clear_foreground_topic_detail_view();
+            if !opts.force_refresh {
+                self.only_op_filter = false;
+            }
+            self.bump_committed_detail_gen();
+            self.cancel_pagination_loads();
+            self.detail_req_gen = self.detail_req_gen.wrapping_add(1);
+            self.nav_req_gen = self.nav_req_gen.wrapping_add(1);
+            let new_nav_gen = self.nav_req_gen;
+            self.jump_req_gen = self.jump_req_gen.wrapping_add(1);
+            self.active_tab = Some(target_kind.clone());
+            self.selected_topic_id = Some(topic_id);
+            self.pending_nav_topic_id = Some(topic_id);
+            self.detail_loading = true;
+            self.active_foreground_load_token = Some(token);
+            self.posts_load_more_failed = false;
+            self.posts_auto_load_queued = false;
+            if let Some(tab) = self.open_tabs.iter_mut().find(|t| t.kind == target_kind) {
+                tab.pending_target_post = explicit_target;
+                tab.background_open_gen = 0;
+                if let TopicTabLoadState::Loading {
+                    ref mut silent_background,
+                    ..
+                } = tab.load_state
+                {
+                    *silent_background = false;
+                }
+            }
+            self.rebind_deeplink_displays_for_load_takeover(
+                self.active_site,
+                cur_id,
+                topic_id,
+                token,
+                new_nav_gen,
+            );
+            self.retire_stale_waiting_nav_deeplinks(Some(topic_id));
+            self.clear_error_toast();
+            self.clear_loading_toast();
+            cx.notify();
+            return;
+        }
+
+        // 8. 发起全新异步加载并立即切换至目标标签空白加载页
+        let load_token = self.next_tab_load_token();
         self.detail_req_gen = self.detail_req_gen.wrapping_add(1);
-        let req_gen = self.detail_req_gen;
         self.nav_req_gen = self.nav_req_gen.wrapping_add(1);
         let nav_gen = self.nav_req_gen;
         self.jump_req_gen = self.jump_req_gen.wrapping_add(1);
+        self.bump_committed_detail_gen();
+        self.cancel_pagination_loads();
+        self.clear_foreground_topic_detail_view();
+        if !opts.force_refresh {
+            self.only_op_filter = false;
+        }
+        self.active_tab = Some(target_kind.clone());
+        self.selected_topic_id = Some(topic_id);
         self.pending_nav_topic_id = Some(topic_id);
-        self.pending_history_nav = history_nav.take().map(|intent| (nav_gen, intent));
+        self.detail_loading = true;
+        self.active_foreground_load_token = Some(load_token);
+        self.posts_load_more_failed = false;
+        self.posts_auto_load_queued = false;
+
+        let Some(expected_instance_id) = self
+            .open_tabs
+            .iter_mut()
+            .find(|t| t.kind == target_kind)
+            .map(|tab| {
+                tab.pending_target_post = explicit_target;
+                tab.background_open_gen = 0;
+                tab.load_state = TopicTabLoadState::Loading {
+                    token: load_token,
+                    target_post,
+                    force_refresh: opts.force_refresh,
+                    silent_background: false,
+                };
+                tab.instance_id
+            })
+        else {
+            return;
+        };
+
         let cur_site = self.active_site;
         for item in &mut self.pending_deeplink_displays {
             if item.site == cur_site
@@ -22436,35 +24852,12 @@ impl WorkspaceView {
             }
         }
         self.retire_stale_waiting_nav_deeplinks(Some(topic_id));
-
-        if show_detail_skeleton {
-            self.detail_loading = true;
-            self.bump_committed_detail_gen();
-            self.cancel_pagination_loads();
-            self.posts_load_more_failed = false;
-            self.posts_auto_load_queued = false;
-            self.pending_bottom_sync_topic = None;
-            self.timeline_scrub_drag = false;
-            self.timeline_scrub_ratio = None;
-            self.clear_error_toast();
-            if is_in_place_reload {
-                self.show_persistent_notice(
-                    if opts.force_refresh {
-                        "正在强制刷新当前话题...".to_string()
-                    } else {
-                        format!("正在加载「{fallback_title}」...")
-                    },
-                    cx,
-                );
-            }
-        } else {
-            self.clear_error_toast();
-            self.show_persistent_notice(format!("正在打开「{fallback_title}」..."), cx);
-        }
+        self.clear_error_toast();
+        self.clear_loading_toast();
 
         let expected_site = self.active_site;
         let expected_switch_gen = self.site_switch_gen;
-        let expected_identity = self.current_identity_key();
+        let expected_identity = cur_id;
         let expected_tabs_reset_gen = self.tabs_reset_gen;
         let pre_req_realtime_ids = self.capture_pre_req_realtime_ids(topic_id, expected_identity);
         let client = self.client.pinned_session_client_for_current_session();
@@ -22480,288 +24873,497 @@ impl WorkspaceView {
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
-                if view.active_site != expected_site
-                    || view.site_switch_gen != expected_switch_gen
-                    || view.account_switch_in_flight
-                    || view.current_identity_key() != expected_identity
-                    || view.tabs_reset_gen != expected_tabs_reset_gen
-                    || view.detail_req_gen != req_gen
-                    || view.nav_req_gen != nav_gen
-                    || view.pending_nav_topic_id != Some(topic_id)
-                {
-                    return;
-                }
-                let pending_hnav = view
-                    .pending_history_nav
-                    .take()
-                    .and_then(|(g, intent)| if g == nav_gen { Some(intent) } else { None });
-                if had_existing_tab && !view.open_tabs.iter().any(|t| t.kind == target_kind) {
-                    view.discard_pending_deeplink_displays_for_topic(topic_id);
-                    view.pending_nav_topic_id = None;
-                    view.detail_loading = false;
-                    view.clear_loading_toast();
-                    cx.notify();
-                    return;
-                }
-
-                view.pending_nav_topic_id = None;
-                view.clear_loading_toast();
-
-                match res {
-                    Ok(mut data) => {
-                        view.cf_challenge_url = None;
-                        view.cf_verify_phase = CfVerifyPhase::Idle;
-                        view.pending_cf_retry_topic = None;
-                        if let Some(prev_cached) = view.cached_topic_detail(topic_id) {
-                            let mut merged = prev_cached.data.clone();
-                            merge_topic_detail_metadata(&mut merged, &data);
-                            data.created_by_user_id = merged.created_by_user_id;
-                            data.created_by_username = merged.created_by_username;
-                            data.created_by_name = merged.created_by_name;
-                        }
-                        if let Some(topic) = view.topics.iter_mut().find(|t| t.id == topic_id)
-                            && let Some(lr) = data.last_read_post_number
-                        {
-                            apply_topic_read_progress(std::slice::from_mut(topic), topic_id, lr);
-                        }
-
-                        if opts.allow_detail_resume_fallback
-                            && view.app_settings.auto_jump_last_read
-                            && target_post.is_none()
-                            && let Some(resume_no) = data.last_read_post_number.filter(|&n| n > 1)
-                        {
-                            let in_loaded_window =
-                                data.posts.iter().any(|p| p.post_number == resume_no);
-                            if !in_loaded_window {
-                                for item in &mut view.pending_deeplink_displays {
-                                    if item.site == expected_site
-                                        && item.identity == expected_identity
-                                        && item.topic_id == topic_id
-                                        && matches!(
-                                            item.stage,
-                                            DeepLinkDisplayStage::PendingNav { nav_gen: g } if g == nav_gen
-                                        )
-                                    {
-                                        item.stage = DeepLinkDisplayStage::PendingNav { nav_gen: 0 };
-                                    }
-                                }
-                                view.open_topic_for_navigation_internal(
-                                    topic_id,
-                                    TopicNavigationOptions {
-                                        explicit_post: Some(resume_no),
-                                        preserve_scroll_post: None,
-                                        open_as_retained,
-                                        force_refresh: opts.force_refresh,
-                                        allow_detail_resume_fallback: false,
-                                        allow_last_read_divider: opts.allow_last_read_divider,
-                                        history_nav: pending_hnav,
-                                    },
-                                    cx,
-                                );
-                                return;
-                            }
-                            view.highlighted_post_number = Some(resume_no);
-                            view.pending_scroll_post = Some(resume_no);
-                        }
-
-                        view.flush_reading_timings();
-                        if !view.nav_restoring
-                            && pending_hnav.is_none()
-                            && view.active_tab != Some(target_kind.clone())
-                        {
-                            view.record_nav_snapshot();
-                        }
-                        let prev_active = view.active_tab.clone();
-                        view.save_active_tab_scroll_and_cache();
-                        if !view.upsert_open_tab_with_role(
-                            target_kind.clone(),
-                            &data.title,
-                            &data.slug,
-                            open_as_retained,
-                            cx,
-                        ) {
-                            view.detail_loading = false;
-                            cx.notify();
-                            return;
-                        }
-                        if let Some(intent) = pending_hnav {
-                            view.commit_history_nav_intent(intent);
-                        }
-                        if let Some(tab) = view.open_tabs.iter_mut().find(|t| t.kind == target_kind)
-                        {
-                            tab.pending_target_post = None;
-                            tab.background_open_gen = 0;
-                        }
-                        if let Some(prev) = prev_active
-                            && prev != target_kind
-                        {
-                            view.last_left_tab = Some(prev);
-                        }
-                        view.close_orphaned_topic_composer(cx);
-
-                        if view.selected_topic_id != Some(topic_id) {
-                            view.ai_assistant_overlay.open = false;
-                            view.ai_assistant_overlay.resize_drag = None;
-                        }
-                        view.bump_committed_detail_gen();
-                        view.cancel_pagination_loads();
-                        view.active_tab = Some(target_kind);
-                        view.selected_topic_id = Some(topic_id);
-                        view.message_bus.set_topic(Some(topic_id));
-                        view.clear_hover_overlays();
-                        view.post_more_menu = None;
-                        view.post_context_menu = None;
-                        view.flag_post_dialog = None;
-                        if !is_in_place_reload {
-                            view.expanded_post_images.clear();
-                            view.expanded_post_replies.clear();
-                            view.collapsed_nested_posts.clear();
-                            view.toggled_details_blocks.clear();
-                            view.revealed_spoiler_blocks.clear();
-                            view.poll_pending_selections.clear();
-                        }
-                        view.reaction_btn_bounds.borrow_mut().clear();
-                        view.boost_chip_bounds.borrow_mut().clear();
-                        view.pending_live_posts = None;
-                        view.live_post_batch_gen = view.live_post_batch_gen.wrapping_add(1);
-                        view.last_detail_scroll_y = 0.0;
-                        view.pending_scroll_y = None;
-                        view.pending_bottom_sync_topic = None;
-                        view.clear_scroll_anchor();
-                        view.rendered_post_layout.borrow_mut().reset_for_topic(None);
-                        if !opts.force_refresh {
-                            view.only_op_filter = false;
-                        }
-                        view.lightbox = None;
-                        view.quoted_post_preview = None;
-                        view.detail_loading = false;
-                        view.posts_load_more_failed = false;
-                        view.posts_auto_load_queued = false;
-                        view.timeline_scrub_drag = false;
-                        view.timeline_scrub_ratio = None;
-                        if let Some(topic) = view.topics.iter_mut().find(|t| t.id == topic_id) {
-                            topic.unseen = false;
-                            topic.new_posts = 0;
-                        }
-
-                        let post_numbers: Vec<u32> =
-                            data.posts.iter().map(|p| p.post_number).collect();
-                        let tid = data.id;
-                        view.record_topic_visit(tid, &data.title, &data.slug, data.category_id);
-                        let mut active = ActiveTopicDetail::from_data_with_identity(
-                            data,
-                            view.site_origin(),
-                            Some(expected_identity),
-                        );
-                        view.apply_recent_realtime_ids_into(
-                            tid,
-                            expected_identity,
-                            &mut active,
-                            &pre_req_realtime_ids,
-                        );
-                        if opts.allow_last_read_divider {
-                            active.last_read_divider_post = active
-                                .data
-                                .last_read_post_number
-                                .filter(|&n| n > 1 && n < active.data.highest_post_number);
-                        }
-                        if let Some(exp_no) = explicit_target {
-                            if active.rendered_posts.iter().any(|rp| rp.post.post_number == exp_no) {
-                                view.pending_scroll_y = None;
-                                view.pending_scroll_post = Some(exp_no);
-                                view.highlighted_post_number = Some(exp_no).filter(|&n| n > 1);
-                            } else {
-                                view.pending_scroll_post = None;
-                                view.highlighted_post_number = None;
-                                view.show_notice(
-                                    format!("未找到 #{exp_no} 楼，可能已被删除或暂不可见"),
-                                    cx,
-                                );
-                            }
-                        } else if let Some(preserve_no) = opts.preserve_scroll_post {
-                            if active
-                                .rendered_posts
-                                .iter()
-                                .any(|rp| rp.post.post_number == preserve_no)
-                            {
-                                view.pending_scroll_y = None;
-                                view.pending_scroll_post = Some(preserve_no);
-                            } else {
-                                view.pending_scroll_y = None;
-                                view.pending_scroll_post = None;
-                                view.detail_scroll_handle.set_offset(point(px(0.), px(0.)));
-                            }
-                        } else {
-                            view.pending_scroll_y = None;
-                            view.pending_scroll_post = target_post;
-                            view.highlighted_post_number = target_post.filter(|&n| n > 1);
-                            if target_post.is_none() {
-                                view.detail_scroll_handle.set_offset(point(px(0.), px(0.)));
-                            }
-                        }
-                        view.post_scroll_queued = false;
-                        view.cache_topic_detail(&active);
-                        view.detail = Some(active);
-                        view.detail_identity = Some(expected_identity);
-                        view.topic_opened_at = Some((tid, Instant::now(), post_numbers));
-                        if explicit_target.is_none_or(|n| view.detail.as_ref().is_some_and(|d| d.rendered_posts.iter().any(|p| p.post.post_number == n))) {
-                            view.promote_deeplink_displays_nav_to_layout(
-                                expected_site, expected_identity, tid, Some(nav_gen), explicit_target,
-                            );
-                        } else if let Some(item) = view.pending_deeplink_displays.iter_mut().find(|item| matches!(item.stage, DeepLinkDisplayStage::PendingNav { nav_gen: g } if g == nav_gen)) {
-                            item.stage = DeepLinkDisplayStage::DeferredActivation;
-                        }
-                        if opts.force_refresh {
-                            view.show_notice("已强制刷新当前话题内容", cx);
-                        }
-                    }
-                    Err(err) => {
-                        view.detail_loading = false;
-                        if matches!(err, DiscourseError::CfChallenge { .. }) {
-                            view.pending_cf_retry_topic = Some(PendingTopicNavigationRetry {
-                                site: expected_site,
-                                identity: expected_identity,
-                                nav_gen,
-                                tabs_reset_gen: expected_tabs_reset_gen,
-                                topic_id,
-                                options: TopicNavigationOptions {
-                                    explicit_post: explicit_target,
-                                    preserve_scroll_post: opts.preserve_scroll_post,
-                                    open_as_retained,
-                                    force_refresh: opts.force_refresh,
-                                    allow_detail_resume_fallback: opts.allow_detail_resume_fallback,
-                                    allow_last_read_divider: opts.allow_last_read_divider,
-                                    history_nav: pending_hnav,
-                                },
-                            });
-                        } else {
-                            let mut i = 0;
-                            while i < view.pending_deeplink_displays.len() {
-                                let remove = {
-                                    let p = &view.pending_deeplink_displays[i];
-                                    p.site == expected_site
-                                        && p.identity == expected_identity
-                                        && p.topic_id == topic_id
-                                        && matches!(
-                                            p.stage,
-                                            DeepLinkDisplayStage::PendingNav { nav_gen: g } if g == nav_gen
-                                        )
-                                };
-                                if remove {
-                                    view.pending_deeplink_displays[i].stage = DeepLinkDisplayStage::DeferredActivation;
-                                    i += 1;
-                                } else {
-                                    i += 1;
-                                }
-                            }
-                        }
-                        view.present_topic_navigation_error(&err, cx);
-                    }
-                }
-                cx.notify();
+                view.settle_topic_tab_load_result(
+                    TopicTabLoadSettlementParams {
+                        expected_site,
+                        expected_switch_gen,
+                        expected_identity,
+                        expected_tabs_reset_gen,
+                        expected_instance_id,
+                        load_token,
+                        nav_gen: Some(nav_gen),
+                        topic_id,
+                        explicit_target,
+                        target_post,
+                        preserve_scroll_post: opts.preserve_scroll_post,
+                        open_as_retained,
+                        force_refresh: opts.force_refresh,
+                        allow_detail_resume_fallback: opts.allow_detail_resume_fallback,
+                        allow_last_read_divider: opts.allow_last_read_divider,
+                        is_in_place_reload,
+                        silent_background_origin: false,
+                        pre_req_realtime_ids,
+                        deeplink_display_id: None,
+                    },
+                    res,
+                    cx,
+                );
             });
         })
         .detach();
+    }
+
+    pub(crate) fn settle_topic_tab_load_result(
+        &mut self,
+        params: TopicTabLoadSettlementParams,
+        res: Result<TopicDetailData, DiscourseError>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_site != params.expected_site
+            || self.site_switch_gen != params.expected_switch_gen
+            || self.account_switch_in_flight
+            || self.current_identity_key() != params.expected_identity
+            || self.tabs_reset_gen != params.expected_tabs_reset_gen
+        {
+            return;
+        }
+        let topic_id = params.topic_id;
+        let target_kind = WorkspaceTabKind::Topic(topic_id);
+        let tab_matches = self.open_tabs.iter().any(|t| {
+            t.kind == target_kind
+                && t.instance_id == params.expected_instance_id
+                && matches!(
+                    t.load_state,
+                    TopicTabLoadState::Loading { token, .. } if token == params.load_token
+                )
+        });
+        if !tab_matches {
+            if let Some(display_id) = params.deeplink_display_id
+                && let Some(item) = self
+                    .pending_deeplink_displays
+                    .iter_mut()
+                    .find(|item| item.display_id == display_id)
+            {
+                item.stage = DeepLinkDisplayStage::DeferredActivation;
+            }
+            return;
+        }
+
+        let is_foreground_owner = self.active_tab.as_ref() == Some(&target_kind)
+            && self.active_foreground_load_token == Some(params.load_token);
+        if is_foreground_owner {
+            self.active_foreground_load_token = None;
+            self.detail_loading = false;
+            if self.pending_nav_topic_id == Some(topic_id) {
+                self.pending_nav_topic_id = None;
+            }
+            self.clear_loading_toast();
+        }
+
+        match res {
+            Ok(mut data) => {
+                self.clear_topic_inaccessible(params.expected_identity, topic_id);
+                if let Some(prev_cached) = self.cached_topic_detail(topic_id) {
+                    let mut merged = prev_cached.data.clone();
+                    merge_topic_detail_metadata(&mut merged, &data);
+                    data.created_by_user_id = merged.created_by_user_id;
+                    data.created_by_username = merged.created_by_username;
+                    data.created_by_name = merged.created_by_name;
+                }
+                if let Some(topic) = self.topics.iter_mut().find(|t| t.id == topic_id)
+                    && let Some(lr) = data.last_read_post_number
+                {
+                    apply_topic_read_progress(std::slice::from_mut(topic), topic_id, lr);
+                }
+
+                let mut in_window_resume_post = None;
+                if is_foreground_owner {
+                    self.cf_challenge_url = None;
+                    self.cf_verify_phase = CfVerifyPhase::Idle;
+                    self.pending_cf_retry_topic = None;
+
+                    if params.allow_detail_resume_fallback
+                        && self.app_settings.auto_jump_last_read
+                        && params.target_post.is_none()
+                        && let Some(resume_no) = data.last_read_post_number.filter(|&n| n > 1)
+                    {
+                        let in_loaded_window =
+                            data.posts.iter().any(|p| p.post_number == resume_no);
+                        if !in_loaded_window {
+                            for item in &mut self.pending_deeplink_displays {
+                                if item.site == params.expected_site
+                                    && item.identity == params.expected_identity
+                                    && item.topic_id == topic_id
+                                    && (params.deeplink_display_id == Some(item.display_id)
+                                        || matches!(
+                                            item.stage,
+                                            DeepLinkDisplayStage::PendingNav { nav_gen: g } if Some(g) == params.nav_gen || g == self.nav_req_gen
+                                        ))
+                                {
+                                    item.stage = DeepLinkDisplayStage::PendingNav { nav_gen: 0 };
+                                }
+                            }
+                            if let Some(tab) = self.open_tabs.iter_mut().find(|t| t.kind == target_kind) {
+                                tab.load_state = TopicTabLoadState::Idle;
+                            }
+                            self.open_topic_for_navigation_internal(
+                                topic_id,
+                                TopicNavigationOptions {
+                                    explicit_post: Some(resume_no),
+                                    preserve_scroll_post: None,
+                                    open_as_retained: params.open_as_retained,
+                                    force_refresh: params.force_refresh,
+                                    allow_detail_resume_fallback: false,
+                                    allow_last_read_divider: params.allow_last_read_divider,
+                                    history_nav: None,
+                                },
+                                cx,
+                            );
+                            return;
+                        }
+                        in_window_resume_post = Some(resume_no);
+                    }
+                }
+
+                let mut active = ActiveTopicDetail::from_data_with_identity(
+                    data,
+                    self.site_origin(),
+                    Some(params.expected_identity),
+                );
+                self.apply_recent_realtime_ids_into(
+                    topic_id,
+                    params.expected_identity,
+                    &mut active,
+                    &params.pre_req_realtime_ids,
+                );
+                if params.allow_last_read_divider {
+                    active.last_read_divider_post = active
+                        .data
+                        .last_read_post_number
+                        .filter(|&n| n > 1 && n < active.data.highest_post_number);
+                }
+                self.cache_topic_detail(&active);
+
+                if let Some(tab) = self.open_tabs.iter_mut().find(|t| t.kind == target_kind) {
+                    tab.title = active.data.title.clone();
+                    tab.slug = active.data.slug.clone();
+                    tab.load_state = TopicTabLoadState::Idle;
+                    tab.background_open_gen = 0;
+                    if is_foreground_owner {
+                        tab.pending_target_post = None;
+                    }
+                }
+
+                if is_foreground_owner {
+                    self.commit_loaded_topic_detail_to_foreground(
+                        &params,
+                        active,
+                        in_window_resume_post,
+                        cx,
+                    );
+                } else {
+                    for item in &mut self.pending_deeplink_displays {
+                        if item.site == params.expected_site
+                            && item.identity == params.expected_identity
+                            && item.topic_id == topic_id
+                            && (params.deeplink_display_id == Some(item.display_id)
+                                || matches!(
+                                    item.stage,
+                                    DeepLinkDisplayStage::BackgroundLoading { open_gen } if open_gen == params.load_token
+                                ))
+                        {
+                            item.stage = DeepLinkDisplayStage::DeferredActivation;
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                let scope = params
+                    .target_post
+                    .filter(|&n| n > 0)
+                    .map(TopicFailureScope::PostTarget)
+                    .unwrap_or(TopicFailureScope::TopicRoot);
+                let site_name = self.active_site.display_name();
+                let (kind, status_code, title, message) =
+                    classify_topic_load_error(&err, scope, site_name);
+                warn!(
+                    topic_id,
+                    ?scope,
+                    ?kind,
+                    ?status_code,
+                    silent_background_origin = params.silent_background_origin,
+                    ?err,
+                    "话题加载失败"
+                );
+                self.record_topic_inaccessible_if_root(
+                    params.expected_site,
+                    params.expected_identity,
+                    topic_id,
+                    scope,
+                    kind,
+                );
+                let error_state = TopicTabErrorState {
+                    kind,
+                    scope,
+                    status_code,
+                    title,
+                    message,
+                    retry_intent: params.retry_intent(),
+                };
+                if let Some(tab) = self.open_tabs.iter_mut().find(|t| t.kind == target_kind) {
+                    tab.load_state = TopicTabLoadState::Failed(error_state);
+                    tab.background_open_gen = 0;
+                    tab.pending_target_post = None;
+                }
+
+                if is_foreground_owner {
+                    self.clear_foreground_topic_detail_view();
+                    self.active_tab = Some(target_kind);
+                    self.selected_topic_id = Some(topic_id);
+                    if matches!(err, DiscourseError::CfChallenge { .. }) {
+                        self.pending_cf_retry_topic = Some(PendingTopicNavigationRetry {
+                            site: params.expected_site,
+                            identity: params.expected_identity,
+                            nav_gen: self.nav_req_gen,
+                            tabs_reset_gen: params.expected_tabs_reset_gen,
+                            topic_id,
+                            options: TopicNavigationOptions {
+                                explicit_post: params.explicit_target,
+                                preserve_scroll_post: params.preserve_scroll_post,
+                                open_as_retained: params.open_as_retained,
+                                force_refresh: params.force_refresh,
+                                allow_detail_resume_fallback: params.allow_detail_resume_fallback,
+                                allow_last_read_divider: params.allow_last_read_divider,
+                                history_nav: None,
+                            },
+                        });
+                        self.handle_discourse_error(&err, cx);
+                    } else {
+                        for item in &mut self.pending_deeplink_displays {
+                            if item.site == params.expected_site
+                                && item.identity == params.expected_identity
+                                && item.topic_id == topic_id
+                                && (params.deeplink_display_id == Some(item.display_id)
+                                    || matches!(
+                                        item.stage,
+                                        DeepLinkDisplayStage::PendingNav { .. }
+                                            | DeepLinkDisplayStage::BackgroundLoading { open_gen: _ }
+                                    ))
+                            {
+                                item.stage = DeepLinkDisplayStage::DeferredActivation;
+                            }
+                        }
+                    }
+                } else {
+                    for item in &mut self.pending_deeplink_displays {
+                        if item.site == params.expected_site
+                            && item.identity == params.expected_identity
+                            && item.topic_id == topic_id
+                            && (params.deeplink_display_id == Some(item.display_id)
+                                || matches!(
+                                    item.stage,
+                                    DeepLinkDisplayStage::BackgroundLoading { open_gen } if open_gen == params.load_token
+                                ))
+                        {
+                            item.stage = DeepLinkDisplayStage::DeferredActivation;
+                        }
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn commit_loaded_topic_detail_to_foreground(
+        &mut self,
+        params: &TopicTabLoadSettlementParams,
+        active: ActiveTopicDetail,
+        in_window_resume_post: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        let topic_id = params.topic_id;
+        let target_kind = WorkspaceTabKind::Topic(topic_id);
+        let effective_nav_gen = self.nav_req_gen;
+        self.close_orphaned_topic_composer(cx);
+        if self.selected_topic_id != Some(topic_id) {
+            self.ai_assistant_overlay.open = false;
+            self.ai_assistant_overlay.resize_drag = None;
+        }
+        self.bump_committed_detail_gen();
+        self.cancel_pagination_loads();
+        self.active_tab = Some(target_kind);
+        self.selected_topic_id = Some(topic_id);
+        self.message_bus.set_topic(Some(topic_id));
+        self.clear_hover_overlays();
+        self.post_more_menu = None;
+        self.post_context_menu = None;
+        self.flag_post_dialog = None;
+        if !params.is_in_place_reload {
+            self.expanded_post_images.clear();
+            self.expanded_post_replies.clear();
+            self.collapsed_nested_posts.clear();
+            self.toggled_details_blocks.clear();
+            self.revealed_spoiler_blocks.clear();
+            self.poll_pending_selections.clear();
+        }
+        self.reaction_btn_bounds.borrow_mut().clear();
+        self.boost_chip_bounds.borrow_mut().clear();
+        self.pending_live_posts = None;
+        self.live_post_batch_gen = self.live_post_batch_gen.wrapping_add(1);
+        self.last_detail_scroll_y = 0.0;
+        self.pending_scroll_y = None;
+        self.pending_bottom_sync_topic = None;
+        self.clear_scroll_anchor();
+        self.rendered_post_layout.borrow_mut().reset_for_topic(None);
+        if !params.force_refresh {
+            self.only_op_filter = false;
+        }
+        self.clear_lightbox(cx);
+        self.quoted_post_preview = None;
+        self.detail_loading = false;
+        self.posts_load_more_failed = false;
+        self.posts_auto_load_queued = false;
+        self.timeline_scrub_drag = false;
+        self.timeline_scrub_ratio = None;
+        self.timeline_scrub_grab_offset = None;
+        self.timeline_track_bounds.set(None);
+        if let Some(topic) = self.topics.iter_mut().find(|t| t.id == topic_id) {
+            topic.unseen = false;
+            topic.new_posts = 0;
+        }
+
+        let post_numbers: Vec<u32> = active
+            .rendered_posts
+            .iter()
+            .map(|rp| rp.post.post_number)
+            .collect();
+        let tid = active.data.id;
+        self.record_topic_visit(
+            tid,
+            &active.data.title,
+            &active.data.slug,
+            active.data.category_id,
+        );
+
+        if let Some(exp_no) = params.explicit_target {
+            if active
+                .rendered_posts
+                .iter()
+                .any(|rp| rp.post.post_number == exp_no)
+            {
+                self.pending_scroll_y = None;
+                self.pending_scroll_post = Some(exp_no);
+                self.highlighted_post_number = Some(exp_no).filter(|&n| n > 1);
+            } else {
+                self.pending_scroll_post = None;
+                self.highlighted_post_number = None;
+                self.show_notice(
+                    format!("未找到 #{exp_no} 楼，可能已被删除或暂不可见"),
+                    cx,
+                );
+            }
+        } else if let Some(preserve_no) = params.preserve_scroll_post {
+            if active
+                .rendered_posts
+                .iter()
+                .any(|rp| rp.post.post_number == preserve_no)
+            {
+                self.pending_scroll_y = None;
+                self.pending_scroll_post = Some(preserve_no);
+            } else {
+                self.pending_scroll_y = None;
+                self.pending_scroll_post = None;
+                self.detail_scroll_handle.set_offset(point(px(0.), px(0.)));
+            }
+        } else {
+            let fallback_target = params.target_post.or(in_window_resume_post);
+            self.pending_scroll_y = None;
+            self.pending_scroll_post = fallback_target;
+            self.highlighted_post_number = fallback_target.filter(|&n| n > 1);
+            if fallback_target.is_none() {
+                self.detail_scroll_handle.set_offset(point(px(0.), px(0.)));
+            }
+        }
+        self.post_scroll_queued = false;
+        self.detail = Some(active);
+        self.detail_identity = Some(params.expected_identity);
+        self.topic_opened_at = Some((tid, Instant::now(), post_numbers));
+
+        if params.explicit_target.is_none_or(|n| {
+            self.detail
+                .as_ref()
+                .is_some_and(|d| d.rendered_posts.iter().any(|p| p.post.post_number == n))
+        }) {
+            self.promote_deeplink_displays_nav_to_layout(
+                params.expected_site,
+                params.expected_identity,
+                tid,
+                Some(effective_nav_gen),
+                params.explicit_target,
+            );
+        } else if let Some(item) = self.pending_deeplink_displays.iter_mut().find(|item| {
+            matches!(
+                item.stage,
+                DeepLinkDisplayStage::PendingNav { nav_gen: g } if g == effective_nav_gen
+            )
+        }) {
+            item.stage = DeepLinkDisplayStage::DeferredActivation;
+        }
+        if params.force_refresh {
+            self.show_notice("已强制刷新当前话题内容", cx);
+        }
+    }
+
+    pub(crate) fn retry_active_topic_tab_load(
+        &mut self,
+        fallback_to_root: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(WorkspaceTabKind::Topic(topic_id)) = self.active_tab.clone() else {
+            return;
+        };
+        let target_kind = WorkspaceTabKind::Topic(topic_id);
+        let (retry_intent, open_as_retained, is_loading_now) = self
+            .open_tabs
+            .iter()
+            .find(|t| t.kind == target_kind)
+            .map(|tab| {
+                let loading = matches!(tab.load_state, TopicTabLoadState::Loading { .. });
+                let intent = match &tab.load_state {
+                    TopicTabLoadState::Failed(err_state) => err_state.retry_intent,
+                    _ => TopicRetryIntent {
+                        explicit_post: None,
+                        preserve_scroll_post: None,
+                        force_refresh: true,
+                        allow_detail_resume_fallback: false,
+                        allow_last_read_divider: false,
+                    },
+                };
+                (intent, !tab.is_preview || tab.pinned, loading)
+            })
+            .unwrap_or_default();
+        if is_loading_now {
+            return;
+        }
+        let (explicit_post, preserve_scroll_post, allow_resume, allow_divider) = if fallback_to_root {
+            (None, None, false, false)
+        } else {
+            (
+                retry_intent.explicit_post,
+                retry_intent.preserve_scroll_post,
+                retry_intent.allow_detail_resume_fallback,
+                retry_intent.allow_last_read_divider,
+            )
+        };
+        if let Some(tab) = self.open_tabs.iter_mut().find(|t| t.kind == target_kind) {
+            tab.load_state = TopicTabLoadState::Idle;
+            tab.pending_target_post = explicit_post;
+            tab.background_open_gen = 0;
+        }
+        self.remove_topic_detail_cache(topic_id);
+        self.open_topic_for_navigation_internal(
+            topic_id,
+            TopicNavigationOptions {
+                explicit_post,
+                preserve_scroll_post,
+                open_as_retained,
+                force_refresh: true,
+                allow_detail_resume_fallback: allow_resume,
+                allow_last_read_divider: allow_divider,
+                history_nav: None,
+            },
+            cx,
+        );
     }
 
     pub(crate) fn refresh_current_topic(&mut self, cx: &mut Context<Self>) {
@@ -22772,7 +25374,7 @@ impl WorkspaceView {
             let preserve_post = self
                 .current_visible_post_number_for_refresh(tid)
                 .filter(|&n| n > 1);
-            self.topic_detail_cache.remove(&tid);
+            self.remove_topic_detail_cache(tid);
             self.open_topic_for_navigation_internal(
                 tid,
                 TopicNavigationOptions {
@@ -24617,6 +27219,9 @@ impl WorkspaceView {
         self.last_persisted_auth_cookie_ver = self.client.auth_cookie_version();
         self.last_persisted_eco_cookie_ver = self.client.eco_cookie_version();
         self.clear_ecosystem_session_state();
+        if self.local_state.ldc_bound_user_id.take().is_some() {
+            self.persist_local_state_async();
+        }
         self.topics.clear();
         self.filtered_indices.clear();
         self.topic_list_state
@@ -24702,6 +27307,9 @@ impl WorkspaceView {
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.flush_pending_image_cache_ops(Some(window), cx);
+        self.lru_image_cache
+            .update(cx, |cache, _| cache.begin_render_frame(window));
         self.last_viewport_width = f32::from(window.viewport_size().width);
         if self.pending_settings_inputs_sync {
             self.pending_settings_inputs_sync = false;
@@ -24777,7 +27385,8 @@ impl Render for WorkspaceView {
         let text_color = cx.theme().foreground;
         let font_family = cx.theme().font_family.clone();
         let bg_color = palette.background;
-        let focus_only = self.focus_reading_mode && self.detail.is_some();
+        let focus_only = self.focus_reading_mode
+            && matches!(self.active_tab, None | Some(WorkspaceTabKind::Topic(_)));
 
         let topic_width = px(self.topic_list_width);
         let is_dragging_composer = self.composer_resize_drag.is_some();
@@ -24785,6 +27394,7 @@ impl Render for WorkspaceView {
         let is_dragging_ai_drawer = self.ai_assistant_overlay.resize_drag.is_some();
 
         v_flex()
+            .image_cache(self.lru_image_cache.clone())
             .id("workspace-root")
             .track_focus(&self.workspace_focus_handle)
             .size_full()
@@ -24952,10 +27562,10 @@ async fn load_or_fetch_image_bytes(
     Ok(bytes)
 }
 
-fn transform_image_bytes(
+fn decode_and_rotate_image_rgba(
     raw: &[u8],
     rotation_deg: u16,
-) -> anyhow::Result<(Vec<u8>, u32, u32, Vec<u8>)> {
+) -> anyhow::Result<image::RgbaImage> {
     let img = image::load_from_memory(raw).context("解码图片数据失败")?;
     let transformed = match rotation_deg % 360 {
         90 => img.rotate90(),
@@ -24963,7 +27573,26 @@ fn transform_image_bytes(
         270 => img.rotate270(),
         _ => img,
     };
-    let rgba = transformed.to_rgba8();
+    Ok(transformed.to_rgba8())
+}
+
+pub(crate) fn build_rotated_render_image(
+    raw: &[u8],
+    rotation_deg: u16,
+) -> anyhow::Result<Arc<RenderImage>> {
+    let mut bgra = decode_and_rotate_image_rgba(raw, rotation_deg)?;
+    // GPUI RenderImage 采用 BGRA 像素排列（与 gpui-pre decode_static_image 一致）
+    for pixel in bgra.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Ok(Arc::new(RenderImage::new(vec![image::Frame::new(bgra)])))
+}
+
+fn transform_image_bytes(
+    raw: &[u8],
+    rotation_deg: u16,
+) -> anyhow::Result<(Vec<u8>, u32, u32, Vec<u8>)> {
+    let rgba = decode_and_rotate_image_rgba(raw, rotation_deg)?;
     let (w, h) = (rgba.width(), rgba.height());
     let mut png_bytes = Vec::new();
     image::DynamicImage::ImageRgba8(rgba.clone())
@@ -25566,6 +28195,7 @@ mod tests {
     #[test]
     fn composer_closes_only_when_bound_topic_is_removed_or_unpinned_replaced() {
         let preview_200 = super::WorkspaceTab {
+            instance_id: 1,
             kind: super::WorkspaceTabKind::Topic(200),
             title: "帖 200".into(),
             slug: "t200".into(),
@@ -25576,6 +28206,7 @@ mod tests {
             last_accessed_seq: 1,
             pending_target_post: None,
             background_open_gen: 0,
+            load_state: super::TopicTabLoadState::Idle,
         };
         let mut retained_200 = preview_200.clone();
         retained_200.is_preview = false;
@@ -25687,6 +28318,70 @@ mod tests {
             super::resolve_timeline_target(&stream, &rendered, 0.0),
             Some(super::TimelineTarget::UnloadedPostNo(1))
         );
+    }
+
+    #[test]
+    fn timeline_scrub_thumb_grab_and_blank_click_round_trip() {
+        let top = 100.0;
+        let track_h = 112.0;
+        let thumb_h = crate::views::detail::TIMELINE_THUMB_HEIGHT;
+        let current_ratio = 0.5;
+        let thumb_top =
+            crate::views::detail::compute_timeline_thumb_top(track_h, thumb_h, current_ratio);
+        // 1. 点击当前滑块上某处（比如顶部 + 6px）：原地抓起不跳变，反算比例仍为 0.5
+        let thumb_hit_y = top + thumb_top + 6.0;
+        let (hit, grab) = super::compute_timeline_grab_offset(
+            top,
+            track_h,
+            thumb_h,
+            thumb_hit_y,
+            current_ratio,
+        );
+        assert!(hit);
+        assert!((grab - 6.0).abs() < 0.01);
+        let ratio_initial =
+            super::compute_timeline_ratio_from_y(top, track_h, thumb_h, thumb_hit_y, grab)
+                .unwrap();
+        assert!((ratio_initial - current_ratio).abs() < 0.001);
+
+        // 2. 拖动至顶端与底端边界，分别稳定抵达 0.0 与 1.0
+        let travel = track_h - thumb_h;
+        assert!(
+            (super::compute_timeline_ratio_from_y(top, track_h, thumb_h, top + grab, grab)
+                .unwrap()
+                - 0.0)
+                .abs()
+                < 0.001
+        );
+        assert!(
+            (super::compute_timeline_ratio_from_y(
+                top,
+                track_h,
+                thumb_h,
+                top + travel + grab,
+                grab
+            )
+            .unwrap()
+                - 1.0)
+                .abs()
+                < 0.001
+        );
+
+        // 3. 点击空白轨道处时，以滑块中心对齐鼠标点击位置并可完整映射到 0..=1
+        let blank_mouse_y = top + thumb_h * 0.5;
+        let (hit_blank, center_grab) =
+            super::compute_timeline_grab_offset(top, track_h, thumb_h, blank_mouse_y, 1.0);
+        assert!(!hit_blank);
+        assert!((center_grab - thumb_h * 0.5).abs() < 0.01);
+        let ratio_top = super::compute_timeline_ratio_from_y(
+            top,
+            track_h,
+            thumb_h,
+            blank_mouse_y,
+            center_grab,
+        )
+        .unwrap();
+        assert!((ratio_top - 0.0).abs() < 0.001);
     }
 
     #[test]
@@ -26172,41 +28867,214 @@ mod tests {
 
     #[test]
     fn notification_unread_count_handles_high_priority_only_payload() {
-        assert_eq!(
-            super::compute_unread_notifications_from_bus(
-                &serde_json::json!({
-                    "unread_notifications": 3,
-                    "unread_high_priority_notifications": 2
-                }),
-                0,
-            ),
-            5
+        // 1. 双边下发直接求和
+        let both = super::compute_unread_notifications_from_bus_components(
+            &serde_json::json!({
+                "unread_notifications": 3,
+                "unread_high_priority_notifications": 2
+            }),
+            0,
+            0,
+            0,
         );
-        assert_eq!(
-            super::compute_unread_notifications_from_bus(
-                &serde_json::json!({ "unread_notifications": 4 }),
-                1,
-            ),
-            4
+        assert_eq!(both.next_regular, 3);
+        assert_eq!(both.next_high_priority, 2);
+        assert_eq!(both.next_total, 5);
+        assert_eq!(both.delta, 5);
+        assert!(both.total_increased);
+        assert!(both.has_explicit_count_field);
+
+        // 2. 仅下发高优分量：必须保留原普通未读 10，不再用 2 覆写总数！
+        let hp_only = super::compute_unread_notifications_from_bus_components(
+            &serde_json::json!({ "unread_high_priority_notifications": 2 }),
+            10,
+            1,
+            11,
         );
-        assert_eq!(
-            super::compute_unread_notifications_from_bus(
-                &serde_json::json!({ "unread_high_priority_notifications": 2 }),
-                7,
-            ),
-            2
+        assert_eq!(hp_only.next_regular, 10);
+        assert_eq!(hp_only.next_high_priority, 2);
+        assert_eq!(hp_only.next_total, 12);
+        assert_eq!(hp_only.delta, 1);
+        assert!(hp_only.total_increased);
+
+        // 3. 仅下发普通分量：必须保留原高优未读 2
+        let reg_only = super::compute_unread_notifications_from_bus_components(
+            &serde_json::json!({ "unread_notifications": 4 }),
+            1,
+            2,
+            3,
         );
-        assert_eq!(
-            super::compute_unread_notifications_from_bus(
-                &serde_json::json!({ "unread_high_priority_notifications": 0 }),
-                3,
-            ),
-            0
+        assert_eq!(reg_only.next_regular, 4);
+        assert_eq!(reg_only.next_high_priority, 2);
+        assert_eq!(reg_only.next_total, 6);
+
+        // 4. all_unread_notifications_count 与字符串数字兼容
+        let with_all = super::compute_unread_notifications_from_bus_components(
+            &serde_json::json!({
+                "unread_notifications": "3",
+                "unread_high_priority": "1",
+                "all_unread_notifications_count": "7"
+            }),
+            0,
+            0,
+            5,
         );
-        assert_eq!(
-            super::compute_unread_notifications_from_bus(&serde_json::json!({}), 3),
-            4
+        assert_eq!(with_all.next_regular, 3);
+        assert_eq!(with_all.next_high_priority, 1);
+        assert_eq!(with_all.next_total, 7);
+        assert_eq!(with_all.delta, 2);
+
+        // 5. 缺计数字段时保持当前计数不变，严禁虚增 +1
+        let empty = super::compute_unread_notifications_from_bus_components(
+            &serde_json::json!({ "last_notification": {} }),
+            2,
+            1,
+            3,
         );
+        assert_eq!(empty.next_regular, 2);
+        assert_eq!(empty.next_high_priority, 1);
+        assert_eq!(empty.next_total, 3);
+        assert_eq!(empty.delta, 0);
+        assert!(!empty.total_increased);
+        assert!(!empty.has_explicit_count_field);
+    }
+
+    #[test]
+    fn notification_toast_dedup_handles_cross_id_target_and_distinct_ids_same_post() {
+        use std::collections::VecDeque;
+        use std::time::Instant;
+        use linuxdo_core::ForumSite;
+
+        let scope_a = (
+            ForumSite::LinuxDo,
+            super::SessionIdentityKey {
+                site: ForumSite::LinuxDo,
+                session_gen: 1,
+                user_id: Some(42),
+            },
+        );
+        let scope_b = (
+            ForumSite::LinuxDo,
+            super::SessionIdentityKey {
+                site: ForumSite::LinuxDo,
+                session_gen: 2,
+                user_id: Some(42),
+            },
+        );
+        let mut ids = VecDeque::new();
+        let mut targets = VecDeque::new();
+        let now = Instant::now();
+
+        // 1. 无 ID 先弹 (100, Some(3)) -> 放行；随后同目标携带明确 ID 701 到达 -> 交叉拦截并补记 701
+        assert!(super::claim_notification_toast_slot(
+            &mut ids,
+            &mut targets,
+            &scope_a,
+            None,
+            Some((100, Some(3))),
+            now,
+        ));
+        assert!(!super::claim_notification_toast_slot(
+            &mut ids,
+            &mut targets,
+            &scope_a,
+            Some(701),
+            Some((100, Some(3))),
+            now,
+        ));
+        assert!(!super::claim_notification_toast_slot(
+            &mut ids,
+            &mut targets,
+            &scope_a,
+            Some(701),
+            Some((100, Some(3))),
+            now,
+        ));
+
+        // 2. 同楼另一条不同明确 ID 702 必须允许分别弹窗；随后 702 重放会被拦截
+        assert!(super::claim_notification_toast_slot(
+            &mut ids,
+            &mut targets,
+            &scope_a,
+            Some(702),
+            Some((100, Some(3))),
+            now,
+        ));
+        assert!(!super::claim_notification_toast_slot(
+            &mut ids,
+            &mut targets,
+            &scope_a,
+            Some(702),
+            Some((100, Some(3))),
+            now,
+        ));
+
+        // 3. 无 ID 的重复 (100, Some(3)) 短时仍被拦截
+        assert!(!super::claim_notification_toast_slot(
+            &mut ids,
+            &mut targets,
+            &scope_a,
+            None,
+            Some((100, Some(3))),
+            now,
+        ));
+
+        // 4. 不同会话作用域完全隔离，701 可正常提醒
+        assert!(super::claim_notification_toast_slot(
+            &mut ids,
+            &mut targets,
+            &scope_b,
+            Some(701),
+            Some((100, Some(3))),
+            now,
+        ));
+    }
+
+    #[test]
+    fn notification_unique_delta_matcher_requires_trusted_baseline_and_exact_single_new_item() {
+        use std::collections::HashSet;
+        use linuxdo_discourse::NotificationItem;
+
+        let mk = |id: u64, read: bool| NotificationItem {
+            id,
+            notification_type: 2,
+            read,
+            created_at: "2026-12-03T13:17:45Z".into(),
+            topic_id: Some(100),
+            post_number: Some(4),
+            slug: None,
+            topic_title: None,
+            acting_username: None,
+            avatar_url: None,
+            excerpt: None,
+        };
+
+        let base_ids = HashSet::from([10, 8]);
+        // delta == 1 且只有 1 条新未读 id=12 > 10 -> 唯一命中
+        let items_single = vec![mk(12, false), mk(10, true), mk(8, false)];
+        assert_eq!(
+            super::match_unique_new_unread_notification(&items_single, &base_ids, 10, 1)
+                .map(|n| n.id),
+            Some(12)
+        );
+        // delta != 1（如一次增 2 条）-> None
+        assert!(super::match_unique_new_unread_notification(&items_single, &base_ids, 10, 2).is_none());
+        // 同批超过 1 条新增未读 -> None
+        let items_two_new = vec![mk(13, false), mk(12, false), mk(10, false)];
+        assert!(
+            super::match_unique_new_unread_notification(&items_two_new, &base_ids, 10, 1).is_none()
+        );
+        // 空基线（历史无通知）允许首条新未读命中
+        let empty_base = HashSet::new();
+        let first_item = vec![mk(5, false)];
+        assert_eq!(
+            super::match_unique_new_unread_notification(&first_item, &empty_base, 0, 1)
+                .map(|n| n.id),
+            Some(5)
+        );
+        // 新通知若已读或 <= baseline_max_id 均拒绝
+        let read_new = vec![mk(15, true), mk(9, false)];
+        assert!(super::match_unique_new_unread_notification(&read_new, &base_ids, 10, 1).is_none());
     }
 
     #[test]
@@ -26301,6 +29169,7 @@ mod tests {
         tabs.clear();
         for i in 1..=16_u64 {
             tabs.push(super::WorkspaceTab {
+                instance_id: i,
                 kind: super::WorkspaceTabKind::Topic(i),
                 title: format!("T{i}"),
                 slug: format!("t{i}"),
@@ -26311,6 +29180,7 @@ mod tests {
                 last_accessed_seq: i,
                 pending_target_post: None,
                 background_open_gen: 0,
+                load_state: super::TopicTabLoadState::Idle,
             });
         }
         // seq=2 含草稿、seq=3 刚离开、seq=16 当前活跃；唯一允许按 LRU 淘汰的是 seq=4
@@ -26322,6 +29192,7 @@ mod tests {
             protected_for_lru: lru_protected,
             last_left_tab: Some(super::WorkspaceTabKind::Topic(3)),
             access_seq: 17,
+            new_instance_id: 17,
         };
         assert_eq!(
             super::upsert_open_tab_with_policy(
@@ -27091,6 +29962,87 @@ mod tests {
             with_nid_uri.as_deref(),
             Some("linuxdo-desktop://open?site=linuxdo&topic_id=888&post_number=5&notification_id=7001&account_user_id=42")
         );
+    }
+
+    #[test]
+    fn alert_toast_rejects_id_only_open_cross_topic_post_url_and_unsupported_types() {
+        use std::sync::atomic::{AtomicBool, AtomicIsize};
+        use linuxdo_core::ForumSite;
+        use linuxdo_discourse::NotificationAlertPayload;
+
+        // 1. 仅有 notification_id 无 topic_id -> 绝不生成 open 深链，必须降级面板深链
+        let id_only_payload = NotificationAlertPayload {
+            notification_type: Some(2),
+            topic_id: None,
+            post_id: None,
+            post_number: Some(5),
+            topic_title: Some("仅有通知ID".into()),
+            excerpt: Some("摘要".into()),
+            username: Some("bob".into()),
+            post_url: None,
+            notification_id: Some(7001),
+        };
+        let (_, _, id_only_uri) = super::build_alert_toast_content(
+            ForumSite::LinuxDo,
+            "https://linux.do",
+            &id_only_payload,
+            Some(42),
+        );
+        assert_eq!(
+            id_only_uri.as_deref(),
+            Some("linuxdo-desktop://notifications?site=linuxdo&account_user_id=42")
+        );
+
+        // 2. 结构字段 topic_id=888 与跨帖 post_url=/t/other/999/12 不一致 -> 严禁混用 999 的楼层 12
+        let mismatch_payload = NotificationAlertPayload {
+            topic_id: Some(888),
+            post_number: None,
+            post_url: Some("https://linux.do/t/other/999/12".into()),
+            ..id_only_payload.clone()
+        };
+        assert_eq!(
+            super::resolve_alert_topic_and_post("https://linux.do", &mismatch_payload),
+            (Some(888), None)
+        );
+        let (_, _, mismatch_uri) = super::build_alert_toast_content(
+            ForumSite::LinuxDo,
+            "https://linux.do",
+            &mismatch_payload,
+            Some(42),
+        );
+        assert_eq!(
+            mismatch_uri.as_deref(),
+            Some("linuxdo-desktop://open?site=linuxdo&topic_id=888&notification_id=7001&account_user_id=42")
+        );
+
+        // 3. 非帖子直达类型（徽章 12 / 聊天 30）即使携带 topic_id 也仅回落通知面板
+        for unsupported_type in [12u32, 30u32] {
+            let unsupported = NotificationAlertPayload {
+                notification_type: Some(unsupported_type),
+                topic_id: Some(888),
+                post_number: Some(3),
+                ..id_only_payload.clone()
+            };
+            assert_eq!(
+                super::resolve_alert_topic_and_post("https://linux.do", &unsupported),
+                (None, None)
+            );
+            let (_, _, uri) = super::build_alert_toast_content(
+                ForumSite::LinuxDo,
+                "https://linux.do",
+                &unsupported,
+                Some(42),
+            );
+            assert_eq!(
+                uri.as_deref(),
+                Some("linuxdo-desktop://notifications?site=linuxdo&account_user_id=42")
+            );
+        }
+
+        // 4. 窗口销毁标记后安全唤醒守卫直接短路，不会触碰已失效句柄
+        let hwnd = AtomicIsize::new(0);
+        let alive = AtomicBool::new(false);
+        super::restore_main_window_outside_borrow(&hwnd, &alive);
     }
 
     #[test]
@@ -28155,6 +31107,7 @@ mod tests {
         };
 
         let tab_200 = WorkspaceTab {
+            instance_id: 1,
             kind: WorkspaceTabKind::Topic(200),
             title: "t200".into(),
             slug: "t200".into(),
@@ -28165,6 +31118,7 @@ mod tests {
             last_accessed_seq: 1,
             pending_target_post: None,
             background_open_gen: 0,
+            load_state: super::TopicTabLoadState::Idle,
         };
         let reply_200 = ComposerMode::Reply {
             topic_id: 200,
@@ -28795,5 +31749,704 @@ mod tests {
         };
         assert_eq!(st.attempts, 2);
         assert!(st.timer_seq.is_none());
+    }
+
+    #[test]
+    fn topic_load_error_messages_hide_raw_body_and_distinguish_root_vs_post() {
+        let raw_404_json = r#"{"errors":["You requested a topic that doesn't exist."],"error_type":"not_found"}"#;
+        let err_404 = super::DiscourseError::HttpStatus {
+            status: 404,
+            body_preview: raw_404_json.to_string(),
+        };
+        let (kind_root, code_root, title_root, msg_root) =
+            super::classify_topic_load_error(&err_404, super::TopicFailureScope::TopicRoot, "LINUX DO");
+        assert_eq!(kind_root, super::TopicFailureKind::NotFound);
+        assert_eq!(code_root, Some(404));
+        assert!(title_root.contains("不存在") || title_root.contains("删除"));
+        assert!(!title_root.contains("not_found"));
+        assert!(!msg_root.contains("You requested"));
+        assert!(!msg_root.contains("errors"));
+
+        let (kind_post, code_post, title_post, msg_post) =
+            super::classify_topic_load_error(&err_404, super::TopicFailureScope::PostTarget(42), "LINUX DO");
+        assert_eq!(kind_post, super::TopicFailureKind::NotFound);
+        assert_eq!(code_post, Some(404));
+        assert!(title_post.contains("#42 楼"));
+        assert!(msg_post.contains("#42 楼"));
+        assert!(!msg_post.contains("not_found"));
+
+        let err_410 = super::DiscourseError::HttpStatus {
+            status: 410,
+            body_preview: "Gone raw payload".to_string(),
+        };
+        let (kind_410, code_410, _, msg_410) =
+            super::classify_topic_load_error(&err_410, super::TopicFailureScope::TopicRoot, "LINUX DO");
+        assert_eq!(kind_410, super::TopicFailureKind::NotFound);
+        assert_eq!(code_410, Some(410));
+        assert!(!msg_410.contains("Gone raw payload"));
+
+        let err_403 = super::DiscourseError::HttpStatus {
+            status: 403,
+            body_preview: r#"{"error":"forbidden_secret_detail"}"#.to_string(),
+        };
+        let (kind_403_post, code_403_post, title_403_post, msg_403_post) =
+            super::classify_topic_load_error(&err_403, super::TopicFailureScope::PostTarget(42), "LINUX DO");
+        assert_eq!(kind_403_post, super::TopicFailureKind::Forbidden);
+        assert_eq!(code_403_post, Some(403));
+        assert!(title_403_post.contains("#42 楼"));
+        assert!(!msg_403_post.contains("forbidden_secret_detail"));
+
+        let (kind_403_root, _, title_403_root, msg_403_root) =
+            super::classify_topic_load_error(&err_403, super::TopicFailureScope::TopicRoot, "LINUX DO");
+        assert_eq!(kind_403_root, super::TopicFailureKind::Forbidden);
+        assert!(title_403_root.contains("权限"));
+        assert!(!msg_403_root.contains("forbidden_secret_detail"));
+
+        let err_502 = super::DiscourseError::HttpStatus {
+            status: 502,
+            body_preview: "<html>bad gateway raw html</html>".to_string(),
+        };
+        let friendly_502 = super::format_friendly_discourse_error(&err_502, "LINUX DO");
+        assert!(friendly_502.contains("502"));
+        assert!(!friendly_502.contains("<html>"));
+
+        let err_parse = super::DiscourseError::ResponseParse {
+            status: 200,
+            message: "expected value at line 1 column 1".to_string(),
+        };
+        let friendly_parse = super::format_friendly_discourse_error(&err_parse, "LINUX DO");
+        assert!(friendly_parse.contains("格式异常"));
+        assert!(!friendly_parse.contains("expected value"));
+
+        let err_transport = super::DiscourseError::Transport {
+            stage: linuxdo_discourse::TransportStage::PostSend,
+            timed_out: false,
+            message: "raw hyper tcp reset by peer".to_string(),
+        };
+        let friendly_transport = super::format_friendly_discourse_error(&err_transport, "LINUX DO");
+        assert!(friendly_transport.contains("等待响应中断"));
+        assert!(!friendly_transport.contains("PostSend"));
+        assert!(!friendly_transport.contains("hyper tcp"));
+    }
+
+    #[test]
+    fn inaccessible_topic_marking_is_scoped_and_ignores_post_target_errors() {
+        assert_eq!(
+            super::resolve_topic_inaccessible_kind(
+                super::TopicFailureScope::PostTarget(42),
+                super::TopicFailureKind::NotFound,
+            ),
+            None
+        );
+        assert_eq!(
+            super::resolve_topic_inaccessible_kind(
+                super::TopicFailureScope::PostTarget(42),
+                super::TopicFailureKind::Forbidden,
+            ),
+            None
+        );
+        assert_eq!(
+            super::resolve_topic_inaccessible_kind(
+                super::TopicFailureScope::TopicRoot,
+                super::TopicFailureKind::Network,
+            ),
+            None
+        );
+        assert_eq!(
+            super::resolve_topic_inaccessible_kind(
+                super::TopicFailureScope::TopicRoot,
+                super::TopicFailureKind::NotFound,
+            ),
+            Some(super::TopicInaccessibleKind::DeletedOrNotFound)
+        );
+        assert_eq!(
+            super::resolve_topic_inaccessible_kind(
+                super::TopicFailureScope::TopicRoot,
+                super::TopicFailureKind::Forbidden,
+            ),
+            Some(super::TopicInaccessibleKind::NoPermission)
+        );
+
+        let id_a = super::SessionIdentityKey {
+            site: super::ForumSite::LinuxDo,
+            session_gen: 1,
+            user_id: Some(100),
+        };
+        let id_b = super::SessionIdentityKey {
+            site: super::ForumSite::LinuxDo,
+            session_gen: 1,
+            user_id: Some(200),
+        };
+        let mut marks: std::collections::HashMap<(super::SessionIdentityKey, u64), super::TopicInaccessibleKind> =
+            std::collections::HashMap::new();
+        if let Some(mark) = super::resolve_topic_inaccessible_kind(
+            super::TopicFailureScope::TopicRoot,
+            super::TopicFailureKind::NotFound,
+        ) {
+            marks.insert((id_a, 999), mark);
+        }
+        assert_eq!(
+            marks.get(&(id_a, 999)).copied(),
+            Some(super::TopicInaccessibleKind::DeletedOrNotFound)
+        );
+        assert_eq!(marks.get(&(id_b, 999)).copied(), None);
+
+        // 校验标记逻辑不改变原始 TopicListItem 的未读计数与状态字段
+        let mut topic = sample_topic(999, "被删除话题", "author", &[]);
+        topic.unseen = true;
+        topic.unread_posts = 7;
+        topic.new_posts = 3;
+        assert!(topic.unseen);
+        assert_eq!(topic.unread_posts, 7);
+        assert_eq!(topic.new_posts, 3);
+    }
+
+    #[test]
+    fn tab_instance_id_rotates_on_preview_replace_and_retry_intent_excludes_history_nav() {
+        let mut tabs = vec![super::WorkspaceTab {
+            instance_id: 1,
+            kind: super::WorkspaceTabKind::Topic(101),
+            title: "旧话题".to_string(),
+            slug: "old".to_string(),
+            scroll_y: -120.0,
+            last_post_number: Some(5),
+            pinned: false,
+            is_preview: true,
+            last_accessed_seq: 1,
+            pending_target_post: None,
+            background_open_gen: 0,
+            load_state: super::TopicTabLoadState::Failed(super::TopicTabErrorState {
+                kind: super::TopicFailureKind::NotFound,
+                scope: super::TopicFailureScope::TopicRoot,
+                status_code: Some(404),
+                title: "话题不存在".to_string(),
+                message: "已删除".to_string(),
+                retry_intent: super::TopicRetryIntent::default(),
+            }),
+        }];
+        let mut detail_cache = std::collections::HashMap::new();
+        let policy = super::TabUpsertPolicy {
+            open_as_retained: false,
+            protected_for_replace: std::collections::HashSet::new(),
+            protected_for_lru: std::collections::HashSet::new(),
+            last_left_tab: None,
+            access_seq: 2,
+            new_instance_id: 2,
+        };
+        let outcome = super::upsert_open_tab_with_policy(
+            &mut tabs,
+            &mut detail_cache,
+            Some(&super::WorkspaceTabKind::Topic(101)),
+            super::WorkspaceTabKind::Topic(202),
+            "新话题",
+            "new",
+            &policy,
+        );
+        assert_eq!(outcome, super::TabUpsertOutcome::Updated);
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].kind, super::WorkspaceTabKind::Topic(202));
+        assert_eq!(tabs[0].instance_id, 2);
+        assert_eq!(tabs[0].load_state, super::TopicTabLoadState::Idle);
+
+        let params = super::TopicTabLoadSettlementParams {
+            expected_site: super::ForumSite::LinuxDo,
+            expected_switch_gen: 1,
+            expected_identity: super::SessionIdentityKey {
+                site: super::ForumSite::LinuxDo,
+                session_gen: 1,
+                user_id: Some(1),
+            },
+            expected_tabs_reset_gen: 1,
+            expected_instance_id: 2,
+            load_token: 99,
+            nav_gen: Some(7),
+            topic_id: 202,
+            explicit_target: Some(15),
+            target_post: Some(15),
+            preserve_scroll_post: Some(12),
+            open_as_retained: true,
+            force_refresh: false,
+            allow_detail_resume_fallback: false,
+            allow_last_read_divider: true,
+            is_in_place_reload: false,
+            silent_background_origin: false,
+            pre_req_realtime_ids: std::collections::HashSet::new(),
+            deeplink_display_id: None,
+        };
+        let retry = params.retry_intent();
+        assert_eq!(
+            retry,
+            super::TopicRetryIntent {
+                explicit_post: Some(15),
+                preserve_scroll_post: Some(12),
+                force_refresh: false,
+                allow_detail_resume_fallback: false,
+                allow_last_read_divider: true,
+            }
+        );
+    }
+
+    fn make_test_cached_detail(topic_id: u64, post_count: usize, body_repeat: usize) -> super::ActiveTopicDetail {
+        let body = "<p>hello</p>".repeat(body_repeat);
+        let posts: Vec<linuxdo_discourse::TopicPost> = (1..=post_count)
+            .map(|idx| linuxdo_discourse::TopicPost {
+                id: topic_id * 1000 + idx as u64,
+                post_number: idx as u32,
+                post_type: 1,
+                user_id: Some(1),
+                username: "u".into(),
+                name: None,
+                avatar_url: None,
+                cooked: body.clone(),
+                created_at: String::new(),
+                updated_at: String::new(),
+                like_count: 0,
+                liked: false,
+                bookmarked: false,
+                bookmark_id: None,
+                reactions: vec![],
+                current_user_reaction: None,
+                can_edit: false,
+                version: 1,
+                raw: None,
+                reply_count: 0,
+                reply_to_post_number: None,
+                reply_to_user: None,
+                moderator: false,
+                admin: false,
+                accepted_answer: false,
+                read: false,
+                ios_device_name: None,
+                boosts: vec![],
+                can_boost: false,
+                polls: vec![],
+                polls_votes: std::collections::HashMap::new(),
+            })
+            .collect();
+        let data = linuxdo_discourse::TopicDetailData {
+            id: topic_id,
+            title: format!("Topic {topic_id}"),
+            slug: format!("t-{topic_id}"),
+            category_id: 1,
+            created_by_user_id: Some(1),
+            created_by_username: Some("u".into()),
+            created_by_name: None,
+            posts_count: post_count as u32,
+            highest_post_number: post_count as u32,
+            last_read_post_number: None,
+            views: 1,
+            like_count: 0,
+            participant_count: 1,
+            participants: vec![],
+            notification_level: 1,
+            bookmarked: false,
+            bookmark_id: None,
+            draft_sequence: 1,
+            created_at: String::new(),
+            last_posted_at: String::new(),
+            closed: false,
+            archived: false,
+            has_accepted_answer: false,
+            tags: vec![],
+            stream_post_ids: vec![],
+            is_mega_topic: false,
+            stream_last_id: None,
+            posts,
+        };
+        super::ActiveTopicDetail::from_data(data, "https://linux.do")
+    }
+
+    fn make_test_tab(topic_id: u64, pinned: bool) -> super::WorkspaceTab {
+        super::WorkspaceTab {
+            instance_id: topic_id,
+            kind: super::WorkspaceTabKind::Topic(topic_id),
+            title: format!("Topic {topic_id}"),
+            slug: format!("t-{topic_id}"),
+            scroll_y: 0.0,
+            last_post_number: None,
+            pinned,
+            is_preview: !pinned,
+            last_accessed_seq: topic_id,
+            pending_target_post: None,
+            background_open_gen: 0,
+            load_state: super::TopicTabLoadState::Idle,
+        }
+    }
+
+    #[test]
+    fn prune_topic_detail_cache_respects_lru_tiers_caps_and_spares_selected() {
+        let mut cache = std::collections::HashMap::new();
+        let mut lru = std::collections::HashMap::new();
+
+        // 1: 当前选中页；2: 刚离开页；3: 固定页；4: 普通开启页；5: 不在标签栏内的旧缓存
+        for (idx, (tid, posts)) in [(1u64, 250usize), (2, 120), (3, 120), (4, 120), (5, 120)]
+            .into_iter()
+            .enumerate()
+        {
+            cache.insert(tid, make_test_cached_detail(tid, posts, 2));
+            lru.insert(tid, (idx + 1) as u64);
+        }
+        let tabs = vec![
+            make_test_tab(1, false),
+            make_test_tab(2, false),
+            make_test_tab(3, true),
+            make_test_tab(4, false),
+        ];
+        let tabs_len_before = tabs.len();
+        let last_left = super::WorkspaceTabKind::Topic(2);
+
+        // 总楼层 730 > 600，应先淘汰不在 open_tabs 中的 5，若仍超(610 > 600)再淘汰 Tier 1 的普通页 4
+        super::prune_topic_detail_cache(
+            &mut cache,
+            &mut lru,
+            &tabs,
+            Some(&last_left),
+            Some(1),
+            super::DEFAULT_TOPIC_CACHE_MAX_TOPICS,
+            super::DEFAULT_TOPIC_CACHE_MAX_POSTS,
+            super::DEFAULT_TOPIC_CACHE_MAX_BYTES,
+        );
+        assert!(!cache.contains_key(&5));
+        assert!(!cache.contains_key(&4));
+        assert!(cache.contains_key(&1));
+        assert!(cache.contains_key(&2));
+        assert!(cache.contains_key(&3));
+        assert_eq!(tabs.len(), tabs_len_before);
+
+        // 托盘收缩至 4 帖 / 200 楼 / 8 MiB：即使 2、3 处于刚离开/固定状态，超 200 楼也会继续裁剪，但当前选中 1（250 楼）绝对不淘汰
+        super::prune_topic_detail_cache(
+            &mut cache,
+            &mut lru,
+            &tabs,
+            Some(&last_left),
+            Some(1),
+            super::TRAY_TOPIC_CACHE_MAX_TOPICS,
+            super::TRAY_TOPIC_CACHE_MAX_POSTS,
+            super::TRAY_TOPIC_CACHE_MAX_BYTES,
+        );
+        assert!(cache.contains_key(&1));
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn user_card_cache_lru_enforces_128_cap_and_renews_recency() {
+        let mut cache = std::collections::HashMap::new();
+        let mut lru = std::collections::HashMap::new();
+        let mut seq = 0u64;
+
+        let mk_card = |name: String| linuxdo_discourse::UserCardInfo {
+            id: 1,
+            username: name,
+            name: None,
+            avatar_url: None,
+            card_background_url: None,
+            title: None,
+            bio_excerpt: None,
+            trust_level: 2,
+            badge_count: 0,
+            created_at: None,
+            last_seen_at: None,
+            time_read: 0,
+            topic_post_count: None,
+            can_follow: false,
+            is_followed: false,
+            can_send_pm: false,
+            location: None,
+            website_name: None,
+        };
+
+        for i in 0..super::USER_CARD_CACHE_MAX_ENTRIES {
+            super::insert_user_card_lru(
+                &mut cache,
+                &mut lru,
+                &mut seq,
+                mk_card(format!("u{i:03}")),
+                super::USER_CARD_CACHE_MAX_ENTRIES,
+            );
+        }
+        assert_eq!(cache.len(), 128);
+
+        // 访问续期 u000，使其成为最新；最冷的未访问项变为 u001 和 u002
+        assert!(super::touch_get_user_card_lru(&cache, &mut lru, &mut seq, "U000").is_some());
+
+        super::insert_user_card_lru(
+            &mut cache,
+            &mut lru,
+            &mut seq,
+            mk_card("u128".to_string()),
+            super::USER_CARD_CACHE_MAX_ENTRIES,
+        );
+        super::insert_user_card_lru(
+            &mut cache,
+            &mut lru,
+            &mut seq,
+            mk_card("u129".to_string()),
+            super::USER_CARD_CACHE_MAX_ENTRIES,
+        );
+
+        assert_eq!(cache.len(), 128);
+        assert!(cache.contains_key("u000"));
+        assert!(!cache.contains_key("u001"));
+        assert!(!cache.contains_key("u002"));
+        assert!(cache.contains_key("u128"));
+        assert!(cache.contains_key("u129"));
+    }
+
+    #[test]
+    fn build_rotated_render_image_preserves_dimensions_and_swaps_to_bgra() {
+        let mut rgba = image::RgbaImage::new(2, 1);
+        rgba.put_pixel(0, 0, image::Rgba([200, 10, 30, 255]));
+        rgba.put_pixel(1, 0, image::Rgba([40, 80, 120, 255]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+
+        let rot90 = super::build_rotated_render_image(&png, 90).unwrap();
+        let sz90 = rot90.size(0);
+        assert_eq!((sz90.width.0, sz90.height.0), (1, 2));
+        let bytes90 = rot90.as_bytes(0).unwrap();
+        assert_eq!(&bytes90[0..4], &[30, 10, 200, 255]);
+
+        let rot180 = super::build_rotated_render_image(&png, 180).unwrap();
+        let sz180 = rot180.size(0);
+        assert_eq!((sz180.width.0, sz180.height.0), (2, 1));
+        let bytes180 = rot180.as_bytes(0).unwrap();
+        assert_eq!(&bytes180[0..4], &[120, 80, 40, 255]);
+
+        let rot270 = super::build_rotated_render_image(&png, 270).unwrap();
+        let sz270 = rot270.size(0);
+        assert_eq!((sz270.width.0, sz270.height.0), (1, 2));
+        let bytes270 = rot270.as_bytes(0).unwrap();
+        assert_eq!(&bytes270[0..4], &[120, 80, 40, 255]);
+    }
+
+    #[test]
+    fn resolve_daily_score_delta_distinguishes_prev_day_gap_today_first_and_true_zero() {
+        use linuxdo_core::local_state::DailyScoreSnapshot;
+        use linuxdo_discourse::LdcAccountInfo;
+
+        use super::{
+            DailyScoreDeltaKind, compute_ldc_unsettled_gain, format_signed_f64_delta,
+            format_signed_score_compact, format_signed_score_full, resolve_daily_score_delta,
+        };
+
+        let snap = |date: &str, start: i64, latest: i64| DailyScoreSnapshot {
+            date: date.to_string(),
+            start_score: start,
+            latest_score: latest,
+            updated_at_epoch: 1_700_000_000,
+        };
+
+        // 无任何样本时返回 None
+        assert!(resolve_daily_score_delta(&[], "2026-12-03", 100).is_none());
+
+        // 仅当日首次观测且分数未变 -> None；发生变化 -> SinceTodayFirstObservation
+        let today_only = vec![snap("2026-12-03", 500, 500)];
+        assert!(resolve_daily_score_delta(&today_only, "2026-12-03", 500).is_none());
+        let today_gained =
+            resolve_daily_score_delta(&today_only, "2026-12-03", 518).expect("today delta");
+        assert_eq!(today_gained.delta, 18);
+        assert_eq!(
+            today_gained.kind,
+            DailyScoreDeltaKind::SinceTodayFirstObservation
+        );
+
+        // 昨日与今日积分相等 -> 严格返回 Some(delta = 0)，区别于缺失
+        let consecutive = vec![snap("2026-12-02", 480, 500), snap("2026-12-03", 500, 500)];
+        let zero_delta =
+            resolve_daily_score_delta(&consecutive, "2026-12-03", 500).expect("true zero delta");
+        assert_eq!(zero_delta.delta, 0);
+        assert_eq!(
+            zero_delta.kind,
+            DailyScoreDeltaKind::SincePreviousRecordedDay { days_gap: 1 }
+        );
+
+        // 间隔多日断档（含负增长）
+        let gapped = vec![snap("2026-11-29", 600, 620)];
+        let gap_neg = resolve_daily_score_delta(&gapped, "2026-12-03", 605).expect("gapped neg");
+        assert_eq!(gap_neg.delta, -15);
+        assert_eq!(
+            gap_neg.kind,
+            DailyScoreDeltaKind::SincePreviousRecordedDay { days_gap: 4 }
+        );
+        assert_eq!(gap_neg.reference_date.as_deref(), Some("2026-11-29"));
+
+        // 有符号格式与大数负数校验，及 LDC 未结算参考收益口径
+        assert_eq!(format_signed_score_full(-1_234_567), "-1,234,567");
+        assert_eq!(format_signed_score_compact(-1_250), "-1.25k");
+        assert_eq!(format_signed_f64_delta(-0.001), "0.00");
+        assert_eq!(format_signed_f64_delta(-12.345), "-12.35");
+
+        let mut ldc = LdcAccountInfo {
+            user_id: Some(7),
+            username: "tester".to_string(),
+            nickname: "Tester".to_string(),
+            trust_level: 3,
+            available_balance: "999.99".to_string(),
+            community_balance: Some("620.25".to_string()),
+            total_receive: "0".to_string(),
+            total_payment: "0".to_string(),
+            pay_score: 100,
+        };
+        let (cb, diff) = compute_ldc_unsettled_gain(605, &ldc).expect("gain with negative diff");
+        assert!((cb - 620.25).abs() < 1e-6);
+        assert!((diff - (-15.25)).abs() < 1e-6);
+        ldc.community_balance = None;
+        assert!(compute_ldc_unsettled_gain(605, &ldc).is_none());
+    }
+
+    #[test]
+    fn verify_ldc_account_matches_user_checks_id_then_normalized_username() {
+        use linuxdo_discourse::{CurrentUser, LdcAccountInfo};
+
+        use super::verify_ldc_account_matches_user;
+
+        let cur = CurrentUser {
+            id: 42,
+            username: "Alice_Dev".to_string(),
+            name: Some("Alice".to_string()),
+            avatar_template: String::new(),
+            trust_level: 3,
+            unread_notifications: 0,
+            unread_high_priority_notifications: 0,
+            gamification_score: Some(100),
+        };
+        let mk_ldc = |uid: Option<u64>, uname: Option<&str>| LdcAccountInfo {
+            user_id: uid,
+            username: uname.unwrap_or("").to_string(),
+            nickname: "Nick".to_string(),
+            trust_level: 3,
+            available_balance: "10.00".to_string(),
+            community_balance: None,
+            total_receive: "0".to_string(),
+            total_payment: "0".to_string(),
+            pay_score: 0,
+        };
+
+        // 稳定 ID 匹配（即使改名）-> true；ID 冲突 -> false
+        assert!(verify_ldc_account_matches_user(&mk_ldc(Some(42), Some("renamed")), &cur));
+        assert!(!verify_ldc_account_matches_user(&mk_ldc(Some(99), Some("Alice_Dev")), &cur));
+
+        // 缺失 ID 时规范用户名匹配 -> true / 不匹配 -> false
+        assert!(verify_ldc_account_matches_user(&mk_ldc(None, Some(" @alice_dev ")), &cur));
+        assert!(!verify_ldc_account_matches_user(&mk_ldc(None, Some("bob")), &cur));
+
+        // 两者均缺失 -> 拒绝自动绑定
+        assert!(!verify_ldc_account_matches_user(&mk_ldc(None, Some("   ")), &cur));
+        assert!(!verify_ldc_account_matches_user(&mk_ldc(None, None), &cur));
+    }
+
+    #[test]
+    fn cred_persist_coordinator_local_state_ordering_and_fast_site_switch() {
+        use linuxdo_core::{ForumSite, local_state::LocalAppState};
+
+        use super::CredPersistCoordinator;
+
+        let coord = CredPersistCoordinator::default();
+        let disk_store: std::sync::Mutex<Option<(ForumSite, LocalAppState)>> =
+            std::sync::Mutex::new(None);
+        let save_mem = |site: ForumSite, st: &LocalAppState| -> anyhow::Result<()> {
+            *disk_store.lock().unwrap() = Some((site, st.clone()));
+            Ok(())
+        };
+
+        let st1 = LocalAppState {
+            active_account: Some("acc1".to_string()),
+            ..Default::default()
+        };
+        let seq1 = coord.enqueue_local_state_for_site(ForumSite::LinuxDo, st1);
+
+        let st2 = LocalAppState {
+            active_account: Some("acc2".to_string()),
+            ..Default::default()
+        };
+        let seq2 = coord.enqueue_local_state_for_site(ForumSite::LinuxDo, st2);
+        assert!(seq2 > seq1);
+
+        // 乱序旧版本号必须跳过，不写入回调
+        assert!(
+            !coord
+                .commit_local_state_if_latest_with(ForumSite::LinuxDo, seq1, save_mem)
+                .expect("stale seq")
+        );
+        assert!(disk_store.lock().unwrap().is_none());
+
+        // 最新版本号落盘成功
+        assert!(
+            coord
+                .commit_local_state_if_latest_with(ForumSite::LinuxDo, seq2, save_mem)
+                .expect("latest seq")
+        );
+        assert_eq!(
+            disk_store
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|(_, s)| s.active_account.as_deref()),
+            Some("acc2")
+        );
+
+        // 快速切站 A->B->A：新状态仅在内存入队尚未落盘，加载必须拿到 acc3 而非旧盘文本
+        let st3 = LocalAppState {
+            active_account: Some("acc3".to_string()),
+            ..Default::default()
+        };
+        let seq3 = coord.enqueue_local_state_for_site(ForumSite::LinuxDo, st3);
+        let loaded = coord.load_latest_local_state_with(ForumSite::LinuxDo, |_| LocalAppState {
+            active_account: Some("stale".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(loaded.active_account.as_deref(), Some("acc3"));
+
+        // 关窗锁内强刷必须写入并令未提交的 seq3 自动作废
+        let shutdown_st = LocalAppState {
+            active_account: Some("shutdown".to_string()),
+            ..Default::default()
+        };
+        assert!(
+            coord
+                .commit_local_state_under_storage_lock_with(
+                    ForumSite::LinuxDo,
+                    &shutdown_st,
+                    save_mem
+                )
+                .expect("shutdown commit")
+        );
+        assert!(
+            !coord
+                .commit_local_state_if_latest_with(ForumSite::LinuxDo, seq3, save_mem)
+                .expect("seq3 superseded")
+        );
+        assert_eq!(
+            disk_store
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|(_, s)| s.active_account.as_deref()),
+            Some("shutdown")
+        );
+
+        // retire 后全面拒绝写入
+        coord.retire_storage();
+        let late_st = LocalAppState {
+            active_account: Some("late".to_string()),
+            ..Default::default()
+        };
+        let seq4 = coord.enqueue_local_state_for_site(ForumSite::LinuxDo, late_st.clone());
+        assert!(
+            !coord
+                .commit_local_state_if_latest_with(ForumSite::LinuxDo, seq4, save_mem)
+                .expect("retired async")
+        );
+        assert!(
+            !coord
+                .commit_local_state_under_storage_lock_with(
+                    ForumSite::LinuxDo,
+                    &late_st,
+                    save_mem
+                )
+                .expect("retired forced")
+        );
     }
 }

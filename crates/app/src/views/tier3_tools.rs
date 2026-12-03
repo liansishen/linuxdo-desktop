@@ -46,15 +46,18 @@ use linuxdo_core::{
 };
 use linuxdo_discourse::{
     AiChatMessage, AiCompletionRequest, CdkAccountInfo, CdkProjectDetail, CdkReceivedItem,
-    DiscourseError, EcoServiceKind, LdStoreCategory, LdStoreProduct, LdcAccountInfo, TopicPost,
+    DiscourseError, EcoServiceKind, LdStoreCategory, LdStoreProduct, LdcAccountInfo,
+    RequestPriority, TopicPost, parse_ldc_balance_f64,
 };
 
 use super::components::style_rich_text_view;
 use crate::{
     theme::ClaudePalette,
     workspace::{
-        ActiveTopicDetail, EcoOAuthDialogState, RenderedPost, SettingsCategory,
-        WorkspaceTabKind, WorkspaceView, spawn_blocking_io, spawn_tokio, strip_html_plain_text,
+        ActiveTopicDetail, CfVerifyPhase, EcoOAuthDialogState, RenderedPost, SessionIdentityKey,
+        SettingsCategory, WorkspaceTabKind, WorkspaceView, compute_ldc_unsettled_gain,
+        format_signed_f64_delta, spawn_blocking_io, spawn_tokio, strip_html_plain_text,
+        verify_ldc_account_matches_user,
     },
 };
 
@@ -98,9 +101,13 @@ impl Default for AiAssistantOverlayState {
 /// 生态服务运行时缓存状态（支撑个人中心顶部卡片、详情页与 LD 士多独立标签页）。
 #[derive(Debug, Default)]
 pub(crate) struct EcosystemOverlayState {
+    pub ldc_gen: u64,
     pub ldc_loading: bool,
     pub ldc_info: Option<LdcAccountInfo>,
+    pub ldc_owner_identity: Option<SessionIdentityKey>,
     pub ldc_error: Option<String>,
+    pub ldc_last_fetched_at: Option<Instant>,
+    pub ldc_silent_backoff_until: Option<Instant>,
     pub cdk_loading: bool,
     pub cdk_info: Option<CdkAccountInfo>,
     pub cdk_received: Vec<CdkReceivedItem>,
@@ -1499,6 +1506,8 @@ impl WorkspaceView {
                         );
                         match kind {
                             EcoServiceKind::Ldc => {
+                                view.ecosystem_overlay.ldc_error = None;
+                                view.ecosystem_overlay.ldc_silent_backoff_until = None;
                                 view.refresh_ldc_account_force(cx);
                                 if view.ecosystem_overlay.cdk_info.is_none()
                                     && view.client.has_eco_cookies(EcoServiceKind::Cdk)
@@ -1508,10 +1517,15 @@ impl WorkspaceView {
                             }
                             EcoServiceKind::Cdk => {
                                 view.refresh_cdk_data_force(cx);
-                                if view.ecosystem_overlay.ldc_info.is_none()
+                                let ldc_bound = view
+                                    .current_user
+                                    .as_ref()
+                                    .is_some_and(|u| view.local_state.ldc_bound_user_id == Some(u.id));
+                                if ldc_bound
+                                    && view.ecosystem_overlay.ldc_info.is_none()
                                     && view.client.has_eco_cookies(EcoServiceKind::Ldc)
                                 {
-                                    view.refresh_ldc_account(cx);
+                                    view.refresh_ldc_account_silent(cx);
                                 }
                             }
                         }
@@ -1659,6 +1673,7 @@ impl WorkspaceView {
                     match eco_kind {
                         Some(EcoServiceKind::Ldc) => {
                             view.ecosystem_overlay.ldc_error = None;
+                            view.ecosystem_overlay.ldc_silent_backoff_until = None;
                             view.refresh_ldc_account_force(cx);
                             if view.ecosystem_overlay.cdk_info.is_none()
                                 && view.client.has_eco_cookies(EcoServiceKind::Cdk)
@@ -1674,10 +1689,15 @@ impl WorkspaceView {
                         Some(EcoServiceKind::Cdk) => {
                             view.ecosystem_overlay.cdk_error = None;
                             view.refresh_cdk_data_force(cx);
-                            if view.ecosystem_overlay.ldc_info.is_none()
+                            let ldc_bound = view
+                                .current_user
+                                .as_ref()
+                                .is_some_and(|u| view.local_state.ldc_bound_user_id == Some(u.id));
+                            if ldc_bound
+                                && view.ecosystem_overlay.ldc_info.is_none()
                                 && view.client.has_eco_cookies(EcoServiceKind::Ldc)
                             {
-                                view.refresh_ldc_account(cx);
+                                view.refresh_ldc_account_silent(cx);
                             }
                             if view.profile_panel.active_tab
                                 == crate::workspace::ProfileTab::TrustLevel
@@ -1691,10 +1711,15 @@ impl WorkspaceView {
                             {
                                 view.load_profile_tab_data(cx);
                             }
-                            if view.ecosystem_overlay.ldc_info.is_none()
+                            let ldc_bound = view
+                                .current_user
+                                .as_ref()
+                                .is_some_and(|u| view.local_state.ldc_bound_user_id == Some(u.id));
+                            if ldc_bound
+                                && view.ecosystem_overlay.ldc_info.is_none()
                                 && view.client.has_eco_cookies(EcoServiceKind::Ldc)
                             {
-                                view.refresh_ldc_account(cx);
+                                view.refresh_ldc_account_silent(cx);
                             }
                             if view.ecosystem_overlay.cdk_info.is_none()
                                 && view.client.has_eco_cookies(EcoServiceKind::Cdk)
@@ -1715,7 +1740,25 @@ impl WorkspaceView {
     }
 
     pub(crate) fn logout_eco_service(&mut self, kind: EcoServiceKind, cx: &mut Context<Self>) {
-        let client = self.client.clone();
+        let expected_site = self.active_site;
+        let expected_identity = self.current_identity_key();
+        let req_ldc_gen = if kind == EcoServiceKind::Ldc {
+            self.ecosystem_overlay.ldc_gen = self.ecosystem_overlay.ldc_gen.wrapping_add(1);
+            self.ecosystem_overlay.ldc_loading = false;
+            self.ecosystem_overlay.ldc_info = None;
+            self.ecosystem_overlay.ldc_error = None;
+            self.ecosystem_overlay.ldc_owner_identity = None;
+            self.ecosystem_overlay.ldc_last_fetched_at = None;
+            self.ecosystem_overlay.ldc_silent_backoff_until = None;
+            if self.local_state.ldc_bound_user_id.take().is_some() {
+                self.persist_local_state_async();
+            }
+            cx.notify();
+            self.ecosystem_overlay.ldc_gen
+        } else {
+            self.ecosystem_overlay.ldc_gen
+        };
+        let client = self.client.pinned_session_client_for_current_session();
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let _ = spawn_tokio(&tokio_rt, {
@@ -1750,19 +1793,28 @@ impl WorkspaceView {
             };
 
             let _ = this.update(cx, |view, cx| {
-                if save_ok && eco_ver > view.last_persisted_eco_cookie_ver {
-                    view.last_persisted_eco_cookie_ver = eco_ver;
-                }
-                match kind {
-                    EcoServiceKind::Ldc => {
-                        view.ecosystem_overlay.ldc_info = None;
-                        view.ecosystem_overlay.ldc_error = None;
+                if view.active_site == expected_site
+                    && view.current_identity_key() == expected_identity
+                {
+                    if save_ok && eco_ver > view.last_persisted_eco_cookie_ver {
+                        view.last_persisted_eco_cookie_ver = eco_ver;
                     }
-                    EcoServiceKind::Cdk => {
-                        view.ecosystem_overlay.cdk_info = None;
-                        view.ecosystem_overlay.cdk_received.clear();
-                        view.ecosystem_overlay.cdk_project = None;
-                        view.ecosystem_overlay.cdk_error = None;
+                    match kind {
+                        EcoServiceKind::Ldc => {
+                            if view.ecosystem_overlay.ldc_gen == req_ldc_gen {
+                                view.ecosystem_overlay.ldc_info = None;
+                                view.ecosystem_overlay.ldc_error = None;
+                                view.ecosystem_overlay.ldc_owner_identity = None;
+                                view.ecosystem_overlay.ldc_last_fetched_at = None;
+                                view.ecosystem_overlay.ldc_silent_backoff_until = None;
+                            }
+                        }
+                        EcoServiceKind::Cdk => {
+                            view.ecosystem_overlay.cdk_info = None;
+                            view.ecosystem_overlay.cdk_received.clear();
+                            view.ecosystem_overlay.cdk_project = None;
+                            view.ecosystem_overlay.cdk_error = None;
+                        }
                     }
                 }
                 view.show_notice(format!("已断开 {} 会话", kind.short_name()), cx);
@@ -1773,48 +1825,177 @@ impl WorkspaceView {
     }
 
     pub(crate) fn refresh_ldc_account(&mut self, cx: &mut Context<Self>) {
-        self.refresh_ldc_account_inner(false, cx);
+        self.refresh_ldc_account_inner(false, false, cx);
     }
 
     pub(crate) fn refresh_ldc_account_force(&mut self, cx: &mut Context<Self>) {
-        self.refresh_ldc_account_inner(true, cx);
+        self.refresh_ldc_account_inner(true, false, cx);
     }
 
-    fn refresh_ldc_account_inner(&mut self, force: bool, cx: &mut Context<Self>) {
-        if !self.active_site.supports_ld_ecosystem() {
+    pub(crate) fn refresh_ldc_account_silent(&mut self, cx: &mut Context<Self>) {
+        self.refresh_ldc_account_inner(false, true, cx);
+    }
+
+    fn refresh_ldc_account_inner(&mut self, force: bool, silent: bool, cx: &mut Context<Self>) {
+        if !self.active_site.supports_ld_ecosystem() || self.account_switch_in_flight {
             return;
         }
-        if self.ecosystem_overlay.ldc_loading {
+        let Some(expected_uid) = self.current_user.as_ref().map(|u| u.id) else {
+            if !silent {
+                self.ecosystem_overlay.ldc_info = None;
+                self.ecosystem_overlay.ldc_owner_identity = None;
+                if force {
+                    self.ecosystem_overlay.ldc_error =
+                        Some("请先登录论坛账号后再刷新 LDC 账户".to_string());
+                } else {
+                    self.ecosystem_overlay.ldc_error = None;
+                }
+                cx.notify();
+            }
+            return;
+        };
+        if !force && self.ecosystem_overlay.ldc_loading {
             return;
         }
-        if !force && !self.client.has_eco_cookies(EcoServiceKind::Ldc) {
+        if silent {
+            if self.local_state.ldc_bound_user_id != Some(expected_uid)
+                || !self.client.has_eco_cookies(EcoServiceKind::Ldc)
+                || self.ecosystem_overlay.ldc_loading
+                || self.auth_in_flight
+                || self.cf_challenge_url.is_some()
+                || matches!(
+                    self.cf_verify_phase,
+                    CfVerifyPhase::AutoVerifying | CfVerifyPhase::ManualRequired
+                )
+                || self.client.is_cf_or_rate_limited()
+            {
+                return;
+            }
+            let now = Instant::now();
+            if self
+                .ecosystem_overlay
+                .ldc_silent_backoff_until
+                .is_some_and(|until| now < until)
+            {
+                return;
+            }
+            if !force
+                && self
+                    .ecosystem_overlay
+                    .ldc_last_fetched_at
+                    .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(900))
+            {
+                return;
+            }
+        } else if !force && !self.client.has_eco_cookies(EcoServiceKind::Ldc) {
             self.ecosystem_overlay.ldc_info = None;
+            self.ecosystem_overlay.ldc_owner_identity = None;
             self.ecosystem_overlay.ldc_error = None;
             cx.notify();
             return;
         }
-        self.ecosystem_overlay.ldc_loading = true;
-        self.ecosystem_overlay.ldc_error = None;
-        cx.notify();
 
-        let client = self.client.clone();
+        self.ecosystem_overlay.ldc_gen = self.ecosystem_overlay.ldc_gen.wrapping_add(1);
+        let req_ldc_gen = self.ecosystem_overlay.ldc_gen;
+        self.ecosystem_overlay.ldc_loading = true;
+        if !silent {
+            self.ecosystem_overlay.ldc_error = None;
+            cx.notify();
+        }
+
+        let expected_site = self.active_site;
+        let expected_switch_gen = self.site_switch_gen;
+        let expected_identity = self.current_identity_key();
+        let expected_cred_epoch = self.credential_epoch;
+        let expected_eco_ver = self.client.eco_cookie_version();
+        let client = self.client.pinned_session_client_for_current_session();
+        let priority = if silent {
+            RequestPriority::Low
+        } else {
+            RequestPriority::Normal
+        };
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
-            let res = spawn_tokio(&tokio_rt, async move { client.fetch_ldc_account_info().await })
-                .await
-                .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+            let res = spawn_tokio(&tokio_rt, async move {
+                client.fetch_ldc_account_info_with_priority(priority).await
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
             let _ = this.update(cx, |view, cx| {
+                let stale = !view.active_site.supports_ld_ecosystem()
+                    || view.active_site != expected_site
+                    || view.site_switch_gen != expected_switch_gen
+                    || view.account_switch_in_flight
+                    || view.current_identity_key() != expected_identity
+                    || view.credential_epoch != expected_cred_epoch
+                    || view.client.eco_cookie_version() != expected_eco_ver
+                    || view.ecosystem_overlay.ldc_gen != req_ldc_gen;
+                if stale {
+                    return;
+                }
                 view.ecosystem_overlay.ldc_loading = false;
                 match res {
-                    Ok(info) => view.ecosystem_overlay.ldc_info = Some(info),
+                    Ok(info) => {
+                        let matched = view
+                            .current_user
+                            .as_ref()
+                            .is_some_and(|u| verify_ldc_account_matches_user(&info, u));
+                        if matched {
+                            view.ecosystem_overlay.ldc_info = Some(info);
+                            view.ecosystem_overlay.ldc_owner_identity = Some(expected_identity);
+                            view.ecosystem_overlay.ldc_error = None;
+                            view.ecosystem_overlay.ldc_last_fetched_at = Some(Instant::now());
+                            view.ecosystem_overlay.ldc_silent_backoff_until = None;
+                            if view.local_state.ldc_bound_user_id != Some(expected_uid) {
+                                view.local_state.ldc_bound_user_id = Some(expected_uid);
+                                view.persist_local_state_async();
+                            }
+                        } else {
+                            view.ecosystem_overlay.ldc_info = None;
+                            view.ecosystem_overlay.ldc_owner_identity = None;
+                            view.ecosystem_overlay.ldc_silent_backoff_until =
+                                Some(Instant::now() + Duration::from_secs(1800));
+                            if view.local_state.ldc_bound_user_id == Some(expected_uid) {
+                                view.local_state.ldc_bound_user_id = None;
+                                view.persist_local_state_async();
+                            }
+                            if !silent {
+                                view.ecosystem_overlay.ldc_error = Some(
+                                    "当前 LDC 会话与已登录论坛账号不一致，请断开后重新连接授权"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    }
                     Err(err) => {
                         let is_unauth = matches!(
                             err,
-                            DiscourseError::Unauthorized | DiscourseError::HttpStatus { status: 401, .. }
+                            DiscourseError::Unauthorized
+                                | DiscourseError::HttpStatus { status: 401 | 403, .. }
                         );
-                        if is_unauth {
+                        if silent {
+                            if is_unauth {
+                                view.ecosystem_overlay.ldc_info = None;
+                                view.ecosystem_overlay.ldc_owner_identity = None;
+                                view.ecosystem_overlay.ldc_silent_backoff_until =
+                                    Some(Instant::now() + Duration::from_secs(1800));
+                                if view.local_state.ldc_bound_user_id == Some(expected_uid) {
+                                    view.local_state.ldc_bound_user_id = None;
+                                    view.persist_local_state_async();
+                                }
+                            } else {
+                                view.ecosystem_overlay.ldc_silent_backoff_until =
+                                    Some(Instant::now() + Duration::from_secs(300));
+                            }
+                        } else if is_unauth {
                             view.ecosystem_overlay.ldc_info = None;
-                            view.ecosystem_overlay.ldc_error = Some("授权已失效，请重新点击「连接 LDC」".to_string());
+                            view.ecosystem_overlay.ldc_owner_identity = None;
+                            if view.local_state.ldc_bound_user_id == Some(expected_uid) {
+                                view.local_state.ldc_bound_user_id = None;
+                                view.persist_local_state_async();
+                            }
+                            view.ecosystem_overlay.ldc_error =
+                                Some("授权已失效，请重新点击「连接 LDC」".to_string());
                         } else {
                             view.ecosystem_overlay.ldc_error = Some(err.to_string());
                         }
@@ -2824,6 +3005,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let eco = &self.ecosystem_overlay;
+        let verified_ldc = self.verified_ldc_info_for_current_user();
         v_flex()
             .w_full()
             .gap_3()
@@ -2849,7 +3031,7 @@ impl WorkspaceView {
                                     .primary()
                                     .small()
                                     .icon(LucideIcon::Link2)
-                                    .label(if eco.ldc_info.is_some() {
+                                    .label(if verified_ldc.is_some() {
                                         "重新授权"
                                     } else {
                                         "连接授权"
@@ -2880,7 +3062,7 @@ impl WorkspaceView {
                                         view.refresh_ldc_account(cx);
                                     })),
                             )
-                            .when(eco.ldc_info.is_some(), |row| {
+                            .when(verified_ldc.is_some(), |row| {
                                 row.child(
                                     Button::new("eco-ldc-logout-btn")
                                         .ghost()
@@ -2907,7 +3089,14 @@ impl WorkspaceView {
                         .child(err),
                 )
             })
-            .child(if let Some(info) = &eco.ldc_info {
+            .child(if let Some(info) = verified_ldc {
+                let community_balance = parse_ldc_balance_f64(info.community_balance.as_deref());
+                let unsettled_gain = self
+                    .current_user
+                    .as_ref()
+                    .and_then(|u| u.gamification_score)
+                    .and_then(|score| compute_ldc_unsettled_gain(score, info))
+                    .map(|(_, diff)| diff);
                 v_flex()
                     .p_4()
                     .gap_2p5()
@@ -2952,7 +3141,30 @@ impl WorkspaceView {
                                 &info.pay_score.to_string(),
                                 palette.text_secondary,
                                 palette,
-                            )),
+                            ))
+                            .when_some(community_balance, |row, cb| {
+                                row.child(Self::render_eco_stat(
+                                    "社区已结算余额",
+                                    &format!("{cb:.2}"),
+                                    palette.accent,
+                                    palette,
+                                ))
+                            })
+                            .when_some(unsettled_gain, |row, diff| {
+                                let color = if diff > 0.005 {
+                                    palette.success
+                                } else if diff < -0.005 {
+                                    palette.error
+                                } else {
+                                    palette.text_secondary
+                                };
+                                row.child(Self::render_eco_stat(
+                                    "未结算收益（参考）",
+                                    &format_signed_f64_delta(diff),
+                                    color,
+                                    palette,
+                                ))
+                            }),
                     )
                     .into_any_element()
             } else {

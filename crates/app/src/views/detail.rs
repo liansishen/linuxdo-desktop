@@ -45,10 +45,38 @@ use super::{
 use crate::{
     theme::{ClaudePalette, resolve_category_color},
     workspace::{
-        ActiveTopicDetail, RenderedPost, SITE_ORIGIN, WorkspaceTabKind, WorkspaceView,
+        ActiveTopicDetail, RenderedPost, SITE_ORIGIN, TopicFailureKind, TopicFailureScope,
+        TopicTabErrorState, TopicTabLoadState, WorkspaceTabKind, WorkspaceView,
         infer_current_post_number_from_snapshot, strip_html_plain_text,
     },
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PostLinkClickMode {
+    Primary,
+    MiddleBackground,
+    Ignore,
+}
+
+pub(crate) fn classify_post_link_button_flags(
+    is_middle: bool,
+    is_secondary_or_right: bool,
+) -> PostLinkClickMode {
+    if is_middle {
+        PostLinkClickMode::MiddleBackground
+    } else if is_secondary_or_right {
+        PostLinkClickMode::Ignore
+    } else {
+        PostLinkClickMode::Primary
+    }
+}
+
+pub(crate) fn classify_post_link_click(event: &ClickEvent) -> PostLinkClickMode {
+    classify_post_link_button_flags(
+        event.is_middle_click(),
+        event.is_secondary() || event.is_right_click(),
+    )
+}
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct NestedDisplayMeta {
@@ -77,9 +105,10 @@ pub(crate) const READING_RAIL_WIDE_WIDTH: u32 = 272;
 pub(crate) const READING_RAIL_COMPACT_MID_WIDTH: u32 = 248;
 pub(crate) const READING_RAIL_COMPACT_NARROW_WIDTH: u32 = 232;
 pub(crate) const READING_RAIL_NARROW_COLLAPSE_BREAKPOINT: f32 = 680.0;
-pub(crate) const READING_RAIL_SINGLE_SCROLL_HEIGHT_BREAKPOINT: f32 = 480.0;
-const TIMELINE_MIN_TRACK_HEIGHT: f32 = 120.0;
-const TIMELINE_THUMB_HEIGHT: f32 = 24.0;
+pub(crate) const READING_RAIL_SINGLE_SCROLL_HEIGHT_BREAKPOINT: f32 = 526.0;
+const TIMELINE_MIN_TRACK_HEIGHT: f32 = 112.0;
+pub(crate) const TIMELINE_THUMB_HEIGHT: f32 = 24.0;
+const READING_RAIL_PANEL_CHROME_RESERVE: f32 = 414.0;
 
 type PopoverDismissFn = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -114,6 +143,43 @@ pub(crate) fn resolve_reading_rail_layout_mode(avail_detail_width: f32) -> Readi
 /// 极矮视口自动切换为单层整栏滚动，防止底部操作按钮被挤出裁剪或不可达。
 pub(crate) fn should_use_single_scroll_reading_rail(avail_height: f32) -> bool {
     avail_height < READING_RAIL_SINGLE_SCROLL_HEIGHT_BREAKPOINT
+}
+
+/// 根据面板内层可用高度与总楼层数收紧进度轨道高度，避免长视口下拉出过高空白轨道。
+pub(crate) fn compute_timeline_track_height(panel_avail_h: f32, total_stream: usize) -> f32 {
+    let raw = (panel_avail_h - READING_RAIL_PANEL_CHROME_RESERVE).max(TIMELINE_MIN_TRACK_HEIGHT);
+    let tier_cap = if total_stream <= 2 {
+        TIMELINE_MIN_TRACK_HEIGHT
+    } else if total_stream <= 10 {
+        168.0
+    } else if total_stream <= 50 {
+        220.0
+    } else {
+        272.0
+    };
+    raw.min(tier_cap).clamp(TIMELINE_MIN_TRACK_HEIGHT, 272.0)
+}
+
+/// 极窄窗口浮层面板高度计算：进度模式按紧凑轨道估算，大纲模式同样预留头部与底部操作区高度防裁切。
+pub(crate) fn compute_narrow_popover_height(
+    viewport_h: f32,
+    rail_toc_tab: bool,
+    total_stream: usize,
+    toc_count: usize,
+) -> f32 {
+    let cap_h = (viewport_h - 110.0).clamp(240.0, 560.0);
+    if rail_toc_tab {
+        (READING_RAIL_PANEL_CHROME_RESERVE
+            + (toc_count as f32 * 30.0).clamp(112.0, 220.0)
+            + 20.0)
+            .min(cap_h)
+            .max(240.0)
+    } else {
+        let track_h = compute_timeline_track_height((cap_h - 20.0).max(200.0), total_stream);
+        (READING_RAIL_PANEL_CHROME_RESERVE + track_h + 24.0)
+            .min(cap_h)
+            .max(240.0)
+    }
 }
 
 /// 统一依据轨道实际布局高度计算滑块 `top` 偏移。
@@ -408,6 +474,31 @@ impl RenderOnce for ResponsiveReadingRailRegion {
 
         let layout_mode = resolve_reading_rail_layout_mode(avail_w);
         let palette = self.palette;
+        let track_bounds_cell_for_resize = self
+            .rail_model
+            .as_ref()
+            .map(|m| m.timeline_track_bounds.clone());
+        let weak_view_for_resize = self.rail_model.as_ref().map(|m| m.weak_view.clone());
+        let last_mode_cell = window
+            .use_keyed_state("reading-rail-last-mode", cx, |_, _| {
+                Rc::new(Cell::new(Option::<ReadingRailLayoutMode>::None))
+            })
+            .read(cx)
+            .clone();
+        if last_mode_cell.get() != Some(layout_mode) {
+            last_mode_cell.set(Some(layout_mode));
+            if let Some(cell) = &track_bounds_cell_for_resize {
+                cell.set(None);
+            }
+            if let Some(weak_view) = &weak_view_for_resize {
+                let weak_cancel = weak_view.clone();
+                cx.defer(move |cx| {
+                    let _ = weak_cancel.update(cx, |view, cx| {
+                        view.cancel_timeline_scrub(cx);
+                    });
+                });
+            }
+        }
 
         let content: AnyElement = match (self.rail_feature_enabled, self.rail_model, layout_mode) {
             (
@@ -415,10 +506,13 @@ impl RenderOnce for ResponsiveReadingRailRegion {
                 Some(model),
                 ReadingRailLayoutMode::Wide(rail_w) | ReadingRailLayoutMode::Compact(rail_w),
             ) => {
-                let single_scroll = should_use_single_scroll_reading_rail(avail_h);
+                // 扣除右侧栏 `py_3`（上下各 12px），避免外层边框内高度误判单滚动阈值。
+                let rail_inner_h = (avail_h - 24.0).max(200.0);
+                let single_scroll = should_use_single_scroll_reading_rail(rail_inner_h);
                 let sidebar = render_reading_rail_sidebar(
                     &model,
                     rail_w as f32,
+                    rail_inner_h,
                     single_scroll,
                     &track_height_state,
                     &palette,
@@ -442,10 +536,9 @@ impl RenderOnce for ResponsiveReadingRailRegion {
                     .into_any_element()
             }
             (true, Some(model), ReadingRailLayoutMode::AutoCollapsed) => {
-                let popover_max_h = (viewport_h - 110.0).clamp(240.0, 560.0);
                 let narrow_bar = render_narrow_reading_bar(
                     &model,
-                    popover_max_h,
+                    viewport_h,
                     &track_height_state,
                     &palette,
                 );
@@ -477,6 +570,9 @@ impl RenderOnce for ResponsiveReadingRailRegion {
 
         let bounds_state_for_paint = measured_bounds.clone();
         let workspace_bounds_cell = self.measured_detail_bounds.clone();
+        let track_bounds_for_paint = track_bounds_cell_for_resize;
+        let track_h_state_for_resize = track_height_state.clone();
+        let weak_cancel_for_resize = weak_view_for_resize;
         div()
             .flex_1()
             .w_full()
@@ -493,8 +589,21 @@ impl RenderOnce for ResponsiveReadingRailRegion {
                                 > 1.5
                     });
                     if changed {
+                        if let Some(cell) = &track_bounds_for_paint {
+                            cell.set(None);
+                        }
                         let state = bounds_state_for_paint.clone();
+                        let track_state = track_h_state_for_resize.clone();
+                        let weak_cancel = weak_cancel_for_resize.clone();
                         app.defer(move |cx| {
+                            if let Some(weak) = &weak_cancel {
+                                let _ = weak.update(cx, |view, cx| {
+                                    view.cancel_timeline_scrub(cx);
+                                });
+                            }
+                            track_state.update(cx, |slot, _| {
+                                *slot = None;
+                            });
                             state.update(cx, |slot, cx| {
                                 let still_changed = slot.is_none_or(|prev| {
                                     (f32::from(prev.size.width) - f32::from(new_bounds.size.width))
@@ -550,6 +659,27 @@ impl WorkspaceView {
         };
 
         let is_topic_tab = matches!(self.active_tab, None | Some(WorkspaceTabKind::Topic(_)));
+        let active_tab_info = if is_topic_tab {
+            self.active_tab.as_ref().and_then(|kind| {
+                self.open_tabs
+                    .iter()
+                    .find(|t| &t.kind == kind)
+                    .map(|t| (t.title.clone(), t.load_state.clone()))
+            })
+        } else {
+            None
+        };
+        let active_topic_title_hint = active_tab_info
+            .as_ref()
+            .map(|(title, _)| title.clone())
+            .filter(|t| !t.trim().is_empty());
+        let active_tab_load_state = active_tab_info.map(|(_, state)| state);
+        let active_topic_is_loading = self.detail_loading
+            || matches!(active_tab_load_state, Some(TopicTabLoadState::Loading { .. }));
+        let active_topic_error = match active_tab_load_state {
+            Some(TopicTabLoadState::Failed(err)) => Some(err),
+            _ => None,
+        };
         let remaining_count = if is_topic_tab {
             self.detail
                 .as_ref()
@@ -628,7 +758,7 @@ impl WorkspaceView {
             .min_h_0()
             .overflow_hidden()
             .bg(palette.background)
-            .when(self.focus_reading_mode && self.detail.is_some() && is_topic_tab, |col| {
+            .when(self.focus_reading_mode && is_topic_tab, |col| {
                 col.child(self.render_focus_reading_bar(&palette, cx))
             })
             .when(!self.focus_reading_mode && !self.open_tabs.is_empty(), |col| {
@@ -653,7 +783,7 @@ impl WorkspaceView {
                     } else {
                         0.0
                     };
-                    let focus_only = self.focus_reading_mode && self.detail.is_some();
+                    let focus_only = self.focus_reading_mode;
                     let est_detail_w = if focus_only {
                         (self.last_viewport_width - ai_w).max(320.0)
                     } else {
@@ -673,7 +803,7 @@ impl WorkspaceView {
                             })
                     };
 
-                    let rail_model = if rail_feature_enabled && !self.detail_loading {
+                    let rail_model = if rail_feature_enabled && !active_topic_is_loading {
                         self.detail.as_ref().map(|active| {
                             self.build_reading_rail_model(
                                 active,
@@ -700,17 +830,40 @@ impl WorkspaceView {
                                 .min_w_0()
                                 .min_h_0()
                                 .overflow_hidden()
-                                .child(if self.detail_loading {
+                                .child(if active_topic_is_loading {
                                     v_flex()
                                         .size_full()
                                         .items_center()
                                         .justify_center()
-                                        .gap_2()
+                                        .gap_2p5()
+                                        .px_6()
                                         .text_size(px(14.5))
                                         .text_color(palette.text_muted)
-                                        .child(Icon::new(IconName::LoaderCircle))
-                                        .child("正在拉取话题正文与楼层...")
+                                        .child(
+                                            Icon::new(IconName::LoaderCircle)
+                                                .size(px(22.))
+                                                .text_color(palette.accent),
+                                        )
+                                        .when_some(active_topic_title_hint.clone(), |col, title| {
+                                            col.child(
+                                                div()
+                                                    .max_w(px(520.))
+                                                    .truncate()
+                                                    .text_size(px(14.))
+                                                    .font_medium()
+                                                    .text_color(palette.text_secondary)
+                                                    .child(title),
+                                            )
+                                        })
+                                        .child("正在加载话题正文与楼层...")
                                         .into_any_element()
+                                } else if let Some(err_state) = active_topic_error {
+                                    self.render_topic_error_state(
+                                        &err_state,
+                                        active_topic_title_hint.as_deref(),
+                                        &palette,
+                                        cx,
+                                    )
                                 } else if let Some(active) = &self.detail {
                                     let detail = &active.data;
                                     let total_stream = detail
@@ -1056,6 +1209,169 @@ impl WorkspaceView {
             .into_any_element()
     }
 
+    fn render_topic_error_state(
+        &self,
+        err_state: &TopicTabErrorState,
+        topic_title_hint: Option<&str>,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let icon_color = match err_state.kind {
+            TopicFailureKind::CfChallenge | TopicFailureKind::RateLimited => palette.warning,
+            TopicFailureKind::Unauthorized => palette.accent,
+            TopicFailureKind::NotFound | TopicFailureKind::Forbidden => palette.error,
+            TopicFailureKind::Network | TopicFailureKind::Other => palette.text_muted,
+        };
+        let show_root_fallback = err_state.scope != TopicFailureScope::TopicRoot
+            && matches!(
+                err_state.kind,
+                TopicFailureKind::NotFound | TopicFailureKind::Forbidden
+            );
+        let active_tab_for_close = self.active_tab.clone();
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .px_6()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(500.))
+                    .p_6()
+                    .gap_3()
+                    .items_center()
+                    .rounded(px(12.))
+                    .bg(palette.surface1)
+                    .border_1()
+                    .border_color(palette.border)
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .size(px(28.))
+                            .text_color(icon_color),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(16.))
+                                    .font_semibold()
+                                    .text_color(palette.text_primary)
+                                    .child(err_state.title.clone()),
+                            )
+                            .when_some(err_state.status_code, |row, code| {
+                                row.child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.))
+                                        .rounded(px(5.))
+                                        .bg(palette.surface2)
+                                        .border_1()
+                                        .border_color(palette.border)
+                                        .text_size(px(11.5))
+                                        .text_color(palette.text_muted)
+                                        .child(format!("HTTP {code}")),
+                                )
+                            }),
+                    )
+                    .when_some(topic_title_hint, |col, title| {
+                        col.child(
+                            div()
+                                .max_w_full()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .text_color(palette.text_muted)
+                                .child(format!("目标话题：{title}")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(440.))
+                            .text_center()
+                            .text_size(px(13.5))
+                            .line_height(px(20.))
+                            .text_color(palette.text_secondary)
+                            .child(err_state.message.clone()),
+                    )
+                    .child(
+                        h_flex()
+                            .pt_1()
+                            .flex_wrap()
+                            .justify_center()
+                            .gap_2()
+                            .child(
+                                Button::new("topic-error-retry-btn")
+                                    .primary()
+                                    .small()
+                                    .label("重试")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.retry_active_topic_tab_load(false, cx);
+                                    })),
+                            )
+                            .when(show_root_fallback, |row| {
+                                row.child(
+                                    Button::new("topic-error-root-btn")
+                                        .ghost()
+                                        .small()
+                                        .label("查看话题首楼")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.retry_active_topic_tab_load(true, cx);
+                                        })),
+                                )
+                            })
+                            .when(err_state.kind == TopicFailureKind::CfChallenge, |row| {
+                                row.child(
+                                    Button::new("topic-error-cf-btn")
+                                        .ghost()
+                                        .small()
+                                        .disabled(self.auth_in_flight)
+                                        .label("打开 WebView2 过盾")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.trigger_cf_shield_click(cx);
+                                        })),
+                                )
+                            })
+                            .when(self.can_navigate_back(), |row| {
+                                row.child(
+                                    Button::new("topic-error-back-btn")
+                                        .ghost()
+                                        .small()
+                                        .label("返回上一页")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            let _ = view.navigate_back(cx);
+                                        })),
+                                )
+                            })
+                            .when_some(active_tab_for_close, |row, tab_kind| {
+                                row.child(
+                                    Button::new("topic-error-close-btn")
+                                        .ghost()
+                                        .small()
+                                        .label("关闭标签页")
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.close_workspace_tab(tab_kind.clone(), cx);
+                                        })),
+                                )
+                            })
+                            .when(self.focus_reading_mode, |row| {
+                                row.child(
+                                    Button::new("topic-error-exit-focus-btn")
+                                        .ghost()
+                                        .small()
+                                        .label("退出纯净阅读")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.toggle_focus_reading_mode(cx);
+                                        })),
+                                )
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_workspace_tabs_bar(
         &self,
         palette: &ClaudePalette,
@@ -1086,9 +1402,17 @@ impl WorkspaceView {
                         let active = self.active_tab.as_ref() == Some(&tab.kind);
                         let is_topic = matches!(tab.kind, WorkspaceTabKind::Topic(_));
                         let is_pinned = tab.pinned;
+                        let is_topic_loading =
+                            is_topic && matches!(tab.load_state, TopicTabLoadState::Loading { .. });
+                        let is_topic_failed =
+                            is_topic && matches!(tab.load_state, TopicTabLoadState::Failed(_));
                         let type_icon: Icon = match &tab.kind {
                             WorkspaceTabKind::Topic(_) => {
-                                if is_pinned {
+                                if is_topic_loading {
+                                    Icon::new(IconName::LoaderCircle).size(px(12.5))
+                                } else if is_topic_failed {
+                                    Icon::new(IconName::TriangleAlert).size(px(12.5))
+                                } else if is_pinned {
                                     Icon::new(LucideIcon::Pin).size(px(12.5))
                                 } else {
                                     Icon::new(LucideIcon::FileText).size(px(12.5))
@@ -1158,7 +1482,9 @@ impl WorkspaceView {
                                     view.switch_workspace_tab(kind_switch.clone(), cx);
                                 }
                             }))
-                            .child(type_icon.text_color(if is_pinned || active {
+                            .child(type_icon.text_color(if is_topic_failed {
+                                palette.error
+                            } else if is_topic_loading || is_pinned || active {
                                 palette.accent
                             } else {
                                 palette.text_muted
@@ -3172,9 +3498,16 @@ impl WorkspaceView {
                     .text_size(px(body_font_px))
                     .line_height(px(body_font_px * 1.65))
                     .selectable(true)
-                    .on_link_click(move |url, _event, _window, cx| {
-                        tracing::debug!(current_topic_id, url = %url, "点击楼层正文链接");
-                        Self::handle_post_link_click_with_images(url.as_ref(), &imgs, &weak, cx);
+                    .on_link_click(move |url, event, _window, cx| {
+                        let mode = classify_post_link_click(event);
+                        tracing::debug!(current_topic_id, url = %url, ?mode, "点击楼层正文链接");
+                        Self::handle_post_link_click_with_images_and_mode(
+                            url.as_ref(),
+                            &imgs,
+                            &weak,
+                            mode,
+                            cx,
+                        );
                     })
                     .into_any_element()
                 }
@@ -3814,11 +4147,13 @@ impl WorkspaceView {
                             .text_size(px(font_px))
                             .line_height(px((font_px * 1.55).max(20.)))
                             .selectable(true)
-                            .on_link_click(move |url, _event, _window, cx| {
-                                Self::handle_post_link_click_with_images(
+                            .on_link_click(move |url, event, _window, cx| {
+                                let mode = classify_post_link_click(event);
+                                Self::handle_post_link_click_with_images_and_mode(
                                     url.as_ref(),
                                     &imgs,
                                     &weak,
+                                    mode,
                                     cx,
                                 );
                             }),
@@ -3956,8 +4291,15 @@ impl WorkspaceView {
                 .text_size(px(font_px))
                 .line_height(px((font_px * 1.6).max(21.)))
                 .selectable(true)
-                .on_link_click(move |url, _event, _window, cx| {
-                    Self::handle_post_link_click_with_images(url.as_ref(), &imgs, &weak_link, cx);
+                .on_link_click(move |url, event, _window, cx| {
+                    let mode = classify_post_link_click(event);
+                    Self::handle_post_link_click_with_images_and_mode(
+                        url.as_ref(),
+                        &imgs,
+                        &weak_link,
+                        mode,
+                        cx,
+                    );
                 }),
             )
             .into_any_element()
@@ -4464,6 +4806,9 @@ impl WorkspaceView {
                             let imgs = post_images.to_vec();
                             let tid_opt = quote.topic_id;
                             let pno_opt = quote.post_number;
+                            let weak_title_mid = weak_title.clone();
+                            let href_opt_mid = href_opt.clone();
+                            let imgs_mid = imgs.clone();
                             let title_id = format!("{scope_prefix}-qt-title");
                             row.child(
                                 div()
@@ -4476,7 +4821,25 @@ impl WorkspaceView {
                                     .text_color(palette.accent)
                                     .cursor_pointer()
                                     .hover(|s| s.underline())
-                                    .tooltip(build_text_tooltip("点击跳转至被引用话题/楼层"))
+                                    .tooltip(build_text_tooltip("点击跳转（中键后台新标签打开）"))
+                                    .on_mouse_down(MouseButton::Middle, move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(href) = &href_opt_mid {
+                                            Self::handle_post_link_click_with_images_and_mode(
+                                                href,
+                                                &imgs_mid,
+                                                &weak_title_mid,
+                                                PostLinkClickMode::MiddleBackground,
+                                                cx,
+                                            );
+                                        } else if let Some(tid) = tid_opt {
+                                            let _ = weak_title_mid.update(cx, |view, cx| {
+                                                view.open_topic_silently_in_background_tab(
+                                                    tid, pno_opt, cx,
+                                                );
+                                            });
+                                        }
+                                    })
                                     .on_click(move |_, _, cx| {
                                         if let Some(href) = &href_opt {
                                             Self::handle_post_link_click_with_images(
@@ -4526,6 +4889,7 @@ impl WorkspaceView {
                                 && (quote.topic_id.is_some() || quote.post_number.is_some()),
                             |row| {
                                 let weak_jump = weak_view.clone();
+                                let weak_jump_mid = weak_view.clone();
                                 let tid_opt = quote.topic_id;
                                 let pno_opt = quote.post_number;
                                 let label = match pno_opt {
@@ -4548,7 +4912,18 @@ impl WorkspaceView {
                                         .hover(|s| {
                                             s.bg(palette.surface2).text_color(palette.accent)
                                         })
-                                        .tooltip(build_text_tooltip("查看或跳转至被引用楼层"))
+                                        .tooltip(build_text_tooltip("查看或跳转至被引用楼层（中键后台新标签打开）"))
+                                        .on_mouse_down(MouseButton::Middle, move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            let _ = weak_jump_mid.update(cx, |view, cx| {
+                                                let target_tid = tid_opt.unwrap_or(current_topic_id);
+                                                if target_tid > 0 {
+                                                    view.open_topic_silently_in_background_tab(
+                                                        target_tid, pno_opt, cx,
+                                                    );
+                                                }
+                                            });
+                                        })
                                         .on_click(move |_, _, cx| {
                                             let _ = weak_jump.update(cx, |view, cx| {
                                                 let target_tid = tid_opt.unwrap_or(current_topic_id);
@@ -4591,21 +4966,29 @@ impl WorkspaceView {
                     .line_height(px((quote_font * 1.55).max(20.)))
                     .text_color(palette.text_secondary)
                     .selectable(true)
-                    .on_link_click(move |url, _event, _window, cx| {
-                        Self::handle_post_link_click_with_images(url.as_ref(), &imgs, &weak, cx);
+                    .on_link_click(move |url, event, _window, cx| {
+                        let mode = classify_post_link_click(event);
+                        Self::handle_post_link_click_with_images_and_mode(
+                            url.as_ref(),
+                            &imgs,
+                            &weak,
+                            mode,
+                            cx,
+                        );
                     }),
                 )
             })
             .into_any_element()
     }
 
-    /// 处理正文内超链接：优先跳转站内话题，其次命中本楼或常见图片直链打开原生灯箱，其余走外部链接。
-    pub(crate) fn handle_post_link_click(
+    /// 按点击方式分发正文超链接（主要供给编辑预览区的左/中/右键区分）。
+    pub(crate) fn handle_post_link_click_with_mode(
         raw_url: &str,
         weak_view: &WeakEntity<Self>,
+        mode: PostLinkClickMode,
         cx: &mut App,
     ) {
-        Self::handle_post_link_click_with_images(raw_url, &[], weak_view, cx);
+        Self::handle_post_link_click_with_images_and_mode(raw_url, &[], weak_view, mode, cx);
     }
 
     /// 处理楼层正文超链接，支持将图片链接直接分发给原生放大灯箱。
@@ -4615,6 +4998,44 @@ impl WorkspaceView {
         weak_view: &WeakEntity<Self>,
         cx: &mut App,
     ) {
+        Self::handle_post_link_click_with_images_and_mode(
+            raw_url,
+            post_images,
+            weak_view,
+            PostLinkClickMode::Primary,
+            cx,
+        );
+    }
+
+    /// 按点击方式（左键前台 / 中键静默后台 / 右键忽略）分发帖子内超链接。
+    pub(crate) fn handle_post_link_click_with_images_and_mode(
+        raw_url: &str,
+        post_images: &[PostImage],
+        weak_view: &WeakEntity<Self>,
+        mode: PostLinkClickMode,
+        cx: &mut App,
+    ) {
+        match mode {
+            PostLinkClickMode::Ignore => return,
+            PostLinkClickMode::MiddleBackground => {
+                let origin = weak_view
+                    .read_with(cx, |v, _| v.site_origin())
+                    .unwrap_or(SITE_ORIGIN);
+                if let Some((target_topic_id, target_post_number)) =
+                    extract_internal_topic_id(raw_url, origin)
+                {
+                    let _ = weak_view.update(cx, |view, cx| {
+                        view.open_topic_silently_in_background_tab(
+                            target_topic_id,
+                            target_post_number,
+                            cx,
+                        );
+                    });
+                }
+                return;
+            }
+            PostLinkClickMode::Primary => {}
+        }
         let (origin, site_name) = weak_view
             .read_with(cx, |v, _| (v.site_origin(), v.active_site_name()))
             .unwrap_or((SITE_ORIGIN, "LINUX DO"));
@@ -4657,6 +5078,7 @@ impl WorkspaceView {
 fn render_reading_rail_sidebar(
     model: &ReadingRailPanelModel,
     rail_width: f32,
+    rail_inner_h: f32,
     single_scroll: bool,
     track_height_state: &Entity<Option<f32>>,
     palette: &ClaudePalette,
@@ -4674,10 +5096,13 @@ fn render_reading_rail_sidebar(
         .py_3()
         .child(render_reading_rail_panel_body(
             model,
-            single_scroll,
-            false,
+            ReadingRailPanelOptions {
+                panel_avail_h: rail_inner_h,
+                single_scroll,
+                is_popover: false,
+                state_track_h: *track_height_state.read(cx),
+            },
             None,
-            *track_height_state.read(cx),
             track_height_state,
             palette,
         ))
@@ -4686,14 +5111,23 @@ fn render_reading_rail_sidebar(
 
 fn render_narrow_reading_bar(
     model: &ReadingRailPanelModel,
-    popover_max_h: f32,
+    viewport_h: f32,
     track_height_state: &Entity<Option<f32>>,
     palette: &ClaudePalette,
 ) -> AnyElement {
     let palette_copy = *palette;
     let model_for_popover = model.clone();
     let track_state_for_popover = track_height_state.clone();
-    let pop_single_scroll = should_use_single_scroll_reading_rail(popover_max_h);
+    let popover_max_h = (viewport_h - 110.0).clamp(240.0, 560.0);
+    let popover_h = compute_narrow_popover_height(
+        viewport_h,
+        model.rail_toc_tab,
+        model.total_stream,
+        model.toc_items.len(),
+    );
+    let pop_inner_h = (popover_h - 20.0).max(200.0);
+    let pop_single_scroll = should_use_single_scroll_reading_rail(pop_inner_h);
+    let use_fixed_popover_h = pop_single_scroll || model.rail_toc_tab;
     let weak_top = model.weak_view.clone();
     let weak_bottom = model.weak_view.clone();
     let weak_op = model.weak_view.clone();
@@ -4804,7 +5238,9 @@ fn render_narrow_reading_bar(
                         .rounded(px(12.))
                         .p_2p5()
                         .w(px(272.))
-                        .h(px(popover_max_h))
+                        .when(use_fixed_popover_h, |pop| {
+                            pop.h(px(if pop_single_scroll { popover_max_h } else { popover_h }))
+                        })
                         .max_h(px(popover_max_h))
                         .trigger(
                             Button::new("narrow-rail-popover-btn")
@@ -4825,10 +5261,13 @@ fn render_narrow_reading_bar(
                             });
                             render_reading_rail_panel_body(
                                 &model_for_popover,
-                                pop_single_scroll,
-                                true,
+                                ReadingRailPanelOptions {
+                                    panel_avail_h: pop_inner_h,
+                                    single_scroll: pop_single_scroll,
+                                    is_popover: true,
+                                    state_track_h,
+                                },
                                 Some(dismiss_fn),
-                                state_track_h,
                                 &track_state_for_popover,
                                 &palette_copy,
                             )
@@ -4838,15 +5277,27 @@ fn render_narrow_reading_bar(
         .into_any_element()
 }
 
-fn render_reading_rail_panel_body(
-    model: &ReadingRailPanelModel,
+#[derive(Clone, Copy)]
+struct ReadingRailPanelOptions {
+    panel_avail_h: f32,
     single_scroll: bool,
     is_popover: bool,
-    on_dismiss_popover: Option<PopoverDismissFn>,
     state_track_h: Option<f32>,
+}
+
+fn render_reading_rail_panel_body(
+    model: &ReadingRailPanelModel,
+    opts: ReadingRailPanelOptions,
+    on_dismiss_popover: Option<PopoverDismissFn>,
     track_height_state: &Entity<Option<f32>>,
     palette: &ClaudePalette,
 ) -> AnyElement {
+    let ReadingRailPanelOptions {
+        panel_avail_h,
+        single_scroll,
+        is_popover,
+        state_track_h,
+    } = opts;
     let weak_tab_progress = model.weak_view.clone();
     let weak_tab_toc = model.weak_view.clone();
     let weak_collapse = model.weak_view.clone();
@@ -4951,14 +5402,21 @@ fn render_reading_rail_panel_body(
         });
 
     let center_content: AnyElement = if !model.rail_toc_tab {
+        let track_h = if single_scroll {
+            TIMELINE_MIN_TRACK_HEIGHT
+        } else {
+            compute_timeline_track_height(panel_avail_h, model.total_stream)
+        };
         let measured_track_h = model
             .timeline_track_bounds
             .get()
             .map(|b| f32::from(b.size.height))
-            .filter(|&h| h >= TIMELINE_THUMB_HEIGHT + 4.0);
+            .filter(|&h| h >= TIMELINE_THUMB_HEIGHT + 4.0 && (h - track_h).abs() <= 4.0);
         let active_track_h = measured_track_h
-            .or(state_track_h)
-            .unwrap_or(124.0);
+            .or_else(|| {
+                state_track_h.filter(|&h| h >= TIMELINE_THUMB_HEIGHT + 4.0 && (h - track_h).abs() <= 4.0)
+            })
+            .unwrap_or(track_h);
         let thumb_top = compute_timeline_thumb_top(
             active_track_h,
             TIMELINE_THUMB_HEIGHT,
@@ -4968,13 +5426,12 @@ fn render_reading_rail_panel_body(
         let track_h_state_for_paint = track_height_state.clone();
         let weak_scrub = model.weak_view.clone();
         let weak_jump = model.weak_view.clone();
+        let scrub_start_ratio = model.effective_ratio;
 
         let track_row = h_flex()
             .w_full()
-            .when(!single_scroll, |el| {
-                el.flex_1().min_h(px(TIMELINE_MIN_TRACK_HEIGHT))
-            })
-            .when(single_scroll, |el| el.h(px(128.)))
+            .h(px(track_h))
+            .flex_shrink_0()
             .items_stretch()
             .gap_2p5()
             .on_children_prepainted(move |children_bounds, _, app| {
@@ -5010,7 +5467,7 @@ fn render_reading_rail_panel_body(
                         cx.stop_propagation();
                         let y = f32::from(ev.position.y);
                         let _ = weak_scrub.update(cx, |view, cx| {
-                            view.begin_timeline_scrub(y, cx);
+                            view.begin_timeline_scrub(y, scrub_start_ratio, cx);
                         });
                     })
                     .on_mouse_up(MouseButton::Left, {
@@ -5102,7 +5559,6 @@ fn render_reading_rail_panel_body(
 
         v_flex()
             .w_full()
-            .when(!single_scroll, |el| el.flex_1().min_h_0())
             .gap_2()
             .child(track_row)
             .child(
@@ -5218,7 +5674,7 @@ fn render_reading_rail_panel_body(
 
     let center_card = v_flex()
         .w_full()
-        .when(!single_scroll, |el| el.flex_1().min_h_0())
+        .when(!single_scroll && model.rail_toc_tab, |el| el.flex_1().min_h_0())
         .p_2p5()
         .gap_2()
         .rounded(px(10.))
@@ -5567,8 +6023,7 @@ fn render_reading_rail_panel_body(
     } else {
         v_flex()
             .w_full()
-            .flex_1()
-            .min_h_0()
+            .when(model.rail_toc_tab, |el| el.flex_1().min_h_0())
             .gap_2p5()
             .child(header_bar)
             .child(center_card)
@@ -6007,12 +6462,29 @@ mod tests {
             ReadingRailLayoutMode::AutoCollapsed
         );
 
-        assert!(should_use_single_scroll_reading_rail(420.0));
+        assert!(should_use_single_scroll_reading_rail(500.0));
         assert!(!should_use_single_scroll_reading_rail(560.0));
 
         assert!((compute_timeline_thumb_top(324.0, 24.0, 0.0) - 0.0).abs() < 0.01);
         assert!((compute_timeline_thumb_top(324.0, 24.0, 0.5) - 150.0).abs() < 0.01);
         assert!((compute_timeline_thumb_top(324.0, 24.0, 1.0) - 300.0).abs() < 0.01);
+
+        // 验证长视口下轨道高度按楼层数阶梯封顶且短帖严格收紧为 112px
+        assert!((compute_timeline_track_height(900.0, 1) - 112.0).abs() < 0.01);
+        assert!((compute_timeline_track_height(900.0, 2) - 112.0).abs() < 0.01);
+        assert!((compute_timeline_track_height(900.0, 8) - 168.0).abs() < 0.01);
+        assert!((compute_timeline_track_height(900.0, 32) - 220.0).abs() < 0.01);
+        assert!((compute_timeline_track_height(900.0, 200) - 272.0).abs() < 0.01);
+        assert!((compute_timeline_track_height(500.0, 200) - 112.0).abs() < 0.01);
+
+        // 验证窄窗浮层高度契约
+        let pop_prog_h = compute_narrow_popover_height(900.0, false, 1, 0);
+        assert!((520.0..=560.0).contains(&pop_prog_h));
+        let pop_toc_small = compute_narrow_popover_height(900.0, true, 10, 1);
+        assert!((526.0..=560.0).contains(&pop_toc_small));
+        let pop_short_h = compute_narrow_popover_height(460.0, false, 10, 0);
+        assert!(pop_short_h <= 350.0);
+        assert!(should_use_single_scroll_reading_rail(pop_short_h - 20.0));
     }
 
     #[test]
@@ -6112,5 +6584,25 @@ mod tests {
             assert_ne!(self_c.2, palette.background);
             assert_ne!(op_c.2, self_c.2);
         }
+    }
+
+    #[test]
+    fn post_link_click_mode_classifies_primary_middle_and_ignores_secondary() {
+        assert_eq!(
+            super::classify_post_link_button_flags(false, false),
+            super::PostLinkClickMode::Primary
+        );
+        assert_eq!(
+            super::classify_post_link_button_flags(true, false),
+            super::PostLinkClickMode::MiddleBackground
+        );
+        assert_eq!(
+            super::classify_post_link_button_flags(true, true),
+            super::PostLinkClickMode::MiddleBackground
+        );
+        assert_eq!(
+            super::classify_post_link_button_flags(false, true),
+            super::PostLinkClickMode::Ignore
+        );
     }
 }

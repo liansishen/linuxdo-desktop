@@ -129,16 +129,17 @@ mod win_impl {
                 },
                 WindowsAndMessaging::{
                     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-                    DestroyWindow, DispatchMessageW, EnumWindows, GWLP_USERDATA, GetClassNameW,
-                    GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId,
-                    HICON, IDI_APPLICATION, IMAGE_ICON, IsIconic, IsWindow, IsWindowVisible,
-                    LR_DEFAULTCOLOR, LoadIconW, LoadImageW, MF_SEPARATOR, MF_STRING,
-                    MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+                    DestroyWindow, DispatchMessageW, EnumWindows, GW_OWNER, GWL_EXSTYLE,
+                    GWLP_USERDATA, GetClassNameW, GetCursorPos, GetMessageW, GetWindow,
+                    GetWindowLongPtrW, GetWindowLongW, GetWindowThreadProcessId, HICON,
+                    IDI_APPLICATION, IMAGE_ICON, IsIconic, IsWindow, IsWindowVisible,
+                    LR_DEFAULTCOLOR, LoadIconW, LoadImageW, MF_SEPARATOR, MF_STRING, MSG,
+                    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
                     SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, SetWindowLongPtrW,
                     ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
                     TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
                     WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP,
-                    WNDCLASSW, WS_OVERLAPPEDWINDOW,
+                    WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
                 },
             },
         },
@@ -408,7 +409,17 @@ mod win_impl {
 
     struct EnumMainWinCtx {
         pid: u32,
-        found: Option<isize>,
+        visible_found: Option<isize>,
+        hidden_found: Option<isize>,
+    }
+
+    unsafe fn is_current_process_window(hwnd: HWND) -> bool {
+        if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+            return false;
+        }
+        let mut owner_pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner_pid)) };
+        owner_pid != 0 && owner_pid == unsafe { GetCurrentProcessId() }
     }
 
     unsafe extern "system" fn enum_main_win_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -426,9 +437,23 @@ mod win_impl {
                 return BOOL(1);
             }
         }
+        // 跳过带所有者或 WS_EX_TOOLWINDOW 的辅助窗口（例如 WebView2 子弹窗），防止托盘隐藏后误命中
+        if unsafe { GetWindow(hwnd, GW_OWNER) }
+            .ok()
+            .is_some_and(|owner| !owner.is_invalid())
+        {
+            return BOOL(1);
+        }
+        let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+            return BOOL(1);
+        }
         if unsafe { IsWindowVisible(hwnd) }.as_bool() {
-            ctx.found = Some(hwnd.0 as isize);
+            ctx.visible_found = Some(hwnd.0 as isize);
             return BOOL(0);
+        }
+        if ctx.hidden_found.is_none() {
+            ctx.hidden_found = Some(hwnd.0 as isize);
         }
         BOOL(1)
     }
@@ -436,17 +461,18 @@ mod win_impl {
     pub(super) fn find_main_window_hwnd() -> Option<isize> {
         let mut ctx = EnumMainWinCtx {
             pid: unsafe { GetCurrentProcessId() },
-            found: None,
+            visible_found: None,
+            hidden_found: None,
         };
         let ptr = (&mut ctx as *mut EnumMainWinCtx) as isize;
         let _ = unsafe { EnumWindows(Some(enum_main_win_proc), LPARAM(ptr)) };
-        ctx.found
+        ctx.visible_found.or(ctx.hidden_found)
     }
 
     pub(super) fn hide_window(raw_hwnd: isize) {
         let hwnd = HWND(raw_hwnd as *mut c_void);
         unsafe {
-            if IsWindow(Some(hwnd)).as_bool() {
+            if is_current_process_window(hwnd) {
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
         }
@@ -455,7 +481,7 @@ mod win_impl {
     pub(super) fn show_and_restore_window(raw_hwnd: isize) {
         let hwnd = HWND(raw_hwnd as *mut c_void);
         unsafe {
-            if IsWindow(Some(hwnd)).as_bool() {
+            if is_current_process_window(hwnd) {
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 if IsIconic(hwnd).as_bool() {
                     let _ = ShowWindow(hwnd, SW_RESTORE);

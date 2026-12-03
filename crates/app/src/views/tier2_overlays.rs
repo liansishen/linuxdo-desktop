@@ -408,10 +408,7 @@ impl WorkspaceView {
         if uname.is_empty() {
             return;
         }
-        let cached = self
-            .user_card_cache
-            .get(&uname.to_ascii_lowercase())
-            .cloned();
+        let cached = self.get_cached_user_card(&uname.to_ascii_lowercase());
         self.user_card_req_seq = self.user_card_req_seq.wrapping_add(1).max(1);
         let req_gen = self.user_card_req_seq;
 
@@ -439,8 +436,7 @@ impl WorkspaceView {
                     return;
                 }
                 if let Ok(ref info) = res {
-                    view.user_card_cache
-                        .insert(info.username.to_ascii_lowercase(), info.clone());
+                    view.insert_cached_user_card(info.clone());
                 }
                 let Some(card_state) = view.user_card_overlay.as_mut() else {
                     return;

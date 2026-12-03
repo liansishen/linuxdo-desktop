@@ -159,6 +159,10 @@ const fn default_media_cache_max_mb() -> u32 {
     300
 }
 
+const fn default_show_titlebar_score_pill() -> bool {
+    true
+}
+
 /// 持久化桌面端偏好设置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -173,6 +177,8 @@ pub struct AppSettings {
     pub font_scale_percent: u16,
     pub body_font_scale_percent: u16,
     pub show_reading_rail: bool,
+    #[serde(default = "default_show_titlebar_score_pill")]
+    pub show_titlebar_score_pill: bool,
     pub minimize_to_tray: bool,
     pub remember_tabs: bool,
     pub compact_card_density: bool,
@@ -249,6 +255,7 @@ impl Default for AppSettings {
             font_scale_percent: 100,
             body_font_scale_percent: 100,
             show_reading_rail: true,
+            show_titlebar_score_pill: true,
             minimize_to_tray: false,
             remember_tabs: true,
             compact_card_density: true,
@@ -657,6 +664,11 @@ mod tests {
         assert_eq!(dirty.mojian_accent, MojianAccent::Indigo);
         assert_eq!(dirty.update_repo, "liansishen/linuxdo-desktop");
         assert_eq!(dirty.update_mirror_prefix, "https://ghfast.top");
+
+        // 校验缺失新字段的历史 JSON 反序列化兼容默认开启顶栏积分胶囊
+        let legacy_json = r#"{"dark_mode":false,"font_scale_percent":100}"#;
+        let legacy_parsed: AppSettings = serde_json::from_str(legacy_json).unwrap();
+        assert!(legacy_parsed.show_titlebar_score_pill);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -24,7 +24,10 @@ use linuxdo_richtext::apply_pangu_spacing;
 use super::components::{format_compact_count, render_round_avatar};
 use crate::{
     theme::{ClaudePalette, resolve_category_color},
-    workspace::{CfVerifyPhase, SettingsCategory, WorkspaceTabKind, WorkspaceView},
+    workspace::{
+        CfVerifyPhase, SettingsCategory, TopicInaccessibleKind, TopicTabLoadState,
+        WorkspaceTabKind, WorkspaceView,
+    },
 };
 
 /// 判定帖子列表卡片是否应展示为“全楼层已读”次要灰色样式。
@@ -673,9 +676,11 @@ impl WorkspaceView {
             .wrapping_mul(10_000)
             .wrapping_add(jump_post.unwrap_or(0) as usize);
         let is_selected = self.selected_topic_id == Some(topic_id);
-        let has_unread = topic.unseen || topic.unread_posts > 0 || topic.new_posts > 0;
+        let inaccessible_kind = self.topic_inaccessible_kind(topic_id);
+        let has_unread = inaccessible_kind.is_none()
+            && (topic.unseen || topic.unread_posts > 0 || topic.new_posts > 0);
         let is_fully_read = is_topic_fully_read(topic);
-        let dim_read = is_fully_read;
+        let dim_read = is_fully_read || inaccessible_kind.is_some();
         let category = self.category_map.get(&topic.category_id);
         let compact_density = self.app_settings.compact_card_density;
 
@@ -688,6 +693,7 @@ impl WorkspaceView {
             is_selected,
             dim_read,
             has_unread,
+            inaccessible_kind,
         )
         .cursor_pointer()
         .when(!is_selected, |el| el.hover(|s| s.bg(palette.surface2)))
@@ -702,6 +708,10 @@ impl WorkspaceView {
             let target_kind = WorkspaceTabKind::Topic(topic_id);
             let is_current_topic = view.selected_topic_id == Some(topic_id)
                 && view.active_tab.as_ref() == Some(&target_kind);
+            let is_inaccessible = view.topic_inaccessible_kind(topic_id).is_some();
+            let tab_is_failed = view.open_tabs.iter().any(|t| {
+                t.kind == target_kind && matches!(t.load_state, TopicTabLoadState::Failed(_))
+            });
             let in_open_tabs = view.open_tabs.iter().any(|t| t.kind == target_kind);
             let cached = view.cached_topic_detail(topic_id);
             let cached_post_range = cached.and_then(|c| {
@@ -725,15 +735,18 @@ impl WorkspaceView {
                 (Some(a), Some(b)) => Some(a.max(b)),
                 (a, b) => a.or(b),
             };
-            if should_switch_to_cached_topic_tab(
-                is_current_topic,
-                in_open_tabs,
-                cached_post_range,
-                live_has_unread,
-                live_posts_count,
-                effective_last_read,
-                jump_post,
-            ) {
+            if !is_inaccessible
+                && !tab_is_failed
+                && should_switch_to_cached_topic_tab(
+                    is_current_topic,
+                    in_open_tabs,
+                    cached_post_range,
+                    live_has_unread,
+                    live_posts_count,
+                    effective_last_read,
+                    jump_post,
+                )
+            {
                 view.switch_workspace_tab(target_kind, cx);
             } else {
                 view.select_topic(topic_id, jump_post, cx);
@@ -761,6 +774,7 @@ pub(crate) fn render_topic_card_visual(
     is_selected: bool,
     dim_read: bool,
     has_unread: bool,
+    inaccessible_kind: Option<TopicInaccessibleKind>,
 ) -> Stateful<Div> {
     let category_name = category
         .map(|c| c.name.clone())
@@ -909,7 +923,28 @@ pub(crate) fn render_topic_card_visual(
                             .child(format!("#{pno}")),
                     )
                 })
-                .when(has_unread, |row| {
+                .when_some(inaccessible_kind, |row, kind| {
+                    let (label, badge_color) = match kind {
+                        TopicInaccessibleKind::DeletedOrNotFound => ("已删/失效", palette.error),
+                        TopicInaccessibleKind::NoPermission => ("无权限", palette.warning),
+                    };
+                    row.child(
+                        div()
+                            .mt(px(2.))
+                            .px_1p5()
+                            .py(px(1.))
+                            .flex_shrink_0()
+                            .rounded(px(4.))
+                            .bg(badge_color.opacity(0.14))
+                            .border_1()
+                            .border_color(badge_color.opacity(0.35))
+                            .text_size(px(11.))
+                            .font_medium()
+                            .text_color(badge_color)
+                            .child(label),
+                    )
+                })
+                .when(has_unread && inaccessible_kind.is_none(), |row| {
                     if topic.unread_posts > 0 {
                         row.child(
                             div()

@@ -12,8 +12,8 @@ use std::time::SystemTime;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-/// 默认内存缓存上限：64 MB。
-pub const DEFAULT_MEM_CACHE_BYTES: usize = 64 * 1024 * 1024;
+/// 默认内存缓存上限：16 MB（解压后像素由上层 GPUI 有界缓存统一管控）。
+pub const DEFAULT_MEM_CACHE_BYTES: usize = 16 * 1024 * 1024;
 /// 默认磁盘缓存上限：300 MB。
 pub const DEFAULT_DISK_CACHE_BYTES: u64 = 300 * 1024 * 1024;
 /// 单条媒体允许缓存的最大字节数：16 MB。

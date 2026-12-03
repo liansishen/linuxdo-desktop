@@ -11,8 +11,8 @@ use gpui_kit::{
         input::{Input, Textarea},
         v_flex,
     },
-    Hsla, Bounds, PathBuilder, Pixels, canvas, div, img, point, prelude::FluentBuilder as _, px,
-    rgb,
+    Hsla, Bounds, PathBuilder, Pixels, SharedString, canvas, div, img, point,
+    prelude::FluentBuilder as _, px, rgb,
 };
 use linuxdo_auth_webview::AuthMode;
 use linuxdo_core::time::format_relative_cn;
@@ -22,11 +22,16 @@ use linuxdo_discourse::{
 };
 
 use super::components::{
-    format_compact_count, render_fa_glyph, render_round_avatar, resolve_fa_icon,
+    build_text_tooltip, format_compact_count, render_fa_glyph, render_round_avatar,
+    resolve_fa_icon,
 };
 use crate::{
     theme::{ClaudePalette, resolve_category_color},
-    workspace::{ProfileTab, WorkspaceView},
+    workspace::{
+        DailyScoreDeltaKind, ProfileTab, WorkspaceView, compute_ldc_unsettled_gain,
+        format_signed_delta, format_signed_delta_compact, format_signed_f64_delta,
+        format_signed_score_full, recent_local_date_strings,
+    },
 };
 
 impl WorkspaceView {
@@ -229,8 +234,68 @@ impl WorkspaceView {
         };
 
         let gamification_score_text = gamification_score
-            .map(|v| format_compact_count(u32::try_from(v.max(0)).unwrap_or(u32::MAX)))
+            .map(format_signed_score_full)
             .unwrap_or_else(|| "—".to_string());
+
+        let self_score_summary = is_self.then(|| self.current_user_score_summary()).flatten();
+        let score_delta_badge = self_score_summary
+            .as_ref()
+            .and_then(|s| s.daily_delta.as_ref())
+            .map(|d| {
+                let color = if d.delta > 0 {
+                    palette.success
+                } else if d.delta < 0 {
+                    palette.error
+                } else {
+                    palette.text_muted
+                };
+                let (badge, tip) = match d.kind {
+                    DailyScoreDeltaKind::SincePreviousRecordedDay { days_gap } => {
+                        if days_gap == 1 {
+                            (
+                                format!("较昨日 {}", format_signed_delta_compact(d.delta)),
+                                format!(
+                                    "对比昨日（{}）：{}",
+                                    d.reference_date.as_deref().unwrap_or("—"),
+                                    format_signed_delta(d.delta)
+                                ),
+                            )
+                        } else {
+                            (
+                                format!("自上次观测 {}", format_signed_delta_compact(d.delta)),
+                                format!(
+                                    "对比上次观测（{}，间隔 {} 天）：{}",
+                                    d.reference_date.as_deref().unwrap_or("—"),
+                                    days_gap,
+                                    format_signed_delta(d.delta)
+                                ),
+                            )
+                        }
+                    }
+                    DailyScoreDeltaKind::SinceTodayFirstObservation => (
+                        format!("自今日首次 {}", format_signed_delta_compact(d.delta)),
+                        format!("对比今日首次观测：{}", format_signed_delta(d.delta)),
+                    ),
+                };
+                (badge, color, tip)
+            });
+
+        let weekly_score_entries = if is_self {
+            self.current_user.as_ref().and_then(|u| {
+                let key = linuxdo_core::local_state::score_history_key_for_uid(u.id);
+                let has_any = self
+                    .local_state
+                    .daily_score_history
+                    .get(&key)
+                    .is_some_and(|list| !list.is_empty());
+                has_any.then(|| {
+                    self.local_state
+                        .recent_daily_score_entries(u.id, &recent_local_date_strings(7))
+                })
+            })
+        } else {
+            None
+        };
 
         let stat_items: [(&'static str, String); 5] = match st.summary.as_ref() {
             Some(sum) => [
@@ -405,29 +470,90 @@ impl WorkspaceView {
                                             .items_center()
                                             .gap_2()
                                             .flex_wrap()
-                                            .children(stat_items.into_iter().map(|(label, val)| {
-                                                v_flex()
-                                                    .min_w(px(90.))
-                                                    .px_2p5()
-                                                    .py_1p5()
-                                                    .rounded(px(9.))
-                                                    .bg(palette.background)
-                                                    .border_1()
-                                                    .border_color(palette.border.opacity(0.65))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(11.))
-                                                            .text_color(palette.text_muted)
-                                                            .child(label),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(14.))
-                                                            .font_semibold()
-                                                            .text_color(palette.text_primary)
-                                                            .child(val),
-                                                    )
-                                            }))
+                                            .children(stat_items.into_iter().enumerate().map(
+                                                |(idx, (label, val))| {
+                                                    let badge_opt = (idx == 0)
+                                                        .then(|| score_delta_badge.clone())
+                                                        .flatten();
+                                                    v_flex()
+                                                        .min_w(px(90.))
+                                                        .px_2p5()
+                                                        .py_1p5()
+                                                        .rounded(px(9.))
+                                                        .bg(palette.background)
+                                                        .border_1()
+                                                        .border_color(palette.border.opacity(0.65))
+                                                        .child(
+                                                            h_flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .gap_1p5()
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(11.))
+                                                                        .text_color(
+                                                                            palette.text_muted,
+                                                                        )
+                                                                        .child(label),
+                                                                )
+                                                                .when_some(
+                                                                    badge_opt,
+                                                                    |row,
+                                                                     (
+                                                                        badge_text,
+                                                                        badge_color,
+                                                                        badge_tip,
+                                                                    )| {
+                                                                        row.child(
+                                                                            div()
+                                                                                .id("profile-score-delta-badge")
+                                                                                .px_1p5()
+                                                                                .rounded_full()
+                                                                                .bg(badge_color
+                                                                                    .opacity(0.12))
+                                                                                .text_size(px(10.5))
+                                                                                .font_semibold()
+                                                                                .text_color(
+                                                                                    badge_color,
+                                                                                )
+                                                                                .tooltip(
+                                                                                    build_text_tooltip(
+                                                                                        badge_tip,
+                                                                                    ),
+                                                                                )
+                                                                                .child(badge_text),
+                                                                        )
+                                                                    },
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(14.))
+                                                                .font_semibold()
+                                                                .text_color(palette.text_primary)
+                                                                .child(val),
+                                                        )
+                                                },
+                                            ))
+                                            .child(
+                                                Button::new("profile-score-leaderboard-btn")
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(IconName::ExternalLink)
+                                                    .label("排行榜")
+                                                    .tooltip("打开社区积分排行榜")
+                                                    .on_click(cx.listener(|view, _, _, cx| {
+                                                        let url = format!(
+                                                            "{}/leaderboard",
+                                                            view.active_site.base_url()
+                                                        );
+                                                        view.open_external_link(
+                                                            &url,
+                                                            "社区积分排行榜",
+                                                            cx,
+                                                        );
+                                                    })),
+                                            )
                                             .child(
                                                 Button::new("profile-center-refresh-all-btn")
                                                     .ghost()
@@ -442,6 +568,117 @@ impl WorkspaceView {
                                             ),
                                     ),
                             )
+                            // 近 7 天社区积分变化条（个人视角且已有本地快照时显示）
+                            .when_some(weekly_score_entries, |col, entries| {
+                                col.child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded(px(9.))
+                                        .bg(palette.background)
+                                        .border_1()
+                                        .border_color(palette.border.opacity(0.65))
+                                        .flex_wrap()
+                                        .child(
+                                            v_flex()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.))
+                                                        .font_semibold()
+                                                        .text_color(palette.text_primary)
+                                                        .child("近 7 天社区积分变化"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .text_color(palette.text_muted)
+                                                        .child("本地观测口径 · 缺样本显示 —"),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .flex_wrap()
+                                                .children(entries.into_iter().map(
+                                                    |(date, delta_opt)| {
+                                                        let short_date = date
+                                                            .get(5..)
+                                                            .unwrap_or(date.as_str())
+                                                            .to_string();
+                                                        let (val_text, val_color, box_bg, tip) =
+                                                            match delta_opt {
+                                                                Some(d) if d > 0 => (
+                                                                    format_signed_delta_compact(d),
+                                                                    palette.success,
+                                                                    palette.success.opacity(0.12),
+                                                                    format!(
+                                                                        "{date}：{}",
+                                                                        format_signed_delta(d)
+                                                                    ),
+                                                                ),
+                                                                Some(d) if d < 0 => (
+                                                                    format_signed_delta_compact(d),
+                                                                    palette.error,
+                                                                    palette.error.opacity(0.12),
+                                                                    format!(
+                                                                        "{date}：{}",
+                                                                        format_signed_delta(d)
+                                                                    ),
+                                                                ),
+                                                                Some(_) => (
+                                                                    "0".to_string(),
+                                                                    palette.text_secondary,
+                                                                    palette.surface2.opacity(0.65),
+                                                                    format!("{date}：0（无变化）"),
+                                                                ),
+                                                                None => (
+                                                                    "—".to_string(),
+                                                                    palette.text_muted,
+                                                                    palette.surface1,
+                                                                    format!(
+                                                                        "{date}：当日无观测或无前期基准"
+                                                                    ),
+                                                                ),
+                                                            };
+                                                        v_flex()
+                                                            .id(SharedString::from(format!(
+                                                                "profile-score-day-{date}"
+                                                            )))
+                                                            .min_w(px(54.))
+                                                            .px_2()
+                                                            .py_1()
+                                                            .items_center()
+                                                            .rounded(px(7.))
+                                                            .bg(box_bg)
+                                                            .border_1()
+                                                            .border_color(
+                                                                palette.border.opacity(0.5),
+                                                            )
+                                                            .tooltip(build_text_tooltip(tip))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(10.5))
+                                                                    .text_color(palette.text_muted)
+                                                                    .child(short_date),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(12.))
+                                                                    .font_semibold()
+                                                                    .text_color(val_color)
+                                                                    .child(val_text),
+                                                            )
+                                                    },
+                                                )),
+                                        ),
+                                )
+                            })
                             // Row 2: 个人视角且仅 Linux.do 站点下的 LD 生态快捷卡栏（LDC / CDK / LD 士多）
                             .when(is_self && self.active_site.supports_ld_ecosystem(), |col| {
                                 col.child(self.render_profile_eco_banner(palette, cx))
@@ -687,6 +924,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let eco = &self.ecosystem_overlay;
+        let verified_ldc = self.verified_ldc_info_for_current_user();
 
         let ldc_card = v_flex()
             .flex_1()
@@ -724,27 +962,38 @@ impl WorkspaceView {
                             .px_1p5()
                             .py(px(1.))
                             .rounded_full()
-                            .bg(if eco.ldc_info.is_some() {
+                            .bg(if verified_ldc.is_some() {
                                 palette.success.opacity(0.15)
                             } else {
                                 palette.surface2
                             })
                             .text_size(px(11.))
-                            .text_color(if eco.ldc_info.is_some() {
+                            .text_color(if verified_ldc.is_some() {
                                 palette.success
                             } else {
                                 palette.text_muted
                             })
                             .child(if eco.ldc_loading {
                                 "读取中"
-                            } else if eco.ldc_info.is_some() {
+                            } else if verified_ldc.is_some() {
                                 "已连接"
                             } else {
                                 "未连接"
                             }),
                     ),
             )
-            .child(if let Some(info) = eco.ldc_info.as_ref() {
+            .child(if let Some(info) = verified_ldc {
+                let extra_line = self
+                    .current_user
+                    .as_ref()
+                    .and_then(|u| u.gamification_score)
+                    .and_then(|score| compute_ldc_unsettled_gain(score, info))
+                    .map(|(cb, diff)| {
+                        format!(
+                            "已结算 {cb:.2} · 未结算 {}",
+                            format_signed_f64_delta(diff)
+                        )
+                    });
                 h_flex()
                     .items_end()
                     .justify_between()
@@ -771,7 +1020,16 @@ impl WorkspaceView {
                                         "信用分 {} · 收 {} / 支 {}",
                                         info.pay_score, info.total_receive, info.total_payment
                                     )),
-                            ),
+                            )
+                            .when_some(extra_line, |col, line| {
+                                col.child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .text_color(palette.text_secondary)
+                                        .child(line),
+                                )
+                            }),
                     )
                     .child(
                         h_flex()

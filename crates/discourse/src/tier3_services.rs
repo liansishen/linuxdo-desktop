@@ -288,13 +288,30 @@ pub fn parse_ai_completion_response(
 /// credit.linux.do (LDC) 账户概况。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LdcAccountInfo {
+    #[serde(default)]
+    pub user_id: Option<u64>,
     pub username: String,
     pub nickname: String,
     pub available_balance: String,
+    #[serde(default)]
+    pub community_balance: Option<String>,
     pub total_receive: String,
     pub total_payment: String,
     pub trust_level: u8,
     pub pay_score: i64,
+}
+
+/// 严格解析 LDC 余额文本为有限浮点数（拒绝空串、NaN/Inf 及超限数值，保留负值与小数）。
+pub fn parse_ldc_balance_f64(raw: Option<&str>) -> Option<f64> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed: f64 = trimmed.parse().ok()?;
+    if !parsed.is_finite() || parsed.abs() > 1e12 {
+        return None;
+    }
+    Some(parsed)
 }
 
 /// cdk.linux.do 用户基础信息。
@@ -523,12 +540,15 @@ pub fn parse_ldc_account_json(raw: &str) -> Result<LdcAccountInfo, DiscourseErro
     let data = unwrap_data_payload(&val)?;
     let obj = data.get("user").unwrap_or(data);
     Ok(LdcAccountInfo {
+        user_id: Some(pick_u64(obj, &["id", "user_id", "userId", "linux_do_id"])).filter(|&id| id > 0),
         username: pick_str(obj, &["username", "user_name"]),
         nickname: pick_str(obj, &["nickname", "name", "nick_name"]),
         available_balance: {
             let s = pick_str(obj, &["available_balance", "availableBalance", "balance"]);
             if s.is_empty() { "0".to_string() } else { s }
         },
+        community_balance: pick_opt_str(obj, &["community_balance", "communityBalance"])
+            .filter(|s| parse_ldc_balance_f64(Some(s)).is_some()),
         total_receive: {
             let s = pick_str(obj, &["total_receive", "totalReceive"]);
             if s.is_empty() { "0".to_string() } else { s }
@@ -901,8 +921,18 @@ impl DiscourseClient {
         url: &str,
         origin: &str,
     ) -> Result<String, DiscourseError> {
+        self.get_ecosystem_json_with_priority(url, origin, RequestPriority::Normal)
+            .await
+    }
+
+    pub(crate) async fn get_ecosystem_json_with_priority(
+        &self,
+        url: &str,
+        origin: &str,
+        priority: RequestPriority,
+    ) -> Result<String, DiscourseError> {
         let permit = self
-            .acquire_scheduler_permit_for_url(url, RequestPriority::Normal)
+            .acquire_scheduler_permit_for_url(url, priority)
             .await?;
         let http = self.clone_main_http_for_tier3();
         let mut builder = self
@@ -1232,15 +1262,25 @@ impl DiscourseClient {
         ))
     }
 
-    /// 读取 `credit.linux.do` (LDC) 个人余额与信用信息。
-    pub async fn fetch_ldc_account_info(&self) -> Result<LdcAccountInfo, DiscourseError> {
+    /// 读取 `credit.linux.do` (LDC) 个人余额与信用信息（允许显式指定请求调度优先级）。
+    pub async fn fetch_ldc_account_info_with_priority(
+        &self,
+        priority: RequestPriority,
+    ) -> Result<LdcAccountInfo, DiscourseError> {
         let text = self
-            .get_ecosystem_json_with_session(
+            .get_ecosystem_json_with_priority(
                 "https://credit.linux.do/api/v1/oauth/user-info",
                 "https://credit.linux.do",
+                priority,
             )
             .await?;
         parse_ldc_account_json(&text)
+    }
+
+    /// 读取 `credit.linux.do` (LDC) 个人余额与信用信息。
+    pub async fn fetch_ldc_account_info(&self) -> Result<LdcAccountInfo, DiscourseError> {
+        self.fetch_ldc_account_info_with_priority(RequestPriority::Normal)
+            .await
     }
 
     /// 读取 `cdk.linux.do` 当前登录用户信息。
@@ -1615,5 +1655,59 @@ mod tests {
             assert!((450..=850).contains(&d));
         }
         assert_eq!(eco_oauth_human_delay_ms(500, 400), 500);
+    }
+
+    #[test]
+    fn parses_ldc_account_community_balance_user_id_and_rejects_bad_values() {
+        let with_num = r#"{
+            "data": {
+                "id": 98765,
+                "username": "alice",
+                "nickname": "Alice",
+                "available_balance": "500.00",
+                "communityBalance": 1200.45,
+                "total_receive": "600",
+                "total_payment": "100",
+                "trust_level": 3,
+                "pay_score": 880
+            }
+        }"#;
+        let a = parse_ldc_account_json(with_num).unwrap();
+        assert_eq!(a.user_id, Some(98765));
+        assert_eq!(a.available_balance, "500.00");
+        assert_eq!(a.community_balance.as_deref(), Some("1200.45"));
+        assert_eq!(parse_ldc_balance_f64(a.community_balance.as_deref()), Some(1200.45));
+
+        let with_negative = r#"{
+            "data": {
+                "user_id": "42",
+                "username": "bob",
+                "available_balance": "999",
+                "community_balance": " -15.25 "
+            }
+        }"#;
+        let b = parse_ldc_account_json(with_negative).unwrap();
+        assert_eq!(b.user_id, Some(42));
+        assert_eq!(b.community_balance.as_deref(), Some("-15.25"));
+        assert_eq!(parse_ldc_balance_f64(b.community_balance.as_deref()), Some(-15.25));
+
+        // 缺失或坏串禁止回退用 available_balance 冒充 community_balance
+        let missing_or_bad = r#"{
+            "data": {
+                "id": 0,
+                "username": "carol",
+                "available_balance": "888.88",
+                "community_balance": "not_a_num"
+            }
+        }"#;
+        let c = parse_ldc_account_json(missing_or_bad).unwrap();
+        assert_eq!(c.user_id, None);
+        assert_eq!(c.available_balance, "888.88");
+        assert_eq!(c.community_balance, None);
+
+        assert_eq!(parse_ldc_balance_f64(Some("NaN")), None);
+        assert_eq!(parse_ldc_balance_f64(Some("inf")), None);
+        assert_eq!(parse_ldc_balance_f64(Some("1e13")), None);
+        assert_eq!(parse_ldc_balance_f64(Some("  ")), None);
     }
 }

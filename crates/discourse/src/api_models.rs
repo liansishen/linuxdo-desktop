@@ -2145,6 +2145,146 @@ pub fn parse_global_search_json(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_notification_item_from_fields(
+    id: u64,
+    notification_type: u32,
+    read: bool,
+    created_at: String,
+    topic_id: Option<u64>,
+    post_number: Option<u32>,
+    slug: Option<String>,
+    fancy_title: Option<String>,
+    acting_user_avatar_template: Option<&str>,
+    fallback_topic_title: Option<String>,
+    fallback_acting_username: Option<String>,
+    fallback_excerpt: Option<&str>,
+    data: &serde_json::Value,
+    base_url: &str,
+) -> NotificationItem {
+    let parsed_data_owned: serde_json::Value;
+    let data_obj = match data {
+        serde_json::Value::String(s) => {
+            parsed_data_owned = serde_json::from_str::<serde_json::Value>(s)
+                .unwrap_or(serde_json::Value::Null);
+            &parsed_data_owned
+        }
+        other => other,
+    };
+    let topic_title = data_obj
+        .get("topic_title")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .or(fancy_title)
+        .or(fallback_topic_title)
+        .map(|s| clean_excerpt_text(&s))
+        .filter(|s| !s.is_empty());
+    let acting_username = data_obj
+        .get("display_username")
+        .or_else(|| data_obj.get("username"))
+        .or_else(|| data_obj.get("original_username"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            fallback_acting_username
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    let avatar_tmpl = acting_user_avatar_template
+        .or_else(|| {
+            data_obj
+                .get("acting_user_avatar_template")
+                .or_else(|| data_obj.get("avatar_template"))
+                .and_then(|v| v.as_str())
+        })
+        .unwrap_or("");
+    let excerpt = data_obj
+        .get("badge_name")
+        .or_else(|| data_obj.get("boost_raw"))
+        .or_else(|| data_obj.get("group_name"))
+        .or_else(|| data_obj.get("excerpt"))
+        .or_else(|| data_obj.get("message"))
+        .and_then(|v| v.as_str())
+        .or(fallback_excerpt)
+        .map(clean_excerpt_text)
+        .filter(|s| !s.is_empty());
+
+    NotificationItem {
+        id,
+        notification_type,
+        read,
+        created_at,
+        topic_id,
+        post_number,
+        slug: clean_optional_str(slug),
+        topic_title,
+        acting_username,
+        avatar_url: resolve_avatar_url(avatar_tmpl, base_url, 96),
+        excerpt,
+    }
+}
+
+/// 将单条通知 JSON 值解析为强类型 `NotificationItem`（严格校验正数 ID 并过滤非正数话题/楼层号）。
+pub(crate) fn parse_notification_item_from_value(
+    val: &serde_json::Value,
+    base_url: &str,
+) -> Option<NotificationItem> {
+    let obj = val.as_object()?;
+    let id = obj.get("id").and_then(parse_value_u64).filter(|&n| n > 0)?;
+    let notification_type = obj
+        .get("notification_type")
+        .and_then(parse_value_u32)
+        .unwrap_or(0);
+    let read = obj.get("read").and_then(|v| v.as_bool()).unwrap_or(false);
+    let created_at = obj
+        .get("created_at")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let topic_id = obj.get("topic_id").and_then(parse_value_u64).filter(|&n| n > 0);
+    let post_number = obj
+        .get("post_number")
+        .and_then(parse_value_u32)
+        .filter(|&n| n > 0);
+    let slug = obj.get("slug").and_then(|v| v.as_str()).map(str::to_string);
+    let fancy_title = obj
+        .get("fancy_title")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let acting_user_avatar_template = obj
+        .get("acting_user_avatar_template")
+        .and_then(|v| v.as_str());
+    let fallback_topic_title = obj
+        .get("topic_title")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let fallback_acting_username = obj
+        .get("acting_username")
+        .or_else(|| obj.get("username"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let fallback_excerpt = obj.get("excerpt").and_then(|v| v.as_str());
+    let data = obj.get("data").unwrap_or(&serde_json::Value::Null);
+
+    Some(build_notification_item_from_fields(
+        id,
+        notification_type,
+        read,
+        created_at,
+        topic_id,
+        post_number,
+        slug,
+        fancy_title,
+        acting_user_avatar_template,
+        fallback_topic_title,
+        fallback_acting_username,
+        fallback_excerpt,
+        data,
+        base_url,
+    ))
+}
+
 /// 解析用户通知列表 JSON（`/notifications.json`）。
 pub fn parse_notifications_json(
     json: &str,
@@ -2186,57 +2326,22 @@ pub fn parse_notifications_json(
         .notifications
         .into_iter()
         .map(|n| {
-            let data_obj = match n.data {
-                serde_json::Value::String(s) => {
-                    serde_json::from_str::<serde_json::Value>(&s).unwrap_or(serde_json::Value::Null)
-                }
-                other => other,
-            };
-            let topic_title = data_obj
-                .get("topic_title")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .or(n.fancy_title)
-                .map(|s| clean_excerpt_text(&s))
-                .filter(|s| !s.is_empty());
-            let acting_username = data_obj
-                .get("display_username")
-                .or_else(|| data_obj.get("username"))
-                .or_else(|| data_obj.get("original_username"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            let avatar_tmpl = n
-                .acting_user_avatar_template
-                .as_deref()
-                .or_else(|| {
-                    data_obj
-                        .get("acting_user_avatar_template")
-                        .or_else(|| data_obj.get("avatar_template"))
-                        .and_then(|v| v.as_str())
-                })
-                .unwrap_or("");
-            let excerpt = data_obj
-                .get("badge_name")
-                .or_else(|| data_obj.get("boost_raw"))
-                .or_else(|| data_obj.get("group_name"))
-                .and_then(|v| v.as_str())
-                .map(clean_excerpt_text)
-                .filter(|s| !s.is_empty());
-
-            NotificationItem {
-                id: n.id,
-                notification_type: n.notification_type,
-                read: n.read,
-                created_at: n.created_at,
-                topic_id: n.topic_id,
-                post_number: n.post_number,
-                slug: clean_optional_str(n.slug),
-                topic_title,
-                acting_username,
-                avatar_url: resolve_avatar_url(avatar_tmpl, base_url, 96),
-                excerpt,
-            }
+            build_notification_item_from_fields(
+                n.id,
+                n.notification_type,
+                n.read,
+                n.created_at,
+                n.topic_id,
+                n.post_number,
+                n.slug,
+                n.fancy_title,
+                n.acting_user_avatar_template.as_deref(),
+                None,
+                None,
+                None,
+                &n.data,
+                base_url,
+            )
         })
         .collect();
 
@@ -2368,6 +2473,54 @@ pub fn parse_notification_alert_payload(
         || payload.post_url.is_some()
         || payload.notification_id.is_some();
     has_any.then_some(payload)
+}
+
+fn resolve_object_value<'a>(
+    val: &'a serde_json::Value,
+    scratch: &'a mut Option<serde_json::Value>,
+) -> Option<&'a serde_json::Value> {
+    if val.is_object() {
+        Some(val)
+    } else if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed = serde_json::from_str::<serde_json::Value>(s).ok()?;
+        if parsed.is_object() {
+            Some(scratch.insert(parsed))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// 解析 MessageBus `/notification/{uid}` 通道内嵌的 `last_notification` 条目：
+/// - 若存在 `"notification"` 键（即使值为 `null`），仅解析该子对象且拒绝回退到外层，防止 `notification: null` 误解析；
+/// - 否则若 `last_notification` 自身携带正数 `id`，兼容解析扁平结构。
+pub fn parse_notification_channel_last_notification(
+    val: &serde_json::Value,
+    base_url: &str,
+) -> Option<NotificationItem> {
+    let mut outer_scratch = None;
+    let obj = resolve_object_value(val, &mut outer_scratch)?.as_object()?;
+    let last_val = obj.get("last_notification")?;
+
+    let mut last_scratch = None;
+    let resolved_last = resolve_object_value(last_val, &mut last_scratch)?;
+    let last_obj = resolved_last.as_object()?;
+
+    if let Some(inner) = last_obj.get("notification") {
+        let mut inner_scratch = None;
+        let resolved_inner = resolve_object_value(inner, &mut inner_scratch)?;
+        return parse_notification_item_from_value(resolved_inner, base_url);
+    }
+
+    if let Some(last_id) = last_obj.get("id").and_then(parse_value_u64)
+        && last_id > 0
+    {
+        return parse_notification_item_from_value(resolved_last, base_url);
+    }
+
+    None
 }
 
 /// 解析 `/u/{username}.json` 用户资料响应体。
@@ -6522,6 +6675,76 @@ mod tests {
 
         assert!(parse_notification_alert_payload(&serde_json::json!({})).is_none());
         assert!(parse_notification_alert_payload(&serde_json::Value::Null).is_none());
+    }
+
+    #[test]
+    fn parses_notification_channel_last_notification_safely() {
+        // 1. 标准嵌套 last_notification.notification（含 JSON 字符串形式的 data 与 string id）
+        let nested = serde_json::json!({
+            "unread_notifications": 2,
+            "unread_high_priority_notifications": 1,
+            "last_notification": {
+                "notification": {
+                    "id": "9001",
+                    "notification_type": 2,
+                    "read": false,
+                    "created_at": "2026-12-03T13:17:45Z",
+                    "topic_id": 54321,
+                    "post_number": 8,
+                    "slug": "test-topic",
+                    "fancy_title": "<b>标题</b> 预览",
+                    "data": "{\"display_username\":\"bob\",\"excerpt\":\"回复内容\"}"
+                }
+            }
+        });
+        let item =
+            parse_notification_channel_last_notification(&nested, "https://linux.do").unwrap();
+        assert_eq!(item.id, 9001);
+        assert_eq!(item.notification_type, 2);
+        assert!(!item.read);
+        assert_eq!(item.topic_id, Some(54321));
+        assert_eq!(item.post_number, Some(8));
+        assert_eq!(item.acting_username.as_deref(), Some("bob"));
+        assert_eq!(item.excerpt.as_deref(), Some("回复内容"));
+        assert_eq!(item.topic_title.as_deref(), Some("标题 预览"));
+
+        // 2. notification 显式为 null 时绝不回退到外层（即使外层有 id 也不误解析）
+        let null_inner = serde_json::json!({
+            "unread_notifications": 1,
+            "last_notification": {
+                "id": 9002,
+                "notification": null,
+                "topic_id": 111
+            }
+        });
+        assert!(
+            parse_notification_channel_last_notification(&null_inner, "https://linux.do")
+                .is_none()
+        );
+
+        // 3. 兼容扁平 last_notification（无 notification 键但直接有正整数 id）
+        let flat = serde_json::json!({
+            "last_notification": {
+                "id": 9003,
+                "notification_type": 12,
+                "read": true,
+                "data": { "badge_name": "好人卡" }
+            }
+        });
+        let flat_item =
+            parse_notification_channel_last_notification(&flat, "https://linux.do").unwrap();
+        assert_eq!(flat_item.id, 9003);
+        assert!(flat_item.read);
+        assert_eq!(flat_item.topic_id, None);
+        assert_eq!(flat_item.excerpt.as_deref(), Some("好人卡"));
+
+        // 4. 非正数 ID 一律过滤
+        let zero_id = serde_json::json!({
+            "last_notification": { "notification": { "id": 0, "topic_id": 12 } }
+        });
+        assert!(
+            parse_notification_channel_last_notification(&zero_id, "https://linux.do").is_none()
+        );
     }
 
     #[test]

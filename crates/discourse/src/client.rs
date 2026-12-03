@@ -1833,20 +1833,45 @@ impl DiscourseClient {
         post_number: Option<u32>,
         priority: RequestPriority,
     ) -> Result<TopicDetailData, DiscourseError> {
+        self.fetch_topic_detail_inner(topic_id, post_number, priority, true)
+            .await
+    }
+
+    /// 后台静默只读拉取完整话题详情（低优先级调度，不追加 `track_visit=true` 与 `Discourse-Track-View` 访问跟踪头）。
+    pub async fn fetch_topic_detail_silent_background(
+        &self,
+        topic_id: u64,
+        post_number: Option<u32>,
+    ) -> Result<TopicDetailData, DiscourseError> {
+        self.fetch_topic_detail_inner(topic_id, post_number, RequestPriority::Low, false)
+            .await
+    }
+
+    async fn fetch_topic_detail_inner(
+        &self,
+        topic_id: u64,
+        post_number: Option<u32>,
+        priority: RequestPriority,
+        track_visit: bool,
+    ) -> Result<TopicDetailData, DiscourseError> {
         let mut url = match post_number {
             Some(no) => format!("{}/t/{topic_id}/{no}.json", self.base_url()),
             None => format!("{}/t/{topic_id}.json", self.base_url()),
         };
-        url.push_str("?track_visit=true");
-
-        let mut extra = HeaderMap::new();
-        extra.insert("Discourse-Track-View", HeaderValue::from_static("1"));
-        if let Ok(val) = HeaderValue::from_str(&topic_id.to_string()) {
-            extra.insert("Discourse-Track-View-Topic-Id", val);
-        }
+        let extra = if track_visit {
+            url.push_str("?track_visit=true");
+            let mut headers = HeaderMap::new();
+            headers.insert("Discourse-Track-View", HeaderValue::from_static("1"));
+            if let Ok(val) = HeaderValue::from_str(&topic_id.to_string()) {
+                headers.insert("Discourse-Track-View-Topic-Id", val);
+            }
+            Some(headers)
+        } else {
+            None
+        };
 
         let (_status, text) = self
-            .send_text_with_priority(Method::GET, &url, Some(extra), None, &[], Some(priority))
+            .send_text_with_priority(Method::GET, &url, extra, None, &[], Some(priority))
             .await?;
         parse_topic_detail_json(&text, &self.base_url()).map_err(|e| {
             let preview: String = text.chars().take(120).collect();
@@ -6794,9 +6819,14 @@ mod tests {
                             g.push(req.clone());
                         }
                         let req_line = req.lines().next().unwrap_or("");
-                        let body = if req_line.starts_with("GET /t/100.json ") || req_line == "GET /t/100.json" {
+                        let body = if req_line.starts_with("GET /t/100.json ")
+                            || req_line == "GET /t/100.json"
+                            || req_line.starts_with("GET /t/100/2.json")
+                        {
                             r#"{
                                 "id": 100,
+                                "title": "Inspect Topic",
+                                "slug": "inspect-topic",
                                 "posts_count": 2,
                                 "highest_post_number": 2,
                                 "post_stream": {
@@ -6925,8 +6955,15 @@ mod tests {
             assert_eq!(b_snap.username, "bob");
             assert_eq!(b_snap.raw.as_deref(), Some("site b post"));
 
+            // 后台静默只读详情请求（带与不带楼层）不得附带 track_visit 或 Discourse-Track-View 头
+            let silent_root = pinned.fetch_topic_detail_silent_background(100, None).await.unwrap();
+            assert_eq!(silent_root.id, 100);
+            assert_eq!(silent_root.posts.len(), 1);
+            let silent_post = pinned.fetch_topic_detail_silent_background(100, Some(2)).await.unwrap();
+            assert_eq!(silent_post.id, 100);
+
             let captured_a = reqs_a.lock().unwrap().clone();
-            assert_eq!(captured_a.len(), 2);
+            assert_eq!(captured_a.len(), 4);
             let req_stream_lower = captured_a[0].to_ascii_lowercase();
             assert!(captured_a[0].starts_with("GET /t/100.json "));
             assert!(!req_stream_lower.contains("track_visit"));
@@ -6934,6 +6971,14 @@ mod tests {
             assert!(captured_a[0].contains("_t=tok_a"));
             assert!(!captured_a[0].contains("tok_b"));
             assert!(captured_a[1].contains("_t=tok_a"));
+            for silent_req in &captured_a[2..4] {
+                let lower = silent_req.to_ascii_lowercase();
+                assert!(!lower.contains("track_visit"));
+                assert!(!lower.contains("discourse-track-view"));
+                assert!(silent_req.contains("_t=tok_a"));
+            }
+            assert!(captured_a[2].starts_with("GET /t/100.json "));
+            assert!(captured_a[3].starts_with("GET /t/100/2.json "));
 
             let captured_b = reqs_b.lock().unwrap().clone();
             assert_eq!(captured_b.len(), 1);
