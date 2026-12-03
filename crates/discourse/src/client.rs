@@ -64,6 +64,7 @@ const DEFAULT_ACCEPT_LANGUAGE: &str = "zh-CN,zh;q=0.9,en;q=0.8";
 const BROWSER_ACCEPT_ENCODING: &str = "gzip, deflate, br, zstd";
 const CSRF_FAILURE_COOLDOWN: Duration = Duration::from_secs(15);
 const WRITE_REQUEST_TIMEOUT: Duration = Duration::from_secs(75);
+pub const NOTIFICATION_PAGE_SIZE: u32 = 40;
 
 #[derive(Clone)]
 struct WriteSyncCommitTarget {
@@ -1287,6 +1288,11 @@ impl DiscourseClient {
         self.cookie_store().core_auth_version()
     }
 
+    /// Wakes the workspace when the live store changes its core session cookies.
+    pub fn core_auth_cookie_changed(&self) -> Arc<tokio::sync::Notify> {
+        self.cookie_store().core_auth_changed()
+    }
+
     pub fn eco_cookie_version(&self) -> u64 {
         self.cookie_store().eco_version()
     }
@@ -1892,6 +1898,25 @@ impl DiscourseClient {
         })
     }
 
+    /// 按服务端可见楼层顺序，从边界楼层的前方或后方分页（边界不包含在结果中）。
+    pub async fn fetch_posts_from_post_number(
+        &self,
+        topic_id: u64,
+        post_number: u32,
+        ascending: bool,
+    ) -> Result<Vec<TopicPost>, DiscourseError> {
+        let mut url = Url::parse(&format!("{}/t/{topic_id}/posts.json", self.base_url()))
+            .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        url.query_pairs_mut()
+            .append_pair("post_number", &post_number.to_string())
+            .append_pair("asc", if ascending { "true" } else { "false" });
+        let (_, text) = self
+            .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
+            .await?;
+        parse_post_stream_json(&text, &self.base_url())
+            .map_err(|e| DiscourseError::Parse(e.to_string()))
+    }
+
     /// 上报帖子阅读进度与停留时长（未登录时静默跳过）。
     pub async fn report_timings(
         &self,
@@ -2383,7 +2408,7 @@ impl DiscourseClient {
             .map_err(|e| DiscourseError::Parse(e.to_string()))?;
         {
             let mut pairs = url.query_pairs_mut();
-            pairs.append_pair("limit", "40");
+            pairs.append_pair("limit", &NOTIFICATION_PAGE_SIZE.to_string());
             if offset > 0 {
                 pairs.append_pair("offset", &offset.to_string());
             }

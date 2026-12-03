@@ -55,11 +55,12 @@ const IPC_READ_POLL_STEP: Duration = Duration::from_millis(15);
 const IPC_SHUTDOWN_BUDGET: Duration = Duration::from_millis(250);
 const IPC_STOP_CONN_HANDSHAKE_GRACE: Duration = Duration::from_millis(50);
 const IPC_UI_READY_WAIT_GRACE: Duration = Duration::from_millis(100);
-const IPC_LEGACY_UI_READY_WAIT_GRACE: Duration = Duration::from_millis(1300);
+const IPC_REPLY_RESERVE: Duration = Duration::from_millis(25);
 const IPC_WAKE_CONNECT_TIMEOUT: Duration = Duration::from_millis(40);
 const IPC_MAX_PENDING_DRAIN: usize = 64;
 const IPC_MAX_TOTAL_DRAIN: usize = 256;
 const IPC_MAX_CONCURRENT_WORKERS: usize = 64;
+const IPC_MAX_OVERLOAD_WORKERS: usize = 16;
 const IPC_MAX_LINE_BYTES: u64 = 32 * 1024;
 const IPC_COLD_START_RETRY_WINDOW: Duration = Duration::from_millis(1500);
 const IPC_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(40);
@@ -308,6 +309,18 @@ pub fn session_scoped_data_path(stem: &str, ext: &str) -> PathBuf {
     app_data_dir().join(session_scoped_data_filename_for_session(
         stem, ext, session_id,
     ))
+}
+
+/// Serialize a short read-modify-write transaction for a session-scoped data slot.
+pub fn with_session_data_lock<T>(stem: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let session_id = current_windows_session_id()?;
+    let name = session_scoped_data_filename_for_session(stem, "lock", session_id);
+    let dir = app_data_dir().join("session-locks");
+    fs::create_dir_all(&dir).context("创建会话数据锁目录失败")?;
+    let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(dir.join(name)).context("打开会话数据锁失败")?;
+    file.lock().context("获取会话数据锁失败")?;
+    f()
 }
 
 /// 返回同用户跨 Windows 登录会话共享的 HKCU 注册表与快捷方式协调锁文件路径
@@ -612,14 +625,27 @@ pub fn register_discourse_protocol(exe_path: &Path) -> Result<()> {
 /// 获取同用户跨 Windows 登录会话协调锁守卫（基于 `%LOCALAPPDATA%\LinuxDoDesktop\registry-coord.v1.lock` 排他文件锁；非 Windows 平台为空操作）。
 #[cfg(target_os = "windows")]
 pub(crate) struct RegistryCoordGuard {
+    _file: CoordFileGuard,
+    mutex: isize,
+}
+
+#[cfg(target_os = "windows")]
+struct CoordFileGuard {
     handle: isize,
     locked: bool,
 }
 
 #[cfg(target_os = "windows")]
-impl Drop for RegistryCoordGuard {
+impl Drop for CoordFileGuard {
     fn drop(&mut self) {
         windows_reg::unlock_and_close_coord_file(self.handle, self.locked);
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for RegistryCoordGuard {
+    fn drop(&mut self) {
+        windows_reg::release_owned_mutex(self.mutex);
     }
 }
 
@@ -643,7 +669,11 @@ pub(crate) fn acquire_registry_coord_guard_with(
 ) -> Result<RegistryCoordGuard> {
     #[cfg(target_os = "windows")]
     {
-        windows_reg::acquire_coord_file_lock(lock_path, timeout_ms)
+        let start = Instant::now();
+        let file = windows_reg::acquire_coord_file_lock(lock_path, timeout_ms)?;
+        let remaining = Duration::from_millis(timeout_ms as u64).saturating_sub(start.elapsed());
+        let mutex = windows_reg::acquire_legacy_registry_mutex(remaining.as_millis() as u32)?;
+        Ok(RegistryCoordGuard { _file: file, mutex })
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -742,7 +772,7 @@ mod windows_reg {
         Win32::{
             Foundation::{
                 CloseHandle, ERROR_ALREADY_EXISTS, ERROR_LOCK_VIOLATION, ERROR_SUCCESS,
-                GetLastError, HANDLE, SetLastError,
+                GetLastError, HANDLE, SetLastError, WAIT_ABANDONED, WAIT_OBJECT_0,
             },
             Storage::FileSystem::{
                 CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
@@ -756,7 +786,7 @@ mod windows_reg {
                     RegCloseKey, RegCreateKeyExW, RegSetValueExW,
                 },
                 RemoteDesktop::ProcessIdToSessionId,
-                Threading::{CreateMutexW, GetCurrentProcessId},
+                Threading::{CreateMutexW, GetCurrentProcessId, ReleaseMutex, WaitForSingleObject},
             },
         },
         core::PCWSTR,
@@ -764,7 +794,7 @@ mod windows_reg {
 
     use crate::deeplink::{
         APP_DEEPLINK_SCHEME, DISCOURSE_AUTH_SCHEME, REGISTRY_COORD_LOCK_POLL_STEP,
-        RegistryCoordGuard,
+        CoordFileGuard,
     };
 
     struct RegKeyGuard(HKEY);
@@ -863,7 +893,7 @@ mod windows_reg {
         lock_path: &Path,
         timeout_ms: u32,
     ) -> Result<()> {
-        let _coord_guard = acquire_coord_file_lock(lock_path, timeout_ms)
+        let _coord_guard = super::acquire_registry_coord_guard_with(lock_path, timeout_ms)
             .context("写入 HKCU 协议注册表前获取跨会话协调文件锁失败")?;
         register_single_protocol(DISCOURSE_AUTH_SCHEME, "URL:Discourse Protocol", exe_path)?;
         register_single_protocol(
@@ -877,7 +907,7 @@ mod windows_reg {
     pub(super) fn acquire_coord_file_lock(
         lock_path: &Path,
         timeout_ms: u32,
-    ) -> Result<RegistryCoordGuard> {
+    ) -> Result<CoordFileGuard> {
         let path_str = lock_path.to_string_lossy();
         if path_str.trim().is_empty() || path_str.contains('\0') {
             bail!("注册表协调锁文件路径非法");
@@ -920,7 +950,7 @@ mod windows_reg {
                 )
             };
             if lock_res.is_ok() {
-                return Ok(RegistryCoordGuard {
+                return Ok(CoordFileGuard {
                     handle: handle.0 as isize,
                     locked: true,
                 });
@@ -957,6 +987,23 @@ mod windows_reg {
                 let _ = CloseHandle(handle);
             }
         }
+    }
+
+    pub(super) fn acquire_legacy_registry_mutex(timeout_ms: u32) -> Result<isize> {
+        let name = to_wide_null("Local\\LinuxDo.Desktop.RegistryCoord.v1");
+        let handle = unsafe { CreateMutexW(None, false, PCWSTR::from_raw(name.as_ptr())) }
+            .context("创建旧版注册表协调互斥量失败")?;
+        let result = unsafe { WaitForSingleObject(handle, timeout_ms) };
+        if result != WAIT_OBJECT_0 && result != WAIT_ABANDONED {
+            unsafe { let _ = CloseHandle(handle); }
+            bail!("等待旧版注册表协调互斥量失败或超时: {result:?}");
+        }
+        Ok(handle.0 as isize)
+    }
+
+    pub(super) fn release_owned_mutex(raw: isize) {
+        let handle = HANDLE(raw as *mut core::ffi::c_void);
+        unsafe { let _ = ReleaseMutex(handle); let _ = CloseHandle(handle); }
     }
 
     pub(super) fn try_acquire_mutex(name: &str) -> Result<Option<isize>> {
@@ -1558,6 +1605,14 @@ where
                     }
                 }
 
+                // Leave excess connections in the bounded kernel backlog.
+                if thread_shared.workers.lock().unwrap_or_else(|p| p.into_inner()).active_workers
+                    >= IPC_MAX_CONCURRENT_WORKERS + IPC_MAX_OVERLOAD_WORKERS
+                {
+                    std::thread::sleep(IPC_READ_POLL_STEP);
+                    continue;
+                }
+
                 match listener.accept() {
                     Ok((stream, _)) => {
                         if thread_shared.stop_flag.load(Ordering::Acquire)
@@ -1581,39 +1636,15 @@ where
                             continue;
                         }
 
-                        let slot_acquired = {
-                            let mut pool = thread_shared
-                                .workers
-                                .lock()
+                        let deadline = Instant::now() + IPC_TIMEOUT;
+                        let overloaded = {
+                            let mut pool = thread_shared.workers.lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            if pool.active_workers < IPC_MAX_CONCURRENT_WORKERS {
-                                pool.active_workers += 1;
-                                true
-                            } else {
-                                false
-                            }
+                            let overloaded = pool.active_workers >= IPC_MAX_CONCURRENT_WORKERS;
+                            pool.active_workers += 1;
+                            overloaded
                         };
-
-                        if slot_acquired {
-                            spawn_ipc_connection_worker(stream, thread_shared.clone());
-                        } else {
-                            warn!(
-                                max_workers = IPC_MAX_CONCURRENT_WORKERS,
-                                "深链 IPC 并发工作连接达到上限，立即拒绝溢出连接以保护 accept 循环"
-                            );
-                            let mut busy_stream = stream;
-                            let resp = build_rejected_response(
-                                ctx.session_id,
-                                ctx.instance_id,
-                                String::new(),
-                                "server_busy",
-                            );
-                            send_handshake_response(
-                                &mut busy_stream,
-                                &resp,
-                                Duration::from_millis(50),
-                            );
-                        }
+                        spawn_ipc_connection_worker(stream, thread_shared.clone(), deadline, overloaded);
                     }
                     Err(_) => {
                         if thread_shared.stop_flag.load(Ordering::Acquire) {
@@ -1736,7 +1767,7 @@ impl<F> Drop for WorkerActiveGuard<F> {
     }
 }
 
-fn spawn_ipc_connection_worker<F>(stream: TcpStream, shared: Arc<SharedListenerState<F>>)
+fn spawn_ipc_connection_worker<F>(stream: TcpStream, shared: Arc<SharedListenerState<F>>, deadline: Instant, overloaded: bool)
 where
     F: Fn(String) -> bool + Send + Sync + 'static,
 {
@@ -1748,7 +1779,7 @@ where
                 shared: shared.clone(),
             };
             let ctx = shared.as_ctx();
-            if let Some(handover) = handle_ipc_connection(stream, &ctx) {
+            if let Some(handover) = handle_ipc_connection(stream, &ctx, deadline, overloaded) {
                 if shared.stop_flag.load(Ordering::Acquire) {
                     let mut pool = shared
                         .workers
@@ -1966,7 +1997,7 @@ where
             if let Some(newline_pos) = conn.read_buf.iter().position(|&b| b == b'\n') {
                 conn.read_buf.truncate(newline_pos + 1);
                 let resp = match String::from_utf8(std::mem::take(&mut conn.read_buf)) {
-                    Ok(line) => build_response_for_request_line(&line, ctx, true),
+                    Ok(line) => build_response_for_request_line(&line, ctx, true, effective_deadline, false),
                     Err(_) => build_rejected_response(
                         ctx.session_id,
                         ctx.instance_id,
@@ -2320,8 +2351,8 @@ fn read_request_line_with_deadline(
     stream: &mut TcpStream,
     shutting_down: &AtomicBool,
     stop_flag: &AtomicBool,
+    normal_deadline: Instant,
 ) -> ReadLineOutcome {
-    let normal_deadline = Instant::now() + IPC_TIMEOUT;
     let max_bytes = (IPC_MAX_LINE_BYTES as usize) * 2;
     let mut buf = Vec::with_capacity(512);
     let mut chunk = [0u8; 1024];
@@ -2394,6 +2425,8 @@ fn build_response_for_request_line<F>(
     payload_line: &str,
     ctx: &ServerConnectionContext<'_, F>,
     force_shutdown: bool,
+    deadline: Instant,
+    overloaded: bool,
 ) -> IpcHandshakeResponse
 where
     F: Fn(String) -> bool,
@@ -2440,6 +2473,7 @@ where
     enum GateDecision {
         DedupHit(bool),
         ShuttingDown,
+        Busy,
         NotReady { client_supports_not_ready: bool },
         Processed(bool),
     }
@@ -2456,14 +2490,16 @@ where
             GateDecision::DedupHit(*prev_accepted)
         } else if force_shutdown || gate.shutting_down || ctx.stop_flag.load(Ordering::Acquire) {
             GateDecision::ShuttingDown
+        } else if overloaded && req.supports_not_ready {
+            GateDecision::Busy
         } else {
             if !gate.ui_ready {
                 let wait_grace = if req.supports_not_ready {
                     IPC_UI_READY_WAIT_GRACE
                 } else {
-                    IPC_LEGACY_UI_READY_WAIT_GRACE
+                    IPC_TIMEOUT.saturating_sub(IPC_REPLY_RESERVE)
                 };
-                let wait_deadline = Instant::now() + wait_grace;
+                let wait_deadline = (Instant::now() + wait_grace).min(deadline - IPC_REPLY_RESERVE);
                 while !gate.ui_ready
                     && !gate.shutting_down
                     && !ctx.stop_flag.load(Ordering::Acquire)
@@ -2525,6 +2561,9 @@ where
             req.request_id,
             "server_stopping",
         ),
+        GateDecision::Busy => build_not_ready_response(
+            ctx.session_id, ctx.instance_id, req.request_id, "server_busy",
+        ),
         GateDecision::NotReady {
             client_supports_not_ready: true,
         } => build_not_ready_response(
@@ -2557,28 +2596,18 @@ where
     }
 }
 
-fn respond_to_request_line<F>(
-    stream: &mut TcpStream,
-    payload_line: &str,
-    ctx: &ServerConnectionContext<'_, F>,
-    write_timeout: Duration,
-    force_shutdown: bool,
-) where
-    F: Fn(String) -> bool,
-{
-    let resp = build_response_for_request_line(payload_line, ctx, force_shutdown);
-    send_handshake_response(stream, &resp, write_timeout);
-}
 
 fn handle_ipc_connection<F>(
     mut stream: TcpStream,
     ctx: &ServerConnectionContext<'_, F>,
+    deadline: Instant,
+    overloaded: bool,
 ) -> Option<(TcpStream, Vec<u8>)>
 where
     F: Fn(String) -> bool,
 {
     let payload_line =
-        match read_request_line_with_deadline(&mut stream, ctx.shutting_down, ctx.stop_flag) {
+        match read_request_line_with_deadline(&mut stream, ctx.shutting_down, ctx.stop_flag, deadline - IPC_REPLY_RESERVE) {
             ReadLineOutcome::Line(line) => line,
             ReadLineOutcome::EofEmpty => return None,
             ReadLineOutcome::HandoverToDrain(buf) => return Some((stream, buf)),
@@ -2603,9 +2632,11 @@ where
         return Some((stream, payload_line.into_bytes()));
     }
 
-    let wt = effective_write_timeout(ctx.stop_flag, ctx.stop_deadline, None);
     let force_shutdown = ctx.shutting_down.load(Ordering::Acquire);
-    respond_to_request_line(&mut stream, &payload_line, ctx, wt, force_shutdown);
+    let resp = build_response_for_request_line(&payload_line, ctx, force_shutdown, deadline, overloaded);
+    let remaining = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+    let wt = effective_write_timeout(ctx.stop_flag, ctx.stop_deadline, None).min(remaining);
+    send_handshake_response(&mut stream, &resp, wt);
     None
 }
 
@@ -4462,10 +4493,6 @@ mod tests {
             "Inno Setup 脚本必须使用与运行时一致的跨会话文件锁路径及 Win32 LockFileEx"
         );
         assert!(
-            !iss_content.contains(r"Local\LinuxDo.Desktop.RegistryCoord.v1"),
-            "Inno Setup 脚本不得再使用按登录会话隔离的 Local\\ 内核互斥体"
-        );
-        assert!(
             !iss_content.contains("HasAnyNewExternalTakeover"),
             "Inno Setup 脚本必须移除全局一刀切 HasAnyNewExternalTakeover 跳过逻辑"
         );
@@ -4546,6 +4573,16 @@ mod tests {
         *released_at.lock().unwrap() = Some(Instant::now());
         drop(g1);
         t_wait.join().unwrap();
+
+        // 模拟仍在运行的旧安装器：它只持有旧互斥量。新版也必须等待它释放。
+        let legacy = windows_reg::acquire_legacy_registry_mutex(2000).unwrap();
+        let path = test_lock_path.clone();
+        let blocked = std::thread::spawn(move || {
+            acquire_registry_coord_guard_with(&path, 45).is_err()
+        }).join();
+        windows_reg::release_owned_mutex(legacy);
+        assert!(blocked.unwrap());
+        assert!(acquire_registry_coord_guard_with(&test_lock_path, 2000).is_ok());
         let _ = fs::remove_dir_all(&temp_dir);
     }
 

@@ -684,12 +684,26 @@ fn apply_message_bus_events_with_context_filtered(
     if !poll_ctx.matches_current(current_ctx) {
         return (Vec::new(), false);
     }
-    let (mut forwarded, status_advanced, established_cursors) =
+    let (mut forwarded, status_advanced, mut established_cursors) =
         apply_message_bus_events_filtered_with_established(
             channels,
             events,
             skip_account_notifications,
         );
+    // A successful poll also confirms reused cursors. Wait for both personal
+    // channels so a partial status response cannot close the handoff gap.
+    if !skip_account_notifications && poll_ctx.user_id.is_some() {
+        let personal: BTreeMap<_, _> = channels.iter()
+            .filter(|(ch, _)| is_account_notification_channel(ch))
+            .map(|(ch, id)| (ch.clone(), *id))
+            .collect();
+        if personal.len() == 2 && personal.values().all(|id| *id >= 0) {
+            established_cursors.extend(personal);
+        }
+        else {
+            established_cursors.clear();
+        }
+    }
     if !established_cursors.is_empty() {
         let payload = MessageBusCursorEstablishedPayload {
             site_origin: poll_ctx.site_origin.clone(),
@@ -732,6 +746,7 @@ struct MessageBusLoopState {
     fail_count: u32,
     consecutive_404: u32,
     context: MessageBusLoopContext,
+    account_cursors_reported: bool,
     /// 同站同 UID 因旧凭据 401 暂退订时保留的非负可信游标 `(site_origin, user_id, {channel -> cursor})`，
     /// 供同 UID 更新 `credential_epoch` 恢复时回填而非退回 `-1`；真正换号/登出/切站即清空。
     suspended_trusted_cursors: Option<(String, u64, HashMap<String, i64>)>,
@@ -751,6 +766,7 @@ impl MessageBusLoopState {
             fail_count: 0,
             consecutive_404: 0,
             context: MessageBusLoopContext::new(initial_origin),
+            account_cursors_reported: false,
             suspended_trusted_cursors: None,
         }
     }
@@ -765,6 +781,7 @@ impl MessageBusLoopState {
         self.seq = 0;
         self.fail_count = 0;
         self.consecutive_404 = 0;
+        self.account_cursors_reported = false;
         self.suspended_trusted_cursors = None;
     }
 
@@ -857,6 +874,7 @@ impl MessageBusLoopState {
             self.context.pending_origin_sync = false;
         }
         self.context.internal_poll_gen = self.context.internal_poll_gen.wrapping_add(1);
+        self.account_cursors_reported = false;
 
         let identity_changed = origin_changed || user_id != self.context.user_id;
         let epoch_changed = session_epoch != self.context.external_session_epoch
@@ -1178,13 +1196,18 @@ impl MessageBusLoopState {
                 self.fail_count = 0;
                 self.consecutive_404 = 0;
                 let suspend_account = self.should_suspend_account_notifications();
-                let (forwarded, status_advanced) = apply_message_bus_events_with_context_filtered(
+                let (mut forwarded, status_advanced) = apply_message_bus_events_with_context_filtered(
                     &mut self.channels,
                     events,
                     &poll_snapshot,
                     &current_snapshot,
                     suspend_account,
                 );
+                if self.account_cursors_reported {
+                    forwarded.retain(|event| event.channel != MESSAGE_BUS_CURSOR_ESTABLISHED_CHANNEL);
+                } else if forwarded.iter().any(|event| event.channel == MESSAGE_BUS_CURSOR_ESTABLISHED_CHANNEL) {
+                    self.account_cursors_reported = true;
+                }
                 let got_data = !forwarded.is_empty();
                 for ev in forwarded {
                     let _ = event_tx.unbounded_send(ev);
@@ -2520,7 +2543,6 @@ mod tests {
             Arc,
             atomic::{AtomicBool, AtomicUsize, Ordering},
         };
-        use futures::StreamExt;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         #[derive(Debug, Clone)]
@@ -2637,6 +2659,21 @@ mod tests {
             let client = DiscourseClient::new(&base).unwrap();
             let (handle, mut event_rx) = spawn_message_bus(&rt, client);
 
+            async fn next_business_event(
+                rx: &mut futures_mpsc::UnboundedReceiver<MessageBusEvent>,
+            ) -> MessageBusEvent {
+                use futures::StreamExt;
+                loop {
+                    let ev = tokio::time::timeout(Duration::from_secs(5), rx.next())
+                        .await
+                        .expect("应按时收到 MessageBus 事件")
+                        .unwrap();
+                    if ev.channel != MESSAGE_BUS_CURSOR_ESTABLISHED_CHANNEL {
+                        return ev;
+                    }
+                }
+            }
+
             // 1. A (uid=42, epoch=1) 绑定共享键 key_a，首轮轮询将游标推进到 100 / 50
             handle.set_user_with_epoch(Some(42), &base, 1);
             handle.configure_with_context(
@@ -2650,14 +2687,8 @@ mod tests {
                 .await
                 .expect("首轮轮询应到达服务端")
                 .unwrap();
-            let ev_init_1 = tokio::time::timeout(Duration::from_secs(5), event_rx.next())
-                .await
-                .expect("应收到首轮 notification 事件")
-                .unwrap();
-            let ev_init_2 = tokio::time::timeout(Duration::from_secs(5), event_rx.next())
-                .await
-                .expect("应收到首轮 notification-alert 事件")
-                .unwrap();
+            let ev_init_1 = next_business_event(&mut event_rx).await;
+            let ev_init_2 = next_business_event(&mut event_rx).await;
             assert_eq!(ev_init_1.message_id, 100);
             assert_eq!(ev_init_2.message_id, 50);
 
@@ -2674,10 +2705,7 @@ mod tests {
                 .expect("恢复后应重新发起通知轮询")
                 .unwrap();
 
-            let ev_replayed = tokio::time::timeout(Duration::from_secs(5), event_rx.next())
-                .await
-                .expect("恢复后应完整补投递原账号精准提醒")
-                .unwrap();
+            let ev_replayed = next_business_event(&mut event_rx).await;
             assert_eq!(ev_replayed.channel, "/notification-alert/42");
             assert_eq!(ev_replayed.message_id, 51);
             assert_eq!(ev_replayed.user_id, Some(42));
@@ -2723,10 +2751,7 @@ mod tests {
                 .expect("账号 B 应发起轮询")
                 .unwrap();
 
-            let ev_b = tokio::time::timeout(Duration::from_secs(5), event_rx.next())
-                .await
-                .expect("应收到账号 B 事件")
-                .unwrap();
+            let ev_b = next_business_event(&mut event_rx).await;
             assert_eq!(ev_b.channel, "/notification-alert/88");
             assert_eq!(ev_b.user_id, Some(88));
             assert_eq!(ev_b.session_epoch, 2);
@@ -3530,7 +3555,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_message_bus_events_with_context_emits_cursor_established_only_on_first_baseline_from_negative()
+    fn apply_message_bus_events_with_context_reports_established_and_reused_cursors()
     {
         use crate::api_models::parse_message_bus_cursor_established_payload;
 
@@ -3595,7 +3620,7 @@ mod tests {
         assert_eq!(payload.cursors.get("/notification-alert/42"), Some(&88));
         assert!(!payload.cursors.contains_key("/topic/100"));
 
-        // 3. 后续游标继续从 0/88 向前推进时，不再重复发出基线确立事件
+        // 3. 已有可信游标也明确回执，供上层决定是否回补。
         let follow_status = vec![MessageBusEvent {
             channel: "/__status".to_string(),
             message_id: 0,
@@ -3612,7 +3637,7 @@ mod tests {
             &live_ctx,
         );
         assert!(advanced_2);
-        assert!(forwarded_2.is_empty());
+        assert_eq!(forwarded_2[0].channel, MESSAGE_BUS_CURSOR_ESTABLISHED_CHANNEL);
         assert_eq!(channels.get("/notification/42"), Some(&5));
         assert_eq!(channels.get("/notification-alert/42"), Some(&90));
 

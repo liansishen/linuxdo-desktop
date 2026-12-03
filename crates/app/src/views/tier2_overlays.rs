@@ -199,6 +199,7 @@ impl WorkspaceView {
 
         let (scope, client) = self.snapshot_ui_write_scope();
         let op_epoch = self.profile_panel.write_epoch;
+        let op_target = self.profile_panel.target_username.clone();
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let res: Result<(), DiscourseError> = spawn_tokio(&tokio_rt, async move {
@@ -223,9 +224,6 @@ impl WorkspaceView {
                             })
                     });
                 if is_parked {
-                    if view.profile_panel.group_op_ids.get(&group_id).copied() == Some(op_id) {
-                        view.profile_panel.group_op_ids.remove(&group_id);
-                    }
                     if let Some(ref mut parked) = view.parked_switch_state
                         && let Some(ref mut pw) = parked.parked_profile_writes
                     {
@@ -249,20 +247,16 @@ impl WorkspaceView {
                     }
                     return;
                 }
-                let matches_op =
-                    view.profile_panel.group_op_ids.get(&group_id).copied() == Some(op_id);
-                if matches_op {
-                    view.profile_panel.group_op_ids.remove(&group_id);
-                }
-                if view.profile_panel.write_epoch == op_epoch && matches_op {
-                    view.profile_panel.group_action_in_flight.remove(&group_id);
-                }
-                if !view.ui_write_identity_matches(scope)
-                    || view.profile_panel.write_epoch != op_epoch
-                    || !matches_op
-                {
+                let matches_op = view.ui_write_identity_matches(scope)
+                    && view.profile_panel.write_epoch == op_epoch
+                    && view.profile_panel.target_username.eq_ignore_ascii_case(&op_target)
+                    && view.profile_panel.group_op_ids.get(&group_id).copied() == Some(op_id)
+                    && view.profile_panel.group_action_in_flight.contains(&group_id);
+                if !matches_op {
                     return;
                 }
+                view.profile_panel.group_op_ids.remove(&group_id);
+                view.profile_panel.group_action_in_flight.remove(&group_id);
                 match res {
                     Ok(()) => {
                         if let Some(grp) = view

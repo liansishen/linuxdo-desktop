@@ -254,22 +254,30 @@ impl WorkspaceView {
     pub(crate) fn select_chat_channel(&mut self, channel_id: u64, cx: &mut Context<Self>) {
         self.chat_overlay.req_gen = self.chat_overlay.req_gen.wrapping_add(1).max(1);
         let req_gen = self.chat_overlay.req_gen;
-        self.chat_overlay.target_gen = self.chat_overlay.target_gen.wrapping_add(1).max(1);
+        let changed = self.chat_overlay.active_channel_id != Some(channel_id);
+        if changed {
+            self.chat_overlay.target_gen = self.chat_overlay.target_gen.wrapping_add(1).max(1);
+            self.chat_overlay.thread_target_gen = self.chat_overlay.thread_target_gen.wrapping_add(1).max(1);
+            self.chat_overlay.thread_req_gen = self.chat_overlay.thread_req_gen.wrapping_add(1).max(1);
+        }
         let target_gen = self.chat_overlay.target_gen;
 
         self.chat_overlay.active_channel_id = Some(channel_id);
         self.chat_overlay.browsing_channels = false;
         self.chat_overlay.search_open = false;
-        self.chat_overlay.active_thread_id = None;
-        self.chat_overlay.active_thread_root = None;
-        self.chat_overlay.thread_messages.clear();
-        self.chat_overlay.thread_error = None;
-        self.chat_overlay.thread_pending_uploads.clear();
-        self.chat_overlay.pending_uploads.clear();
+        if changed {
+            self.chat_overlay.active_thread_id = None;
+            self.chat_overlay.active_thread_root = None;
+            self.chat_overlay.thread_messages.clear();
+            self.chat_overlay.thread_error = None;
+            self.chat_overlay.thread_loading = false;
+            self.chat_overlay.thread_pending_uploads.clear();
+            self.chat_overlay.pending_uploads.clear();
+            self.chat_overlay.reply_to = None;
+        }
         self.chat_overlay.loading_messages = true;
         self.chat_overlay.loading_more = false;
         self.chat_overlay.messages_error = None;
-        self.chat_overlay.reply_to = None;
         self.chat_overlay.messages.clear();
         if self.chat_overlay.open {
             self.message_bus.set_chat_channel(Some(channel_id));
@@ -508,17 +516,17 @@ impl WorkspaceView {
                 }
                 match send_res {
                     Ok((_sent_id, maybe_latest)) => {
-                        view.chat_overlay.reply_to = None;
-                        view.chat_overlay
-                            .pending_uploads
-                            .retain(|(id, _, _)| !submitted_uploads.contains(id));
-                        let _ = win_handle.update(cx, |_, window, cx| {
-                            if view.chat_overlay.target_gen == target_gen
-                                && view.chat_input.read(cx).value().trim() == submitted_raw
-                            {
-                                view.chat_input.update(cx, |s, cx| s.set_value("", window, cx));
-                            }
-                        });
+                        if view.chat_overlay.active_channel_id == Some(channel_id)
+                            && view.chat_overlay.target_gen == target_gen
+                        {
+                            view.chat_overlay.reply_to = None;
+                            view.chat_overlay.pending_uploads.retain(|(id, _, _)| !submitted_uploads.contains(id));
+                            let _ = win_handle.update(cx, |_, window, cx| {
+                                if view.chat_input.read(cx).value().trim() == submitted_raw {
+                                    view.chat_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                }
+                            });
+                        }
                         if let Some(latest) = maybe_latest
                             && view.chat_overlay.active_channel_id == Some(channel_id)
                         {
@@ -939,8 +947,7 @@ impl WorkspaceView {
                             ch.following = true;
                             ch.members_count = ch.members_count.saturating_add(1);
                         }
-                        view.chat_overlay.browsing_channels = false;
-                        view.chat_overlay.active_channel_id = Some(channel_id);
+                        view.select_chat_channel(channel_id, cx);
                         view.load_chat_channels(true, cx);
                         view.show_notice("已加入该公共聊天频道", cx);
                     }
@@ -1088,8 +1095,8 @@ impl WorkspaceView {
         };
         let req_gen = self.chat_overlay.thread_req_gen.wrapping_add(1).max(1);
         self.chat_overlay.thread_req_gen = req_gen;
-        self.chat_overlay.target_gen = self.chat_overlay.target_gen.wrapping_add(1).max(1);
-        let target_gen = self.chat_overlay.target_gen;
+        self.chat_overlay.thread_target_gen = self.chat_overlay.thread_target_gen.wrapping_add(1).max(1);
+        let target_gen = self.chat_overlay.thread_target_gen;
         self.chat_overlay.search_open = false;
         self.chat_overlay.active_thread_id = root_msg.thread_id;
         self.chat_overlay.active_thread_root = Some(root_msg.clone());
@@ -1130,7 +1137,7 @@ impl WorkspaceView {
                 if !view.ui_write_identity_matches(scope)
                     || view.chat_overlay.write_epoch != op_epoch
                     || view.chat_overlay.thread_req_gen != req_gen
-                    || view.chat_overlay.target_gen != target_gen
+                    || view.chat_overlay.thread_target_gen != target_gen
                     || view.chat_overlay.active_channel_id != Some(channel_id)
                 {
                     return;
@@ -1163,7 +1170,8 @@ impl WorkspaceView {
     }
 
     pub(crate) fn close_chat_thread(&mut self, cx: &mut Context<Self>) {
-        self.chat_overlay.target_gen = self.chat_overlay.target_gen.wrapping_add(1).max(1);
+        self.chat_overlay.thread_target_gen = self.chat_overlay.thread_target_gen.wrapping_add(1).max(1);
+        self.chat_overlay.thread_req_gen = self.chat_overlay.thread_req_gen.wrapping_add(1).max(1);
         self.chat_overlay.active_thread_id = None;
         self.chat_overlay.active_thread_root = None;
         self.chat_overlay.thread_messages.clear();
@@ -1202,7 +1210,7 @@ impl WorkspaceView {
         }
 
         let op_id = self.chat_overlay.next_write_op_id();
-        let target_gen = self.chat_overlay.target_gen;
+        let target_gen = self.chat_overlay.thread_target_gen;
         self.chat_overlay.thread_sending = true;
         self.chat_overlay.thread_sending_op_id = Some(op_id);
         self.chat_overlay.thread_sending_id = Some(thread_id);
@@ -1288,23 +1296,28 @@ impl WorkspaceView {
                 }
                 match res {
                     Ok((_sent_id, maybe_latest)) => {
-                        view.chat_overlay
-                            .thread_pending_uploads
-                            .retain(|(id, _, _)| !submitted_uploads.contains(id));
-                        let _ = win_handle.update(cx, |_, window, cx| {
-                            if view.chat_overlay.target_gen == target_gen
-                                && view.chat_thread_input.read(cx).value().trim() == submitted_raw
-                            {
-                                view.chat_thread_input
-                                    .update(cx, |s, cx| s.set_value("", window, cx));
-                            }
-                        });
-                        if let Some(latest) = maybe_latest
+                        if view.chat_overlay.active_channel_id == Some(channel_id)
                             && view.chat_overlay.active_thread_id == Some(thread_id)
+                            && view.chat_overlay.thread_target_gen == target_gen
+                        {
+                            view.chat_overlay.thread_pending_uploads.retain(|(id, _, _)| !submitted_uploads.contains(id));
+                            let _ = win_handle.update(cx, |_, window, cx| {
+                                if view.chat_thread_input.read(cx).value().trim() == submitted_raw {
+                                    view.chat_thread_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                }
+                            });
+                        }
+                        if let Some(latest) = maybe_latest
+                            && view.chat_overlay.active_channel_id == Some(channel_id)
+                            && view.chat_overlay.active_thread_id == Some(thread_id)
+                            && view.chat_overlay.thread_target_gen == target_gen
                         {
                             merge_chat_messages(&mut view.chat_overlay.thread_messages, latest);
                         }
-                        if let Some(root_id) =
+                        if view.chat_overlay.active_channel_id == Some(channel_id)
+                            && view.chat_overlay.active_thread_id == Some(thread_id)
+                            && view.chat_overlay.thread_target_gen == target_gen
+                            && let Some(root_id) =
                             view.chat_overlay.active_thread_root.as_ref().map(|r| r.id)
                             && let Some(m) = view
                                 .chat_overlay
@@ -1341,14 +1354,14 @@ impl WorkspaceView {
             thread_id,
             is_thread,
             write_epoch: self.chat_overlay.write_epoch,
-            target_gen: self.chat_overlay.target_gen,
+            target_gen: if is_thread { self.chat_overlay.thread_target_gen } else { self.chat_overlay.target_gen },
         })
     }
 
     fn chat_upload_ctx_matches_live(&self, ctx: &ChatUploadContext) -> bool {
         self.ui_write_identity_matches(ctx.scope)
             && self.chat_overlay.write_epoch == ctx.write_epoch
-            && self.chat_overlay.target_gen == ctx.target_gen
+            && (if ctx.is_thread { self.chat_overlay.thread_target_gen } else { self.chat_overlay.target_gen }) == ctx.target_gen
             && self.chat_overlay.active_channel_id == ctx.channel_id
             && (!ctx.is_thread || self.chat_overlay.active_thread_id == ctx.thread_id)
     }

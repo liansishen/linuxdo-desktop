@@ -219,13 +219,6 @@ fn main() {
         Arc::new(std::sync::Mutex::new(primary_guard));
     let run_guard_holder = Arc::clone(&primary_guard_holder);
 
-    // 主实例启动时主动注册 discourse:// 与 linuxdo-desktop:// 协议，确保冷启动与桌面 Toast 跳转可用。
-    if let Ok(exe_path) = std::env::current_exe()
-        && let Err(err) = register_hkcu_protocol(&exe_path)
-    {
-        tracing::warn!("注册 HKCU URL 协议失败: {err:#}");
-    }
-
     let initial_settings = load_settings().unwrap_or_default().normalized();
     let initial_site = initial_settings.active_site;
     let initial_local_state = load_local_state_for_site(initial_site).unwrap_or_default();
@@ -239,6 +232,18 @@ fn main() {
             .expect("初始化 Tokio 后台网络运行时失败"),
     );
     let outer_tokio_rt = Arc::clone(&tokio_rt);
+    // 安装协调锁可能在等待，不占用主窗口和 IPC 的就绪预算。
+    if let Ok(exe_path) = std::env::current_exe()
+        && let Err(err) = std::thread::Builder::new()
+            .name("linuxdo-protocol-registration".into())
+            .spawn(move || {
+                if let Err(err) = register_hkcu_protocol(&exe_path) {
+                    tracing::warn!("注册 HKCU URL 协议失败: {err:#}");
+                }
+            })
+    {
+        tracing::warn!("无法启动协议注册任务: {err:#}");
+    }
 
     for uri in pending_deeplinks {
         let _ = deeplink_inbox.push(uri);
@@ -334,11 +339,18 @@ fn main() {
                 }
             }
         });
-    crate::workspace::flush_shutdown_deeplinks_before_lock_release(&shutdown_handoff);
-    if let Ok(mut slot) = primary_guard_holder.lock() {
-        *slot = None;
-    }
-    crate::workspace::execute_shutdown_handoff(&outer_tokio_rt, &shutdown_handoff);
+    let handoff_saved = match crate::workspace::flush_shutdown_deeplinks_before_lock_release(&shutdown_handoff) {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::error!("退出前无法持久化未展示的深链: {err:#}");
+            false
+        }
+    };
+    crate::workspace::execute_shutdown_handoff(&outer_tokio_rt, &shutdown_handoff, || {
+        if handoff_saved && let Ok(mut slot) = primary_guard_holder.lock() {
+            *slot = None;
+        }
+    });
 }
 
 #[cfg(test)]

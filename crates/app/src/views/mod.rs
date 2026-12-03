@@ -115,6 +115,7 @@ impl WorkspaceView {
                                             let next = !view.site_menu_open;
                                             view.close_floating_overlays_only();
                                             view.site_menu_open = next;
+                                            view.maybe_resume_pending_cf_retry_topic(cx);
                                             cx.notify();
                                         }))
                                         .child(render_site_favicon(self.active_site, px(16.)))

@@ -595,8 +595,7 @@ impl WorkspaceView {
             && !self.posts_auto_load_queued
             && !self.timeline_scrub_drag
         {
-            if max_offset_y > 1.0
-                && (max_offset_y - scrolled_y) <= 560.0
+            if (max_offset_y - scrolled_y) <= 560.0
                 && remaining_count > 0
                 && !self.posts_load_more_failed
             {

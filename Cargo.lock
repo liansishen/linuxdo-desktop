@@ -4295,6 +4295,7 @@ dependencies = [
  "anyhow",
  "aws-lc-rs",
  "base64 0.23.1",
+ "chrono",
  "embed-resource",
  "futures",
  "gpui-kit",

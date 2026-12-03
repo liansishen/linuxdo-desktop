@@ -52,6 +52,7 @@ pub struct SharedCookieStore {
     state: RwLock<CookieStoreState>,
     auth_version: AtomicU64,
     core_auth_version: AtomicU64,
+    core_auth_changed: Arc<tokio::sync::Notify>,
     eco_version: AtomicU64,
     seq_counter: Arc<AtomicU64>,
 }
@@ -68,6 +69,7 @@ impl SharedCookieStore {
             state: RwLock::new(CookieStoreState::default()),
             auth_version: AtomicU64::new(0),
             core_auth_version: AtomicU64::new(0),
+            core_auth_changed: Arc::new(tokio::sync::Notify::new()),
             eco_version: AtomicU64::new(0),
             seq_counter: Arc::new(AtomicU64::new(1)),
         }
@@ -83,6 +85,7 @@ impl SharedCookieStore {
             }),
             auth_version: AtomicU64::new(0),
             core_auth_version: AtomicU64::new(0),
+            core_auth_changed: Arc::new(tokio::sync::Notify::new()),
             eco_version: AtomicU64::new(0),
             seq_counter: Arc::new(AtomicU64::new(1)),
         }
@@ -101,6 +104,7 @@ impl SharedCookieStore {
             }),
             auth_version: AtomicU64::new(0),
             core_auth_version: AtomicU64::new(0),
+            core_auth_changed: Arc::new(tokio::sync::Notify::new()),
             eco_version: AtomicU64::new(0),
             seq_counter,
         }
@@ -132,11 +136,16 @@ impl SharedCookieStore {
         }
         if core_auth_changed {
             self.core_auth_version.fetch_add(1, Ordering::Relaxed);
+            self.core_auth_changed.notify_one();
         }
         if eco_changed {
             self.eco_version.fetch_add(1, Ordering::Relaxed);
         }
     }
+    pub(crate) fn core_auth_changed(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.core_auth_changed)
+    }
+
 
     /// 仅当某变更的因果序号严格更新于目标键最新序号（且大于整库重置基线）时才应用到本存储，防止逆序覆写。
     pub(crate) fn apply_sequenced_mutations_if_newer(

@@ -87,6 +87,9 @@ const
   REGISTRY_COORD_LOCK_FILENAME = 'registry-coord.v1.lock';
   REGISTRY_COORD_WAIT_TIMEOUT_MS = 15000;
   REGISTRY_COORD_POLL_STEP_MS = 15;
+  REGISTRY_COORD_MUTEX_NAME = 'Local\LinuxDo.Desktop.RegistryCoord.v1';
+  WAIT_OBJECT_0 = $00000000;
+  WAIT_ABANDONED = $00000080;
 
   GENERIC_READ = $80000000;
   GENERIC_WRITE = $40000000;
@@ -138,6 +141,12 @@ function CloseHandle(hObject: THandle): BOOL;
   external 'CloseHandle@kernel32.dll stdcall';
 function GetTickCount(): Cardinal;
   external 'GetTickCount@kernel32.dll stdcall';
+function CreateMutexW(lpMutexAttributes: THandle; bInitialOwner: BOOL; lpName: String): THandle;
+  external 'CreateMutexW@kernel32.dll stdcall';
+function WaitForSingleObject(hHandle: THandle; dwMilliseconds: Cardinal): Cardinal;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+function ReleaseMutex(hMutex: THandle): BOOL;
+  external 'ReleaseMutex@kernel32.dll stdcall';
 
 type
   TRegBackupValue = record
@@ -158,6 +167,7 @@ var
   SnapshotAumidExe: String;
   RegistryCoordLockHandle: THandle;
   RegistryCoordLockHeld: Boolean;
+  RegistryCoordMutexHandle: THandle;
 
 procedure InitZeroOverlapped(var Ov: TOverlapped);
 begin
@@ -272,22 +282,50 @@ begin
 end;
 
 function AcquireGlobalRegistryCoordLock(): Boolean;
+var
+  WaitResult: Cardinal;
+  StartTick, Elapsed: Cardinal;
 begin
-  if RegistryCoordLockHeld and (RegistryCoordLockHandle <> 0) and (RegistryCoordLockHandle <> INVALID_HANDLE_VALUE) then
+  if RegistryCoordLockHeld then
   begin
     Result := True;
     Exit;
   end;
+  Result := False;
+  StartTick := GetTickCount();
+  if not AcquireRegistryCoordLock(RegistryCoordLockHandle) then
+    Exit;
+  RegistryCoordMutexHandle := CreateMutexW(0, False, REGISTRY_COORD_MUTEX_NAME);
+  if RegistryCoordMutexHandle <> 0 then
+  begin
+    Elapsed := GetTickCount() - StartTick;
+    if Elapsed >= REGISTRY_COORD_WAIT_TIMEOUT_MS then
+      Elapsed := REGISTRY_COORD_WAIT_TIMEOUT_MS;
+    WaitResult := WaitForSingleObject(RegistryCoordMutexHandle, REGISTRY_COORD_WAIT_TIMEOUT_MS - Elapsed);
+    if (WaitResult = WAIT_OBJECT_0) or (WaitResult = WAIT_ABANDONED) then
+    begin
+      RegistryCoordLockHeld := True;
+      Result := True;
+      Exit;
+    end;
+    CloseHandle(RegistryCoordMutexHandle);
+    RegistryCoordMutexHandle := 0;
+  end;
+  ReleaseRegistryCoordLock(RegistryCoordLockHandle, True);
   RegistryCoordLockHandle := 0;
-  RegistryCoordLockHeld := AcquireRegistryCoordLock(RegistryCoordLockHandle);
-  Result := RegistryCoordLockHeld;
 end;
 
 procedure ReleaseGlobalRegistryCoordLock();
 begin
-  if ((RegistryCoordLockHandle <> 0) and (RegistryCoordLockHandle <> INVALID_HANDLE_VALUE)) or RegistryCoordLockHeld then
+  if RegistryCoordMutexHandle <> 0 then
   begin
-    ReleaseRegistryCoordLock(RegistryCoordLockHandle, RegistryCoordLockHeld);
+    ReleaseMutex(RegistryCoordMutexHandle);
+    CloseHandle(RegistryCoordMutexHandle);
+    RegistryCoordMutexHandle := 0;
+  end;
+  if RegistryCoordLockHeld then
+  begin
+    ReleaseRegistryCoordLock(RegistryCoordLockHandle, True);
     RegistryCoordLockHandle := 0;
     RegistryCoordLockHeld := False;
   end;
