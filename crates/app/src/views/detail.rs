@@ -209,7 +209,8 @@ pub(crate) fn resolve_topic_op_username(
             topics
                 .iter()
                 .find(|t| t.id == detail.id)
-                .map(|t| t.author_username.trim())
+                .and_then(|t| t.op_username.as_deref())
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
         })
@@ -351,6 +352,7 @@ struct ReadingRailPanelModel {
     toc_items: Vec<TocEntryItem>,
     rail_toc_tab: bool,
     only_op_filter: bool,
+    op_username_known: bool,
     nested_view_enabled: bool,
     focus_reading_mode: bool,
     bookmarked: bool,
@@ -2910,10 +2912,22 @@ impl WorkspaceView {
                     }))
                     .into_any_element()
             } else if remaining_count == 0 {
+                let (has_internal_gap, earlier_remaining) = self
+                    .detail
+                    .as_ref()
+                    .map(|d| (d.has_internal_stream_gap(), d.earlier_remaining_count()))
+                    .unwrap_or((false, 0));
+                let text = if has_internal_gap {
+                    format!("— 已加载至第 {total_stream} 层（中段尚有部分楼层未加载） —")
+                } else if earlier_remaining > 0 {
+                    format!("— 已加载至第 {total_stream} 层（上方尚有 {earlier_remaining} 层可向上加载） —")
+                } else {
+                    format!("— 已加载全部 {total_stream} 层 —")
+                };
                 div()
                     .text_size(px(13.))
                     .text_color(palette.text_muted)
-                    .child(format!("— 已加载全部 {total_stream} 层 —"))
+                    .child(text)
                     .into_any_element()
             } else {
                 div().into_any_element()
@@ -3030,6 +3044,13 @@ impl WorkspaceView {
             _ => ("常规提醒", false),
         };
 
+        let op_username_known = resolve_topic_op_username(
+            &active.data,
+            &active.rendered_posts,
+            &self.topics,
+        )
+        .is_some();
+
         ReadingRailPanelModel {
             topic_id,
             topic_title,
@@ -3045,6 +3066,7 @@ impl WorkspaceView {
             toc_items,
             rail_toc_tab: self.rail_toc_tab,
             only_op_filter: self.only_op_filter,
+            op_username_known,
             nested_view_enabled: self.nested_view_enabled,
             focus_reading_mode: self.focus_reading_mode,
             bookmarked: active.data.bookmarked,
@@ -4792,7 +4814,11 @@ fn render_narrow_reading_bar(
                         .content(move |_pop_state, _window, cx| {
                             let pop_entity = cx.entity();
                             let state_track_h = *track_state_for_popover.read(cx);
+                            let weak_dismiss = model_for_popover.weak_view.clone();
                             let dismiss_fn: PopoverDismissFn = Rc::new(move |window, cx| {
+                                let _ = weak_dismiss.update(cx, |view, cx| {
+                                    view.cancel_timeline_scrub(cx);
+                                });
                                 pop_entity.update(cx, |st, cx| st.dismiss(window, cx));
                             });
                             render_reading_rail_panel_body(
@@ -4984,6 +5010,22 @@ fn render_reading_rail_panel_body(
                         let _ = weak_scrub.update(cx, |view, cx| {
                             view.begin_timeline_scrub(y, cx);
                         });
+                    })
+                    .on_mouse_up(MouseButton::Left, {
+                        let weak_end = model.weak_view.clone();
+                        move |_, _, cx| {
+                            let _ = weak_end.update(cx, |view, cx| {
+                                view.end_timeline_scrub(cx);
+                            });
+                        }
+                    })
+                    .on_mouse_up_out(MouseButton::Left, {
+                        let weak_end_out = model.weak_view.clone();
+                        move |_, _, cx| {
+                            let _ = weak_end_out.update(cx, |view, cx| {
+                                view.end_timeline_scrub(cx);
+                            });
+                        }
                     })
                     .child(
                         div()
@@ -5348,8 +5390,10 @@ fn render_reading_rail_panel_body(
                     model.only_op_filter,
                     if model.only_op_filter {
                         "点击恢复显示全部楼层"
-                    } else {
+                    } else if model.op_username_known {
                         "仅查看楼主发布的楼层"
+                    } else {
+                        "当前话题暂未获取到题主信息，不可筛选"
                     },
                     palette,
                     move |_, _, cx| {
@@ -5925,6 +5969,7 @@ mod tests {
             author_username: author_username.to_string(),
             author_name: None,
             author_avatar_url: None,
+            op_username: None,
             last_poster_username: None,
             pinned: false,
             closed: false,
@@ -5995,8 +6040,17 @@ mod tests {
             None
         );
 
-        // 存在对应话题列表作者时可准确回退
-        let list = vec![make_test_topic_item(42, "list_op")];
+        // 列表仅有展示作者 author_username（如关注流回帖作者/末次回复者）而 op_username 为空时，绝不冒充题主
+        let untrusted_list = vec![make_test_topic_item(42, "list_replier")];
+        assert_eq!(
+            resolve_topic_op_username(&detail, std::slice::from_ref(&post_50), &untrusted_list),
+            None
+        );
+
+        // 仅当列表显式给出可信 op_username 时才可作为题主回退
+        let mut trusted_item = make_test_topic_item(42, "last_replier");
+        trusted_item.op_username = Some("list_op".to_string());
+        let list = vec![trusted_item];
         assert_eq!(
             resolve_topic_op_username(&detail, std::slice::from_ref(&post_50), &list),
             Some("list_op".to_string())

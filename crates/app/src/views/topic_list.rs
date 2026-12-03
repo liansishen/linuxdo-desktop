@@ -703,7 +703,7 @@ impl WorkspaceView {
             let is_current_topic = view.selected_topic_id == Some(topic_id)
                 && view.active_tab.as_ref() == Some(&target_kind);
             let in_open_tabs = view.open_tabs.iter().any(|t| t.kind == target_kind);
-            let cached = view.topic_detail_cache.get(&topic_id);
+            let cached = view.cached_topic_detail(topic_id);
             let cached_post_range = cached.and_then(|c| {
                 Some((
                     c.rendered_posts.first()?.post.post_number,
@@ -1184,6 +1184,7 @@ mod tests {
             author_username: "tester".to_string(),
             author_name: Some("Tester".to_string()),
             author_avatar_url: None,
+            op_username: None,
             last_poster_username: None,
             pinned: false,
             closed: false,

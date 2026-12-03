@@ -348,6 +348,7 @@ impl WorkspaceView {
             .is_some_and(|(min_t, max_t)| title_chars < min_t || title_chars > max_t);
         let is_new_topic = matches!(state.mode, ComposerMode::NewTopic);
         let uploading_count = state.uploading_count;
+        let has_pending_uncertain = self.has_pending_uncertain_for_composer().is_some();
         let emoji_picker_open = state.emoji_picker_open;
         let selected_cat = state.selected_category_id;
         let auto_draft_enabled = self.app_settings.composer_auto_save_draft;
@@ -1088,7 +1089,11 @@ impl WorkspaceView {
                                 Button::new("composer-submit-btn")
                                     .primary()
                                     .small()
-                                    .disabled(state.submitting || uploading_count > 0)
+                                    .disabled(
+                                        state.submitting
+                                            || uploading_count > 0
+                                            || has_pending_uncertain,
+                                    )
                                     .icon(if state.submitting {
                                         IconName::LoaderCircle
                                     } else {
@@ -1098,10 +1103,16 @@ impl WorkspaceView {
                                         "正在发送...".to_string()
                                     } else if uploading_count > 0 {
                                         format!("上传中({uploading_count})...")
+                                    } else if has_pending_uncertain {
+                                        "存在未决提交，请下方处理".to_string()
                                     } else {
                                         format!("{submit_label} (Ctrl+Enter)")
                                     })
-                                    .tooltip("提交发布（Ctrl+Enter）")
+                                    .tooltip(if has_pending_uncertain {
+                                        "存在同目标的未知结果提交，请先在底部操作条只读核对、重新发送或放弃提示"
+                                    } else {
+                                        "提交发布（Ctrl+Enter）"
+                                    })
                                     .on_click(cx.listener(|view, _, window, cx| {
                                         view.submit_composer(window, cx);
                                     })),

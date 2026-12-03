@@ -73,6 +73,7 @@ fn preview_sample_topic_and_category() -> (TopicListItem, SiteCategory) {
         author_username: "rustacean".to_string(),
         author_name: Some("Claude工程师".to_string()),
         author_avatar_url: None,
+        op_username: None,
         last_poster_username: Some("rustacean".to_string()),
         pinned: true,
         closed: false,
