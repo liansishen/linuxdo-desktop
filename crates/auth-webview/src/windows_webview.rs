@@ -72,7 +72,7 @@ use crate::{
     AuthMode, AuthResult, AuthWebviewError, CF_SILENT_CANCELLED_PREFIX, EcoWebviewGate,
     StaRegistryRegistration, WebBrowserCapturePolicy, WebviewSessionConfig, WebviewStaTag,
     evaluate_manual_close_capture_result, extract_url_origin, find_cookie_value,
-    normalize_webview_proxy_arg, should_finish_cf_challenge, should_finish_login,
+    build_webview_browser_arguments, should_finish_cf_challenge, should_finish_login,
     target_url_for_mode,
 };
 
@@ -551,6 +551,7 @@ pub(crate) fn run_webview_auth_win32(
         base_udf_dir: user_data_dir.to_path_buf(),
         writer_capability: None,
         proxy_url: proxy_url.map(str::to_string),
+        ignore_cert_spki_list: None,
         initial_cookies: injected_cookies.to_vec(),
         cancel,
         cooldown_delay: Duration::ZERO,
@@ -706,7 +707,11 @@ fn run_webview_sta_core(
         registration.attach_hwnd(hwnd.0 as isize, &config.cancel);
 
         let user_data_str = effective_udf_dir.to_string_lossy().to_string();
-        let environment = match create_environment(&user_data_str, config.proxy_url.as_deref()) {
+        let environment = match create_environment(
+            &user_data_str,
+            config.proxy_url.as_deref(),
+            config.ignore_cert_spki_list.as_deref(),
+        ) {
             Ok(env) => env,
             Err(err) => {
                 unsafe {
@@ -1540,14 +1545,18 @@ fn create_auth_window(mode: &AuthMode) -> Result<HWND> {
     Ok(hwnd)
 }
 
-fn create_environment(user_data_dir: &str, proxy_url: Option<&str>) -> Result<ICoreWebView2Environment> {
+fn create_environment(
+    user_data_dir: &str,
+    proxy_url: Option<&str>,
+    spki_list: Option<&str>,
+) -> Result<ICoreWebView2Environment> {
     let (tx, rx) = mpsc::channel();
     let dir_wide = to_wide_null(user_data_dir);
-    let proxy_arg = proxy_url.and_then(normalize_webview_proxy_arg);
-    if let Some(ref arg) = proxy_arg {
-        info!(proxy_arg = %arg, "WebView2 将应用自定义网络代理");
+    let browser_args = build_webview_browser_arguments(proxy_url, spki_list);
+    if let Some(ref arg) = browser_args {
+        info!(browser_args = %arg, "WebView2 将应用网络传输参数");
     }
-    let env_options: Option<ICoreWebView2EnvironmentOptions> = proxy_arg.map(|arg| {
+    let env_options: Option<ICoreWebView2EnvironmentOptions> = browser_args.map(|arg| {
         let opts = CoreWebView2EnvironmentOptions::default();
         unsafe {
             opts.set_additional_browser_arguments(arg);

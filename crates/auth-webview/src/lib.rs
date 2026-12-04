@@ -590,6 +590,7 @@ pub struct WebviewSessionConfig {
     pub base_udf_dir: PathBuf,
     pub writer_capability: Option<Arc<WriterCapability>>,
     pub proxy_url: Option<String>,
+    pub ignore_cert_spki_list: Option<String>,
     pub initial_cookies: Vec<StoredCookie>,
     pub cancel: Arc<AtomicBool>,
     pub cooldown_delay: Duration,
@@ -933,6 +934,59 @@ pub fn normalize_webview_proxy_arg(proxy_url: &str) -> Option<String> {
         _ => None,
     })?;
     Some(format!("--proxy-server={scheme}://{host}:{port}"))
+}
+
+/// 严格校验并规范化 Chromium `--ignore-certificate-errors-spki-list` 参数值。
+///
+/// 仅接受以逗号分隔的 44 字节标准 Base64 SHA-256 SPKI 摘要（`A-Z a-z 0-9 + /` 共 43 位加末尾 `=`），
+/// 严禁空白、引号、`-` 等命令行注入字符。
+pub fn normalize_webview_spki_arg(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut entries = Vec::new();
+    for item in trimmed.split(',') {
+        let token = item.trim();
+        let bytes = token.as_bytes();
+        if bytes.len() != 44 || bytes[43] != b'=' {
+            return None;
+        }
+        if !bytes[..43]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/')
+        {
+            return None;
+        }
+        entries.push(token);
+    }
+    if entries.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "--ignore-certificate-errors-spki-list={}",
+            entries.join(",")
+        ))
+    }
+}
+
+/// 统一组装 WebView2 启动所需的网络代理与设备 CA SPKI 白名单浏览器参数。
+pub fn build_webview_browser_arguments(
+    proxy_url: Option<&str>,
+    spki_list: Option<&str>,
+) -> Option<String> {
+    let mut args = Vec::with_capacity(2);
+    if let Some(proxy_arg) = proxy_url.and_then(normalize_webview_proxy_arg) {
+        args.push(proxy_arg);
+    }
+    if let Some(spki_arg) = spki_list.and_then(normalize_webview_spki_arg) {
+        args.push(spki_arg);
+    }
+    if args.is_empty() {
+        None
+    } else {
+        Some(args.join(" "))
+    }
 }
 
 /// 打开独立原生 WebView2 弹窗完成登录或过盾。
@@ -1315,6 +1369,40 @@ mod tests {
             normalize_webview_proxy_arg("http://127.0.0.1:7890 --bad"),
             None
         );
+    }
+
+    #[test]
+    fn normalizes_spki_list_and_builds_browser_arguments() {
+        let valid_spki = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        assert_eq!(
+            normalize_webview_spki_arg(valid_spki).as_deref(),
+            Some("--ignore-certificate-errors-spki-list=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+        );
+        assert_eq!(
+            normalize_webview_spki_arg(&format!("{valid_spki}, {valid_spki}")).as_deref(),
+            Some("--ignore-certificate-errors-spki-list=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+        );
+        // 拒绝命令行注入、错误长度或非法字符
+        assert_eq!(normalize_webview_spki_arg(""), None);
+        assert_eq!(
+            normalize_webview_spki_arg("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= --no-sandbox"),
+            None
+        );
+        assert_eq!(
+            normalize_webview_spki_arg("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="),
+            None
+        );
+        assert_eq!(
+            normalize_webview_spki_arg("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA-AA="),
+            None
+        );
+
+        assert_eq!(
+            build_webview_browser_arguments(Some("http://127.0.0.1:9000"), Some(valid_spki))
+                .as_deref(),
+            Some("--proxy-server=http://127.0.0.1:9000 --ignore-certificate-errors-spki-list=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+        );
+        assert_eq!(build_webview_browser_arguments(None, None), None);
     }
 
     #[test]

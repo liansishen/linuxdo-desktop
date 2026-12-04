@@ -278,6 +278,35 @@ fn main() {
 
     let discourse =
         DiscourseClient::new(initial_site.base_url()).expect("初始化 Discourse 客户端失败");
+    let (doh_ca_dir_path, doh_select_path) = match &storage_write_mode {
+        StorageWriteMode::ExclusiveWriter(cap) => (
+            Some(linuxdo_core::paths::doh_ca_dir_in(cap.root())),
+            Some(linuxdo_core::paths::doh_select_state_path_in(cap.root())),
+        ),
+        StorageWriteMode::ReadOnlyDegraded { .. } => (
+            Some(linuxdo_core::paths::doh_ca_dir()),
+            Some(linuxdo_core::paths::doh_select_state_path()),
+        ),
+    };
+    let doh_manager = linuxdo_doh_gateway::DohRuntimeManager::new(
+        &initial_settings.doh,
+        &storage_write_mode,
+        doh_ca_dir_path,
+        doh_select_path,
+    )
+    .expect("初始化 DoH 运行时协调器失败");
+    let doh_boot_status = tokio_rt.block_on(doh_manager.apply_settings(
+        &initial_settings.doh,
+        initial_settings.active_proxy_url().is_some(),
+    ));
+    tracing::info!(
+        state = %doh_boot_status.active_state.label(),
+        "DoH / ECH 网络传输初始化完成"
+    );
+    let _ = discourse.set_transport_config(crate::workspace::build_transport_config(
+        &initial_settings,
+        &doh_manager,
+    ));
     let initial_media_max_disk_bytes =
         u64::from(initial_settings.media_cache_max_mb.clamp(50, 2048)) * 1024 * 1024;
     let media_cache = Arc::new(DiskMediaCache::from_write_mode(
@@ -296,8 +325,10 @@ fn main() {
     let write_mode_for_view = storage_write_mode.clone();
     let registry_for_view = Arc::clone(&webview_registry);
     let eco_authority_for_view = Arc::clone(&eco_authority);
+    let doh_manager_for_view = Arc::clone(&doh_manager);
     let webview_registry_shutdown = Arc::clone(&webview_registry);
     let eco_authority_shutdown = Arc::clone(&eco_authority);
+    let doh_manager_shutdown = Arc::clone(&doh_manager);
     let rx_slot = RefCell::new(Some(deeplink_wake_rx));
     let shutdown_handoff: crate::workspace::ShutdownHandoffHandle =
         Arc::new(std::sync::Mutex::new(None));
@@ -358,6 +389,7 @@ fn main() {
                         write_mode_for_view,
                         registry_for_view,
                         eco_authority_for_view,
+                        doh_manager_for_view,
                         window,
                         cx,
                     )
@@ -389,6 +421,7 @@ fn main() {
             false
         }
     };
+    doh_manager_shutdown.shutdown();
     crate::workspace::execute_shutdown_handoff(
         tokio_rt.handle(),
         &shutdown_handoff,

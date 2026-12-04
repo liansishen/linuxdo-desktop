@@ -64,6 +64,26 @@ pub fn logs_dir() -> PathBuf {
     app_data_dir().join("logs")
 }
 
+/// 返回指定存储根目录下本地设备 CA 证书目录（存放 per-device `ca.crt` / `ca.key`）。
+pub fn doh_ca_dir_in(root: &Path) -> PathBuf {
+    root.join("doh_ca")
+}
+
+/// 返回默认数据目录下的本地设备 CA 证书目录。
+pub fn doh_ca_dir() -> PathBuf {
+    doh_ca_dir_in(&app_data_dir())
+}
+
+/// 返回指定存储根目录下 Cloudflare 优选状态持久化文件。
+pub fn doh_select_state_path_in(root: &Path) -> PathBuf {
+    root.join("doh_select_state.json")
+}
+
+/// 返回默认数据目录下的 Cloudflare 优选状态持久化文件。
+pub fn doh_select_state_path() -> PathBuf {
+    doh_select_state_path_in(&app_data_dir())
+}
+
 /// 返回客户端偏好设置 JSON 路径。
 pub fn settings_file_path() -> PathBuf {
     app_data_dir().join("settings.json")
@@ -176,6 +196,11 @@ mod tests {
         assert_eq!(
             udf_registry_dir_in(&root),
             root.join("webview2_udf_registry")
+        );
+        assert_eq!(doh_ca_dir_in(&root), root.join("doh_ca"));
+        assert_eq!(
+            doh_select_state_path_in(&root),
+            root.join("doh_select_state.json")
         );
     }
 }

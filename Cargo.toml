@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/core",
+    "crates/doh-gateway",
     "crates/discourse",
     "crates/auth-webview",
     "crates/richtext",
@@ -57,6 +58,17 @@ futures = "0.3"
 aws-lc-rs = "1.19.0"
 base64 = "0.23.1"
 uuid = { version = "1.29.3", features = ["v4"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs", "logging"] }
+tokio-rustls = "0.26"
+webpki-root-certs = "1"
+hickory-proto = "0.24"
+rcgen = { version = "0.13", features = ["pem", "x509-parser"] }
+hyper = { version = "1", features = ["full"] }
+hyper-util = { version = "0.1", features = ["full"] }
+http = "1"
+http-body-util = "0.1"
+bytes = "1"
+parking_lot = "0.12"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 webview2-com = "0.39.1"
 windows = { version = "0.62", features = [

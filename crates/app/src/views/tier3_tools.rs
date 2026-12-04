@@ -56,7 +56,7 @@ use linuxdo_discourse::{
     AiChatMessage, AiCompletionRequest, CdkAccountInfo, CdkProjectDetail, CdkReceivedItem,
     DiscourseClient, DiscourseError, DownloadCancelSignal, EcoBrowserIdentityOverride,
     EcoOwnershipVerdict, EcoServiceKind, LdStoreCategory, LdStoreProduct, LdcAccountInfo,
-    RateLimitConfig, ReadOnlyCookieStore, RequestPriority, TopicPost,
+    NetworkTransportConfig, RateLimitConfig, ReadOnlyCookieStore, RequestPriority, TopicPost,
     apply_recorded_cookie_mutations, cookie_matches_https_host, parse_ldc_balance_f64,
     verify_eco_account_ownership,
 };
@@ -1052,7 +1052,7 @@ fn diff_newly_minted_eco_cf(
 
 struct EcoOAuthClientConfig<'a> {
     site_origin: &'a str,
-    proxy_url: Option<&'a str>,
+    transport: NetworkTransportConfig,
     user_agent: &'a str,
     accept_language: &'a str,
     rate_limit: RateLimitConfig,
@@ -1068,7 +1068,7 @@ fn build_isolated_eco_oauth_client(
 ) -> Result<DiscourseClient, DiscourseError> {
     let client = DiscourseClient::new(cfg.site_origin)
         .map_err(|e| DiscourseError::Network(e.to_string()))?;
-    let _ = client.set_proxy(cfg.proxy_url);
+    let _ = client.set_transport_config(cfg.transport);
     client.set_rate_limit(cfg.rate_limit);
 
     let now_unix = eco_unix_now();
@@ -1891,7 +1891,7 @@ impl WorkspaceView {
             self.show_error("当前处于只读降级模式，已禁用共享 WebView2 预览窗口", false, cx);
             return;
         };
-        let proxy_url = self.app_settings.active_proxy_url().map(str::to_string);
+        let (proxy_url, ignore_cert_spki_list) = self.effective_webview_network();
         let site = self.active_site;
         let site_origin = self.site_origin();
         let registry = Arc::clone(&self.webview_registry);
@@ -1903,6 +1903,7 @@ impl WorkspaceView {
             base_udf_dir: webview2_user_data_dir_in(cap.root(), site),
             writer_capability: Some(cap),
             proxy_url,
+            ignore_cert_spki_list,
             initial_cookies: Vec::new(),
             cancel: Arc::new(AtomicBool::new(false)),
             cooldown_delay: Duration::ZERO,
@@ -2606,7 +2607,7 @@ impl WorkspaceView {
         let target_service = persisted_eco_service(kind);
         let target_host = target_host_for_eco_kind(kind);
         let site_origin = self.site_origin().to_string();
-        let proxy_url = self.app_settings.active_proxy_url().map(str::to_string);
+        let transport = self.effective_transport_config();
         let main_ua = self.client.current_user_agent();
         let main_lang = self.client.current_accept_language();
         let rate_limit = self.client.rate_limit_config();
@@ -2620,7 +2621,7 @@ impl WorkspaceView {
             let outcome = spawn_tokio(&tokio_rt, async move {
                 let temp_client = build_isolated_eco_oauth_client(EcoOAuthClientConfig {
                     site_origin: &site_origin,
-                    proxy_url: proxy_url.as_deref(),
+                    transport,
                     user_agent: &main_ua,
                     accept_language: &main_lang,
                     rate_limit,
@@ -2774,7 +2775,7 @@ impl WorkspaceView {
         let target_host = target_host_for_eco_kind(kind);
         let verify_client = self.client.pinned_session_client_for_current_session();
         let site_origin = self.site_origin().to_string();
-        let proxy_url = self.app_settings.active_proxy_url().map(str::to_string);
+        let transport = self.effective_transport_config();
         let main_ua = self.client.current_user_agent();
         let main_lang = self.client.current_accept_language();
         let rate_limit = self.client.rate_limit_config();
@@ -2798,7 +2799,7 @@ impl WorkspaceView {
                     let oauth_out = async {
                         let temp_client = build_isolated_eco_oauth_client(EcoOAuthClientConfig {
                             site_origin: &site_origin,
-                            proxy_url: proxy_url.as_deref(),
+                            transport,
                             user_agent: &main_ua,
                             accept_language: &main_lang,
                             rate_limit,
@@ -3029,7 +3030,7 @@ impl WorkspaceView {
 
         self.auth_in_flight = true;
         self.show_persistent_notice("已打开内置浏览器，请在页面完成登录后关闭窗口以同步授权", cx);
-        let proxy_url = self.app_settings.active_proxy_url().map(str::to_string);
+        let (proxy_url, ignore_cert_spki_list) = self.effective_webview_network();
         let site = self.active_site;
         let site_origin = self.site_origin();
         let verify_client = self.client.pinned_session_client_for_current_session();
@@ -3104,6 +3105,7 @@ impl WorkspaceView {
             base_udf_dir: webview2_user_data_dir_in(cap.root(), site),
             writer_capability: Some(cap),
             proxy_url,
+            ignore_cert_spki_list,
             initial_cookies,
             cancel: Arc::new(AtomicBool::new(false)),
             cooldown_delay: Duration::ZERO,
@@ -7505,7 +7507,7 @@ mod tests {
         let empty_cf = EcoCfContext::default();
         let c1 = build_isolated_eco_oauth_client(EcoOAuthClientConfig {
             site_origin: "https://linux.do",
-            proxy_url: None,
+            transport: NetworkTransportConfig::default(),
             user_agent: main_ua,
             accept_language: main_lang,
             rate_limit: rate_cfg,
@@ -7542,7 +7544,7 @@ mod tests {
         };
         let c2 = build_isolated_eco_oauth_client(EcoOAuthClientConfig {
             site_origin: "https://linux.do",
-            proxy_url: None,
+            transport: NetworkTransportConfig::default(),
             user_agent: main_ua,
             accept_language: main_lang,
             rate_limit: rate_cfg,

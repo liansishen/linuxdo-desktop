@@ -23,6 +23,7 @@ image.workspace = true
 linuxdo-auth-webview = { path = "../auth-webview" }
 linuxdo-core = { path = "../core" }
 linuxdo-discourse = { path = "../discourse" }
+linuxdo-doh-gateway = { path = "../doh-gateway" }
 linuxdo-media = { path = "../media" }
 linuxdo-richtext = { path = "../richtext" }
 serde_json.workspace = true

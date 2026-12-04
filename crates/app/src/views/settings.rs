@@ -17,11 +17,13 @@ use linuxdo_core::{
     ForumSite,
     logging::is_env_log_override_active,
     settings::{
-        AiProviderKind, FontPreset, LogLevelPreference, MojianAccent, ThemeModePreference,
-        ThemeSkin,
+        AiProviderKind, BUILTIN_ECH_DOMAINS, CLOUDFLARE_ECH_QUERY_NAME, DohRunMode, FontPreset,
+        IpFamilyPreference, LogLevelPreference, MAX_CUSTOM_CF_NODES, MojianAccent,
+        ThemeModePreference, ThemeSkin,
     },
 };
 use linuxdo_discourse::{SiteCategory, TopicListItem};
+use linuxdo_doh_gateway::{DohActiveState, SelectPhase};
 use linuxdo_richtext::apply_pangu_spacing;
 
 use super::{components::render_site_favicon, topic_list::render_topic_card_visual};
@@ -147,9 +149,9 @@ impl WorkspaceView {
             CategoryNavMeta {
                 category: SettingsCategory::NetworkProxy,
                 label: "网络、过盾与日志",
-                desc: "限流 / 自动过盾 / 代理与日志",
+                desc: "限流 / DoH 与 ECH / 优选 / 代理与日志",
                 icon: Icon::new(LucideIcon::Globe),
-                keywords: "代理 网络 http https socks5 端口 热更新 过盾 cloudflare cf 自动 静默 日志 等级 级别 debug info warn error 调试 诊断 文件夹 限流 并发 频率 滑动窗口 省心 均衡 极速",
+                keywords: "代理 网络 http https socks5 端口 热更新 过盾 cloudflare cf 自动 静默 日志 等级 级别 debug info warn error 调试 诊断 文件夹 限流 并发 频率 滑动窗口 省心 均衡 极速 doh dns 加密 ech sni 阻断 优选 ipv6 ipv4 缓存 测速 网关 证书 bootstrap",
             },
             CategoryNavMeta {
                 category: SettingsCategory::Shortcuts,
@@ -1749,7 +1751,17 @@ impl WorkspaceView {
         };
         let proxy_status_label = match s.active_proxy_url() {
             Some(url) => format!("已启用自定义代理：{url}"),
-            None => "当前使用系统默认直连".to_string(),
+            None => match &self.doh_status.active_state {
+                DohActiveState::GatewayRunning => format!(
+                    "DoH + ECH 网关接管中（{}）",
+                    self.doh_status.proxy_url.as_deref().unwrap_or("127.0.0.1")
+                ),
+                DohActiveState::DohOnly => format!(
+                    "仅 DoH 加密解析生效中（{}）",
+                    self.doh_status.effective_server_name
+                ),
+                _ => "当前使用系统默认直连".to_string(),
+            },
         };
         let logs_preview_text = if self.recent_logs_preview.trim().is_empty() {
             "（今天暂无已落盘日志文件，或在首次错误/网络请求后点击上方「刷新日志」）".to_string()
@@ -1990,13 +2002,961 @@ impl WorkspaceView {
             ],
         );
 
+        let doh_gateway_card = self.render_doh_gateway_card(palette, cx);
+        let doh_cf_select_card = self.render_doh_cf_select_card(palette, cx);
+        let doh_servers_and_cache_card = self.render_doh_servers_and_cache_card(palette, cx);
         let rate_limit_card = self.render_rate_limit_card(palette, cx);
         v_flex()
             .w_full()
             .gap_4()
+            .child(doh_gateway_card)
+            .child(doh_cf_select_card)
+            .child(doh_servers_and_cache_card)
             .child(rate_limit_card)
             .child(proxy_and_logs_card)
             .into_any_element()
+    }
+
+    fn render_doh_gateway_card(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let s = &self.app_settings;
+        let st = &self.doh_status;
+        let custom_proxy_active = s.active_proxy_url().is_some();
+
+        let (state_icon, state_label, state_color) = match &st.active_state {
+            DohActiveState::Off => (
+                Icon::new(LucideIcon::Globe),
+                "未启用（跟随系统 DNS）",
+                palette.text_muted,
+            ),
+            DohActiveState::YieldedToCustomProxy => (
+                Icon::new(LucideIcon::ShieldAlert),
+                "已为自定义代理自动让路",
+                palette.warning,
+            ),
+            DohActiveState::DohOnly => (
+                Icon::new(LucideIcon::Shield),
+                "仅 DoH 加密解析已就绪",
+                palette.success,
+            ),
+            DohActiveState::GatewayRunning => (
+                Icon::new(LucideIcon::Lock),
+                "DoH + ECH 加速网关运行中",
+                palette.success,
+            ),
+            DohActiveState::GatewayFailed(_) => (
+                Icon::new(LucideIcon::ShieldAlert),
+                "DoH / ECH 网关启动失败",
+                palette.error,
+            ),
+        };
+
+        let ech_srv_summary = match s.doh.ech_server_url.as_deref() {
+            Some(url) => {
+                let name = s
+                    .doh
+                    .find_server(url)
+                    .map(|srv| srv.name)
+                    .unwrap_or_else(|| url.to_string());
+                format!(" • ECH 查询：{name}")
+            }
+            None => String::new(),
+        };
+
+        let spki_preview = st.ca_spki_sha256.as_deref().map(|spki| {
+            let prefix: String = spki.chars().take(16).collect();
+            format!("{prefix}…")
+        });
+
+        let mut mode_chips = Vec::new();
+        for (idx, mode) in DohRunMode::ALL.into_iter().enumerate() {
+            mode_chips.push(Self::render_chip_btn(
+                ("doh-mode-chip", idx),
+                mode.short_label(),
+                s.doh.mode == mode,
+                palette,
+                cx.listener(move |view, _, _, cx| {
+                    view.set_doh_mode(mode, cx);
+                }),
+            ));
+        }
+
+        let mut family_chips = Vec::new();
+        for (idx, pref) in IpFamilyPreference::ALL.into_iter().enumerate() {
+            family_chips.push(Self::render_chip_btn(
+                ("doh-ip-family-chip", idx),
+                pref.short_label(),
+                s.doh.ip_family == pref,
+                palette,
+                cx.listener(move |view, _, _, cx| {
+                    view.set_doh_ip_family(pref, cx);
+                }),
+            ));
+        }
+
+        Self::render_settings_card(
+            "加密 DNS（DoH）与 ECH 加速网关",
+            "纯内嵌 DoH 防 DNS 污染；开启 DoH + ECH 网关可在进程内加密 TLS SNI 并向 WebView2 注入仅应用内 SPKI 信任",
+            palette,
+            vec![
+                v_flex()
+                    .gap_2p5()
+                    .p_3()
+                    .rounded(px(10.))
+                    .bg(palette.background)
+                    .border_1()
+                    .border_color(palette.border)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .flex_wrap()
+                                    .child(Self::render_status_pill(
+                                        state_icon,
+                                        state_label,
+                                        state_color,
+                                        palette,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(palette.text_secondary)
+                                            .child(format!(
+                                                "主 DoH：{}{}（{}）",
+                                                st.effective_server_name,
+                                                ech_srv_summary,
+                                                s.doh.ip_family.short_label()
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        Button::new("doh-refresh-status-btn")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::RefreshCw)
+                                            .label("刷新状态")
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.refresh_doh_status_snapshot(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("doh-restart-gw-btn")
+                                            .ghost()
+                                            .small()
+                                            .disabled(
+                                                s.doh.mode != DohRunMode::DohEchGateway
+                                                    || custom_proxy_active
+                                                    || self.doh_apply_in_flight,
+                                            )
+                                            .icon(LucideIcon::Zap)
+                                            .label(if self.doh_apply_in_flight {
+                                                "应用中..."
+                                            } else {
+                                                "重启网关"
+                                            })
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.restart_doh_gateway(cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .when(
+                        matches!(st.active_state, DohActiveState::YieldedToCustomProxy),
+                        |el| {
+                            el.child(
+                                div()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded(px(6.))
+                                    .bg(palette.warning.opacity(0.12))
+                                    .border_1()
+                                    .border_color(palette.warning.opacity(0.35))
+                                    .text_size(px(12.))
+                                    .text_color(palette.text_primary)
+                                    .child("当前已开启自定义代理，DoH 与 ECH 网关已自动让路以免流量回环；关闭自定义代理后自动恢复。"),
+                            )
+                        },
+                    )
+                    .when_some(
+                        match &st.active_state {
+                            DohActiveState::GatewayFailed(err) => Some(err.clone()),
+                            _ => None,
+                        },
+                        |el, err| {
+                            el.child(
+                                div()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded(px(6.))
+                                    .bg(palette.error.opacity(0.12))
+                                    .border_1()
+                                    .border_color(palette.error.opacity(0.35))
+                                    .text_size(px(12.))
+                                    .text_color(palette.error)
+                                    .child(format!("网关错误详情：{err}")),
+                            )
+                        },
+                    )
+                    .when_some(
+                        st.proxy_url.as_ref().zip(spki_preview.as_ref()),
+                        |el, (gw_url, spki)| {
+                            el.child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(palette.text_muted)
+                                    .child(format!(
+                                        "回环网关：{gw_url}  •  应用内 WebView2 SPKI 摘要：{spki}（零系统根证书修改）"
+                                    )),
+                            )
+                        },
+                    )
+                    .into_any_element(),
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_medium()
+                            .text_color(palette.text_primary)
+                            .child("工作模式"),
+                    )
+                    .child(h_flex().gap_1p5().flex_wrap().children(mode_chips))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(palette.text_muted)
+                            .child(s.doh.mode.description()),
+                    )
+                    .into_any_element(),
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_medium()
+                            .text_color(palette.text_primary)
+                            .child("IP 地址族偏好"),
+                    )
+                    .child(h_flex().gap_1p5().flex_wrap().children(family_chips))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(palette.text_muted)
+                            .child(s.doh.ip_family.description()),
+                    )
+                    .into_any_element(),
+            ],
+        )
+    }
+
+    fn render_doh_cf_select_card(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let s = &self.app_settings;
+        let sel = &self.doh_status.select_status;
+        let custom_proxy_active = s.active_proxy_url().is_some();
+
+        let (phase_color, phase_icon) = match sel.phase {
+            SelectPhase::Ready => (palette.success, Icon::new(LucideIcon::Shield)),
+            SelectPhase::Racing => (palette.accent, Icon::new(LucideIcon::Zap)),
+            SelectPhase::Failed => (palette.warning, Icon::new(LucideIcon::ShieldAlert)),
+            SelectPhase::Idle => (palette.text_muted, Icon::new(LucideIcon::Globe)),
+        };
+
+        let winner_summary = match sel.winner_ip {
+            Some(ip) => {
+                let lat = sel
+                    .winner_latency_ms
+                    .map(|ms| format!(" • {ms} ms"))
+                    .unwrap_or_default();
+                let src = sel
+                    .winner_source
+                    .as_deref()
+                    .map(|v| format!(" • 来源 {v}"))
+                    .unwrap_or_default();
+                format!("最优边缘节点：{ip}{lat}{src}")
+            }
+            None => "当前尚未选出最优节点（开启 DoH 后自动按需竞速或手动指定节点）".to_string(),
+        };
+
+        let mut custom_node_chips = Vec::new();
+        for (idx, node) in s.doh.custom_nodes.iter().enumerate() {
+            let node_remove = node.clone();
+            custom_node_chips.push(
+                Button::new(("doh-rm-custom-node", idx))
+                    .ghost()
+                    .small()
+                    .icon(IconName::Close)
+                    .label(node.clone())
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.remove_doh_custom_node(node_remove.clone(), cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+
+        Self::render_settings_card(
+            "Cloudflare 边缘节点优选与自定义节点",
+            "纯本地探测多路公开节点池、大厂共享 IP 与自选节点（TLS + ECH 握手 RTT 竞速与自动熔断回退）",
+            palette,
+            vec![
+                Self::render_toggle_row(
+                    "doh-cf-select-toggle",
+                    "启用纯本地 Cloudflare 节点自动优选",
+                    "自动从共享候选与本地直连 DoH 探测低延迟可用 IP；若存在自定义节点将优先参与竞速",
+                    s.doh.cf_select_enabled,
+                    palette,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_doh_cf_select(cx);
+                    }),
+                ),
+                h_flex()
+                    .p_3()
+                    .rounded(px(10.))
+                    .bg(palette.background)
+                    .border_1()
+                    .border_color(palette.border)
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .flex_wrap()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1p5()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .flex_wrap()
+                                    .child(Self::render_status_pill(
+                                        phase_icon,
+                                        sel.phase.label(),
+                                        phase_color,
+                                        palette,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(palette.text_secondary)
+                                            .child(format!(
+                                                "备用节点：{} 个  •  ECH 公钥：{}  •  自选节点：{} 个",
+                                                sel.backup_ips.len(),
+                                                if sel.has_ech_key { "已缓存" } else { "未获取" },
+                                                sel.custom_nodes_count
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_medium()
+                                    .text_color(palette.text_primary)
+                                    .child(winner_summary),
+                            )
+                            .when_some(sel.last_error.as_ref(), |el, err| {
+                                el.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(palette.warning)
+                                        .child(format!("最近优选提示：{err}")),
+                                )
+                            }),
+                    )
+                    .child(
+                        Button::new("doh-cf-rerace-btn")
+                            .primary()
+                            .small()
+                            .disabled(
+                                self.doh_reracing
+                                    || s.doh.mode == DohRunMode::Off
+                                    || custom_proxy_active,
+                            )
+                            .icon(LucideIcon::Zap)
+                            .label(if self.doh_reracing {
+                                "优选测速中..."
+                            } else {
+                                "立即重新优选"
+                            })
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.trigger_doh_cf_rerace(cx);
+                            })),
+                    )
+                    .into_any_element(),
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_medium()
+                            .text_color(palette.text_primary)
+                            .child(format!(
+                                "自定义 Cloudflare 边缘节点（{}/{MAX_CUSTOM_CF_NODES}）",
+                                s.doh.custom_nodes.len()
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.settings_doh_custom_node_input).small()),
+                            )
+                            .child(
+                                Button::new("doh-add-custom-node-btn")
+                                    .ghost()
+                                    .small()
+                                    .disabled(s.doh.custom_nodes.len() >= MAX_CUSTOM_CF_NODES)
+                                    .icon(IconName::Plus)
+                                    .label("添加节点")
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.add_doh_custom_node_from_input(window, cx);
+                                    })),
+                            ),
+                    )
+                    .when(!custom_node_chips.is_empty(), |el| {
+                        el.child(h_flex().flex_wrap().gap_1p5().children(custom_node_chips))
+                    })
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(palette.text_muted)
+                            .child("支持纯 IPv4 / IPv6、带端口 :443 或优选域名（如 cf.090227.xyz），点击已添加标签即可移除"),
+                    )
+                    .into_any_element(),
+            ],
+        )
+    }
+
+    fn render_doh_servers_and_cache_card(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let s = &self.app_settings;
+        let all_servers = s.doh.all_servers();
+        let builtin_urls: Vec<String> = linuxdo_core::settings::builtin_doh_servers()
+            .into_iter()
+            .map(|b| b.url)
+            .collect();
+
+        let mut server_rows = Vec::new();
+        for (idx, srv) in all_servers.into_iter().enumerate() {
+            let is_selected_main = s.doh.selected_server_url == srv.url;
+            let is_selected_ech = s.doh.ech_server_url.as_deref() == Some(srv.url.as_str());
+            let is_custom = !builtin_urls.contains(&srv.url);
+            let is_testing = self.doh_latency_testing.contains(&srv.url);
+            let bootstrap_desc = if srv.bootstrap_ips.is_empty() {
+                "无 Bootstrap（依赖网络直连域名）".to_string()
+            } else {
+                format!("Bootstrap：{}", srv.bootstrap_ips.join(", "))
+            };
+            let latency_badge: Option<(String, gpui_kit::Hsla)> = if is_testing {
+                Some(("测速中...".to_string(), palette.accent))
+            } else {
+                match self.doh_latency_results.get(&srv.url) {
+                    Some(Ok(ms)) => {
+                        let color = if *ms <= 150 {
+                            palette.success
+                        } else if *ms <= 400 {
+                            palette.warning
+                        } else {
+                            palette.error
+                        };
+                        Some((format!("{ms} ms"), color))
+                    }
+                    Some(Err(_)) => Some(("失败".to_string(), palette.error)),
+                    None => None,
+                }
+            };
+
+            let url_for_main = srv.url.clone();
+            let url_for_ech = srv.url.clone();
+            let url_for_del = srv.url.clone();
+            let srv_for_test = srv.clone();
+
+            server_rows.push(
+                h_flex()
+                    .w_full()
+                    .p_2p5()
+                    .rounded(px(8.))
+                    .bg(if is_selected_main {
+                        palette.accent_soft.opacity(0.45)
+                    } else {
+                        palette.background
+                    })
+                    .border_1()
+                    .border_color(if is_selected_main {
+                        palette.accent.opacity(0.55)
+                    } else {
+                        palette.border
+                    })
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .flex_wrap()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_semibold()
+                                            .text_color(palette.text_primary)
+                                            .child(srv.name.clone()),
+                                    )
+                                    .when(is_selected_main, |el| {
+                                        el.child(Self::render_status_pill(
+                                            Icon::new(LucideIcon::Shield),
+                                            "主 DoH",
+                                            palette.accent,
+                                            palette,
+                                        ))
+                                    })
+                                    .when(is_selected_ech, |el| {
+                                        el.child(Self::render_status_pill(
+                                            Icon::new(LucideIcon::Lock),
+                                            "ECH 专用",
+                                            palette.success,
+                                            palette,
+                                        ))
+                                    })
+                                    .when(is_custom, |el| {
+                                        el.child(
+                                            div()
+                                                .px_1p5()
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(palette.surface2)
+                                                .text_size(px(11.))
+                                                .text_color(palette.text_muted)
+                                                .child("自定义"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(palette.text_secondary)
+                                    .child(srv.url.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(palette.text_muted)
+                                    .child(bootstrap_desc),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .flex_wrap()
+                            .when_some(latency_badge, |el, (lat_text, lat_color)| {
+                                el.child(
+                                    div()
+                                        .px_2()
+                                        .py(px(2.))
+                                        .rounded_full()
+                                        .bg(lat_color.opacity(0.14))
+                                        .text_size(px(11.5))
+                                        .font_medium()
+                                        .text_color(lat_color)
+                                        .child(lat_text),
+                                )
+                            })
+                            .child(Self::render_chip_btn(
+                                ("doh-srv-main", idx),
+                                if is_selected_main {
+                                    "当前主用"
+                                } else {
+                                    "设为主用"
+                                },
+                                is_selected_main,
+                                palette,
+                                cx.listener(move |view, _, _, cx| {
+                                    view.select_doh_server(url_for_main.clone(), cx);
+                                }),
+                            ))
+                            .child(Self::render_chip_btn(
+                                ("doh-srv-ech", idx),
+                                if is_selected_ech {
+                                    "取消 ECH 专用"
+                                } else {
+                                    "设为 ECH"
+                                },
+                                is_selected_ech,
+                                palette,
+                                cx.listener(move |view, _, _, cx| {
+                                    let next = if is_selected_ech {
+                                        None
+                                    } else {
+                                        Some(url_for_ech.clone())
+                                    };
+                                    view.set_doh_ech_server(next, cx);
+                                }),
+                            ))
+                            .child(
+                                Button::new(("doh-srv-test", idx))
+                                    .ghost()
+                                    .small()
+                                    .disabled(is_testing)
+                                    .label(if is_testing { "测速..." } else { "测速" })
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.test_doh_server_latency_async(srv_for_test.clone(), cx);
+                                    })),
+                            )
+                            .when(is_custom, |el| {
+                                el.child(
+                                    Button::new(("doh-srv-del", idx))
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Delete)
+                                        .label("删除")
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.remove_custom_doh_server(url_for_del.clone(), cx);
+                                        })),
+                                )
+                            }),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let mut ech_domain_chips = Vec::new();
+        for (idx, domain) in s.doh.ech_dns_policy.custom_domains.iter().enumerate() {
+            let domain_remove = domain.clone();
+            ech_domain_chips.push(
+                Button::new(("doh-rm-ech-domain", idx))
+                    .ghost()
+                    .small()
+                    .icon(IconName::Close)
+                    .label(domain.clone())
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.remove_doh_ech_domain(domain_remove.clone(), cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+
+        let cache = &self.doh_dns_cache;
+        let cache_records_el = if cache.records.is_empty() {
+            div()
+                .text_size(px(12.))
+                .text_color(palette.text_muted)
+                .child("（暂无已缓存的 DoH / ECH 记录；当开启 DoH 并发起请求或点击上方「强制刷新」后显示）")
+                .into_any_element()
+        } else {
+            v_flex()
+                .w_full()
+                .gap_1p5()
+                .children(cache.records.iter().map(|rec| {
+                    let ips_str = if rec.ips.is_empty() {
+                        "无 IP 记录".to_string()
+                    } else {
+                        rec.ips.join(", ")
+                    };
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .flex_wrap()
+                        .pb_1()
+                        .border_b_1()
+                        .border_color(palette.border.opacity(0.45))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .flex_wrap()
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_semibold()
+                                        .text_color(palette.text_primary)
+                                        .child(rec.host.clone()),
+                                )
+                                .when(rec.has_ech, |el| {
+                                    el.child(
+                                        div()
+                                            .px_1p5()
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .bg(palette.success.opacity(0.15))
+                                            .text_size(px(10.5))
+                                            .font_medium()
+                                            .text_color(palette.success)
+                                            .child("ECH"),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(palette.text_secondary)
+                                        .child(ips_str),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(palette.text_muted)
+                                .child(format!("TTL {}s • {}", rec.ttl_remaining_secs, rec.source)),
+                        )
+                }))
+                .into_any_element()
+        };
+
+        Self::render_settings_card(
+            "DoH 服务器、ECH 策略与本地 DNS 缓存",
+            "管理 7 家预设及自定义 DoH 解析器（支持分离 ECH 查询、延迟测速与 RFC 7830 Padding）、公共 ECH 策略与缓存诊断",
+            palette,
+            vec![
+                v_flex()
+                    .gap_2p5()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_medium()
+                                    .text_color(palette.text_primary)
+                                    .child("DoH 解析服务器列表（支持主解析与 ECH 查询分离）"),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .flex_wrap()
+                                    .child(Self::render_chip_btn(
+                                        ("doh-ech-follow-main", 0usize),
+                                        "ECH 跟随主 DoH",
+                                        s.doh.ech_server_url.is_none(),
+                                        palette,
+                                        cx.listener(|view, _, _, cx| {
+                                            view.set_doh_ech_server(None, cx);
+                                        }),
+                                    ))
+                                    .child(
+                                        Button::new("doh-test-all-btn")
+                                            .ghost()
+                                            .small()
+                                            .disabled(!self.doh_latency_testing.is_empty())
+                                            .icon(LucideIcon::Zap)
+                                            .label(if self.doh_latency_testing.is_empty() {
+                                                "全部测速"
+                                            } else {
+                                                "并发测速中..."
+                                            })
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.test_all_doh_servers_latency_async(cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(v_flex().gap_2().children(server_rows))
+                    .into_any_element(),
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_medium()
+                            .text_color(palette.text_primary)
+                            .child("添加自定义 DoH 服务器"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .w(px(180.))
+                                    .child(Input::new(&self.settings_doh_custom_name_input).small()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(220.))
+                                    .child(Input::new(&self.settings_doh_custom_url_input).small()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.settings_doh_custom_bootstrap_input).small()),
+                            )
+                            .child(
+                                Button::new("doh-add-custom-srv-btn")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::Plus)
+                                    .label("添加 DoH")
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.add_custom_doh_server_from_inputs(window, cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element(),
+                v_flex()
+                    .gap_2()
+                    .child(Self::render_toggle_row(
+                        "doh-ech-policy-toggle",
+                        "启用 Cloudflare 公共 ECH 入口策略",
+                        "对命中域名优先经由 cloudflare-ech.com 查询共享 ECHConfig，降低国内网络环境被拦截概率",
+                        s.doh.ech_dns_policy.enabled,
+                        palette,
+                        cx.listener(|view, _, _, cx| {
+                            view.toggle_doh_ech_policy(cx);
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(palette.text_muted)
+                            .child(format!(
+                                "内置覆盖主站与资源域：{}  →  查询记录：{}",
+                                BUILTIN_ECH_DOMAINS.join("、"),
+                                CLOUDFLARE_ECH_QUERY_NAME
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.settings_doh_ech_domain_input).small()),
+                            )
+                            .child(
+                                Button::new("doh-add-ech-domain-btn")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Plus)
+                                    .label("添加覆盖域名")
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.add_doh_ech_domain_from_input(window, cx);
+                                    })),
+                            ),
+                    )
+                    .when(!ech_domain_chips.is_empty(), |el| {
+                        el.child(h_flex().flex_wrap().gap_1p5().children(ech_domain_chips))
+                    })
+                    .into_any_element(),
+                v_flex()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_medium()
+                                    .text_color(palette.text_primary)
+                                    .child(format!(
+                                        "本地 DNS / ECH 缓存（共 {} 条记录，{} 条含 ECH）",
+                                        cache.entry_count, cache.ech_entry_count
+                                    )),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .flex_wrap()
+                                    .child(
+                                        Button::new("doh-cache-observe-btn")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::RefreshCw)
+                                            .label("刷新观测")
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.refresh_doh_status_snapshot(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("doh-cache-force-refresh-btn")
+                                            .ghost()
+                                            .small()
+                                            .disabled(self.doh_cache_refreshing)
+                                            .icon(LucideIcon::Zap)
+                                            .label(if self.doh_cache_refreshing {
+                                                "刷新中..."
+                                            } else {
+                                                "强制刷新"
+                                            })
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.force_refresh_doh_dns_cache(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("doh-cache-clear-btn")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::Delete)
+                                            .label("清空缓存")
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.clear_doh_dns_cache(cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("settings-doh-dns-cache-scroll")
+                            .w_full()
+                            .h(px(190.))
+                            .p_3()
+                            .rounded(px(8.))
+                            .bg(palette.background)
+                            .border_1()
+                            .border_color(palette.border)
+                            .overflow_y_scroll()
+                            .child(cache_records_el),
+                    )
+                    .into_any_element(),
+            ],
+        )
     }
 
     /// 对标 CFluxDo `RateLimitCard`：四档预设（省心 / 均衡 / 极速 / 自定义）与高级滑动窗口调节。

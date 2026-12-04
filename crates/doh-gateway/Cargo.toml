@@ -1,0 +1,30 @@
+[package]
+name = "linuxdo-doh-gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+aws-lc-rs.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+hickory-proto.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+linuxdo-core = { path = "../core" }
+parking_lot.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "macros", "sync", "time"] }
+tokio-rustls.workspace = true
+tracing.workspace = true
+url.workspace = true
+webpki-root-certs.workspace = true
+wreq.workspace = true

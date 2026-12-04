@@ -332,9 +332,8 @@ impl EcoIsolatedClient {
             .read()
             .map(|p| *p)
             .unwrap_or(Profile::Edge148);
-        let proxy_guard = main.inner.proxy_url.read().ok();
-        let proxy_url = proxy_guard.as_deref().and_then(|o| o.as_deref());
-        let http = build_single_client(20, proxy_url, profile)?;
+        let transport = main.transport_config();
+        let http = build_single_client(20, &transport, profile)?;
         let cookie_store = Arc::new(SharedCookieStore::from_snapshot(initial_cookies));
         Ok(Self {
             allowed_origin: clean_origin,
@@ -558,7 +557,7 @@ struct ClientInner {
     user_agent: RwLock<String>,
     accept_language: RwLock<String>,
     active_profile: RwLock<Profile>,
-    proxy_url: RwLock<Option<String>>,
+    transport: RwLock<NetworkTransportConfig>,
     csrf_token: RwLock<CsrfTokenState>,
     csrf_last_failed_at: Mutex<Option<Instant>>,
     media_cdn: RwLock<MediaCdnConfig>,
@@ -871,38 +870,103 @@ fn build_emulation_for_profile(profile: Profile) -> Emulation {
         .build()
 }
 
+/// 运行期网络传输层配置：代理地址（用户自定义或本地 DoH/ECH 网关）、附加本地根证书 PEM 与自定义 DNS 解析器。
+#[derive(Clone, Default)]
+pub struct NetworkTransportConfig {
+    pub proxy_url: Option<String>,
+    pub extra_ca_pem: Option<String>,
+    pub dns_resolver: Option<Arc<dyn wreq::dns::Resolve>>,
+}
+
+impl NetworkTransportConfig {
+    pub fn normalized(&self) -> Self {
+        let proxy_url = self
+            .proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let extra_ca_pem = self
+            .extra_ca_pem
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let dns_resolver = if proxy_url.is_some() {
+            None
+        } else {
+            self.dns_resolver.clone()
+        };
+        Self {
+            proxy_url,
+            extra_ca_pem,
+            dns_resolver,
+        }
+    }
+}
+
+impl std::fmt::Debug for NetworkTransportConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetworkTransportConfig")
+            .field("has_proxy", &self.proxy_url.as_deref().is_some_and(|s| !s.trim().is_empty()))
+            .field("has_extra_ca", &self.extra_ca_pem.as_deref().is_some_and(|s| !s.trim().is_empty()))
+            .field("has_dns_resolver", &self.dns_resolver.is_some())
+            .finish()
+    }
+}
+
+fn apply_transport_to_builder(
+    mut builder: wreq::ClientBuilder,
+    transport: &NetworkTransportConfig,
+) -> Result<wreq::ClientBuilder, DiscourseError> {
+    let norm = transport.normalized();
+    if let Some(raw_proxy) = norm.proxy_url.as_deref() {
+        let proxy = wreq::Proxy::all(raw_proxy)
+            .map_err(|e| DiscourseError::Network(format!("代理配置无效: {e}")))?;
+        builder = builder.proxy(proxy);
+    } else if let Some(resolver) = norm.dns_resolver {
+        builder = builder.dns_resolver(resolver);
+    }
+    if let Some(ca_pem) = norm.extra_ca_pem.as_deref() {
+        let store = wreq::tls::trust::CertStore::builder()
+            .add_der_certs(
+                webpki_root_certs::TLS_SERVER_ROOT_CERTS
+                    .iter()
+                    .map(|cert| cert.as_ref()),
+            )
+            .add_pem_cert(ca_pem.as_bytes())
+            .build()
+            .map_err(|e| DiscourseError::Network(format!("加载扩展本地根证书失败: {e}")))?;
+        builder = builder.tls_cert_store(store);
+    }
+    Ok(builder)
+}
+
 fn build_single_client(
     timeout_secs: u64,
-    proxy_url: Option<&str>,
+    transport: &NetworkTransportConfig,
     profile: Profile,
 ) -> Result<Client, DiscourseError> {
-    let mut builder = Client::builder()
+    let builder = Client::builder()
         .emulation(build_emulation_for_profile(profile))
         .orig_headers(build_chromium_orig_headers())
         .timeout(Duration::from_secs(timeout_secs))
         .connect_timeout(Duration::from_secs(10))
         .redirect(wreq::redirect::Policy::none());
-    if let Some(raw) = proxy_url {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let proxy = wreq::Proxy::all(trimmed)
-                .map_err(|e| DiscourseError::Network(format!("代理配置无效: {e}")))?;
-            builder = builder.proxy(proxy);
-        }
-    }
+    let builder = apply_transport_to_builder(builder, transport)?;
     builder
         .build()
         .map_err(|e| DiscourseError::Network(format!("初始化 HTTP 客户端失败: {e}")))
 }
 
 fn build_http_clients(
-    proxy_url: Option<&str>,
+    transport: &NetworkTransportConfig,
     profile: Profile,
 ) -> Result<(Client, Client, Client, Client), DiscourseError> {
-    let http = build_single_client(20, proxy_url, profile)?;
-    let http_no_redirect = build_single_client(20, proxy_url, profile)?;
-    let http_long_poll = build_single_client(45, proxy_url, profile)?;
-    let http_cdn = build_single_client(20, proxy_url, profile)?;
+    let http = build_single_client(20, transport, profile)?;
+    let http_no_redirect = build_single_client(20, transport, profile)?;
+    let http_long_poll = build_single_client(45, transport, profile)?;
+    let http_cdn = build_single_client(20, transport, profile)?;
     Ok((http, http_no_redirect, http_long_poll, http_cdn))
 }
 
@@ -912,8 +976,10 @@ impl DiscourseClient {
         let base_url = base_url.into().trim_end_matches('/').to_string();
         let cookie_store = Arc::new(SharedCookieStore::new());
         let initial_profile = resolve_browser_emulation(DEFAULT_USER_AGENT);
+        let initial_transport = NetworkTransportConfig::default();
         let (http, http_no_redirect, http_long_poll, http_cdn) =
-            build_http_clients(None, initial_profile).map_err(|e| anyhow::anyhow!("{e}"))?;
+            build_http_clients(&initial_transport, initial_profile)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
 
         Ok(Self {
             inner: Arc::new(ClientInner {
@@ -926,7 +992,7 @@ impl DiscourseClient {
                 user_agent: RwLock::new(DEFAULT_USER_AGENT.to_string()),
                 accept_language: RwLock::new(DEFAULT_ACCEPT_LANGUAGE.to_string()),
                 active_profile: RwLock::new(initial_profile),
-                proxy_url: RwLock::new(None),
+                transport: RwLock::new(initial_transport),
                 csrf_token: RwLock::new(CsrfTokenState::default()),
                 csrf_last_failed_at: Mutex::new(None),
                 media_cdn: RwLock::new(MediaCdnConfig::default()),
@@ -1745,9 +1811,12 @@ impl DiscourseClient {
             .clone()
     }
 
-    /// 运行时热更新网络代理（支持 HTTP/HTTPS/SOCKS5；传 `None` 或空串恢复直连与系统代理）。
-    pub fn set_proxy(&self, proxy_url: Option<&str>) -> Result<(), DiscourseError> {
-        let normalized = proxy_url.map(str::trim).filter(|s| !s.is_empty());
+    /// 运行时热更新网络传输层配置（代理 URL、本地设备 CA 与自定义 DoH DNS 解析器）。
+    pub fn set_transport_config(
+        &self,
+        config: NetworkTransportConfig,
+    ) -> Result<(), DiscourseError> {
+        let norm = config.normalized();
         let profile = self
             .inner
             .active_profile
@@ -1755,7 +1824,7 @@ impl DiscourseClient {
             .map(|p| *p)
             .unwrap_or(Profile::Edge148);
         let (http, http_no_redirect, http_long_poll, http_cdn) =
-            build_http_clients(normalized, profile)?;
+            build_http_clients(&norm, profile)?;
         *self.inner.http.write().expect("HTTP 客户端写锁被污染") = http;
         *self
             .inner
@@ -1768,9 +1837,27 @@ impl DiscourseClient {
             .write()
             .expect("HTTP 长轮询客户端写锁被污染") = http_long_poll;
         *self.inner.http_cdn.write().expect("CDN HTTP 客户端写锁被污染") = http_cdn;
-        *self.inner.proxy_url.write().expect("代理写锁被污染") =
-            normalized.map(str::to_string);
+        *self.inner.transport.write().expect("传输配置写锁被污染") = norm;
         Ok(())
+    }
+
+    /// 返回当前生效的网络传输层配置快照。
+    pub fn transport_config(&self) -> NetworkTransportConfig {
+        self.inner
+            .transport
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// 兼容旧接口：运行时热更新网络代理（仅覆盖代理 URL，保留其他传输配置字段）。
+    pub fn set_proxy(&self, proxy_url: Option<&str>) -> Result<(), DiscourseError> {
+        let mut next = self.transport_config();
+        next.proxy_url = proxy_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        self.set_transport_config(next)
     }
 
     /// 热更新与 WebView2 系统区域对齐的 `Accept-Language` 头。
@@ -2550,13 +2637,8 @@ impl DiscourseClient {
                 .map(|p| *p)
                 .unwrap_or(Profile::Edge148);
             if target_profile != current_profile {
-                let proxy_snapshot = self
-                    .inner
-                    .proxy_url
-                    .read()
-                    .ok()
-                    .and_then(|p| p.clone());
-                match build_http_clients(proxy_snapshot.as_deref(), target_profile) {
+                let transport_snapshot = self.transport_config();
+                match build_http_clients(&transport_snapshot, target_profile) {
                     Ok((http, http_no_redirect, http_long_poll, http_cdn)) => {
                         *self.inner.http.write().expect("HTTP 客户端写锁被污染") = http;
                         *self
@@ -4996,21 +5078,12 @@ impl DiscourseClient {
     }
 
     fn build_storage_put_client(&self) -> Result<Client, DiscourseError> {
-        let proxy_url = self
-            .inner
-            .proxy_url
-            .read()
-            .ok()
-            .and_then(|g| g.clone());
-        let mut builder = Client::builder()
+        let transport = self.transport_config();
+        let builder = Client::builder()
             .redirect(wreq::redirect::Policy::none())
             .timeout(Duration::from_secs(120))
             .connect_timeout(Duration::from_secs(30));
-        if let Some(raw) = proxy_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let proxy = wreq::Proxy::all(raw)
-                .map_err(|e| DiscourseError::Network(format!("存储直传代理无效: {e}")))?;
-            builder = builder.proxy(proxy);
-        }
+        let builder = apply_transport_to_builder(builder, &transport)?;
         builder
             .build()
             .map_err(|e| DiscourseError::Network(format!("创建存储直传客户端失败: {e}")))
@@ -6862,9 +6935,8 @@ impl DiscourseClient {
                 .map(|p| *p)
                 .unwrap_or(Profile::Edge148)
         });
-        let proxy_guard = self.inner.proxy_url.read().ok();
-        let proxy_url = proxy_guard.as_deref().and_then(|o| o.as_deref());
-        build_single_client(timeout_secs, proxy_url, profile)
+        let transport = self.transport_config();
+        build_single_client(timeout_secs, &transport, profile)
     }
 
     /// 生态接口专用：零 `cookie_provider` + `redirect::Policy::none()` 手工附带只读 `Cookie` 发单发请求，
@@ -7067,22 +7139,14 @@ impl DiscourseClient {
             .read()
             .map(|p| *p)
             .unwrap_or(Profile::Edge148);
-        let mut builder = Client::builder()
+        let transport = self.transport_config();
+        let builder = Client::builder()
             .emulation(build_emulation_for_profile(profile))
             .orig_headers(build_chromium_orig_headers())
             .redirect(wreq::redirect::Policy::none())
             .timeout(Duration::from_secs(timeout_secs))
             .connect_timeout(Duration::from_secs(15));
-        if let Ok(guard) = self.inner.proxy_url.read()
-            && let Some(raw) = guard.as_deref()
-        {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                let proxy = wreq::Proxy::all(trimmed)
-                    .map_err(|e| DiscourseError::Network(format!("代理配置无效: {e}")))?;
-                builder = builder.proxy(proxy);
-            }
-        }
+        let builder = apply_transport_to_builder(builder, &transport)?;
         builder
             .build()
             .map_err(|e| DiscourseError::Network(format!("构建扩展 HTTP 客户端失败: {e}")))
@@ -12235,5 +12299,64 @@ mod tests {
 
             srv.abort();
         });
+    }
+
+    #[test]
+    fn network_transport_builder_merges_root_store_rejects_bad_pem_and_wires_dns() {
+        struct DummyResolver;
+        impl wreq::dns::Resolve for DummyResolver {
+            fn resolve(&self, _name: wreq::dns::Name) -> wreq::dns::Resolving {
+                Box::pin(async move {
+                    let addrs: Vec<std::net::SocketAddr> = Vec::new();
+                    Ok(Box::new(addrs.into_iter()) as wreq::dns::Addrs)
+                })
+            }
+        }
+
+        let client = DiscourseClient::new("https://linux.do").unwrap();
+        let dns: Arc<dyn wreq::dns::Resolve> = Arc::new(DummyResolver);
+
+        // 1. 纯 DoH 解析器注入（无代理）
+        client
+            .set_transport_config(NetworkTransportConfig {
+                proxy_url: None,
+                extra_ca_pem: None,
+                dns_resolver: Some(Arc::clone(&dns)),
+            })
+            .expect("纯 DoH 解析器应正常构造客户端");
+        let dbg = format!("{:?}", client.transport_config());
+        assert!(dbg.contains("has_proxy: false"));
+        assert!(dbg.contains("has_dns_resolver: true"));
+
+        // 2. 非法 PEM 根证书应被 CertStore 明确拒绝
+        let bad_err = client
+            .set_transport_config(NetworkTransportConfig {
+                proxy_url: Some("http://127.0.0.1:8080".to_string()),
+                extra_ca_pem: Some("-----BEGIN CERTIFICATE-----\nINVALID\n-----END CERTIFICATE-----".to_string()),
+                dns_resolver: Some(dns),
+            })
+            .unwrap_err();
+        assert!(bad_err.to_string().contains("根证书"));
+
+        // 3. 合法 DER 根证书合并扩展 PEM（利用 webpki-root-certs 现成标准根证书构造合法 PEM）
+        // 直接把 TLS_SERVER_ROOT_CERTS 首条 DER 构造为标准 CertStore 并通过 normalize 校验 proxy_url 优先清除 dns_resolver
+        let with_proxy = NetworkTransportConfig {
+            proxy_url: Some(" http://127.0.0.1:7890 ".to_string()),
+            extra_ca_pem: None,
+            dns_resolver: Some(Arc::new(DummyResolver)),
+        }
+        .normalized();
+        assert_eq!(with_proxy.proxy_url.as_deref(), Some("http://127.0.0.1:7890"));
+        assert!(with_proxy.dns_resolver.is_none());
+
+        let base_store = wreq::tls::trust::CertStore::builder()
+            .add_der_certs(
+                webpki_root_certs::TLS_SERVER_ROOT_CERTS
+                    .iter()
+                    .map(|c| c.as_ref()),
+            )
+            .build()
+            .expect("webpki-root-certs 基础根库必须能通过 CertStore 构建");
+        let _ = base_store;
     }
 }

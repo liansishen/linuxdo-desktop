@@ -64,8 +64,10 @@ use linuxdo_core::{
         app_data_dir, logs_dir, stable_user_storage_root, user_storage_tx_lock_path_in,
     },
     settings::{
-        AiProviderKind, AppSettings, FontPreset, LogLevelPreference, MojianAccent,
-        ThemeModePreference, ThemeSkin, export_settings_backup_json, import_settings_backup_json,
+        AiProviderKind, AppSettings, BUILTIN_ECH_DOMAINS, DohRunMode, DohServerConfig, DohSettings,
+        FontPreset, IpFamilyPreference, LogLevelPreference, MAX_CUSTOM_CF_NODES, MojianAccent,
+        ThemeModePreference, ThemeSkin, domain_matches_with_subdomains,
+        export_settings_backup_json, import_settings_backup_json, normalize_valid_domain_host,
         save_settings_with_permit,
     },
     shell::{
@@ -98,7 +100,10 @@ use linuxdo_discourse::{
     parse_message_bus_cursor_established_payload, parse_notification_alert_payload,
     parse_notification_channel_last_notification, parse_notification_channel_recent_read_states,
     parse_post_boost_value, resolve_avatar_url, resolve_composer_min_length,
-    resolve_topic_title_limits, spawn_message_bus_with_handle,
+    resolve_topic_title_limits, spawn_message_bus_with_handle, NetworkTransportConfig,
+};
+use linuxdo_doh_gateway::{
+    DnsCacheSnapshot, DohActiveState, DohRuntimeManager, DohRuntimeStatus, SelectPhase,
 };
 use linuxdo_media::{DiskMediaCache, MediaCacheStats, is_avatar_media_url};
 use linuxdo_richtext::{
@@ -9215,6 +9220,46 @@ where
     async move { rx.await.map_err(|_| anyhow::anyhow!("后台 IO 任务异常中止")) }
 }
 
+/// 根据用户代理设置与当前 DoH / ECH 网关态计算 Discourse HTTP 客户端的有效传输配置。
+pub(crate) fn build_transport_config(
+    settings: &AppSettings,
+    doh_manager: &DohRuntimeManager,
+) -> NetworkTransportConfig {
+    if let Some(custom_proxy) = settings.active_proxy_url() {
+        NetworkTransportConfig {
+            proxy_url: Some(custom_proxy.to_string()),
+            extra_ca_pem: None,
+            dns_resolver: None,
+        }
+    } else if let Some((gw_proxy, ca_pem, _)) = doh_manager.gateway_credentials() {
+        NetworkTransportConfig {
+            proxy_url: Some(gw_proxy),
+            extra_ca_pem: Some(ca_pem),
+            dns_resolver: None,
+        }
+    } else {
+        NetworkTransportConfig {
+            proxy_url: None,
+            extra_ca_pem: None,
+            dns_resolver: doh_manager.wreq_resolver(),
+        }
+    }
+}
+
+/// 根据用户代理设置与 DoH / ECH 网关态计算 WebView2 传入的代理参数与 SPKI 信任摘要。
+pub(crate) fn build_webview_network_config(
+    settings: &AppSettings,
+    doh_manager: &DohRuntimeManager,
+) -> (Option<String>, Option<String>) {
+    if let Some(custom_proxy) = settings.active_proxy_url() {
+        (Some(custom_proxy.to_string()), None)
+    } else if let Some((gw_proxy, _, spki)) = doh_manager.gateway_credentials() {
+        (Some(gw_proxy), Some(spki))
+    } else {
+        (None, None)
+    }
+}
+
 /// 基于独立 OS STA 线程执行共享 UDF WebView2 会话（门控 `StorageWriteMode` 并在 `WebviewStaRegistry` 登记）。
 #[allow(clippy::too_many_arguments)]
 fn spawn_webview_thread_cancellable(
@@ -9225,6 +9270,7 @@ fn spawn_webview_thread_cancellable(
     webview_registry: Arc<WebviewStaRegistry>,
     sta_tag: WebviewStaTag,
     proxy_url: Option<String>,
+    ignore_cert_spki_list: Option<String>,
     initial_cookies: Vec<StoredCookie>,
     cancel: Arc<AtomicBool>,
     cooldown_delay: Duration,
@@ -9243,6 +9289,7 @@ fn spawn_webview_thread_cancellable(
                 base_udf_dir: webview2_user_data_dir_in(cap.root(), site),
                 writer_capability: Some(Arc::clone(cap)),
                 proxy_url,
+                ignore_cert_spki_list,
                 initial_cookies,
                 cancel,
                 cooldown_delay,
@@ -9833,6 +9880,22 @@ pub struct WorkspaceView {
     recent_logs_refresh_gen: u64,
     pub(crate) rate_limit_advanced_open: bool,
 
+    // DoH 加密解析 / ECH / 本地 CF 优选运行时状态
+    doh_manager: Arc<DohRuntimeManager>,
+    pub(crate) doh_status: DohRuntimeStatus,
+    pub(crate) doh_dns_cache: DnsCacheSnapshot,
+    pub(crate) doh_apply_in_flight: bool,
+    doh_apply_gen: u64,
+    pub(crate) doh_reracing: bool,
+    pub(crate) doh_cache_refreshing: bool,
+    pub(crate) doh_latency_results: HashMap<String, Result<u64, String>>,
+    pub(crate) doh_latency_testing: HashSet<String>,
+    pub(crate) settings_doh_custom_name_input: Entity<InputState>,
+    pub(crate) settings_doh_custom_url_input: Entity<InputState>,
+    pub(crate) settings_doh_custom_bootstrap_input: Entity<InputState>,
+    pub(crate) settings_doh_custom_node_input: Entity<InputState>,
+    pub(crate) settings_doh_ech_domain_input: Entity<InputState>,
+
     // 第三梯队（Tier 3）：AI 助手 / 主题扩展 / 下载管理器 / 生态中心 / 应用更新
     pub(crate) settings_ai_base_url_input: Entity<InputState>,
     pub(crate) settings_ai_model_input: Entity<InputState>,
@@ -9898,11 +9961,12 @@ impl WorkspaceView {
         storage_write_mode: StorageWriteMode,
         webview_registry: Arc<WebviewStaRegistry>,
         eco_authority: Arc<EcoAuthorityHub>,
+        doh_manager: Arc<DohRuntimeManager>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let initial_settings = initial_settings.normalized();
-        let _ = client.set_proxy(initial_settings.active_proxy_url());
+        let _ = client.set_transport_config(build_transport_config(&initial_settings, &doh_manager));
         let norm_layout = initial_local_state.layout.normalized();
         let master_detail_split = cx.new(|_| ResizableState::default());
         let workspace_focus_handle = cx.focus_handle();
@@ -9974,6 +10038,21 @@ impl WorkspaceView {
         });
         let settings_proxy_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080")
+        });
+        let settings_doh_custom_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("自定义 DoH 名称（可选，如 自建 DoH）")
+        });
+        let settings_doh_custom_url_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("https://example.com/dns-query")
+        });
+        let settings_doh_custom_bootstrap_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("可选 Bootstrap IP，逗号或空格分隔（如 1.1.1.1, 1.0.0.1）")
+        });
+        let settings_doh_custom_node_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入 CF 优选 IP 或域名（支持 IPv4/IPv6/域名，最多 8 个）")
+        });
+        let settings_doh_ech_domain_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("添加额外使用公共 ECH 入口的域名（如 example.com）")
         });
         let flag_reason_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("请补充举报说明（选择「其他问题」时需填写）...")
@@ -10510,6 +10589,21 @@ impl WorkspaceView {
             recent_logs_preview: initial_logs_preview,
             recent_logs_refresh_gen: 0,
             rate_limit_advanced_open: false,
+
+            doh_status: doh_manager.status(),
+            doh_dns_cache: doh_manager.dns_cache_snapshot(),
+            doh_manager,
+            doh_apply_in_flight: false,
+            doh_apply_gen: 0,
+            doh_reracing: false,
+            doh_cache_refreshing: false,
+            doh_latency_results: HashMap::new(),
+            doh_latency_testing: HashSet::new(),
+            settings_doh_custom_name_input,
+            settings_doh_custom_url_input,
+            settings_doh_custom_bootstrap_input,
+            settings_doh_custom_node_input,
+            settings_doh_ech_domain_input,
 
             settings_ai_base_url_input,
             settings_ai_model_input,
@@ -13494,7 +13588,7 @@ impl WorkspaceView {
         let connect_temp_cookies = self.ecosystem_overlay.connect_temp_cookies.clone();
         let eco_cf_cookies = self.ecosystem_overlay.eco_cf_cookies.clone();
         let eco_cf_identity = self.ecosystem_overlay.eco_cf_identity.clone();
-        let connect_proxy = self.app_settings.active_proxy_url().map(str::to_string);
+        let connect_transport = self.effective_transport_config();
         let connect_rate_cfg = self.client.rate_limit_config();
         cx.spawn(async move |this, cx| {
             enum TabRes {
@@ -13601,9 +13695,7 @@ impl WorkspaceView {
                         }
                         let iso_client = DiscourseClient::new(&site_base_url)
                             .map_err(|e| DiscourseError::Network(e.to_string()))?;
-                        if connect_proxy.is_some() {
-                            let _ = iso_client.set_proxy(connect_proxy.as_deref());
-                        }
+                        let _ = iso_client.set_transport_config(connect_transport);
                         iso_client.set_rate_limit(connect_rate_cfg);
                         iso_client.apply_session(&effective_base_session);
                         if let Some(cf_cookie) = connect_cf_override {
@@ -14495,7 +14587,7 @@ impl WorkspaceView {
 
         let target_url = trimmed.to_string();
         let window_title = title.into();
-        let proxy_url = self.app_settings.active_proxy_url().map(str::to_string);
+        let (proxy_url, ignore_cert_spki_list) = self.effective_webview_network();
         let site = self.active_site;
         let initial_cookies = self.client.export_cookies_for_webview();
         let tokio_rt = self.tokio_rt.clone();
@@ -14520,6 +14612,7 @@ impl WorkspaceView {
                         base_udf_dir: webview2_user_data_dir_in(cap.root(), site),
                         writer_capability: Some(Arc::clone(cap)),
                         proxy_url,
+                        ignore_cert_spki_list,
                         initial_cookies,
                         cancel: Arc::new(AtomicBool::new(false)),
                         cooldown_delay: Duration::ZERO,
@@ -14586,6 +14679,7 @@ impl WorkspaceView {
             self.recording_shortcut = None;
             if matches!(category, SettingsCategory::NetworkProxy) {
                 self.refresh_recent_logs_preview(cx);
+                self.refresh_doh_status_snapshot(cx);
             }
             cx.notify();
         }
@@ -14827,23 +14921,633 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    pub(crate) fn effective_transport_config(&self) -> NetworkTransportConfig {
+        build_transport_config(&self.app_settings, &self.doh_manager)
+    }
+
+    pub(crate) fn effective_webview_network(&self) -> (Option<String>, Option<String>) {
+        build_webview_network_config(&self.app_settings, &self.doh_manager)
+    }
+
+    pub(crate) fn refresh_doh_status_snapshot(&mut self, cx: &mut Context<Self>) {
+        self.doh_status = self.doh_manager.status();
+        self.doh_dns_cache = self.doh_manager.dns_cache_snapshot();
+        cx.notify();
+    }
+
+    /// 热应用 DoH / ECH / CF 优选配置及自定义代理让路态，并在完成后重配主 HTTP 客户端传输层。
+    pub(crate) fn apply_doh_settings_async(
+        &mut self,
+        notice: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.app_settings.doh = self.app_settings.doh.normalized();
+        self.persist_settings_async();
+
+        self.doh_apply_gen = self.doh_apply_gen.wrapping_add(1);
+        let req_gen = self.doh_apply_gen;
+        self.doh_apply_in_flight = true;
+
+        let manager = Arc::clone(&self.doh_manager);
+        let tokio_rt = self.tokio_rt.clone();
+        let doh_cfg = self.app_settings.doh.clone();
+        let custom_proxy_active = self.app_settings.active_proxy_url().is_some();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let status_res = spawn_tokio(&tokio_rt, async move {
+                manager.apply_settings(&doh_cfg, custom_proxy_active).await
+            })
+            .await;
+
+            let mut need_race_follow = false;
+            let _ = this.update(cx, |view, cx| {
+                if view.doh_apply_gen != req_gen {
+                    return;
+                }
+                view.doh_apply_in_flight = false;
+                if let Ok(status) = status_res {
+                    need_race_follow = !custom_proxy_active
+                        && view.app_settings.doh.mode != DohRunMode::Off
+                        && (view.app_settings.doh.cf_select_enabled
+                            || !view.app_settings.doh.custom_nodes.is_empty())
+                        && status.select_status.phase == SelectPhase::Racing;
+                    view.doh_status = status.clone();
+                    view.doh_dns_cache = view.doh_manager.dns_cache_snapshot();
+                    let _ = view
+                        .client
+                        .set_transport_config(view.effective_transport_config());
+                    if let DohActiveState::GatewayFailed(ref err) = status.active_state {
+                        view.show_error(format!("DoH / ECH 网关启动失败：{err}"), false, cx);
+                    } else if let Some(msg) = notice {
+                        view.show_notice(msg, cx);
+                    } else {
+                        cx.notify();
+                    }
+                } else {
+                    view.show_error("应用 DoH 网络配置时发生内部异常", false, cx);
+                }
+            });
+
+            if need_race_follow {
+                for wait_ms in [900_u64, 1300_u64, 2300_u64] {
+                    let _ = spawn_tokio(&tokio_rt, async move {
+                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    })
+                    .await;
+                    let mut should_continue = false;
+                    let _ = this.update(cx, |view, cx| {
+                        if view.doh_apply_gen != req_gen {
+                            return;
+                        }
+                        view.doh_status = view.doh_manager.status();
+                        view.doh_dns_cache = view.doh_manager.dns_cache_snapshot();
+                        should_continue = view.doh_status.select_status.phase == SelectPhase::Racing;
+                        cx.notify();
+                    });
+                    if !should_continue {
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn set_doh_mode(&mut self, mode: DohRunMode, cx: &mut Context<Self>) {
+        if self.app_settings.doh.mode == mode {
+            return;
+        }
+        self.app_settings.doh.mode = mode;
+        let msg = if self.app_settings.active_proxy_url().is_some() && mode != DohRunMode::Off {
+            format!(
+                "DoH 运行模式已设为「{}」（当前因已启用自定义代理暂自动让路）",
+                mode.short_label()
+            )
+        } else {
+            format!("DoH 运行模式已切换为「{}」", mode.short_label())
+        };
+        self.apply_doh_settings_async(Some(msg), cx);
+    }
+
+    pub(crate) fn set_doh_ip_family(&mut self, pref: IpFamilyPreference, cx: &mut Context<Self>) {
+        if self.app_settings.doh.ip_family == pref {
+            return;
+        }
+        self.app_settings.doh.ip_family = pref;
+        let notice = format!("地址族偏好已设为「{}」", pref.short_label());
+        self.apply_doh_settings_async(Some(notice), cx);
+    }
+
+    pub(crate) fn select_doh_server(&mut self, url: String, cx: &mut Context<Self>) {
+        if self.app_settings.doh.selected_server_url == url {
+            return;
+        }
+        let server_name = self
+            .app_settings
+            .doh
+            .find_server(&url)
+            .map(|s| s.name)
+            .unwrap_or_else(|| url.clone());
+        self.app_settings.doh.selected_server_url = url;
+        self.apply_doh_settings_async(Some(format!("主 DoH 服务器已切换为：{server_name}")), cx);
+    }
+
+    pub(crate) fn set_doh_ech_server(&mut self, url: Option<String>, cx: &mut Context<Self>) {
+        let normalized_url = url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if self.app_settings.doh.ech_server_url == normalized_url {
+            return;
+        }
+        let notice = match normalized_url.as_deref() {
+            Some(target) => {
+                let name = self
+                    .app_settings
+                    .doh
+                    .find_server(target)
+                    .map(|s| s.name)
+                    .unwrap_or_else(|| target.to_string());
+                format!("ECH 查询专用 DoH 已设为：{name}")
+            }
+            None => "ECH 公钥查询已恢复跟随主 DoH 服务器".to_string(),
+        };
+        self.app_settings.doh.ech_server_url = normalized_url;
+        self.apply_doh_settings_async(Some(notice), cx);
+    }
+
+    pub(crate) fn add_custom_doh_server_from_inputs(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self
+            .settings_doh_custom_name_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let url = self
+            .settings_doh_custom_url_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let bootstrap_raw = self
+            .settings_doh_custom_bootstrap_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+
+        let bootstrap_tokens: Vec<String> = bootstrap_raw
+            .split(|ch: char| ch == ',' || ch == '，' || ch == ';' || ch.is_whitespace())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        for tok in &bootstrap_tokens {
+            if tok.parse::<std::net::IpAddr>().is_err() {
+                self.show_error(
+                    format!("Bootstrap IP 格式无效：{tok}（请填写合法 IPv4 或 IPv6）"),
+                    false,
+                    cx,
+                );
+                return;
+            }
+        }
+
+        let Some(clean) = (DohServerConfig {
+            name,
+            url,
+            bootstrap_ips: bootstrap_tokens,
+        })
+        .normalized() else {
+            self.show_error(
+                "自定义 DoH 服务器 URL 无效（必须为合法的 https:// 网址）",
+                false,
+                cx,
+            );
+            return;
+        };
+
+        let is_builtin = linuxdo_core::settings::builtin_doh_servers()
+            .into_iter()
+            .any(|b| b.url == clean.url);
+        if is_builtin
+            || self
+                .app_settings
+                .doh
+                .custom_servers
+                .iter()
+                .any(|c| c.url == clean.url)
+        {
+            self.show_notice("该 DoH 服务器 URL 已存在，已直接为您切换为主服务器", cx);
+            self.app_settings.doh.selected_server_url = clean.url;
+            self.apply_doh_settings_async(None, cx);
+            return;
+        }
+
+        let added_name = clean.name.clone();
+        self.app_settings.doh.selected_server_url = clean.url.clone();
+        self.app_settings.doh.custom_servers.push(clean);
+        self.settings_doh_custom_name_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.settings_doh_custom_url_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.settings_doh_custom_bootstrap_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.apply_doh_settings_async(Some(format!("已添加并选用自定义 DoH：{added_name}")), cx);
+    }
+
+    pub(crate) fn remove_custom_doh_server(&mut self, url: String, cx: &mut Context<Self>) {
+        let before = self.app_settings.doh.custom_servers.len();
+        self.app_settings.doh.custom_servers.retain(|c| c.url != url);
+        if self.app_settings.doh.custom_servers.len() == before {
+            return;
+        }
+        self.doh_latency_results.remove(&url);
+        self.apply_doh_settings_async(Some("已删除自定义 DoH 服务器".to_string()), cx);
+    }
+
+    pub(crate) fn toggle_doh_cf_select(&mut self, cx: &mut Context<Self>) {
+        self.app_settings.doh.cf_select_enabled = !self.app_settings.doh.cf_select_enabled;
+        let msg = if self.app_settings.doh.cf_select_enabled {
+            "已开启 Cloudflare 边缘节点本地自动优选".to_string()
+        } else {
+            "已关闭 Cloudflare 自动优选（保留手填自定义节点或直连解析）".to_string()
+        };
+        self.apply_doh_settings_async(Some(msg), cx);
+    }
+
+    pub(crate) fn add_doh_custom_node_from_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = self
+            .settings_doh_custom_node_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let Some(node) = DohSettings::sanitize_custom_node(&raw) else {
+            self.show_error(
+                "自定义 CF 节点格式无效（支持纯 IPv4/IPv6 或域名，若带端口仅允许 :443）",
+                false,
+                cx,
+            );
+            return;
+        };
+        if self.app_settings.doh.custom_nodes.contains(&node) {
+            self.show_notice(format!("节点 {node} 已存在于列表中"), cx);
+            return;
+        }
+        if self.app_settings.doh.custom_nodes.len() >= MAX_CUSTOM_CF_NODES {
+            self.show_error(
+                format!("自定义节点数量已达上限（最多 {MAX_CUSTOM_CF_NODES} 个）"),
+                false,
+                cx,
+            );
+            return;
+        }
+        self.app_settings.doh.custom_nodes.push(node.clone());
+        self.settings_doh_custom_node_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.apply_doh_settings_async(Some(format!("已添加自定义 CF 节点：{node}")), cx);
+    }
+
+    pub(crate) fn remove_doh_custom_node(&mut self, node: String, cx: &mut Context<Self>) {
+        let before = self.app_settings.doh.custom_nodes.len();
+        self.app_settings.doh.custom_nodes.retain(|n| n != &node);
+        if self.app_settings.doh.custom_nodes.len() == before {
+            return;
+        }
+        self.apply_doh_settings_async(Some(format!("已移除自定义节点：{node}")), cx);
+    }
+
+    pub(crate) fn toggle_doh_ech_policy(&mut self, cx: &mut Context<Self>) {
+        self.app_settings.doh.ech_dns_policy.enabled =
+            !self.app_settings.doh.ech_dns_policy.enabled;
+        let msg = if self.app_settings.doh.ech_dns_policy.enabled {
+            "已启用 Cloudflare 公共 ECH 入口策略（cloudflare-ech.com）".to_string()
+        } else {
+            "已关闭公共 ECH 入口策略（仅查询目标域自身 HTTPS ECH 记录）".to_string()
+        };
+        self.apply_doh_settings_async(Some(msg), cx);
+    }
+
+    pub(crate) fn add_doh_ech_domain_from_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = self
+            .settings_doh_ech_domain_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let Some(domain) = normalize_valid_domain_host(&raw) else {
+            self.show_error("请输入合法的域名主机名（如 example.com，不能带路径或端口）", false, cx);
+            return;
+        };
+        if BUILTIN_ECH_DOMAINS
+            .iter()
+            .any(|b| domain_matches_with_subdomains(b, &domain))
+        {
+            self.show_notice(format!("{domain} 已包含在内置 ECH 策略域名列表中，无需重复添加"), cx);
+            return;
+        }
+        if self
+            .app_settings
+            .doh
+            .ech_dns_policy
+            .custom_domains
+            .contains(&domain)
+        {
+            self.show_notice(format!("域名 {domain} 已存在"), cx);
+            return;
+        }
+        self.app_settings
+            .doh
+            .ech_dns_policy
+            .custom_domains
+            .push(domain.clone());
+        self.settings_doh_ech_domain_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.apply_doh_settings_async(Some(format!("已添加自定义 ECH 策略域名：{domain}")), cx);
+    }
+
+    pub(crate) fn remove_doh_ech_domain(&mut self, domain: String, cx: &mut Context<Self>) {
+        let before = self.app_settings.doh.ech_dns_policy.custom_domains.len();
+        self.app_settings
+            .doh
+            .ech_dns_policy
+            .custom_domains
+            .retain(|d| d != &domain);
+        if self.app_settings.doh.ech_dns_policy.custom_domains.len() == before {
+            return;
+        }
+        self.apply_doh_settings_async(Some(format!("已移除 ECH 策略域名：{domain}")), cx);
+    }
+
+    pub(crate) fn restart_doh_gateway(&mut self, cx: &mut Context<Self>) {
+        if self.doh_apply_in_flight {
+            return;
+        }
+        self.doh_apply_gen = self.doh_apply_gen.wrapping_add(1);
+        let req_gen = self.doh_apply_gen;
+        self.doh_apply_in_flight = true;
+
+        let manager = Arc::clone(&self.doh_manager);
+        let tokio_rt = self.tokio_rt.clone();
+        let doh_cfg = self.app_settings.doh.normalized();
+        let custom_proxy_active = self.app_settings.active_proxy_url().is_some();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let status_res = spawn_tokio(&tokio_rt, async move {
+                manager.restart_gateway(&doh_cfg, custom_proxy_active).await
+            })
+            .await;
+
+            let _ = this.update(cx, |view, cx| {
+                if view.doh_apply_gen != req_gen {
+                    return;
+                }
+                view.doh_apply_in_flight = false;
+                if let Ok(status) = status_res {
+                    view.doh_status = status.clone();
+                    view.doh_dns_cache = view.doh_manager.dns_cache_snapshot();
+                    let _ = view
+                        .client
+                        .set_transport_config(view.effective_transport_config());
+                    if let DohActiveState::GatewayFailed(ref err) = status.active_state {
+                        view.show_error(format!("重启 DoH / ECH 网关失败：{err}"), false, cx);
+                    } else {
+                        view.show_notice("DoH / ECH 本地网关已重启", cx);
+                    }
+                } else {
+                    view.show_error("重启 DoH / ECH 网关失败", false, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn trigger_doh_cf_rerace(&mut self, cx: &mut Context<Self>) {
+        if self.doh_reracing {
+            return;
+        }
+        self.doh_reracing = true;
+        let manager = Arc::clone(&self.doh_manager);
+        let tokio_rt = self.tokio_rt.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move { manager.trigger_cf_rerace().await }).await;
+            let _ = this.update(cx, |view, cx| {
+                view.doh_reracing = false;
+                view.doh_status = view.doh_manager.status();
+                view.doh_dns_cache = view.doh_manager.dns_cache_snapshot();
+                match res {
+                    Ok(snap) => {
+                        if let Some(ip) = snap.winner_ip {
+                            let ms = snap
+                                .winner_latency_ms
+                                .map(|v| format!("（{v} ms）"))
+                                .unwrap_or_default();
+                            view.show_notice(format!("节点重新优选完成：最优 {ip}{ms}"), cx);
+                        } else if let Some(err) = snap.last_error {
+                            view.show_error(format!("节点优选未找到可用节点：{err}"), false, cx);
+                        } else {
+                            view.show_notice("已完成节点状态刷新", cx);
+                        }
+                    }
+                    Err(err) => {
+                        view.show_error(format!("节点重新优选失败：{err:#}"), false, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn spawn_doh_latency_tests(
+        &mut self,
+        servers: Vec<DohServerConfig>,
+        summary_notice: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let pending: Vec<DohServerConfig> = servers
+            .into_iter()
+            .filter(|s| self.doh_latency_testing.insert(s.url.clone()))
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        let test_host = self.active_site.host().to_string();
+        let manager = Arc::clone(&self.doh_manager);
+        let tokio_rt = self.tokio_rt.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let results = spawn_tokio(&tokio_rt, async move {
+                let futs = pending.into_iter().map(|srv| {
+                    let mgr = Arc::clone(&manager);
+                    let host = test_host.clone();
+                    async move {
+                        let url = srv.url.clone();
+                        let name = srv.name.clone();
+                        let res = mgr
+                            .test_server_latency(&srv, &host)
+                            .await
+                            .map_err(|e| e.to_string());
+                        (url, name, res)
+                    }
+                });
+                futures::future::join_all(futs).await
+            })
+            .await;
+
+            let _ = this.update(cx, |view, cx| match results {
+                Ok(items) => {
+                    let total = items.len();
+                    let mut ok_count = 0usize;
+                    let mut last_single_msg = None;
+                    for (url, name, outcome) in items {
+                        view.doh_latency_testing.remove(&url);
+                        match outcome {
+                            Ok(ms) => {
+                                ok_count += 1;
+                                view.doh_latency_results.insert(url, Ok(ms));
+                                if !summary_notice {
+                                    last_single_msg = Some(Ok(format!("{name} 测速成功：{ms} ms")));
+                                }
+                            }
+                            Err(err) => {
+                                view.doh_latency_results.insert(url, Err(err.clone()));
+                                if !summary_notice {
+                                    last_single_msg = Some(Err(format!("{name} 测速失败：{err}")));
+                                }
+                            }
+                        }
+                    }
+                    if summary_notice {
+                        view.show_notice(
+                            format!("DoH 全部测速完成：{ok_count}/{total} 家响应成功"),
+                            cx,
+                        );
+                    } else if let Some(msg_res) = last_single_msg {
+                        match msg_res {
+                            Ok(msg) => view.show_notice(msg, cx),
+                            Err(err) => view.show_error(err, false, cx),
+                        }
+                    } else {
+                        cx.notify();
+                    }
+                }
+                Err(err) => {
+                    view.doh_latency_testing.clear();
+                    view.show_error(format!("DoH 测速任务异常：{err:#}"), false, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn test_doh_server_latency_async(
+        &mut self,
+        server: DohServerConfig,
+        cx: &mut Context<Self>,
+    ) {
+        self.spawn_doh_latency_tests(vec![server], false, cx);
+    }
+
+    pub(crate) fn test_all_doh_servers_latency_async(&mut self, cx: &mut Context<Self>) {
+        let all = self.app_settings.doh.all_servers();
+        self.spawn_doh_latency_tests(all, true, cx);
+    }
+
+    pub(crate) fn clear_doh_dns_cache(&mut self, cx: &mut Context<Self>) {
+        self.doh_dns_cache = self.doh_manager.clear_dns_cache();
+        self.show_notice("已清空本地 DoH / ECH DNS 缓存", cx);
+    }
+
+    pub(crate) fn force_refresh_doh_dns_cache(&mut self, cx: &mut Context<Self>) {
+        if self.doh_cache_refreshing {
+            return;
+        }
+        self.doh_cache_refreshing = true;
+        let mut hosts = vec![
+            self.active_site.host().to_string(),
+            "linux.do".to_string(),
+            "idcflare.com".to_string(),
+            "ldstatic.com".to_string(),
+        ];
+        for extra in &self.app_settings.doh.ech_dns_policy.custom_domains {
+            if !hosts.contains(extra) {
+                hosts.push(extra.clone());
+            }
+        }
+        let manager = Arc::clone(&self.doh_manager);
+        let tokio_rt = self.tokio_rt.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move {
+                manager.force_refresh_dns_cache(&hosts).await
+            })
+            .await;
+            let _ = this.update(cx, |view, cx| {
+                view.doh_cache_refreshing = false;
+                match res {
+                    Ok((count, snap)) => {
+                        view.doh_dns_cache = snap;
+                        view.show_notice(format!("已强制刷新 {count} 个核心域名的 DoH/ECH 缓存"), cx);
+                    }
+                    Err(err) => {
+                        view.show_error(format!("强制刷新 DNS 缓存失败：{err:#}"), false, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn toggle_proxy_enabled(&mut self, cx: &mut Context<Self>) {
         self.app_settings.proxy_enabled = !self.app_settings.proxy_enabled;
         let url_opt = self.app_settings.active_proxy_url().map(str::to_string);
-        match self.client.set_proxy(url_opt.as_deref()) {
-            Ok(()) => {
-                self.persist_settings_async();
-                if self.app_settings.proxy_enabled {
-                    self.show_notice("已开启自定义网络代理", cx);
-                } else {
-                    self.show_notice("已关闭自定义代理，恢复系统直连", cx);
-                }
-            }
-            Err(err) => {
+        if self.app_settings.proxy_enabled && url_opt.is_some() {
+            let probe = NetworkTransportConfig {
+                proxy_url: url_opt.clone(),
+                extra_ca_pem: None,
+                dns_resolver: None,
+            };
+            if let Err(err) = self.client.set_transport_config(probe) {
                 self.app_settings.proxy_enabled = false;
+                let _ = self
+                    .client
+                    .set_transport_config(self.effective_transport_config());
                 self.show_error(format!("切换代理配置失败: {err}"), false, cx);
+                return;
             }
         }
+        let notice = if self.app_settings.proxy_enabled {
+            if self.app_settings.doh.mode != DohRunMode::Off {
+                "已开启自定义网络代理（DoH / ECH 网关已自动让路）"
+            } else {
+                "已开启自定义网络代理"
+            }
+        } else if self.app_settings.doh.mode != DohRunMode::Off {
+            "已关闭自定义代理，正在恢复 DoH / ECH 网络加速"
+        } else {
+            "已关闭自定义代理，恢复系统直连"
+        };
+        self.apply_doh_settings_async(Some(notice.to_string()), cx);
     }
 
     pub(crate) fn apply_proxy_from_input(&mut self, cx: &mut Context<Self>) {
@@ -14856,19 +15560,34 @@ impl WorkspaceView {
         if raw.is_empty() {
             self.app_settings.proxy_url.clear();
             self.app_settings.proxy_enabled = false;
-            let _ = self.client.set_proxy(None);
-            self.persist_settings_async();
-            self.show_notice("代理地址已清空并切回系统直连", cx);
+            let notice = if self.app_settings.doh.mode != DohRunMode::Off {
+                "代理地址已清空，正在恢复 DoH / ECH 网络加速"
+            } else {
+                "代理地址已清空并切回系统直连"
+            };
+            self.apply_doh_settings_async(Some(notice.to_string()), cx);
             return;
         }
-        match self.client.set_proxy(Some(&raw)) {
+        let probe = NetworkTransportConfig {
+            proxy_url: Some(raw.clone()),
+            extra_ca_pem: None,
+            dns_resolver: None,
+        };
+        match self.client.set_transport_config(probe) {
             Ok(()) => {
                 self.app_settings.proxy_url = raw.clone();
                 self.app_settings.proxy_enabled = true;
-                self.persist_settings_async();
-                self.show_notice(format!("已应用代理并持久化：{raw}"), cx);
+                let notice = if self.app_settings.doh.mode != DohRunMode::Off {
+                    format!("已应用代理并持久化：{raw}（DoH / ECH 网关已自动让路）")
+                } else {
+                    format!("已应用代理并持久化：{raw}")
+                };
+                self.apply_doh_settings_async(Some(notice), cx);
             }
             Err(err) => {
+                let _ = self
+                    .client
+                    .set_transport_config(self.effective_transport_config());
                 self.show_error(format!("代理地址格式或协议有误: {err}"), false, cx);
             }
         }
@@ -14988,7 +15707,6 @@ impl WorkspaceView {
     ) {
         match import_settings_backup_json(raw) {
             Ok(imported) => {
-                let _ = self.client.set_proxy(imported.active_proxy_url());
                 let _ = apply_log_level(imported.log_level);
                 self.dark_mode = Self::resolve_effective_dark(&imported, window.appearance());
                 self.reading_rail_visible = imported.show_reading_rail;
@@ -14996,6 +15714,7 @@ impl WorkspaceView {
                 self.sync_settings_inputs(window, cx);
                 self.apply_and_persist_appearance(cx);
                 self.refresh_topic_filter_view(cx);
+                self.apply_doh_settings_async(None, cx);
                 self.show_notice("已成功导入并应用配置备份", cx);
             }
             Err(err) => {
@@ -15872,7 +16591,7 @@ impl WorkspaceView {
         self.show_persistent_notice(format!("正在切换至账号 @{username}..."), cx);
         let site = self.active_site;
         let switch_gen = self.site_switch_gen;
-        let proxy_opt = self.app_settings.active_proxy_url().map(str::to_string);
+        let transport = self.effective_transport_config();
         let rate_cfg = self.client.rate_limit_config();
         let tokio_rt = self.tokio_rt.clone();
         let write_mode = self.storage_write_mode.clone();
@@ -15937,9 +16656,7 @@ impl WorkspaceView {
             let verify_res = spawn_tokio(&tokio_rt, async move {
                 let verify_client = DiscourseClient::new(site.base_url())
                     .map_err(|e| DiscourseError::Network(e.to_string()))?;
-                if proxy_opt.is_some() {
-                    let _ = verify_client.set_proxy(proxy_opt.as_deref());
-                }
+                let _ = verify_client.set_transport_config(transport);
                 verify_client.set_rate_limit(rate_cfg);
                 verify_client.apply_session(&session);
                 let _ = verify_client.refresh_csrf_token().await;
@@ -28618,7 +29335,7 @@ impl WorkspaceView {
         let cred_coordinator = Arc::clone(&self.cred_coordinator);
         let switch_gen = self.site_switch_gen;
         let req_gen = self.topics_req_gen;
-        let proxy_opt = self.app_settings.active_proxy_url().map(str::to_string);
+        let transport = self.effective_transport_config();
         let rate_cfg = self.client.rate_limit_config();
 
         cx.spawn(async move |this, cx| {
@@ -28664,9 +29381,7 @@ impl WorkspaceView {
                     return;
                 }
             };
-            if proxy_opt.is_some() {
-                let _ = staging.set_proxy(proxy_opt.as_deref());
-            }
+            let _ = staging.set_transport_config(transport);
             staging.set_rate_limit(rate_cfg);
 
             match loaded_session {
@@ -33334,7 +34049,7 @@ impl WorkspaceView {
             cx,
         );
 
-        let proxy_opt = self.app_settings.active_proxy_url().map(str::to_string);
+        let transport = self.effective_transport_config();
         let rate_cfg = self.client.rate_limit_config();
         let tokio_rt = self.tokio_rt.clone();
         let write_mode = self.storage_write_mode.clone();
@@ -33366,9 +34081,7 @@ impl WorkspaceView {
                 }
                 let staging = DiscourseClient::new(site.base_url())
                     .map_err(|e| DiscourseError::Network(e.to_string()))?;
-                if proxy_opt.is_some() {
-                    let _ = staging.set_proxy(proxy_opt.as_deref());
-                }
+                let _ = staging.set_transport_config(transport);
                 staging.set_rate_limit(rate_cfg);
                 staging.apply_session(&initial_session);
                 if claimed.swap(true, Ordering::AcqRel) {
@@ -33772,7 +34485,8 @@ impl WorkspaceView {
         let tokio_rt = self.tokio_rt.clone();
         let write_mode = self.storage_write_mode.clone();
         let webview_registry = Arc::clone(&self.webview_registry);
-        let proxy_url = self.app_settings.active_proxy_url().map(str::to_string);
+        let (proxy_url, ignore_cert_spki_list) = self.effective_webview_network();
+        let transport = self.effective_transport_config();
         let rate_cfg = self.client.rate_limit_config();
         cx.spawn(async move |this, cx| {
             let auth_res = spawn_webview_thread_cancellable(
@@ -33782,7 +34496,8 @@ impl WorkspaceView {
                 write_mode,
                 webview_registry,
                 WebviewStaTag::MainAuth { site },
-                proxy_url.clone(),
+                proxy_url,
+                ignore_cert_spki_list,
                 initial_cookies,
                 cancel,
                 delay,
@@ -33793,7 +34508,7 @@ impl WorkspaceView {
                     let applied = Self::sync_webview_result_to_session(
                         site,
                         &base_session,
-                        proxy_url.as_deref(),
+                        transport,
                         rate_cfg,
                         &tokio_rt,
                         &mode,
@@ -33909,7 +34624,7 @@ impl WorkspaceView {
     async fn sync_webview_result_to_session(
         site: ForumSite,
         base_session: &PersistedSession,
-        proxy_url: Option<&str>,
+        transport: NetworkTransportConfig,
         rate_cfg: RateLimitConfig,
         tokio_rt: &TokioHandle,
         mode: &AuthMode,
@@ -33993,9 +34708,7 @@ impl WorkspaceView {
                 };
             }
         };
-        if proxy_url.is_some() {
-            let _ = staging.set_proxy(proxy_url);
-        }
+        let _ = staging.set_transport_config(transport);
         staging.set_rate_limit(rate_cfg);
         staging.apply_session(&temp_session);
 
@@ -34381,7 +35094,8 @@ impl WorkspaceView {
         let had_user = self.current_user.is_some();
         let cached_user = self.current_user.clone();
         let cancel = Arc::new(AtomicBool::new(false));
-        let proxy_url = self.app_settings.active_proxy_url().map(str::to_string);
+        let (proxy_url, ignore_cert_spki_list) = self.effective_webview_network();
+        let transport = self.effective_transport_config();
         let rate_cfg = self.client.rate_limit_config();
 
         cx.spawn(async move |this, cx| {
@@ -34392,7 +35106,8 @@ impl WorkspaceView {
                 write_mode,
                 webview_registry,
                 WebviewStaTag::MainAuth { site },
-                proxy_url.clone(),
+                proxy_url,
+                ignore_cert_spki_list,
                 initial_cookies,
                 cancel,
                 delay,
@@ -34421,7 +35136,7 @@ impl WorkspaceView {
                     let applied = Self::sync_webview_result_to_session(
                         site,
                         &base_session,
-                        proxy_url.as_deref(),
+                        transport,
                         rate_cfg,
                         &tokio_rt,
                         &mode,

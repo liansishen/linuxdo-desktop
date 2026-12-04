@@ -41,9 +41,9 @@ pub use cf::is_cf_challenge;
 pub use client::{
     AnonymousMediaFetchOutcome, DiscourseClient, EcoBrowserIdentityOverride, EcoCommitResult,
     EcoIsolatedClient, EcoSingleShotResponse, MediaAuthSnapshot, MediaEntryContext,
-    MediaRouteSnapshot, RecoveryPersistSettlement, SessionHandoffBundle, VerifiedCsrfCommit,
-    is_strict_main_origin_for_auth, normalize_route_template, parse_retry_after_secs,
-    sanitize_url_for_log,
+    MediaRouteSnapshot, NetworkTransportConfig, RecoveryPersistSettlement, SessionHandoffBundle,
+    VerifiedCsrfCommit, is_strict_main_origin_for_auth, normalize_route_template,
+    parse_retry_after_secs, sanitize_url_for_log,
 };
 pub use cookie_store::{
     CookieEvidenceEntry, CookieSetEvidence, ReadOnlyCookieStore, RecordedCookieMutation,
