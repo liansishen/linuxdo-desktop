@@ -245,9 +245,10 @@ impl WorkspaceView {
                                         .icon(IconName::ExternalLink)
                                         .tooltip("在浏览器中打开原图")
                                         .on_click(cx.listener(move |view, _, _, cx| {
+                                            let site_name = view.active_site_name().to_string();
                                             view.open_external_link(
                                                 &open_url,
-                                                "图片预览 - Linux.do",
+                                                format!("图片预览 - {site_name}"),
                                                 cx,
                                             );
                                         })),

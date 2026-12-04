@@ -2,7 +2,243 @@
 
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
+use tracing::warn;
+use uuid::Uuid;
+
+/// 在目标文件同一父目录下创建 `.linuxdo-save-{uuid}.tmp` 写入并同步后，原子替换目标文件；失败时清理临时文件。
+pub fn atomic_write_file_same_dir(dst: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+
+    if dst.file_name().is_none() {
+        bail!("目标文件路径缺少文件名，无法执行同目录原子写入: {}", dst.display());
+    }
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("创建目标父目录失败: {}", parent.display()))?;
+
+    let tmp = parent.join(format!(".linuxdo-save-{}.tmp", Uuid::new_v4().simple()));
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .with_context(|| format!("创建同目录临时文件失败: {}", tmp.display()))?;
+        if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err).with_context(|| format!("写入或同步临时文件失败: {}", tmp.display()));
+        }
+    }
+
+    if let Err(err) = replace_file_atomic(&tmp, dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn map_windows_no_replace_error(err: windows_core::Error, dst: &Path) -> anyhow::Error {
+    let raw = err.code().0 as u32;
+    let win32_code = if (raw & 0xFFFF_0000) == 0x8007_0000 {
+        (raw & 0xFFFF) as i32
+    } else {
+        raw as i32
+    };
+    if win32_code == 80 || win32_code == 183 {
+        let io_err = std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("目标文件已存在，拒绝覆盖: {}", dst.display()),
+        );
+        anyhow::Error::new(io_err).context(format!(
+            "无覆盖原子移动失败 (MoveFileExW, win32={win32_code}): {}",
+            dst.display()
+        ))
+    } else {
+        anyhow::Error::new(std::io::Error::from_raw_os_error(win32_code)).context(format!(
+            "无覆盖原子移动失败 (MoveFileExW, win32={win32_code}): {}",
+            dst.display()
+        ))
+    }
+}
+
+/// 原子且绝不覆盖既有目标文件的移动原语（Windows 下调用不带 `MOVEFILE_REPLACE_EXISTING` 的 `MoveFileExW`）。
+#[cfg(target_os = "windows")]
+pub fn move_file_no_replace_atomic(tmp: &Path, dst: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+    use windows_core::PCWSTR;
+
+    let src_wide: Vec<u16> = tmp
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_wide: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        MoveFileExW(
+            PCWSTR::from_raw(src_wide.as_ptr()),
+            PCWSTR::from_raw(dst_wide.as_ptr()),
+            MOVEFILE_WRITE_THROUGH,
+        )
+    }
+    .map_err(|err| map_windows_no_replace_error(err, dst))?;
+    Ok(())
+}
+
+/// 非 Windows 平台若无内核级原子无替换移动原语，诚实返回 `Unsupported`（绝不退化为 `exists() + rename()`）。
+#[cfg(not(target_os = "windows"))]
+pub fn move_file_no_replace_atomic(_tmp: &Path, dst: &Path) -> Result<()> {
+    let io_err = std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!("当前平台不支持无覆盖原子移动原语: {}", dst.display()),
+    );
+    Err(anyhow::Error::new(io_err))
+}
+
+/// 无覆盖同目录原子创建新文件：写入独立临时文件并 `sync_all` 后优先 `hard_link` 发布（成功即视为已发布），
+/// 不支持硬链接时回退 `move_file_no_replace_atomic`；目标已存在返回保留 `AlreadyExists` 的错误。
+pub fn atomic_create_new_file_same_dir(dst: &Path, bytes: &[u8]) -> Result<()> {
+    atomic_create_new_file_same_dir_with_hooks(
+        dst,
+        bytes,
+        |src, target| std::fs::hard_link(src, target),
+        |src| std::fs::remove_file(src),
+    )
+}
+
+fn is_anyhow_io_kind(err: &anyhow::Error, kind: std::io::ErrorKind) -> bool {
+    err.chain()
+        .any(|cause| cause.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == kind))
+}
+
+fn atomic_create_new_file_same_dir_with_hooks(
+    dst: &Path,
+    bytes: &[u8],
+    hard_link_fn: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    remove_tmp_fn: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<()> {
+    use std::io::Write as _;
+
+    let Some(file_name) = dst.file_name().and_then(|n| n.to_str()) else {
+        bail!("目标文件路径缺少有效文件名，无法无覆盖原子创建: {}", dst.display());
+    };
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("创建目标父目录失败: {}", parent.display()))?;
+
+    let (tmp, mut file) = loop {
+        let candidate = parent.join(format!(".{file_name}.{}.tmp", Uuid::new_v4().simple()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => break (candidate, f),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("创建无覆盖临时文件失败: {}", candidate.display()));
+            }
+        }
+    };
+
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("写入或同步临时文件失败: {}", tmp.display()));
+    }
+    drop(file);
+
+    match hard_link_fn(&tmp, dst) {
+        Ok(()) => {
+            if let Err(rm_err) = remove_tmp_fn(&tmp) {
+                warn!(
+                    tmp = %tmp.display(),
+                    dst = %dst.display(),
+                    err = %rm_err,
+                    "目标文件已通过 hard_link 发布成功，清理临时文件失败仅记日志"
+                );
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(anyhow::Error::new(err)
+                .context(format!("目标文件已存在，拒绝无覆盖发布: {}", dst.display())))
+        }
+        Err(link_err) => {
+            if link_err.kind() == std::io::ErrorKind::Unsupported
+                || !dst.exists()
+            {
+                match move_file_no_replace_atomic(&tmp, dst) {
+                    Ok(()) => Ok(()),
+                    Err(move_err) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        if is_anyhow_io_kind(&move_err, std::io::ErrorKind::AlreadyExists) {
+                            return Err(move_err);
+                        }
+                        Err(move_err.context(format!(
+                            "hard_link 回退 move_file_no_replace_atomic 失败 (link_err={link_err}): {}",
+                            dst.display()
+                        )))
+                    }
+                }
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+                Err(anyhow::Error::new(link_err)
+                    .context(format!("无覆盖发布目标文件失败: {}", dst.display())))
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn replace_file_atomic(tmp: &Path, dst: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    use windows_core::PCWSTR;
+
+    let src_wide: Vec<u16> = tmp
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_wide: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        MoveFileExW(
+            PCWSTR::from_raw(src_wide.as_ptr()),
+            PCWSTR::from_raw(dst_wide.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    }
+    .with_context(|| format!("原子替换目标文件失败 (MoveFileExW): {}", dst.display()))?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn replace_file_atomic(tmp: &Path, dst: &Path) -> Result<()> {
+    std::fs::rename(tmp, dst)
+        .with_context(|| format!("原子替换目标文件失败: {}", dst.display()))?;
+    Ok(())
+}
 
 /// 仅允许 `http://` 或 `https://` 协议通过系统外壳打开，拒绝 `file://`、`javascript:` 等危险协议。
 pub fn validate_external_url(raw: &str) -> Result<String> {
@@ -111,6 +347,137 @@ pub fn build_dib_bytes(width: u32, height: u32, rgba_pixels: &[u8]) -> Result<Ve
     Ok(dib)
 }
 
+/// 在提交门外预先制备的系统剪贴板双格式图像载荷，支持失败或取消时通过 `Drop` 纯净释放。
+#[derive(Debug, Clone)]
+pub struct PreparedClipboardImage {
+    dib: Vec<u8>,
+    png: Vec<u8>,
+}
+
+impl PreparedClipboardImage {
+    /// 基于 RGBA 像素和编码好的 PNG 字节在门外预备双格式数据。
+    pub fn from_rgba_and_png(
+        png_bytes: &[u8],
+        width: u32,
+        height: u32,
+        rgba_pixels: &[u8],
+    ) -> Result<Self> {
+        let dib = build_dib_bytes(width, height, rgba_pixels)?;
+        Ok(Self {
+            dib,
+            png: png_bytes.to_vec(),
+        })
+    }
+
+    pub fn dib_len(&self) -> usize {
+        self.dib.len()
+    }
+
+    pub fn png_len(&self) -> usize {
+        self.png.len()
+    }
+}
+
+/// 剪贴板双格式（`CF_DIB` 与 `"PNG"`）提交结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardWriteOutcome {
+    pub dib_written: bool,
+    pub png_written: bool,
+    pub dib_error: Option<String>,
+    pub png_error: Option<String>,
+}
+
+impl ClipboardWriteOutcome {
+    /// 若请求了 PNG 且 DIB/PNG 均写入成功，或未传 PNG 且 DIB 成功，则返回 `true`。
+    pub fn is_fully_written(&self, png_expected: bool) -> bool {
+        self.dib_written && (!png_expected || self.png_written)
+    }
+
+    /// 当至少有一种格式写入失败时返回明确的可展示错误说明，绝不静默吞错。
+    pub fn partial_failure_message(&self, png_expected: bool) -> Option<String> {
+        let mut failures = Vec::new();
+        if !self.dib_written {
+            failures.push(format!(
+                "CF_DIB 写入失败: {}",
+                self.dib_error.as_deref().unwrap_or("未知错误")
+            ));
+        }
+        if png_expected && !self.png_written {
+            failures.push(format!(
+                "PNG 格式写入失败: {}",
+                self.png_error.as_deref().unwrap_or("未知错误")
+            ));
+        }
+        if failures.is_empty() {
+            None
+        } else {
+            Some(failures.join("；"))
+        }
+    }
+}
+
+fn evaluate_dual_format_clipboard_write(
+    dib_res: Result<()>,
+    png_res: Option<Result<()>>,
+) -> Result<ClipboardWriteOutcome> {
+    let (dib_written, dib_error) = match dib_res {
+        Ok(()) => (true, None),
+        Err(err) => (false, Some(err.to_string())),
+    };
+    let (png_written, png_error) = match png_res {
+        None => (false, None),
+        Some(Ok(())) => (true, None),
+        Some(Err(err)) => (false, Some(err.to_string())),
+    };
+    if !dib_written && !png_written {
+        let detail = [dib_error.as_deref(), png_error.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("；");
+        bail!(
+            "{}",
+            if detail.is_empty() {
+                "剪贴板双格式均未能写入".to_string()
+            } else {
+                detail
+            }
+        );
+    }
+    Ok(ClipboardWriteOutcome {
+        dib_written,
+        png_written,
+        dib_error,
+        png_error,
+    })
+}
+
+/// 门外第一阶段：预先准备双格式位图/PNG 剪贴板负载（零剪贴板触达）。
+pub fn prepare_image_for_system_clipboard(
+    png_bytes: &[u8],
+    width: u32,
+    height: u32,
+    rgba_pixels: &[u8],
+) -> Result<PreparedClipboardImage> {
+    PreparedClipboardImage::from_rgba_and_png(png_bytes, width, height, rgba_pixels)
+}
+
+/// 门后第二阶段：将已制备的双格式负载逐一移交所有权至系统剪贴板并显式报告部分失败。
+pub fn commit_prepared_clipboard_image(
+    prepared: PreparedClipboardImage,
+) -> Result<ClipboardWriteOutcome> {
+    #[cfg(target_os = "windows")]
+    {
+        write_clipboard_dib_and_png(&prepared.dib, &prepared.png)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        drop(prepared);
+        bail!("当前平台暂不支持写入图片位图到系统剪贴板")
+    }
+}
+
 /// 将图片双格式（`CF_DIB` 位图 + `"PNG"` 格式）写入系统剪贴板。
 pub fn write_image_to_system_clipboard(
     png_bytes: &[u8],
@@ -118,22 +485,25 @@ pub fn write_image_to_system_clipboard(
     height: u32,
     rgba_pixels: &[u8],
 ) -> Result<()> {
-    let dib = build_dib_bytes(width, height, rgba_pixels)?;
-
-    #[cfg(target_os = "windows")]
-    {
-        write_clipboard_dib_and_png(&dib, png_bytes)
+    let png_expected = !png_bytes.is_empty();
+    let prepared = prepare_image_for_system_clipboard(png_bytes, width, height, rgba_pixels)?;
+    let outcome = commit_prepared_clipboard_image(prepared)?;
+    if !outcome.dib_written {
+        bail!(
+            "{}",
+            outcome
+                .partial_failure_message(png_expected)
+                .unwrap_or_else(|| "写入剪贴板 CF_DIB 失败".to_string())
+        );
     }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (dib, png_bytes);
-        bail!("当前平台暂不支持写入图片位图到系统剪贴板")
+    if let Some(partial) = outcome.partial_failure_message(png_expected) {
+        bail!("剪贴板图片部分格式写入失败: {partial}");
     }
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
-fn write_clipboard_dib_and_png(dib: &[u8], png_bytes: &[u8]) -> Result<()> {
+fn write_clipboard_dib_and_png(dib: &[u8], png_bytes: &[u8]) -> Result<ClipboardWriteOutcome> {
     use windows::Win32::{
         Foundation::{GlobalFree, HANDLE},
         System::{
@@ -158,7 +528,7 @@ fn write_clipboard_dib_and_png(dib: &[u8], png_bytes: &[u8]) -> Result<()> {
 
     fn put_format(format_id: u32, bytes: &[u8]) -> Result<()> {
         if bytes.is_empty() {
-            return Ok(());
+            bail!("剪贴板格式字节为空");
         }
         unsafe {
             let hglobal = GlobalAlloc(GMEM_MOVEABLE, bytes.len())
@@ -185,15 +555,19 @@ fn write_clipboard_dib_and_png(dib: &[u8], png_bytes: &[u8]) -> Result<()> {
     unsafe {
         EmptyClipboard().map_err(|e| anyhow::anyhow!("清空剪贴板失败: {e}"))?;
     }
-    put_format(u32::from(CF_DIB.0), dib)?;
+    let dib_res = put_format(u32::from(CF_DIB.0), dib);
 
-    if !png_bytes.is_empty() {
+    let png_res = if !png_bytes.is_empty() {
         let png_fmt = unsafe { RegisterClipboardFormatW(w!("PNG")) };
-        if png_fmt != 0 {
-            let _ = put_format(png_fmt, png_bytes);
+        if png_fmt == 0 {
+            Some(Err(anyhow::anyhow!("注册剪贴板 PNG 格式失败")))
+        } else {
+            Some(put_format(png_fmt, png_bytes))
         }
-    }
-    Ok(())
+    } else {
+        None
+    };
+    evaluate_dual_format_clipboard_write(dib_res, png_res)
 }
 
 #[cfg(target_os = "windows")]
@@ -753,5 +1127,126 @@ mod tests {
         assert!(dh >= 180);
         assert!(dark_rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
         assert_ne!(&rgba[0..16], &dark_rgba[0..16]);
+    }
+
+    #[test]
+    fn atomic_write_file_same_dir_replaces_existing_and_cleans_tmp_on_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "linuxdo_atomic_write_{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("sample.png");
+
+        atomic_write_file_same_dir(&target, b"first-bytes").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"first-bytes");
+
+        atomic_write_file_same_dir(&target, b"replaced-bytes").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"replaced-bytes");
+
+        // 确认无残留 .tmp 文件
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        // 若目标是个已存在目录，MoveFileExW / rename 必须失败且同目录临时文件被立即清理
+        let blocking_dir = dir.join("occupied_dir");
+        std::fs::create_dir_all(&blocking_dir).unwrap();
+        assert!(atomic_write_file_same_dir(&blocking_dir, b"wont-land").is_err());
+        let leftovers_after_fail: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers_after_fail.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_dual_format_reports_partial_and_total_failures_explicitly() {
+        let prepared =
+            prepare_image_for_system_clipboard(b"PNG", 1, 1, &[255, 0, 0, 255]).unwrap();
+        assert_eq!(prepared.dib_len(), 44);
+        assert_eq!(prepared.png_len(), 3);
+
+        let full = evaluate_dual_format_clipboard_write(Ok(()), Some(Ok(()))).unwrap();
+        assert!(full.is_fully_written(true));
+        assert!(full.partial_failure_message(true).is_none());
+
+        let partial =
+            evaluate_dual_format_clipboard_write(Ok(()), Some(Err(anyhow::anyhow!("PNG拒绝"))))
+                .unwrap();
+        assert!(partial.dib_written);
+        assert!(!partial.png_written);
+        assert!(!partial.is_fully_written(true));
+        let msg = partial.partial_failure_message(true).unwrap();
+        assert!(msg.contains("PNG"));
+
+        let total = evaluate_dual_format_clipboard_write(
+            Err(anyhow::anyhow!("DIB失败")),
+            Some(Err(anyhow::anyhow!("PNG失败"))),
+        );
+        assert!(total.is_err());
+    }
+
+    #[test]
+    fn move_file_no_replace_atomic_preserves_existing_target_on_collision() {
+        let dir = std::env::temp_dir().join(format!(
+            "linuxdo_no_replace_{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("foo.zip");
+        std::fs::write(&existing, b"existing-zip").unwrap();
+        let tmp = dir.join(".tmp_upload.part");
+        std::fs::write(&tmp, b"new-zip").unwrap();
+
+        let err = move_file_no_replace_atomic(&tmp, &existing).unwrap_err();
+        assert!(
+            is_anyhow_io_kind(&err, std::io::ErrorKind::AlreadyExists),
+            "collision must surface AlreadyExists, got: {err:#}"
+        );
+        assert_eq!(std::fs::read(&existing).unwrap(), b"existing-zip");
+        assert!(tmp.exists(), "collision must leave source untouched for caller retry");
+
+        let fallback_dst = dir.join("foo (1).zip");
+        move_file_no_replace_atomic(&tmp, &fallback_dst).unwrap();
+        assert_eq!(std::fs::read(&fallback_dst).unwrap(), b"new-zip");
+        assert!(!tmp.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_create_new_file_same_dir_rejects_overwrite_and_tolerates_tmp_cleanup_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "linuxdo_create_new_wal_{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dst = dir.join("wal_item.json");
+
+        atomic_create_new_file_same_dir(&dst, b"first-wal").unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"first-wal");
+
+        let collision = atomic_create_new_file_same_dir(&dst, b"second-wal").unwrap_err();
+        assert!(is_anyhow_io_kind(&collision, std::io::ErrorKind::AlreadyExists));
+        assert_eq!(std::fs::read(&dst).unwrap(), b"first-wal");
+
+        let dst2 = dir.join("wal_cleanup_warn.json");
+        atomic_create_new_file_same_dir_with_hooks(
+            &dst2,
+            b"published-despite-rm-err",
+            |s, d| std::fs::hard_link(s, d),
+            |_| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "locked tmp")),
+        )
+        .expect("hard_link 已成功时删除 tmp 失败应视为发布成功");
+        assert_eq!(std::fs::read(&dst2).unwrap(), b"published-despite-rm-err");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -9,7 +9,10 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -18,10 +21,14 @@ use futures::future::BoxFuture;
 use gpui_kit::http_client::{
     AsyncBody, HttpClient, Method, Request, Response, StatusCode, Url, http::HeaderValue,
 };
-use linuxdo_discourse::{DiscourseClient, parse_retry_after_secs};
+use linuxdo_discourse::{
+    AnonymousMediaFetchOutcome, DiscourseClient, DiscourseError, MediaEntryContext,
+    canonical_host_for_deny_and_scope, parse_retry_after_secs, sanitize_url_for_log,
+    scheduler::SchedulerPermit,
+};
 use linuxdo_media::{DiskMediaCache, MAX_CACHEABLE_MEDIA_BYTES};
 use tokio::{
-    runtime::Runtime,
+    runtime::Handle as TokioHandle,
     sync::{Notify, broadcast, oneshot},
     task,
 };
@@ -32,9 +39,11 @@ type SharedFetchResult = Result<RawFetchPayload, String>;
 
 const FAILURE_COOLDOWN_NORMAL: Duration = Duration::from_secs(20);
 const FAILURE_COOLDOWN_CF: Duration = Duration::from_secs(3);
+const FAILURE_COOLDOWN_HOST_CF: Duration = Duration::from_secs(15);
 const FAILURE_COOLDOWN_RATE_LIMIT: Duration = Duration::from_secs(30);
+const MAX_RETRY_AFTER_SECS: u64 = 3600;
 const SAME_ORIGIN_MIN_PACING: Duration = Duration::from_millis(300);
-const MAX_COOLDOWN_ENTRIES: usize = 256;
+const MAX_COOLDOWN_ENTRIES: usize = 512;
 
 struct SameOriginLimiter {
     active: Mutex<usize>,
@@ -101,17 +110,36 @@ impl Drop for SameOriginPermit {
     }
 }
 
+#[derive(Clone)]
+struct InFlightEntry {
+    token: u64,
+    sender: broadcast::Sender<SharedFetchResult>,
+}
+
+fn take_in_flight_sender_if_token(
+    map: &Mutex<HashMap<String, InFlightEntry>>,
+    key: &str,
+    token: u64,
+) -> Option<broadcast::Sender<SharedFetchResult>> {
+    let mut g = map.lock().expect("在途图片去重锁被污染");
+    if g.get(key).is_some_and(|entry| entry.token == token) {
+        g.remove(key).map(|entry| entry.sender)
+    } else {
+        None
+    }
+}
+
 struct InFlightGuard {
-    map: Arc<Mutex<HashMap<String, broadcast::Sender<SharedFetchResult>>>>,
+    map: Arc<Mutex<HashMap<String, InFlightEntry>>>,
     key: String,
+    token: u64,
     armed: bool,
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         if self.armed {
-            let mut g = self.map.lock().expect("在途图片去重锁被污染");
-            g.remove(&self.key);
+            let _ = take_in_flight_sender_if_token(&self.map, &self.key, self.token);
         }
     }
 }
@@ -149,12 +177,42 @@ pub(crate) fn image_concurrency_cap(api_max_concurrent: u32) -> usize {
 /// 桥接 GPUI 图片/资源加载管线与 `DiscourseClient` 的 HTTP 适配器（支持缓存、限流与去重）。
 pub struct DiscourseGpuiHttpClient {
     discourse: DiscourseClient,
-    tokio_rt: Arc<Runtime>,
+    tokio_handle: TokioHandle,
     media_cache: Arc<DiskMediaCache>,
     default_user_agent: HeaderValue,
     same_origin_limiter: Arc<SameOriginLimiter>,
-    in_flight: Arc<Mutex<HashMap<String, broadcast::Sender<SharedFetchResult>>>>,
+    next_in_flight_token: Arc<AtomicU64>,
+    in_flight: Arc<Mutex<HashMap<String, InFlightEntry>>>,
     failed_cooldown: Arc<Mutex<HashMap<String, Instant>>>,
+    host_cooldown: Arc<Mutex<HashMap<String, Instant>>>,
+}
+
+fn canonical_cooldown_host(url_str: &str) -> Option<String> {
+    let parsed = Url::parse(url_str).ok()?;
+    let raw_host = parsed.host_str()?;
+    let canon = canonical_host_for_deny_and_scope(raw_host);
+    (!canon.is_empty()).then_some(canon)
+}
+
+fn insert_bounded_cooldown(
+    cooldown_map: &Mutex<HashMap<String, Instant>>,
+    key: &str,
+    dur: Duration,
+) {
+    let now = Instant::now();
+    let mut g = cooldown_map.lock().expect("图片冷却锁被污染");
+    g.retain(|_, until| *until > now);
+    while g.len() >= MAX_COOLDOWN_ENTRIES && !g.contains_key(key) {
+        let Some(oldest_key) = g
+            .iter()
+            .min_by_key(|(_, until)| *until)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        g.remove(&oldest_key);
+    }
+    g.insert(key.to_string(), now + dur);
 }
 
 fn record_media_cooldown(
@@ -162,19 +220,125 @@ fn record_media_cooldown(
     uri_str: &str,
     dur: Duration,
 ) {
-    let now = Instant::now();
-    let mut g = cooldown_map.lock().expect("图片冷却锁被污染");
-    if g.len() >= MAX_COOLDOWN_ENTRIES {
-        g.retain(|_, until| *until > now);
+    insert_bounded_cooldown(cooldown_map, uri_str, dur);
+}
+
+fn record_host_cooldown_for_url(
+    host_map: &Mutex<HashMap<String, Instant>>,
+    url_str: &str,
+    dur: Duration,
+) -> Duration {
+    if let Some(canon_host) = canonical_cooldown_host(url_str) {
+        insert_bounded_cooldown(host_map, &canon_host, dur);
     }
-    g.insert(uri_str.to_string(), now + dur);
+    dur
+}
+
+fn record_host_rate_limit_cooldown(
+    host_map: &Mutex<HashMap<String, Instant>>,
+    url_str: &str,
+    retry_after_secs: Option<u64>,
+) -> Duration {
+    let min_secs = FAILURE_COOLDOWN_RATE_LIMIT.as_secs();
+    let clamped_secs = retry_after_secs
+        .unwrap_or(min_secs)
+        .clamp(min_secs, MAX_RETRY_AFTER_SECS);
+    record_host_cooldown_for_url(host_map, url_str, Duration::from_secs(clamped_secs))
+}
+
+fn record_host_cf_cooldown(
+    host_map: &Mutex<HashMap<String, Instant>>,
+    url_str: &str,
+) -> Duration {
+    record_host_cooldown_for_url(host_map, url_str, FAILURE_COOLDOWN_HOST_CF)
+}
+
+fn response_has_cf_mitigated(headers: &[(String, String)]) -> bool {
+    headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("cf-mitigated") && !v.trim().is_empty())
+}
+
+async fn fetch_main_origin_fallback_for_adapter(
+    discourse: &DiscourseClient,
+    limiter: &Arc<SameOriginLimiter>,
+    host_cooldown: &Mutex<HashMap<String, Instant>>,
+    entry_ctx: &MediaEntryContext,
+    fallback_url: &str,
+    (sched_permit, origin_permit): (&mut Option<SchedulerPermit>, &mut Option<SameOriginPermit>),
+) -> Result<RawFetchPayload, DiscourseError> {
+    if is_host_in_cooldown(host_cooldown, fallback_url)
+        || discourse.is_cf_verifying()
+        || discourse.is_cf_or_rate_limited()
+    {
+        return Err(DiscourseError::RateLimited {
+            retry_after_secs: Some(30),
+        });
+    }
+    if sched_permit.is_none() {
+        let sched_p = discourse.acquire_main_media_permit().await?;
+        let cap = image_concurrency_cap(discourse.rate_limit_config().max_concurrent);
+        let origin_p = limiter.acquire(cap).await;
+        if is_host_in_cooldown(host_cooldown, fallback_url)
+            || discourse.is_cf_verifying()
+            || discourse.is_cf_or_rate_limited()
+        {
+            return Err(DiscourseError::RateLimited {
+                retry_after_secs: Some(30),
+            });
+        }
+        *sched_permit = Some(sched_p);
+        *origin_permit = Some(origin_p);
+    }
+    let snap = discourse.materialize_main_origin_fallback_auth_snapshot(entry_ctx, fallback_url)?;
+    discourse
+        .fetch_main_origin_readonly_media_with_snapshot(snap, fallback_url)
+        .await
+}
+
+fn is_host_in_cooldown(host_map: &Mutex<HashMap<String, Instant>>, url_str: &str) -> bool {
+    let Some(canon_host) = canonical_cooldown_host(url_str) else {
+        return false;
+    };
+    let now = Instant::now();
+    let mut g = host_map.lock().expect("图片宿主冷却锁被污染");
+    if let Some(&until) = g.get(&canon_host) {
+        if now < until {
+            return true;
+        }
+        g.remove(&canon_host);
+    }
+    false
+}
+
+fn is_response_public_cacheable(headers: &[(String, String)]) -> bool {
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("set-cookie") && !value.trim().is_empty() {
+            return false;
+        }
+        if name.eq_ignore_ascii_case("cache-control") {
+            for directive in value.split(',') {
+                let token = directive
+                    .trim()
+                    .split('=')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if matches!(token.as_str(), "private" | "no-store") {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 impl DiscourseGpuiHttpClient {
-    /// 创建适配器实例（需传入与主窗口共享的 `DiscourseClient`、Tokio 运行时与媒体缓存）。
+    /// 创建适配器实例（需传入与主窗口共享的 `DiscourseClient`、借用 Tokio `Handle` 与媒体缓存）。
     pub fn new(
         discourse: DiscourseClient,
-        tokio_rt: Arc<Runtime>,
+        tokio_handle: TokioHandle,
         media_cache: Arc<DiskMediaCache>,
     ) -> Self {
         let default_user_agent = HeaderValue::from_static(
@@ -182,12 +346,14 @@ impl DiscourseGpuiHttpClient {
         );
         Self {
             discourse,
-            tokio_rt,
+            tokio_handle,
             media_cache,
             default_user_agent,
             same_origin_limiter: SameOriginLimiter::new(),
+            next_in_flight_token: Arc::new(AtomicU64::new(1)),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             failed_cooldown: Arc::new(Mutex::new(HashMap::new())),
+            host_cooldown: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -201,6 +367,10 @@ impl DiscourseGpuiHttpClient {
             g.remove(uri_str);
         }
         false
+    }
+
+    fn check_host_cooldown(&self, url_str: &str) -> bool {
+        is_host_in_cooldown(&self.host_cooldown, url_str)
     }
 }
 
@@ -275,89 +445,128 @@ impl HttpClient for DiscourseGpuiHttpClient {
         let method = req.method().clone();
         let uri_str = req.uri().to_string();
         let discourse = self.discourse.clone();
-        let tokio_rt = self.tokio_rt.clone();
+        let tokio_handle = self.tokio_handle.clone();
         let media_cache = Arc::clone(&self.media_cache);
         let limiter = Arc::clone(&self.same_origin_limiter);
+        let next_in_flight_token = Arc::clone(&self.next_in_flight_token);
         let in_flight = Arc::clone(&self.in_flight);
         let failed_cooldown = Arc::clone(&self.failed_cooldown);
+        let host_cooldown = Arc::clone(&self.host_cooldown);
 
-        let in_cooldown = self.check_cooldown(&uri_str);
+        // 同步入口单次原子采样媒体上下文，保证后续物化与路由一致
+        let entry_ctx = discourse.capture_media_entry_context(&uri_str);
+        let in_cooldown = self.check_cooldown(&uri_str)
+            || self.check_host_cooldown(&entry_ctx.target_url);
 
         Box::pin(async move {
             if method != Method::GET {
                 return Err(anyhow!(
-                    "Discourse GPUI 图片代理仅支持 GET 请求，收到: {method} {uri_str}"
+                    "Discourse GPUI 图片代理仅支持 GET 请求，收到: {method} {}",
+                    sanitize_url_for_log(&uri_str)
                 ));
             }
 
             let (tx, rx) = oneshot::channel();
-            tokio_rt.spawn(async move {
-                // 1. 先检查内存 + 磁盘缓存
-                let cache_for_read = Arc::clone(&media_cache);
-                let cache_key = uri_str.clone();
-                if let Ok(Some((mime, cached_bytes))) =
-                    task::spawn_blocking(move || cache_for_read.get(&cache_key)).await
-                {
-                    let headers = vec![
-                        ("Content-Type".to_string(), mime),
-                        ("X-Linuxdo-Media-Cache".to_string(), "HIT".to_string()),
-                    ];
-                    let _ = tx.send(Ok((200u16, headers, cached_bytes)));
-                    return;
+            tokio_handle.spawn(async move {
+                let is_public_anon = entry_ctx.is_public_anonymous;
+                let route_snap = &entry_ctx.route_snapshot;
+
+                // 1. 仅可证公共匿名媒体允许读写共享磁盘缓存（统一 "pub:v1:" 命名空间）；
+                // 主站受保护媒体严禁写入或命中共享磁盘缓存，避免跨用户泄漏。
+                if is_public_anon {
+                    let cache_for_read = Arc::clone(&media_cache);
+                    let cache_key = format!("pub:v1:{uri_str}");
+                    if let Ok(Some((mime, cached_bytes))) =
+                        task::spawn_blocking(move || cache_for_read.get_cached_bytes(&cache_key))
+                            .await
+                    {
+                        let headers = vec![
+                            ("Content-Type".to_string(), mime),
+                            ("X-Linuxdo-Media-Cache".to_string(), "HIT".to_string()),
+                        ];
+                        let _ = tx.send(Ok((200u16, headers, cached_bytes)));
+                        return;
+                    }
                 }
 
-                // 2. 失败短时冷却期内避免密集重刷 404 / 限流资源
+                // 2. 失败或宿主 429 短时冷却期内避免密集重刷
                 if in_cooldown {
-                    let _ = tx.send(Err("图片加载处于失败冷却期内，已跳过重复请求".to_string()));
+                    let _ = tx.send(Err("图片加载处于失败或限流冷却期内，已跳过重复请求".to_string()));
                     return;
                 }
 
-                let hits_main_origin = discourse.will_media_hit_main_origin(&uri_str);
-                let media_scope = discourse.media_scope_for_url(&uri_str);
+                let hits_main_origin = discourse.will_media_hit_main_origin(&entry_ctx.target_url);
                 if (hits_main_origin && discourse.is_cf_verifying())
-                    || discourse.is_cf_or_rate_limited_for_scope(&media_scope)
+                    || discourse.is_cf_or_rate_limited_for_scope(&entry_ctx.scope)
                 {
-                    let _ = tx.send(Err("目标站点处于 Cloudflare 验证或 429 退避期，暂停加载媒体资源".to_string()));
+                    let _ = tx.send(Err(
+                        "目标站点处于 Cloudflare 验证或 429 退避期，暂停加载媒体资源".to_string(),
+                    ));
                     return;
                 }
 
-                // 3. 同一 URL 在途请求合并（相同头像/反应表情只发一次请求）
-                let existing_rx = {
+                // 3. 按会话/路由世代与鉴权世代隔离的同 URL 在途请求合并
+                let in_flight_key = if is_public_anon {
+                    format!("pub:r{}:{uri_str}", route_snap.route_epoch)
+                } else {
+                    let auth_v = discourse.cookie_store().with_state_read_lock(|v| v);
+                    format!(
+                        "priv:s{}:r{}:a{auth_v}:{uri_str}",
+                        entry_ctx.session_epoch, route_snap.route_epoch
+                    )
+                };
+                enum InFlightRole {
+                    Leader(u64),
+                    Follower(broadcast::Receiver<SharedFetchResult>),
+                }
+                let role = {
                     let mut map = in_flight.lock().expect("在途图片去重锁被污染");
-                    if let Some(sender) = map.get(&uri_str) {
-                        Some(sender.subscribe())
+                    if let Some(entry) = map.get(&in_flight_key) {
+                        InFlightRole::Follower(entry.sender.subscribe())
                     } else {
+                        let token = next_in_flight_token
+                            .fetch_add(1, Ordering::Relaxed)
+                            .wrapping_add(1)
+                            .max(1);
                         let (btx, _) = broadcast::channel(4);
-                        map.insert(uri_str.clone(), btx);
-                        None
+                        map.insert(
+                            in_flight_key.clone(),
+                            InFlightEntry { token, sender: btx },
+                        );
+                        InFlightRole::Leader(token)
                     }
                 };
 
-                if let Some(mut sub) = existing_rx {
-                    let shared = match sub.recv().await {
-                        Ok(res) => res,
-                        Err(_) => Err("同源在途图片请求已取消".to_string()),
-                    };
-                    let _ = tx.send(shared);
-                    return;
-                }
+                let entry_token = match role {
+                    InFlightRole::Follower(mut sub) => {
+                        let shared = match sub.recv().await {
+                            Ok(res) => res,
+                            Err(_) => Err("同源在途图片请求已取消".to_string()),
+                        };
+                        let _ = tx.send(shared);
+                        return;
+                    }
+                    InFlightRole::Leader(token) => token,
+                };
 
                 let mut guard = InFlightGuard {
                     map: Arc::clone(&in_flight),
-                    key: uri_str.clone(),
+                    key: in_flight_key.clone(),
+                    token: entry_token,
                     armed: true,
                 };
 
                 // 4. 仅当会直连主站时才进入共享调度器 + 主站并发限流；并在拿锁前后双重检查 429/CF 退避期
-                let (_sched_permit, _same_origin_permit) = if hits_main_origin {
-                    let sched_permit = match discourse.acquire_main_media_permit().await {
+                let (mut sched_permit, mut same_origin_permit) = if hits_main_origin {
+                    let sp = match discourse.acquire_main_media_permit().await {
                         Ok(p) => p,
                         Err(err) => {
-                            let sender = {
-                                let mut map = in_flight.lock().expect("在途图片去重锁被污染");
-                                guard.armed = false;
-                                map.remove(&uri_str)
-                            };
+                            guard.armed = false;
+                            let sender = take_in_flight_sender_if_token(
+                                &in_flight,
+                                &in_flight_key,
+                                entry_token,
+                            );
                             let msg = err.to_string();
                             if let Some(btx) = sender {
                                 let _ = btx.send(Err(msg.clone()));
@@ -369,11 +578,12 @@ impl HttpClient for DiscourseGpuiHttpClient {
                     let cap = image_concurrency_cap(discourse.rate_limit_config().max_concurrent);
                     let origin_permit = limiter.acquire(cap).await;
                     if discourse.is_cf_verifying() || discourse.is_cf_or_rate_limited() {
-                        let sender = {
-                            let mut map = in_flight.lock().expect("在途图片去重锁被污染");
-                            guard.armed = false;
-                            map.remove(&uri_str)
-                        };
+                        guard.armed = false;
+                        let sender = take_in_flight_sender_if_token(
+                            &in_flight,
+                            &in_flight_key,
+                            entry_token,
+                        );
                         let msg =
                             "主站处于 Cloudflare 验证或 429 冷却期，已中止直连图片请求".to_string();
                         if let Some(btx) = sender {
@@ -382,46 +592,180 @@ impl HttpClient for DiscourseGpuiHttpClient {
                         let _ = tx.send(Err(msg));
                         return;
                     }
-                    (Some(sched_permit), Some(origin_permit))
+                    (Some(sp), Some(origin_permit))
                 } else {
                     (None, None)
                 };
 
-                let fetch_res = discourse.fetch_raw_resource(&uri_str).await;
+                let mut allow_public_disk_cache = is_public_anon;
+                let cache_epoch = media_cache.current_committed_epoch();
+                let mut observed_final_url = entry_ctx.target_url.clone();
+                let fetch_res: Result<RawFetchPayload, DiscourseError> = if is_public_anon {
+                    match discourse
+                        .fetch_public_anonymous_resource_hop_by_hop(&entry_ctx.target_url)
+                        .await
+                    {
+                        Ok(AnonymousMediaFetchOutcome::Ok {
+                            status,
+                            headers,
+                            bytes,
+                            final_url,
+                        }) => {
+                            observed_final_url = final_url.clone();
+                            let retry_fallback =
+                                entry_ctx.used_cdn && matches!(status, 403 | 404 | 500..=599);
+                            if retry_fallback {
+                                if status == 429 {
+                                    let retry_after = extract_retry_after_secs(&headers);
+                                    let _ = record_host_rate_limit_cooldown(
+                                        &host_cooldown,
+                                        &final_url,
+                                        retry_after,
+                                    );
+                                } else if response_has_cf_mitigated(&headers) {
+                                    let _ = record_host_cf_cooldown(&host_cooldown, &final_url);
+                                }
+                                if !is_host_in_cooldown(&host_cooldown, &uri_str)
+                                    && !discourse.is_cf_verifying()
+                                    && !discourse.is_cf_or_rate_limited()
+                                {
+                                    allow_public_disk_cache = false;
+                                    observed_final_url = uri_str.clone();
+                                    fetch_main_origin_fallback_for_adapter(
+                                        &discourse,
+                                        &limiter,
+                                        &host_cooldown,
+                                        &entry_ctx,
+                                        &uri_str,
+                                        (&mut sched_permit, &mut same_origin_permit),
+                                    )
+                                    .await
+                                } else {
+                                    Ok((status, headers, bytes))
+                                }
+                            } else {
+                                Ok((status, headers, bytes))
+                            }
+                        }
+                        Ok(AnonymousMediaFetchOutcome::RedirectLimitExceeded) => {
+                            allow_public_disk_cache = false;
+                            Err(DiscourseError::Network(
+                                "公共匿名媒体重定向跳数超出安全上限".to_string(),
+                            ))
+                        }
+                        Ok(AnonymousMediaFetchOutcome::RequiresAuthenticatedMainOrigin {
+                            url: target_url,
+                        }) => {
+                            // 跨入主站受保护资源或公网主站兜底回退：严禁写入公共匿名缓存，改走只读认证快照
+                            allow_public_disk_cache = false;
+                            observed_final_url = target_url.clone();
+                            fetch_main_origin_fallback_for_adapter(
+                                &discourse,
+                                &limiter,
+                                &host_cooldown,
+                                &entry_ctx,
+                                &target_url,
+                                (&mut sched_permit, &mut same_origin_permit),
+                            )
+                            .await
+                        }
+                        Err(err) => {
+                            match &err {
+                                DiscourseError::RateLimited { retry_after_secs } => {
+                                    let _ = record_host_rate_limit_cooldown(
+                                        &host_cooldown,
+                                        &entry_ctx.target_url,
+                                        *retry_after_secs,
+                                    );
+                                }
+                                DiscourseError::CfChallenge { url, .. } => {
+                                    let _ = record_host_cf_cooldown(&host_cooldown, url);
+                                }
+                                _ => {}
+                            }
+                            if entry_ctx.used_cdn
+                                && !is_host_in_cooldown(&host_cooldown, &uri_str)
+                                && !discourse.is_cf_verifying()
+                                && !discourse.is_cf_or_rate_limited()
+                            {
+                                allow_public_disk_cache = false;
+                                observed_final_url = uri_str.clone();
+                                fetch_main_origin_fallback_for_adapter(
+                                    &discourse,
+                                    &limiter,
+                                    &host_cooldown,
+                                    &entry_ctx,
+                                    &uri_str,
+                                    (&mut sched_permit, &mut same_origin_permit),
+                                )
+                                .await
+                            } else {
+                                Err(err)
+                            }
+                        }
+                    }
+                } else {
+                    match discourse.materialize_media_auth_snapshot(&entry_ctx) {
+                        Ok(snap) => {
+                            discourse
+                                .fetch_main_origin_readonly_media_with_snapshot(
+                                    snap,
+                                    &entry_ctx.target_url,
+                                )
+                                .await
+                        }
+                        Err(err) => Err(err),
+                    }
+                };
+
                 let shared_res: SharedFetchResult = match fetch_res {
                     Ok((status, headers, bytes)) => {
-                        if status == 200
+                        if allow_public_disk_cache
+                            && status == 200
                             && bytes.len() <= MAX_CACHEABLE_MEDIA_BYTES
+                            && is_response_public_cacheable(&headers)
                             && let Some(mime) = infer_cacheable_mime(&uri_str, &headers)
                         {
                             let cache_for_write = Arc::clone(&media_cache);
-                            let write_url = uri_str.clone();
+                            let write_key = format!("pub:v1:{uri_str}");
                             let write_bytes = bytes.clone();
+                            let write_headers = headers.clone();
                             task::spawn_blocking(move || {
-                                cache_for_write.put(&write_url, &mime, &write_bytes);
+                                let _ = cache_for_write.put_verified(
+                                    &write_key,
+                                    &mime,
+                                    &write_headers,
+                                    &write_bytes,
+                                    Some(cache_epoch),
+                                );
                             });
                         } else if status == 429 {
                             let retry_after = extract_retry_after_secs(&headers);
                             warn!(
                                 hits_main_origin,
                                 retry_after = ?retry_after,
-                                url = %uri_str.split('?').next().unwrap_or(&uri_str),
+                                url = %sanitize_url_for_log(&observed_final_url),
                                 "媒体资源请求触发 HTTP 429"
                             );
-                            record_media_cooldown(
-                                &failed_cooldown,
-                                &uri_str,
-                                Duration::from_secs(retry_after.unwrap_or(30))
-                                    .max(FAILURE_COOLDOWN_RATE_LIMIT),
+                            let dur = record_host_rate_limit_cooldown(
+                                &host_cooldown,
+                                &observed_final_url,
+                                retry_after,
                             );
+                            record_media_cooldown(&failed_cooldown, &uri_str, dur);
                         } else if matches!(status, 403 | 503) {
                             debug!(
                                 hits_main_origin,
                                 status,
-                                url = %uri_str.split('?').next().unwrap_or(&uri_str),
+                                url = %sanitize_url_for_log(&observed_final_url),
                                 "媒体资源请求返回校验/拦截状态"
                             );
-                            record_media_cooldown(&failed_cooldown, &uri_str, FAILURE_COOLDOWN_CF);
+                            let dur = if response_has_cf_mitigated(&headers) {
+                                record_host_cf_cooldown(&host_cooldown, &observed_final_url)
+                            } else {
+                                FAILURE_COOLDOWN_CF
+                            };
+                            record_media_cooldown(&failed_cooldown, &uri_str, dur);
                         } else if !(200..300).contains(&status) {
                             record_media_cooldown(
                                 &failed_cooldown,
@@ -432,16 +776,34 @@ impl HttpClient for DiscourseGpuiHttpClient {
                         Ok((status, headers, bytes))
                     }
                     Err(err) => {
-                        record_media_cooldown(&failed_cooldown, &uri_str, FAILURE_COOLDOWN_CF);
+                        match &err {
+                            DiscourseError::RateLimited { retry_after_secs } => {
+                                let dur = record_host_rate_limit_cooldown(
+                                    &host_cooldown,
+                                    &observed_final_url,
+                                    *retry_after_secs,
+                                );
+                                record_media_cooldown(&failed_cooldown, &uri_str, dur);
+                            }
+                            DiscourseError::CfChallenge { url, .. } => {
+                                let dur = record_host_cf_cooldown(&host_cooldown, url);
+                                record_media_cooldown(&failed_cooldown, &uri_str, dur);
+                            }
+                            _ => {
+                                record_media_cooldown(
+                                    &failed_cooldown,
+                                    &uri_str,
+                                    FAILURE_COOLDOWN_CF,
+                                );
+                            }
+                        }
                         Err(err.to_string())
                     }
                 };
 
-                let sender = {
-                    let mut map = in_flight.lock().expect("在途图片去重锁被污染");
-                    guard.armed = false;
-                    map.remove(&uri_str)
-                };
+                guard.armed = false;
+                let sender =
+                    take_in_flight_sender_if_token(&in_flight, &in_flight_key, entry_token);
                 if let Some(btx) = sender {
                     let _ = btx.send(shared_res.clone());
                 }
@@ -472,9 +834,20 @@ impl HttpClient for DiscourseGpuiHttpClient {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        collections::HashMap,
+        sync::Mutex,
+        time::{Duration, Instant},
+    };
+
+    use tokio::sync::broadcast;
+
     use super::{
-        extract_retry_after_secs, image_concurrency_cap, infer_cacheable_mime,
-        is_same_site_origin, should_forward_response_header,
+        FAILURE_COOLDOWN_HOST_CF, InFlightEntry, MAX_COOLDOWN_ENTRIES, MAX_RETRY_AFTER_SECS,
+        extract_retry_after_secs, image_concurrency_cap, infer_cacheable_mime, is_host_in_cooldown,
+        is_response_public_cacheable, is_same_site_origin, record_host_cf_cooldown,
+        record_host_rate_limit_cooldown, record_media_cooldown, should_forward_response_header,
+        take_in_flight_sender_if_token,
     };
 
     #[test]
@@ -538,5 +911,112 @@ mod tests {
             extract_retry_after_secs(&[("retry-after".into(), "0".into())]),
             None
         );
+    }
+
+    #[test]
+    fn take_in_flight_sender_if_token_never_removes_newer_generation() {
+        let map = Mutex::new(HashMap::new());
+        let (tx1, _) = broadcast::channel(4);
+        let (tx2, _) = broadcast::channel(4);
+
+        map.lock()
+            .unwrap()
+            .insert("k".to_string(), InFlightEntry { token: 1, sender: tx1 });
+        // 新代次写入同 key
+        map.lock()
+            .unwrap()
+            .insert("k".to_string(), InFlightEntry { token: 2, sender: tx2 });
+
+        // 旧 token=1 释放绝不能移除新条目 token=2
+        assert!(take_in_flight_sender_if_token(&map, "k", 1).is_none());
+        assert_eq!(map.lock().unwrap().get("k").map(|e| e.token), Some(2));
+
+        // 匹配 token=2 正常取走并移除
+        assert!(take_in_flight_sender_if_token(&map, "k", 2).is_some());
+        assert!(map.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn media_cooldown_enforces_512_hard_cap_evicting_earliest_expiry() {
+        assert_eq!(MAX_COOLDOWN_ENTRIES, 512);
+        let map = Mutex::new(HashMap::new());
+        for i in 0..512usize {
+            let dur = if i == 0 {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_secs(30 + i as u64)
+            };
+            record_media_cooldown(&map, &format!("https://cdn.example/{i}.png"), dur);
+        }
+        assert_eq!(map.lock().unwrap().len(), 512);
+
+        // 新增第 513 条时必须驱逐最早到期的 entry 0，严格维持 <= 512
+        record_media_cooldown(
+            &map,
+            "https://cdn.example/512.png",
+            Duration::from_secs(600),
+        );
+        let g = map.lock().unwrap();
+        assert_eq!(g.len(), 512);
+        assert!(!g.contains_key("https://cdn.example/0.png"));
+        assert!(g.contains_key("https://cdn.example/512.png"));
+        let _ = Instant::now();
+    }
+
+    #[test]
+    fn public_cacheability_rejects_private_no_store_and_set_cookie() {
+        assert!(is_response_public_cacheable(&[
+            ("Content-Type".into(), "image/png".into()),
+            ("Cache-Control".into(), "public, max-age=3600".into()),
+        ]));
+        assert!(!is_response_public_cacheable(&[(
+            "Cache-Control".into(),
+            "private, max-age=60".into()
+        )]));
+        assert!(!is_response_public_cacheable(&[(
+            "cache-control".into(),
+            "no-store, must-revalidate".into()
+        )]));
+        assert!(!is_response_public_cacheable(&[(
+            "Set-Cookie".into(),
+            "foo=bar; Path=/".into()
+        )]));
+    }
+
+    #[test]
+    fn host_rate_limit_cooldown_canonicalizes_host_and_clamps_3600s() {
+        let host_map = Mutex::new(HashMap::new());
+        let dur = record_host_rate_limit_cooldown(
+            &host_map,
+            "https://CDN.Example.COM:8443/uploads/hop2.png",
+            Some(99_999),
+        );
+        assert_eq!(dur, Duration::from_secs(MAX_RETRY_AFTER_SECS));
+        assert!(is_host_in_cooldown(
+            &host_map,
+            "https://cdn.example.com/another.png"
+        ));
+        assert!(!is_host_in_cooldown(
+            &host_map,
+            "https://other.example.com/a.png"
+        ));
+    }
+
+    #[test]
+    fn host_cf_cooldown_isolates_challenged_host_without_affecting_cdn() {
+        let host_map = Mutex::new(HashMap::new());
+        let dur = record_host_cf_cooldown(
+            &host_map,
+            "https://LINUX.DO/user_avatar/linux.do/a/96/1.png",
+        );
+        assert_eq!(dur, FAILURE_COOLDOWN_HOST_CF);
+        assert!(is_host_in_cooldown(
+            &host_map,
+            "https://linux.do/user_avatar/linux.do/b/96/2.png"
+        ));
+        assert!(!is_host_in_cooldown(
+            &host_map,
+            "https://cdn.ldstatic.com/user_avatar/linux.do/b/96/2.png"
+        ));
     }
 }

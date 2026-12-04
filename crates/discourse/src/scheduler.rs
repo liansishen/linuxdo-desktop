@@ -76,12 +76,33 @@ impl fmt::Display for RateLimitScope {
     }
 }
 
+/// 统一域名拒止与限流作用域的规范化主机名（小写、去尾点、统一 IPv6 方括号包裹）。
+pub fn canonical_host_for_deny_and_scope(raw_host: &str) -> String {
+    let trimmed = raw_host.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let clean_ipv6 = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let no_dot = clean_ipv6.trim_end_matches('.');
+    if let Ok(ip) = no_dot.parse::<std::net::IpAddr>() {
+        match ip {
+            std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+            std::net::IpAddr::V4(v4) => v4.to_string(),
+        }
+    } else {
+        no_dot.to_ascii_lowercase()
+    }
+}
+
 fn normalize_scope_host(raw_url: &str) -> Option<String> {
     url::Url::parse(raw_url.trim())
         .ok()
         .and_then(|u| {
             u.host_str()
-                .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+                .map(canonical_host_for_deny_and_scope)
         })
         .filter(|h| !h.is_empty())
 }
@@ -194,6 +215,35 @@ struct ScopeState {
 struct SchedulerInner {
     config: RateLimitConfig,
     scopes: HashMap<RateLimitScope, ScopeState>,
+    reset_epoch: u64,
+    physical_running_by_host: HashMap<String, usize>,
+}
+
+/// 逐跳 HTTP 请求持有的物理 Host 占槽守卫（在该跳终态正文消费分类完毕，或 3xx 应用层显式放弃正文并 `drop(resp)` 后释放）。
+pub struct PhysicalHostSlotGuard {
+    scheduler: Arc<RequestScheduler>,
+    canonical_host: String,
+    armed: bool,
+}
+
+impl PhysicalHostSlotGuard {
+    pub fn canonical_host(&self) -> &str {
+        &self.canonical_host
+    }
+}
+
+impl Drop for PhysicalHostSlotGuard {
+    fn drop(&mut self) {
+        if self.armed && !self.canonical_host.is_empty() {
+            let mut guard = self.scheduler.inner.lock().expect("调度器锁被污染");
+            if let Some(count) = guard.physical_running_by_host.get_mut(&self.canonical_host) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    guard.physical_running_by_host.remove(&self.canonical_host);
+                }
+            }
+        }
+    }
 }
 
 enum Admission {
@@ -255,9 +305,45 @@ impl RequestScheduler {
             inner: Mutex::new(SchedulerInner {
                 config: config.normalized(),
                 scopes,
+                reset_epoch: 1,
+                physical_running_by_host: HashMap::new(),
             }),
             cf_verifying: AtomicBool::new(false),
         })
+    }
+
+    /// 返回当前切站重置代次，供在途请求做“同门切站原子发布”校验，防止旧站滞后 429 污染新站。
+    pub fn reset_epoch(&self) -> u64 {
+        self.inner.lock().expect("调度器锁被污染").reset_epoch
+    }
+
+    /// 为单个 HTTP 跳次登记物理 Host 占槽（独立于 `record_direct_request_for_scope` 时间窗计数）。
+    pub fn enter_physical_host_slot(self: &Arc<Self>, raw_host: &str) -> PhysicalHostSlotGuard {
+        let canonical_host = canonical_host_for_deny_and_scope(raw_host);
+        if !canonical_host.is_empty() {
+            let mut guard = self.inner.lock().expect("调度器锁被污染");
+            *guard
+                .physical_running_by_host
+                .entry(canonical_host.clone())
+                .or_insert(0) += 1;
+        }
+        PhysicalHostSlotGuard {
+            scheduler: Arc::clone(self),
+            canonical_host,
+            armed: true,
+        }
+    }
+
+    /// 查询指定规范化主机的当前物理在途请求数。
+    pub fn physical_running_count_for_host(&self, raw_host: &str) -> usize {
+        let canonical = canonical_host_for_deny_and_scope(raw_host);
+        self.inner
+            .lock()
+            .expect("调度器锁被污染")
+            .physical_running_by_host
+            .get(&canonical)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// 热更新调度参数，若额度放宽则立即尝试唤醒各作用域等待请求。
@@ -321,10 +407,11 @@ impl RequestScheduler {
         state.cf_rate_until.is_some() || state.bg_backoff_until.is_some()
     }
 
-    /// 切换社区站点时清空所有作用域的冷却、退避与验证阻塞状态。
+    /// 切换社区站点时清空所有作用域的冷却、退避与验证阻塞状态，并推进 `reset_epoch` 拦截在途滞后 429。
     pub fn reset_rate_limit_state(&self) {
         self.cf_verifying.store(false, AtomicOrdering::Release);
         let mut guard = self.inner.lock().expect("调度器锁被污染");
+        guard.reset_epoch = guard.reset_epoch.saturating_add(1);
         for state in guard.scopes.values_mut() {
             state.bg_backoff_until = None;
             state.bg_backoff_has_retry_after = false;
@@ -344,12 +431,32 @@ impl RequestScheduler {
         let _ = self.report_rate_limited_for_scope(&RateLimitScope::Main, retry_after_secs);
     }
 
+    /// 记录一次指定作用域的 429 普通限流响应（仅在 `reset_epoch == expected_reset_epoch` 时生效）。
+    pub fn report_rate_limited_for_scope_in_epoch(
+        &self,
+        scope: &RateLimitScope,
+        retry_after_secs: Option<u64>,
+        expected_reset_epoch: u64,
+    ) -> Option<Duration> {
+        self.report_rate_limited_for_scope_inner(scope, retry_after_secs, Some(expected_reset_epoch))
+    }
+
     /// 记录一次指定作用域的 429 普通限流响应，延长（或开启）对应冷却窗并同步清退受阻排队请求。
     pub fn report_rate_limited_for_scope(
         &self,
         scope: &RateLimitScope,
         retry_after_secs: Option<u64>,
     ) -> Duration {
+        self.report_rate_limited_for_scope_inner(scope, retry_after_secs, None)
+            .unwrap_or(Duration::ZERO)
+    }
+
+    fn report_rate_limited_for_scope_inner(
+        &self,
+        scope: &RateLimitScope,
+        retry_after_secs: Option<u64>,
+        expected_reset_epoch: Option<u64>,
+    ) -> Option<Duration> {
         let now = Instant::now();
         let has_server_retry_after = retry_after_secs.is_some();
         let secs = retry_after_secs
@@ -359,6 +466,9 @@ impl RequestScheduler {
         let cf_verifying = self.scope_cf_verifying(scope);
 
         let mut guard = self.inner.lock().expect("调度器锁被污染");
+        if expected_reset_epoch.is_some_and(|exp| guard.reset_epoch != exp) {
+            return None;
+        }
         let state = guard.scopes.entry(scope.clone()).or_default();
         Self::cleanup_expired_locked(state, now);
 
@@ -393,12 +503,26 @@ impl RequestScheduler {
         }
 
         Self::drain_rejected_waiters_locked(state, cf_verifying, now);
-        effective_until.saturating_duration_since(now)
+        Some(effective_until.saturating_duration_since(now))
     }
 
     /// 记录一次主站 Cloudflare 挑战型 429（速率质询）。
     pub fn report_cf_rate_challenge(&self, retry_after_secs: Option<u64>) -> Duration {
         self.report_cf_rate_challenge_for_scope(&RateLimitScope::Main, retry_after_secs)
+    }
+
+    /// 记录一次指定作用域 Cloudflare 挑战型 429（仅在 `reset_epoch == expected_reset_epoch` 时生效）。
+    pub fn report_cf_rate_challenge_for_scope_in_epoch(
+        &self,
+        scope: &RateLimitScope,
+        retry_after_secs: Option<u64>,
+        expected_reset_epoch: u64,
+    ) -> Option<Duration> {
+        self.report_cf_rate_challenge_for_scope_inner(
+            scope,
+            retry_after_secs,
+            Some(expected_reset_epoch),
+        )
     }
 
     /// 记录一次指定作用域 Cloudflare 挑战型 429：进入分级冷却并同步清退等待队列。
@@ -410,11 +534,24 @@ impl RequestScheduler {
         scope: &RateLimitScope,
         retry_after_secs: Option<u64>,
     ) -> Duration {
+        self.report_cf_rate_challenge_for_scope_inner(scope, retry_after_secs, None)
+            .unwrap_or(Duration::ZERO)
+    }
+
+    fn report_cf_rate_challenge_for_scope_inner(
+        &self,
+        scope: &RateLimitScope,
+        retry_after_secs: Option<u64>,
+        expected_reset_epoch: Option<u64>,
+    ) -> Option<Duration> {
         let now = Instant::now();
         let server_secs = retry_after_secs.map(|s| s.clamp(1, MAX_RETRY_AFTER_SECS));
         let cf_verifying = self.scope_cf_verifying(scope);
 
         let mut guard = self.inner.lock().expect("调度器锁被污染");
+        if expected_reset_epoch.is_some_and(|exp| guard.reset_epoch != exp) {
+            return None;
+        }
         let state = guard.scopes.entry(scope.clone()).or_default();
         Self::cleanup_expired_locked(state, now);
 
@@ -438,7 +575,7 @@ impl RequestScheduler {
                 }
             }
             Self::drain_rejected_waiters_locked(state, cf_verifying, now);
-            return final_until.saturating_duration_since(now);
+            return Some(final_until.saturating_duration_since(now));
         }
 
         if state.cf_rate_last_at.is_some_and(|last| {
@@ -465,7 +602,7 @@ impl RequestScheduler {
             state.bg_backoff_until = Some(until);
         }
         Self::drain_rejected_waiters_locked(state, cf_verifying, now);
-        wait
+        Some(wait)
     }
 
     #[cfg(test)]
@@ -501,6 +638,23 @@ impl RequestScheduler {
         state
             .cf_rate_until
             .map_or(Duration::ZERO, |until| until.saturating_duration_since(now))
+    }
+
+    /// 返回指定作用域当前普通 HTTP 429 与挑战型 429 剩余冷却时长的最大值；无冷却则返回 `Duration::ZERO`。
+    pub fn rate_limit_remaining_for_scope(&self, scope: &RateLimitScope) -> Duration {
+        let now = Instant::now();
+        let mut guard = self.inner.lock().expect("调度器锁被污染");
+        let Some(state) = guard.scopes.get_mut(scope) else {
+            return Duration::ZERO;
+        };
+        Self::cleanup_expired_locked(state, now);
+        let cf_rem = state
+            .cf_rate_until
+            .map_or(Duration::ZERO, |u| u.saturating_duration_since(now));
+        let bg_rem = state
+            .bg_backoff_until
+            .map_or(Duration::ZERO, |u| u.saturating_duration_since(now));
+        cf_rem.max(bg_rem)
     }
 
     /// 记录一次未走调度队列的直发请求（主站作用域），使其计入共享滑动窗口预算。
@@ -1407,5 +1561,42 @@ mod tests {
                 .await
                 .expect("主站 429 不得误伤独立长轮询域名");
         });
+    }
+
+    #[test]
+    fn reset_epoch_rejects_stale_rate_reports_and_physical_host_slots_are_isolated() {
+        let sched = RequestScheduler::new(RateLimitConfig::default());
+        let e1 = sched.reset_epoch();
+        sched.reset_rate_limit_state();
+        let e2 = sched.reset_epoch();
+        assert!(e2 > e1);
+
+        // 旧站滞后上报必须被拦截，零污染新站冷却与剩余时长
+        assert!(sched
+            .report_rate_limited_for_scope_in_epoch(&RateLimitScope::Main, Some(120), e1)
+            .is_none());
+        assert!(sched
+            .report_cf_rate_challenge_for_scope_in_epoch(&RateLimitScope::Main, Some(120), e1)
+            .is_none());
+        assert_eq!(sched.rate_limit_remaining_for_scope(&RateLimitScope::Main), Duration::ZERO);
+
+        // 新 epoch 普通 429 上报也体现在 rate_limit_remaining_for_scope 中
+        let rem = sched
+            .report_rate_limited_for_scope_in_epoch(&RateLimitScope::Main, Some(25), e2)
+            .unwrap();
+        assert!(rem >= Duration::from_secs(20));
+        assert!(
+            sched.rate_limit_remaining_for_scope(&RateLimitScope::Main)
+                >= Duration::from_secs(20)
+        );
+
+        // record_direct_request_for_scope 不占物理 host 槽；enter_physical_host_slot 精确占槽并在 Drop 归还
+        sched.record_direct_request_for_scope(&RateLimitScope::Host("cdn.linux.do".to_string()));
+        assert_eq!(sched.physical_running_count_for_host("CDN.LINUX.DO."), 0);
+        {
+            let _guard = sched.enter_physical_host_slot("CDN.LINUX.DO.");
+            assert_eq!(sched.physical_running_count_for_host("cdn.linux.do"), 1);
+        }
+        assert_eq!(sched.physical_running_count_for_host("cdn.linux.do"), 0);
     }
 }

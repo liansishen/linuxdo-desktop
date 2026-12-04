@@ -701,7 +701,11 @@ impl WorkspaceView {
                                 .gap_2()
                                 .text_size(px(13.))
                                 .text_color(palette.text_muted)
-                                .child(Icon::new(IconName::LoaderCircle))
+                                .child(crate::views::components::render_loading_spinner(
+                                    "user-card-modal-loading",
+                                    px(16.),
+                                    Some(palette.text_muted),
+                                ))
                                 .child("正在加载用户信息...")
                                 .into_any_element()
                         } else if let Some(err) = &state.error {
@@ -1595,7 +1599,11 @@ impl WorkspaceView {
                                         .gap_2()
                                         .text_size(px(13.))
                                         .text_color(palette.text_muted)
-                                        .child(Icon::new(IconName::LoaderCircle))
+                                        .child(crate::views::components::render_loading_spinner(
+                                            "post-revision-loading",
+                                            px(16.),
+                                            Some(palette.text_muted),
+                                        ))
                                         .child("正在拉取版本修订对比...")
                                         .into_any_element()
                                 } else if let Some(err) = &dialog.error {

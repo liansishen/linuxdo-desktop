@@ -9,8 +9,10 @@ pub mod paths;
 pub mod settings;
 pub mod shell;
 pub mod site;
+pub mod storage_lease;
 pub mod time;
 pub mod tray;
 pub mod updater;
 
+pub use storage_lease::{sha256_digest, sha256_hex};
 pub use site::ForumSite;

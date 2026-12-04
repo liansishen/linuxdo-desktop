@@ -452,8 +452,15 @@ impl WorkspaceView {
             SettingsCategory::DataAbout => {
                 let stats = self.media_stats_cache;
                 let mb = (stats.disk_bytes as f64) / (1024.0 * 1024.0);
+                let orphan_mb = (stats.orphan_disk_bytes as f64) / (1024.0 * 1024.0);
                 let av_mb = (stats.avatar_bytes as f64) / (1024.0 * 1024.0);
                 let post_mb = (stats.post_image_bytes as f64) / (1024.0 * 1024.0);
+                let read_only = self.storage_write_mode.is_read_only_degraded();
+                let orphan_hint = if stats.orphan_disk_bytes > 0 {
+                    format!(" · 待回收/旧版 {orphan_mb:.2} MB")
+                } else {
+                    String::new()
+                };
                 let current_cap_mb = s.media_cache_max_mb.clamp(50, 2048);
                 const CACHE_CAP_PRESETS: [(u32, &str); 5] = [
                     (100, "100 MB"),
@@ -722,7 +729,7 @@ impl WorkspaceView {
                                                     .text_size(px(12.))
                                                     .text_color(palette.text_muted)
                                                     .child(format!(
-                                                        "总计 {} 文件 ({mb:.2} MB) · 头像 {} 个 ({av_mb:.2} MB) · 帖子图 {} 个 ({post_mb:.2} MB) · 内存 {} 条",
+                                                        "总计 {} 有效条目 ({mb:.2} MB{orphan_hint}) · 头像 {} 个 ({av_mb:.2} MB) · 帖子图 {} 个 ({post_mb:.2} MB) · 内存 {} 条",
                                                         stats.disk_entries,
                                                         stats.avatar_entries,
                                                         stats.post_image_entries,
@@ -760,11 +767,28 @@ impl WorkspaceView {
                                     .gap_2()
                                     .flex_wrap()
                                     .child(
-                                        Button::new("set-clear-avatar-cache-btn")
+                                        Button::new("set-clear-mem-cache-btn")
                                             .ghost()
                                             .small()
                                             .icon(IconName::Delete)
+                                            .label("仅清内存缓存")
+                                            .tooltip("清理本进程内存图片与解码贴图（不修改共享磁盘缓存）")
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.clear_memory_media_cache_now(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("set-clear-avatar-cache-btn")
+                                            .ghost()
+                                            .small()
+                                            .disabled(read_only)
+                                            .icon(IconName::Delete)
                                             .label("清理头像缓存")
+                                            .tooltip(if read_only {
+                                                "只读降级模式已禁用共享磁盘清理（可改用「仅清内存缓存」）"
+                                            } else {
+                                                "清理磁盘与内存中的头像缓存"
+                                            })
                                             .on_click(cx.listener(|view, _, _, cx| {
                                                 view.clear_avatar_cache_now(cx);
                                             })),
@@ -773,8 +797,14 @@ impl WorkspaceView {
                                         Button::new("set-clear-post-img-cache-btn")
                                             .ghost()
                                             .small()
+                                            .disabled(read_only)
                                             .icon(IconName::Delete)
                                             .label("清理帖子图片缓存")
+                                            .tooltip(if read_only {
+                                                "只读降级模式已禁用共享磁盘清理（可改用「仅清内存缓存」）"
+                                            } else {
+                                                "清理磁盘与内存中的帖子图片缓存"
+                                            })
                                             .on_click(cx.listener(|view, _, _, cx| {
                                                 view.clear_post_image_cache_now(cx);
                                             })),
@@ -783,8 +813,14 @@ impl WorkspaceView {
                                         Button::new("set-clear-webview-cache-btn")
                                             .ghost()
                                             .small()
+                                            .disabled(read_only)
                                             .icon(LucideIcon::Globe)
                                             .label("清理 WebView 网页缓存（保留登录）")
+                                            .tooltip(if read_only {
+                                                "只读降级模式已禁用共享 WebView 缓存清理"
+                                            } else {
+                                                "清理已释放的 WebView2 网页缓存"
+                                            })
                                             .on_click(cx.listener(|view, _, _, cx| {
                                                 view.clear_webview_http_cache_now(cx);
                                             })),
@@ -793,8 +829,14 @@ impl WorkspaceView {
                                         Button::new("set-clear-cache-btn")
                                             .ghost()
                                             .small()
+                                            .disabled(read_only)
                                             .icon(IconName::Delete)
                                             .label("清空全部媒体")
+                                            .tooltip(if read_only {
+                                                "只读降级模式已禁用共享磁盘清理（可改用「仅清内存缓存」）"
+                                            } else {
+                                                "清空全部本地内存与共享磁盘媒体缓存"
+                                            })
                                             .on_click(cx.listener(|view, _, _, cx| {
                                                 view.clear_media_cache_now(cx);
                                             })),
@@ -1411,8 +1453,8 @@ impl WorkspaceView {
                 ),
                 Self::render_toggle_row(
                     "set-titlebar-score-pill-btn",
-                    "在窗口标题栏显示社区积分胶囊",
-                    "在窗口顶部标题栏右侧展示当前社区积分与增长徽章（窄窗口下自动收敛，点击直达个人主页）",
+                    "在窗口标题栏显示预计积分胶囊",
+                    "在窗口顶部标题栏右侧展示 LDC 预计获取积分（未连接时不显示，点击直达个人主页）",
                     s.show_titlebar_score_pill,
                     palette,
                     cx.listener(|view, _, _, cx| {

@@ -3,7 +3,7 @@
 use std::{
     borrow::Cow,
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, Read as _, Seek as _, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Once},
 };
@@ -22,6 +22,7 @@ use crate::paths::logs_dir;
 const LOG_FILE_PREFIX: &str = "linuxdo-desktop-";
 const LOG_FILE_EXT: &str = ".log";
 const DEFAULT_RETENTION_DAYS: i64 = 7;
+const MAX_LOG_TAIL_BYTES: u64 = 256 * 1024;
 const DIRECT_WRITE_NOISE_PREFIX: &str = "No localised string for ";
 
 static INIT_LOGGER: Once = Once::new();
@@ -308,9 +309,27 @@ pub fn read_recent_log_lines_from(dir: &Path, max_lines: usize) -> String {
         return "尚未产生诊断日志。".to_string();
     };
 
-    let Ok(raw) = fs::read_to_string(&latest_path) else {
+    let Ok(mut file) = File::open(&latest_path) else {
         return format!("读取日志文件失败: {}", latest_path.display());
     };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let offset = len.saturating_sub(MAX_LOG_TAIL_BYTES);
+    if offset > 0 && file.seek(SeekFrom::Start(offset)).is_err() {
+        return format!("定位日志文件尾部失败: {}", latest_path.display());
+    }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
+        return format!("读取日志文件失败: {}", latest_path.display());
+    }
+    let slice = if offset > 0 {
+        match buf.iter().position(|&b| b == b'\n') {
+            Some(pos) => &buf[pos + 1..],
+            None => &buf[..],
+        }
+    } else {
+        &buf[..]
+    };
+    let raw = String::from_utf8_lossy(slice);
     let lines: Vec<&str> = raw.lines().collect();
     let start = lines.len().saturating_sub(max_lines);
     let tail = lines[start..].join("\n");
@@ -563,6 +582,37 @@ mod tests {
             text,
             "正常中文日志 hello\n日本語テスト中文混合end\n中A\n"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_recent_log_lines_from_tails_large_utf8_log_without_corrupting_boundary() {
+        let dir = std::env::temp_dir().join(format!("linuxdo_log_tail_test_{}", uuid::Uuid::new_v4()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let today = Local::now().date_naive();
+        let path = log_file_path_for_date(&dir, today);
+
+        let mut content = String::new();
+        let mut idx = 0usize;
+        while content.len() < 320 * 1024 {
+            content.push_str(&format!(
+                "2026-12-04T00:00:00Z INFO linuxdo_desktop: 中文日志样本行编号={idx:06} 测试多字节边界截断与尾行解析\n"
+            ));
+            idx += 1;
+        }
+        fs::write(&path, content.as_bytes()).unwrap();
+
+        let tail = read_recent_log_lines_from(&dir, 5);
+        assert!(!tail.contains('\u{FFFD}'), "尾读结果不应包含 UTF-8 替换字符");
+        let lines: Vec<&str> = tail.lines().collect();
+        assert_eq!(lines.len(), 5);
+        let first_expected = format!("编号={:06}", idx - 5);
+        let last_expected = format!("编号={:06}", idx - 1);
+        assert!(lines[0].contains(&first_expected), "line0={}", lines[0]);
+        assert!(lines[4].contains(&last_expected), "line4={}", lines[4]);
 
         let _ = fs::remove_dir_all(&dir);
     }

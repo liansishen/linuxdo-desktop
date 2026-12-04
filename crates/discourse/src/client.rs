@@ -2,16 +2,21 @@
 
 use std::{
     borrow::Cow,
+    collections::HashSet,
+    future::Future,
+    pin::Pin,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    task::{Context as TaskContext, Poll},
     time::{Duration, Instant},
 };
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use linuxdo_core::credentials::{
-    PersistedSession, StoredCookie, eco_slot_key_for_cookie, is_eco_cookie,
+    ECO_CDK_SECRET_KEY, ECO_CONNECT_SECRET_KEY, ECO_CREDIT_SECRET_KEY, PersistedSession,
+    StoredCookie, eco_slot_key_for_cookie, is_eco_cookie,
 };
 use serde::Deserialize;
 use tracing::{debug, error, info, warn};
@@ -19,8 +24,8 @@ use url::Url;
 use wreq::{
     Client, Method, Uri,
     header::{
-        ACCEPT, ACCEPT_ENCODING, ACCEPT_LANGUAGE, HeaderMap, HeaderValue, LOCATION, ORIGIN,
-        OrigHeaderMap, REFERER, USER_AGENT,
+        ACCEPT, ACCEPT_ENCODING, ACCEPT_LANGUAGE, COOKIE, HeaderMap, HeaderValue, LOCATION, ORIGIN,
+        OrigHeaderMap, REFERER, SET_COOKIE, USER_AGENT,
     },
 };
 use wreq_util::{Emulation, Platform, Profile};
@@ -31,7 +36,8 @@ use crate::{
         CurrentUser, FollowingFeedPage, GlobalSearchResult, GroupDirectoryPage, HashtagCandidate,
         MentionGroupCandidate, MentionUserCandidate, MessageBusEvent, MyChatChannels,
         NotificationListData, PostBoost, PostPoll, PostRevisionDetail, PreloadedHomeSnapshot,
-        PreloadedSiteConfig, ReactionToggleResult, SiteInfo, TopPeriod, TopicDetailData,
+        PreloadedLoginState, PreloadedSiteConfig, ReactionToggleResult, SiteInfo, TopPeriod,
+        TopicDetailData,
         TopicFeedFilter, TopicListPage, TopicPost, TrustLevelProgress, UploadResult,
         UserActionItem, UserBadgeItem, UserCardInfo, UserProfile, UserSummaryStats,
         parse_browse_chat_channels_json, parse_chat_messages_json, parse_chat_search_json,
@@ -49,10 +55,14 @@ use crate::{
         parse_user_summary_json,
     },
     cf::is_cf_challenge,
-    cookie_store::{SequencedCookieMutation, SharedCookieStore},
+    cookie_store::{
+        CookieSetEvidence, ReadOnlyCookieStore, RecordedCookieMutation, SequencedCookieMutation,
+        SharedCookieStore, is_core_auth_cookie_name, parse_set_cookie_header_for_uri,
+    },
     error::DiscourseError,
     scheduler::{
-        RateLimitConfig, RateLimitScope, RequestPriority, RequestScheduler, SchedulerPermit,
+        PhysicalHostSlotGuard, RateLimitConfig, RateLimitScope, RequestPriority, RequestScheduler,
+        SchedulerPermit, canonical_host_for_deny_and_scope,
     },
 };
 
@@ -66,66 +76,450 @@ const CSRF_FAILURE_COOLDOWN: Duration = Duration::from_secs(15);
 const WRITE_REQUEST_TIMEOUT: Duration = Duration::from_secs(75);
 pub const NOTIFICATION_PAGE_SIZE: u32 = 40;
 
-#[derive(Clone)]
-struct WriteSyncCommitTarget {
-    inner: Arc<ClientInner>,
-    sync_ctx: WriteSyncContext,
-}
-
-struct CookieScopeContext {
-    store: Arc<SharedCookieStore>,
-    last_header_seq: Arc<AtomicU64>,
-    write_sync_target: Option<WriteSyncCommitTarget>,
-}
-
-tokio::task_local! {
-    static COOKIE_STORE_OVERRIDE: CookieScopeContext;
-}
-
-struct RoutingCookieStore {
-    default_store: Arc<SharedCookieStore>,
-}
-
-impl wreq::cookie::CookieStore for RoutingCookieStore {
-    fn set_cookies(&self, cookie_headers: &mut dyn Iterator<Item = &HeaderValue>, uri: &Uri) {
-        if let Ok((store, last_seq, write_sync_target)) = COOKIE_STORE_OVERRIDE.try_with(|ctx| {
-            (
-                Arc::clone(&ctx.store),
-                Arc::clone(&ctx.last_header_seq),
-                ctx.write_sync_target.clone(),
-            )
-        }) {
-            let (max_seq, mutations) = store.set_cookies_with_seq_and_mutations(
-                cookie_headers,
-                uri,
-                write_sync_target.is_some(),
-            );
-            if max_seq > 0 {
-                last_seq.fetch_max(max_seq, Ordering::SeqCst);
-            }
-            if !mutations.is_empty()
-                && let Some(target) = write_sync_target
-            {
-                commit_write_scope_mutations_to_main(&target.inner, &target.sync_ctx, &mutations);
-            }
-        } else {
-            self.default_store.set_cookies(cookie_headers, uri);
-        }
-    }
-
-    fn cookies(&self, uri: &Uri, version: wreq::Version) -> wreq::cookie::Cookies {
-        if let Ok(store) = COOKIE_STORE_OVERRIDE.try_with(|ctx| Arc::clone(&ctx.store)) {
-            store.cookies(uri, version)
-        } else {
-            self.default_store.cookies(uri, version)
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 struct CsrfTokenState {
     token: Option<String>,
     seq: u64,
+    bound_forum_session_digest: Option<[u8; 32]>,
+    bound_forum_session_seq: u64,
+    bound_origin: Option<String>,
+    verified_commit: bool,
+}
+
+impl std::fmt::Debug for CsrfTokenState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let token_redacted = self.token.as_ref().map(|_| "<redacted>");
+        let digest_prefix: Option<String> = self
+            .bound_forum_session_digest
+            .map(|d| d.iter().take(6).map(|b| format!("{b:02x}")).collect());
+        f.debug_struct("CsrfTokenState")
+            .field("token", &token_redacted)
+            .field("seq", &self.seq)
+            .field("bound_forum_session_digest_prefix", &digest_prefix)
+            .field("bound_forum_session_seq", &self.bound_forum_session_seq)
+            .field("bound_origin", &self.bound_origin)
+            .field("verified_commit", &self.verified_commit)
+            .finish()
+    }
+}
+
+/// 经过真实服务端响应核验并与当前 `_forum_session` 及严格同源绑定的 CSRF 提交证据（脱敏 `Debug`）。
+#[derive(Clone, PartialEq, Eq)]
+pub struct VerifiedCsrfCommit {
+    pub token: String,
+    pub seq: u64,
+    pub bound_forum_session_digest: Option<[u8; 32]>,
+    pub bound_forum_session_seq: u64,
+    pub bound_origin: String,
+}
+
+impl std::fmt::Debug for VerifiedCsrfCommit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let digest_prefix: Option<String> = self
+            .bound_forum_session_digest
+            .map(|d| d.iter().take(6).map(|b| format!("{b:02x}")).collect());
+        f.debug_struct("VerifiedCsrfCommit")
+            .field("token", &"<redacted>")
+            .field("seq", &self.seq)
+            .field("bound_forum_session_digest_prefix", &digest_prefix)
+            .field("bound_forum_session_seq", &self.bound_forum_session_seq)
+            .field("bound_origin", &self.bound_origin)
+            .finish()
+    }
+}
+
+/// 跨客户端/子阶段传递经过认证且绑定同源与 `_forum_session` 摘要的完整会话交接包（脱敏 `Debug`）。
+#[derive(Clone)]
+pub struct SessionHandoffBundle {
+    pub session: PersistedSession,
+    pub csrf_commit: Option<VerifiedCsrfCommit>,
+    pub handed_off_origin: String,
+}
+
+impl std::fmt::Debug for SessionHandoffBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionHandoffBundle")
+            .field("session", &self.session)
+            .field("csrf_commit", &self.csrf_commit)
+            .field("handed_off_origin", &self.handed_off_origin)
+            .finish()
+    }
+}
+
+/// 媒体请求同步入口捕获的一致性路由与会话快照上下文。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaEntryContext {
+    pub url: String,
+    pub target_url: String,
+    pub used_cdn: bool,
+    pub is_public_anonymous: bool,
+    pub route_snapshot: MediaRouteSnapshot,
+    pub session_epoch: u64,
+    pub scope: RateLimitScope,
+}
+
+/// 媒体请求物化的只读 Cookie 与路由凭据快照（手写脱敏 `Debug` 不暴露任何 Cookie 值）。
+#[derive(Clone)]
+pub struct MediaAuthSnapshot {
+    pub origin: String,
+    pub target_url: String,
+    pub cdn_url: Option<String>,
+    pub s3_cdn_url: Option<String>,
+    pub s3_base_url: Option<String>,
+    pub route_epoch: u64,
+    pub session_epoch: u64,
+    pub user_agent: String,
+    pub accept_language: String,
+    pub cookies: Vec<StoredCookie>,
+    pub credentials_stripped: bool,
+}
+
+impl MediaAuthSnapshot {
+    /// 不可逆剥离媒体凭据，禁止跨源/回退重试携带旧主站认证 Cookie。
+    pub fn strip_credentials(&mut self) {
+        self.cookies.clear();
+        self.credentials_stripped = true;
+    }
+}
+
+impl std::fmt::Debug for MediaAuthSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaAuthSnapshot")
+            .field("origin", &self.origin)
+            .field("target_url", &sanitize_url_for_log(&self.target_url))
+            .field("route_epoch", &self.route_epoch)
+            .field("session_epoch", &self.session_epoch)
+            .field("cookie_count", &self.cookies.len())
+            .field("credentials_stripped", &self.credentials_stripped)
+            .finish()
+    }
+}
+
+/// 公共匿名媒体逐跳拉取的严格窄枚举结果。
+#[derive(Debug, Clone)]
+pub enum AnonymousMediaFetchOutcome {
+    Ok {
+        status: u16,
+        headers: Vec<(String, String)>,
+        bytes: Vec<u8>,
+        final_url: String,
+    },
+    RedirectLimitExceeded,
+    RequiresAuthenticatedMainOrigin {
+        url: String,
+    },
+}
+
+/// 正交恢复期持锁与写盘隔离单锁结算结论。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryPersistSettlement {
+    ConfirmedSameUser {
+        user_id: u64,
+        core_auth_version: u64,
+    },
+    UnconfirmedKeepQuarantine {
+        require_live_auth_token: bool,
+        reason: &'static str,
+    },
+    RejectedOrDrifted {
+        reason: &'static str,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+struct RecoveryPersistGateState {
+    self_attributed_recovery_core_ver: Option<u64>,
+    unsettled_recovery_persist_holds: HashSet<u64>,
+    persist_quarantined_until_verified: bool,
+    quarantine_origin: Option<String>,
+    quarantine_expected_uid: Option<u64>,
+    quarantine_absorbed_core_ver: Option<u64>,
+    consecutive_header_rotation_parse_errors: u8,
+    next_hold_id: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct LivePersistedSessionMeta {
+    persisted_instance_id: Option<String>,
+    cleared_fence_id: Option<String>,
+}
+
+#[derive(Clone)]
+pub(crate) enum CookieInjectionMode {
+    SharedStore,
+    PreformattedFromShared(Option<String>, CookieSetEvidence),
+    ReadOnly(Arc<ReadOnlyCookieStore>),
+    None,
+}
+
+/// 可在外部取消标志触发时提前终止等待的异步发送 Future 包装器（零 unsafe）。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct CancellableSendFuture<F> {
+    fut: Pin<Box<F>>,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl<F> CancellableSendFuture<F> {
+    pub(crate) fn new(fut: F, cancel: Option<Arc<AtomicBool>>) -> Self {
+        Self {
+            fut: Box::pin(fut),
+            cancel,
+        }
+    }
+}
+
+impl<F, T> Future for CancellableSendFuture<F>
+where
+    F: Future<Output = Result<T, DiscourseError>>,
+{
+    type Output = Result<T, DiscourseError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+        {
+            return Poll::Ready(Err(DiscourseError::Transport {
+                stage: TransportStage::PostSend,
+                timed_out: false,
+                message: "请求因外部会话切换或取消信号已中止".to_string(),
+            }));
+        }
+        self.fut.as_mut().poll(cx)
+    }
+}
+
+/// 生态子站（`connect.linux.do` / `credit.linux.do` / `cdk.linux.do`）物理隔离客户端：
+/// 拥有独立 `SharedCookieStore`、零 `cookie_provider`、`Policy::none()`，并严格校验精确 HTTPS Origin。
+#[derive(Clone)]
+pub struct EcoIsolatedClient {
+    allowed_origin: String,
+    cookie_store: Arc<SharedCookieStore>,
+    http: Client,
+    user_agent: String,
+    accept_language: String,
+    scheduler: Arc<RequestScheduler>,
+}
+
+impl std::fmt::Debug for EcoIsolatedClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EcoIsolatedClient")
+            .field("allowed_origin", &self.allowed_origin)
+            .field("cookie_store", &self.cookie_store)
+            .finish()
+    }
+}
+
+impl EcoIsolatedClient {
+    /// 基于主客户端的浏览器指纹、代理与限流器构造严格绑定的生态子站物理隔离客户端。
+    pub fn from_main_client(
+        main: &DiscourseClient,
+        allowed_origin: &str,
+        initial_cookies: Vec<StoredCookie>,
+    ) -> Result<Self, DiscourseError> {
+        let clean_origin = allowed_origin.trim().trim_end_matches('/').to_string();
+        if !is_allowed_secure_or_loopback_origin(&clean_origin) {
+            return Err(DiscourseError::Parse(format!(
+                "生态隔离客户端拒绝非安全 Origin: {}",
+                sanitize_url_for_log(&clean_origin)
+            )));
+        }
+        let profile = main
+            .inner
+            .active_profile
+            .read()
+            .map(|p| *p)
+            .unwrap_or(Profile::Edge148);
+        let proxy_guard = main.inner.proxy_url.read().ok();
+        let proxy_url = proxy_guard.as_deref().and_then(|o| o.as_deref());
+        let http = build_single_client(20, proxy_url, profile)?;
+        let cookie_store = Arc::new(SharedCookieStore::from_snapshot(initial_cookies));
+        Ok(Self {
+            allowed_origin: clean_origin,
+            cookie_store,
+            http,
+            user_agent: main.user_agent(),
+            accept_language: main.accept_language(),
+            scheduler: Arc::clone(&main.inner.scheduler),
+        })
+    }
+
+    pub fn allowed_origin(&self) -> &str {
+        &self.allowed_origin
+    }
+
+    pub fn export_cookies(&self) -> Vec<StoredCookie> {
+        self.cookie_store.export_all()
+    }
+
+    pub fn replace_cookies(&self, cookies: Vec<StoredCookie>) {
+        self.cookie_store.replace_all(cookies);
+    }
+
+    /// 仅对双侧严格精确匹配的 `allowed_origin` 发送单发无重定向请求并更新自身隔离 Cookie 仓。
+    pub async fn send_single_shot(
+        &self,
+        method: Method,
+        url: &str,
+        extra_headers: Option<HeaderMap>,
+        json_body: Option<&serde_json::Value>,
+        priority: RequestPriority,
+    ) -> Result<EcoSingleShotResponse, DiscourseError> {
+        if !is_strict_main_origin_for_auth(url, &self.allowed_origin) {
+            return Err(DiscourseError::Parse(format!(
+                "生态隔离客户端拒绝越界目标 URL: {}",
+                sanitize_url_for_log(url)
+            )));
+        }
+        let req_uri: Uri = url
+            .parse()
+            .map_err(|e| DiscourseError::Parse(format!("生态请求 URI 无效: {e}")))?;
+        let scope = RateLimitScope::from_url(url, &self.allowed_origin);
+        let reset_epoch = self.scheduler.reset_epoch();
+        let permit = self.scheduler.acquire_for_scope(scope.clone(), priority).await?;
+
+        let is_xhr = extra_headers
+            .as_ref()
+            .is_some_and(|h| h.contains_key("x-requested-with"))
+            || json_body.is_some();
+        let default_prio = if is_xhr { Some("u=1, i") } else { None };
+        let mut builder = apply_browser_identity_headers(
+            self.http.request(method.clone(), url),
+            &self.user_agent,
+            &self.accept_language,
+            default_prio,
+        );
+        if let Some(headers) = extra_headers {
+            builder = builder.headers(headers);
+        }
+        let (cookie_hdr, _) = self.cookie_store.format_cookie_header_with_evidence(&req_uri);
+        if let Some(hdr) = cookie_hdr
+            && let Ok(hv) = HeaderValue::from_str(&hdr)
+        {
+            builder = builder.header(COOKIE, hv);
+        }
+        if let Some(body) = json_body {
+            builder = builder.json(body);
+        }
+
+        let req_host = extract_url_host(url).unwrap_or("");
+        let host_slot = self.scheduler.enter_physical_host_slot(req_host);
+        let resp = builder.send().await.map_err(map_wreq_send_error)?;
+        let final_url = resp.uri().to_string();
+        let status = resp.status().as_u16();
+        let location = resp
+            .headers()
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let meta = extract_response_meta(&resp);
+        let set_cookies: Vec<RecordedCookieMutation> = if is_strict_main_origin_for_auth(
+            &final_url,
+            &self.allowed_origin,
+        ) {
+            let set_headers: Vec<HeaderValue> =
+                resp.headers().get_all(SET_COOKIE).iter().cloned().collect();
+            let (_, muts, _) = self.cookie_store.apply_set_cookie_headers_controlled(
+                &mut set_headers.iter(),
+                &req_uri,
+                true,
+            );
+            muts.into_iter().map(|m| m.mutation).collect()
+        } else {
+            Vec::new()
+        };
+        let body = resp.text().await.map_err(map_wreq_body_error)?;
+        drop(host_slot);
+
+        if !(300..400).contains(&status) {
+            let is_cf = is_cf_challenge(
+                status,
+                meta.cf_mitigated.as_deref(),
+                meta.content_type.as_deref(),
+                &body,
+            );
+            if is_cf {
+                if status == 429 {
+                    let wait = self.scheduler.report_cf_rate_challenge_for_scope_in_epoch(
+                        &scope,
+                        meta.retry_after,
+                        reset_epoch,
+                    );
+                    return Err(DiscourseError::RateLimited {
+                        retry_after_secs: wait.map(ceil_duration_secs).or(meta.retry_after),
+                    });
+                }
+                return Err(DiscourseError::CfChallenge {
+                    url: final_url,
+                    status,
+                });
+            }
+            if status == 429 {
+                let wait = self.scheduler.report_rate_limited_for_scope_in_epoch(
+                    &scope,
+                    meta.retry_after,
+                    reset_epoch,
+                );
+                return Err(DiscourseError::RateLimited {
+                    retry_after_secs: wait.map(ceil_duration_secs).or(meta.retry_after),
+                });
+            }
+        }
+        let _ = permit;
+        Ok(EcoSingleShotResponse {
+            status,
+            final_url,
+            location,
+            body,
+            set_cookies,
+        })
+    }
+}
+
+/// 主仓生态服务条件提交结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EcoCommitResult {
+    Committed,
+    StaleRejected,
+    FilteredEmpty,
+}
+
+/// 不可变媒体 CDN 路由快照，供上层 HTTP 适配器、缓存与灯箱跨层一致校准路由代次。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MediaRouteSnapshot {
+    pub base_url: String,
+    pub cdn_url: Option<String>,
+    pub s3_cdn_url: Option<String>,
+    pub s3_base_url: Option<String>,
+    pub route_epoch: u64,
+}
+
+/// 单发无重定向只读生态请求返回（含显式 `Set-Cookie` 解析增量，零隐式写入）。
+#[derive(Debug, Clone)]
+pub struct EcoSingleShotResponse {
+    pub status: u16,
+    pub final_url: String,
+    pub location: Option<String>,
+    pub body: String,
+    pub set_cookies: Vec<RecordedCookieMutation>,
+}
+
+/// 生态只读单发请求可选浏览器身份覆写（用于使 WebView2 刚签发的 `cf_clearance` 与发包 UA / Client Hints / TLS 指纹严格配对）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EcoBrowserIdentityOverride {
+    pub user_agent: String,
+    pub accept_language: Option<String>,
+}
+
+fn eco_slot_index(slot_key: &str) -> Option<usize> {
+    match slot_key {
+        ECO_CONNECT_SECRET_KEY => Some(0),
+        ECO_CREDIT_SECRET_KEY => Some(1),
+        ECO_CDK_SECRET_KEY => Some(2),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -133,6 +527,7 @@ struct WriteSyncContext {
     expected_gen: u64,
     expected_session_epoch: u64,
     expected_origin: String,
+    expected_eco_gen: [u64; 3],
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -167,13 +562,21 @@ struct ClientInner {
     csrf_token: RwLock<CsrfTokenState>,
     csrf_last_failed_at: Mutex<Option<Instant>>,
     media_cdn: RwLock<MediaCdnConfig>,
+    media_route_epoch: AtomicU64,
     scheduler: Arc<RequestScheduler>,
     /// 串行化会话/站点切换（`apply_session`/`switch_site_origin`/`clear_session`/`bump_session_epoch`）与快照冻结/即时回写校验，避免并发撕裂与跨号污染。
     session_mutation_lock: Mutex<u64>,
     /// 主客户端实时单调递增会话代次，供冻结写客户端做未切号条件回写校验。
     active_session_epoch: Arc<AtomicU64>,
+    /// 生态各服务槽位（0=Connect, 1=Credit, 2=Cdk）撤销代次（均在 `session_mutation_lock` 内读取与递增）。
+    eco_service_revocation_gen: [AtomicU64; 3],
+    /// 活会话锚定的持久化实例及清理 fence 元数据（受 `session_mutation_lock` 序保护）。
+    persisted_session_meta: RwLock<LivePersistedSessionMeta>,
+    /// 正交归因与恢复期写盘隔离闸门（受 `session_mutation_lock` 序保护）。
+    recovery_persist_gate: Mutex<RecoveryPersistGateState>,
 }
 
+#[derive(Clone)]
 enum RequestPayload {
     Form(Vec<(String, String)>),
     Json(serde_json::Value),
@@ -469,9 +872,7 @@ fn build_emulation_for_profile(profile: Profile) -> Emulation {
 }
 
 fn build_single_client(
-    cookie_store: Option<Arc<dyn wreq::cookie::CookieStore>>,
     timeout_secs: u64,
-    disable_redirect: bool,
     proxy_url: Option<&str>,
     profile: Profile,
 ) -> Result<Client, DiscourseError> {
@@ -479,16 +880,8 @@ fn build_single_client(
         .emulation(build_emulation_for_profile(profile))
         .orig_headers(build_chromium_orig_headers())
         .timeout(Duration::from_secs(timeout_secs))
-        .connect_timeout(Duration::from_secs(10));
-    if let Some(store) = cookie_store {
-        builder = builder.cookie_provider(store);
-    }
-    if disable_redirect {
-        builder = builder.redirect(wreq::redirect::Policy::none());
-    } else {
-        // wreq 6 默认不跟踪重定向；显式开启有限跳数以确保常规跳转与认证链路正常完成。
-        builder = builder.redirect(wreq::redirect::Policy::limited(10));
-    }
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(wreq::redirect::Policy::none());
     if let Some(raw) = proxy_url {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
@@ -503,20 +896,13 @@ fn build_single_client(
 }
 
 fn build_http_clients(
-    cookie_store: &Arc<SharedCookieStore>,
     proxy_url: Option<&str>,
     profile: Profile,
 ) -> Result<(Client, Client, Client, Client), DiscourseError> {
-    let routing_store: Arc<dyn wreq::cookie::CookieStore> = Arc::new(RoutingCookieStore {
-        default_store: Arc::clone(cookie_store),
-    });
-    let http =
-        build_single_client(Some(Arc::clone(&routing_store)), 20, false, proxy_url, profile)?;
-    let http_no_redirect =
-        build_single_client(Some(Arc::clone(&routing_store)), 20, true, proxy_url, profile)?;
-    let http_long_poll =
-        build_single_client(Some(routing_store), 45, false, proxy_url, profile)?;
-    let http_cdn = build_single_client(None, 20, false, proxy_url, profile)?;
+    let http = build_single_client(20, proxy_url, profile)?;
+    let http_no_redirect = build_single_client(20, proxy_url, profile)?;
+    let http_long_poll = build_single_client(45, proxy_url, profile)?;
+    let http_cdn = build_single_client(20, proxy_url, profile)?;
     Ok((http, http_no_redirect, http_long_poll, http_cdn))
 }
 
@@ -527,8 +913,7 @@ impl DiscourseClient {
         let cookie_store = Arc::new(SharedCookieStore::new());
         let initial_profile = resolve_browser_emulation(DEFAULT_USER_AGENT);
         let (http, http_no_redirect, http_long_poll, http_cdn) =
-            build_http_clients(&cookie_store, None, initial_profile)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            build_http_clients(None, initial_profile).map_err(|e| anyhow::anyhow!("{e}"))?;
 
         Ok(Self {
             inner: Arc::new(ClientInner {
@@ -545,9 +930,17 @@ impl DiscourseClient {
                 csrf_token: RwLock::new(CsrfTokenState::default()),
                 csrf_last_failed_at: Mutex::new(None),
                 media_cdn: RwLock::new(MediaCdnConfig::default()),
+                media_route_epoch: AtomicU64::new(1),
                 scheduler: RequestScheduler::new(RateLimitConfig::default()),
                 session_mutation_lock: Mutex::new(0),
                 active_session_epoch: Arc::new(AtomicU64::new(0)),
+                eco_service_revocation_gen: [
+                    AtomicU64::new(0),
+                    AtomicU64::new(0),
+                    AtomicU64::new(0),
+                ],
+                persisted_session_meta: RwLock::new(LivePersistedSessionMeta::default()),
+                recovery_persist_gate: Mutex::new(RecoveryPersistGateState::default()),
             }),
             pinned_site: None,
         })
@@ -611,11 +1004,21 @@ impl DiscourseClient {
             .cf_rate_challenge_remaining_for_scope(&self.scope_for_url(url))
     }
 
-    fn cookie_store(&self) -> &Arc<SharedCookieStore> {
+    pub fn cookie_store(&self) -> &Arc<SharedCookieStore> {
         self.pinned_site
             .as_ref()
             .map(|p| &p.cookie_store)
             .unwrap_or(&self.inner.cookie_store)
+    }
+
+    /// 导出全部主存储 Cookie 快照及其一致的 `core_auth_version`（避免与异步通知竞争读取不一致）。
+    pub fn export_all_cookies_with_core_auth_version(&self) -> (Vec<StoredCookie>, u64) {
+        self.cookie_store().export_all_with_core_auth_version()
+    }
+
+    /// 在持 `cookie_store.state` 读锁期间传入 `core_auth_version` 运行闭包。
+    pub fn with_cookie_state_read_lock<R>(&self, f: impl FnOnce(u64) -> R) -> R {
+        self.cookie_store().with_state_read_lock(f)
     }
 
     fn csrf_token_lock(&self) -> &RwLock<CsrfTokenState> {
@@ -635,6 +1038,9 @@ impl DiscourseClient {
     fn clear_local_csrf_token_preserving_seq(&self) {
         if let Ok(mut guard) = self.csrf_token_lock().write() {
             guard.token = None;
+            guard.bound_forum_session_digest = None;
+            guard.bound_origin = None;
+            guard.verified_commit = false;
         }
     }
 
@@ -661,69 +1067,131 @@ impl DiscourseClient {
             expected_gen,
             expected_session_epoch: self.inner.active_session_epoch.load(Ordering::SeqCst),
             expected_origin: self.current_origin(),
+            expected_eco_gen: self.snapshot_eco_gens_locked(),
         })
+    }
+
+    fn snapshot_eco_gens_locked(&self) -> [u64; 3] {
+        [
+            self.inner.eco_service_revocation_gen[0].load(Ordering::SeqCst),
+            self.inner.eco_service_revocation_gen[1].load(Ordering::SeqCst),
+            self.inner.eco_service_revocation_gen[2].load(Ordering::SeqCst),
+        ]
     }
 
     fn commit_main_csrf_under_lock(
         &self,
         token: &str,
         response_seq: u64,
+        final_uri: &Uri,
         sync_ctx: &WriteSyncContext,
-    ) {
+    ) -> bool {
         let Ok(gen_guard) = self.inner.session_mutation_lock.lock() else {
-            return;
+            return false;
         };
         if !self.write_sync_matches_main_locked(&gen_guard, sync_ctx) {
-            return;
+            return false;
         }
-        if self
+        let main_origin = self
             .inner
+            .base_url
+            .read()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+        if !is_strict_main_origin_for_auth(&final_uri.to_string(), &main_origin) {
+            return false;
+        }
+        self.inner
             .cookie_store
-            .latest_mutation_seq_for_cookie_name("_forum_session")
-            > response_seq
-        {
-            return;
-        }
-        if let Ok(mut guard) = self.inner.csrf_token.write()
-            && response_seq > guard.seq
-        {
-            guard.token = Some(token.to_string());
-            guard.seq = response_seq;
-            if let Ok(mut failed) = self.inner.csrf_last_failed_at.lock() {
-                *failed = None;
-            }
-        }
+            .with_cookie_header_and_evidence(final_uri, |_, ev| {
+                if ev.forum_session_seq_after > response_seq {
+                    return false;
+                }
+                if let Ok(mut guard) = self.inner.csrf_token.write()
+                    && response_seq > guard.seq
+                {
+                    guard.token = Some(token.to_string());
+                    guard.seq = response_seq;
+                    guard.bound_forum_session_digest = ev.forum_session_digest();
+                    guard.bound_forum_session_seq = ev.forum_session_seq_after;
+                    guard.bound_origin = Some(main_origin.clone());
+                    guard.verified_commit = true;
+                    if let Ok(mut failed) = self.inner.csrf_last_failed_at.lock() {
+                        *failed = None;
+                    }
+                    return true;
+                }
+                false
+            })
     }
 
-    fn commit_csrf_if_newer(
+    fn commit_csrf_if_newer_checked(
         &self,
         token: &str,
         response_seq: u64,
+        final_uri: &Uri,
         direct_sync_ctx: Option<&WriteSyncContext>,
-    ) {
+    ) -> Result<(), DiscourseError> {
         let trimmed = token.trim();
         if trimmed.is_empty() {
-            return;
+            return Err(DiscourseError::Parse("服务端返回的 CSRF token 为空".to_string()));
+        }
+        let current_origin = self.base_url();
+        if !is_strict_main_origin_for_auth(&final_uri.to_string(), &current_origin) {
+            return Err(DiscourseError::Parse(format!(
+                "CSRF 响应终态地址超出主站严格 Origin 范围: {}",
+                sanitize_url_for_log(&final_uri.to_string())
+            )));
         }
         if let Some(ref pinned) = self.pinned_site {
-            if let Ok(mut guard) = pinned.csrf_token.write()
-                && response_seq > guard.seq
-            {
-                guard.token = Some(trimmed.to_string());
-                guard.seq = response_seq;
-                if let Ok(mut failed) = pinned.csrf_last_failed_at.lock() {
-                    *failed = None;
-                }
-            }
+            let committed = pinned
+                .cookie_store
+                .with_cookie_header_and_evidence(final_uri, |_, ev| {
+                    if ev.forum_session_seq_after > response_seq {
+                        return Err(DiscourseError::Parse(
+                            "CSRF 响应关联的 _forum_session 已被更新响应覆盖".to_string(),
+                        ));
+                    }
+                    if let Ok(mut guard) = pinned.csrf_token.write()
+                        && response_seq > guard.seq
+                    {
+                        guard.token = Some(trimmed.to_string());
+                        guard.seq = response_seq;
+                        guard.bound_forum_session_digest = ev.forum_session_digest();
+                        guard.bound_forum_session_seq = ev.forum_session_seq_after;
+                        guard.bound_origin = Some(pinned.origin.clone());
+                        guard.verified_commit = true;
+                        if let Ok(mut failed) = pinned.csrf_last_failed_at.lock() {
+                            *failed = None;
+                        }
+                        return Ok(true);
+                    }
+                    Ok(false)
+                })?;
             if let Some(ref sync_ctx) = pinned.write_sync {
-                self.commit_main_csrf_under_lock(trimmed, response_seq, sync_ctx);
+                let _ = self.commit_main_csrf_under_lock(trimmed, response_seq, final_uri, sync_ctx);
             }
-            return;
+            return if committed {
+                Ok(())
+            } else {
+                Err(DiscourseError::Parse(
+                    "CSRF 响应因果序号已过期，未提交".to_string(),
+                ))
+            };
         }
-        if let Some(sync_ctx) = direct_sync_ctx {
-            self.commit_main_csrf_under_lock(trimmed, response_seq, sync_ctx);
+        let committed = if let Some(sync_ctx) = direct_sync_ctx {
+            self.commit_main_csrf_under_lock(trimmed, response_seq, final_uri, sync_ctx)
         } else if let Some(sync_ctx) = self.capture_direct_sync_context() {
-            self.commit_main_csrf_under_lock(trimmed, response_seq, &sync_ctx);
+            self.commit_main_csrf_under_lock(trimmed, response_seq, final_uri, &sync_ctx)
+        } else {
+            false
+        };
+        if committed {
+            Ok(())
+        } else {
+            Err(DiscourseError::Parse(
+                "CSRF 响应因切站、切号或更新会话已被拒绝".to_string(),
+            ))
         }
     }
 
@@ -778,30 +1246,283 @@ impl DiscourseClient {
             .unwrap_or_else(|_| self.base_url())
     }
 
-    pub(crate) async fn send_builder_with_cookie_scope(
-        &self,
-        builder: wreq::RequestBuilder,
-    ) -> Result<wreq::Response, wreq::Error> {
-        let header_seq = Arc::new(AtomicU64::new(0));
-        self.send_builder_with_cookie_scope_and_seq(builder, header_seq)
-            .await
+    /// 返回主站普通 HTTP 429 与 Cloudflare 429 冷却剩余时长的最大值。
+    pub fn main_rate_limit_remaining(&self) -> Duration {
+        self.inner
+            .scheduler
+            .rate_limit_remaining_for_scope(&RateLimitScope::Main)
     }
 
-    async fn send_builder_with_cookie_scope_and_seq(
-        &self,
-        builder: wreq::RequestBuilder,
-        last_header_seq: Arc<AtomicU64>,
-    ) -> Result<wreq::Response, wreq::Error> {
-        let write_sync_target = self.write_sync_context().map(|sync_ctx| WriteSyncCommitTarget {
-            inner: Arc::clone(&self.inner),
-            sync_ctx: sync_ctx.clone(),
-        });
-        let ctx = CookieScopeContext {
-            store: Arc::clone(self.cookie_store()),
-            last_header_seq,
-            write_sync_target,
+    /// 同步入口原子联合采样当前站点/CDN 路由上下文与会话代次，供上层 HTTP 适配器、缓存与灯箱跨层一致校准。
+    pub fn capture_media_entry_context(&self, url: &str) -> MediaEntryContext {
+        if self.pinned_site.is_none() {
+            let _guard = self.inner.session_mutation_lock.lock().ok();
+            let base_url = self.base_url();
+            let route_snapshot = self.media_route_snapshot();
+            let session_epoch = self.active_session_epoch();
+            let cdn_cfg = MediaCdnConfig {
+                cdn_url: route_snapshot.cdn_url.clone(),
+                s3_cdn_url: route_snapshot.s3_cdn_url.clone(),
+                s3_base_url: route_snapshot.s3_base_url.clone(),
+            };
+            let (target_url, used_cdn) = rewrite_media_url_with_cdn(url, &base_url, &cdn_cfg);
+            let is_public_anonymous = used_cdn || self.is_public_anonymous_media_url_with_cfg(&target_url, &base_url, &cdn_cfg);
+            let scope = RateLimitScope::from_url(&target_url, &base_url);
+            return MediaEntryContext {
+                url: url.trim().to_string(),
+                target_url,
+                used_cdn,
+                is_public_anonymous,
+                route_snapshot,
+                session_epoch,
+                scope,
+            };
+        }
+        let base_url = self.base_url();
+        let route_snapshot = self.media_route_snapshot();
+        let session_epoch = self.active_session_epoch();
+        let cdn_cfg = MediaCdnConfig {
+            cdn_url: route_snapshot.cdn_url.clone(),
+            s3_cdn_url: route_snapshot.s3_cdn_url.clone(),
+            s3_base_url: route_snapshot.s3_base_url.clone(),
         };
-        COOKIE_STORE_OVERRIDE.scope(ctx, builder.send()).await
+        let (target_url, used_cdn) = rewrite_media_url_with_cdn(url, &base_url, &cdn_cfg);
+        let is_public_anonymous =
+            used_cdn || self.is_public_anonymous_media_url_with_cfg(&target_url, &base_url, &cdn_cfg);
+        let scope = RateLimitScope::from_url(&target_url, &base_url);
+        MediaEntryContext {
+            url: url.trim().to_string(),
+            target_url,
+            used_cdn,
+            is_public_anonymous,
+            route_snapshot,
+            session_epoch,
+            scope,
+        }
+    }
+
+    fn materialize_media_auth_snapshot_inner(
+        &self,
+        expected: &MediaEntryContext,
+        snapshot_target_url: &str,
+        strict_main_fallback: bool,
+    ) -> Result<MediaAuthSnapshot, DiscourseError> {
+        let _guard = if self.pinned_site.is_none() {
+            self.inner.session_mutation_lock.lock().ok()
+        } else {
+            None
+        };
+        let current_epoch = self.active_session_epoch();
+        let current_route_epoch = self.inner.media_route_epoch.load(Ordering::SeqCst);
+        let current_base = self.base_url();
+        if self.pinned_site.is_none()
+            && (current_epoch != expected.session_epoch
+                || current_route_epoch != expected.route_snapshot.route_epoch
+                || !is_strict_main_origin_for_auth(&current_base, &expected.route_snapshot.base_url))
+        {
+            return Err(DiscourseError::Parse(
+                "媒体路由或会话代次已在采样后切换，取消跨代物化".to_string(),
+            ));
+        }
+        let target_clean = snapshot_target_url.trim().to_string();
+        let allow_cookies = if strict_main_fallback {
+            if !is_strict_main_origin_for_auth(&target_clean, &current_base) {
+                return Err(DiscourseError::Unauthorized);
+            }
+            true
+        } else {
+            !expected.is_public_anonymous
+                && is_strict_main_origin_for_auth(&target_clean, &current_base)
+        };
+        let cookies = if allow_cookies {
+            self.cookie_store().export_all()
+        } else {
+            Vec::new()
+        };
+        Ok(MediaAuthSnapshot {
+            origin: current_base,
+            target_url: target_clean,
+            cdn_url: expected.route_snapshot.cdn_url.clone(),
+            s3_cdn_url: expected.route_snapshot.s3_cdn_url.clone(),
+            s3_base_url: expected.route_snapshot.s3_base_url.clone(),
+            route_epoch: expected.route_snapshot.route_epoch,
+            session_epoch: expected.session_epoch,
+            user_agent: self.user_agent(),
+            accept_language: self.accept_language(),
+            cookies,
+            credentials_stripped: !allow_cookies,
+        })
+    }
+
+    /// 按同步采样的 `MediaEntryContext` 在主发布锁内核验路由代次与会话代次未漂移后物化不可变只读凭据快照。
+    pub fn materialize_media_auth_snapshot(
+        &self,
+        expected: &MediaEntryContext,
+    ) -> Result<MediaAuthSnapshot, DiscourseError> {
+        self.materialize_media_auth_snapshot_inner(expected, &expected.target_url, false)
+    }
+
+    /// 在确认 `expected` 入口代次与路由未漂移且 `auth_target_url` 严格同源主站后，
+    /// 物化携带当前只读主站凭据的快照（用于受保护重定向升级或 CDN 失败回退主站；响应绝不回写公共缓存）。
+    pub fn materialize_main_origin_fallback_auth_snapshot(
+        &self,
+        expected: &MediaEntryContext,
+        auth_target_url: &str,
+    ) -> Result<MediaAuthSnapshot, DiscourseError> {
+        self.materialize_media_auth_snapshot_inner(expected, auth_target_url, true)
+    }
+
+    /// 显式受控执行已携带指定 Cookie 头的单发请求并按需写回合法主源 `Set-Cookie`，返回响应、终态 URI、序列号、证据与物理 Host 占槽守卫。
+    /// 调用方须持守卫至终态正文消费及分类完成，或显式弃跳 `drop(resp)` 之后再释放。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn send_builder_controlled_with_cookie_mode(
+        &self,
+        mut builder: wreq::RequestBuilder,
+        req_url: &str,
+        cookie_mode: &CookieInjectionMode,
+        allow_cookie_write_for_main: bool,
+        allow_eco_cookie_write: bool,
+        csrf_to_inject: Option<&str>,
+    ) -> Result<
+        (
+            wreq::Response,
+            Uri,
+            u64,
+            CookieSetEvidence,
+            CookieSetEvidence,
+            PhysicalHostSlotGuard,
+        ),
+        DiscourseError,
+    > {
+        let req_uri: Uri = req_url
+            .parse()
+            .map_err(|e| DiscourseError::Parse(format!("请求 URI 无效: {e}")))?;
+        let main_origin = self.base_url();
+        let write_sync_ctx = self.write_sync_context().cloned();
+
+        let (cookie_hdr, send_evidence) = match cookie_mode {
+            CookieInjectionMode::SharedStore => {
+                if allow_cookie_write_for_main
+                    || is_strict_main_origin_for_auth(req_url, &main_origin)
+                    || allow_eco_cookie_write
+                {
+                    self.cookie_store().format_cookie_header_with_evidence(&req_uri)
+                } else {
+                    (
+                        None,
+                        CookieSetEvidence {
+                            final_uri: req_uri.to_string(),
+                            ..Default::default()
+                        },
+                    )
+                }
+            }
+            CookieInjectionMode::PreformattedFromShared(hdr, ev) => (hdr.clone(), ev.clone()),
+            CookieInjectionMode::ReadOnly(ro_store) => {
+                let now_unix = self.cookie_store().current_unix_secs();
+                let hdr = ro_store.format_cookie_header_for_uri_at(&req_uri, now_unix);
+                (
+                    hdr,
+                    CookieSetEvidence {
+                        final_uri: req_uri.to_string(),
+                        ..Default::default()
+                    },
+                )
+            }
+            CookieInjectionMode::None => (
+                None,
+                CookieSetEvidence {
+                    final_uri: req_uri.to_string(),
+                    ..Default::default()
+                },
+            ),
+        };
+        if let Some(hdr) = cookie_hdr
+            && let Ok(hv) = HeaderValue::from_str(&hdr)
+        {
+            builder = builder.header(COOKIE, hv);
+        }
+        if let Some(csrf) = csrf_to_inject
+            && let Ok(csrf_val) = HeaderValue::from_str(csrf)
+        {
+            builder = builder.header("X-CSRF-Token", csrf_val);
+        }
+
+        let req_host = extract_url_host(req_url).unwrap_or("");
+        let host_slot = self.inner.scheduler.enter_physical_host_slot(req_host);
+        let resp = builder.send().await.map_err(map_wreq_send_error)?;
+        let resp_uri = resp.uri().clone();
+        let resp_url_str = resp_uri.to_string();
+
+        let mut header_seq = 0u64;
+        let mut set_evidence = CookieSetEvidence {
+            final_uri: resp_url_str.clone(),
+            ..Default::default()
+        };
+
+        if matches!(
+            cookie_mode,
+            CookieInjectionMode::SharedStore | CookieInjectionMode::PreformattedFromShared(_, _)
+        ) {
+            let set_headers: Vec<HeaderValue> =
+                resp.headers().get_all(SET_COOKIE).iter().cloned().collect();
+            if !set_headers.is_empty() {
+                if allow_cookie_write_for_main
+                    && is_strict_main_origin_for_auth(&resp_url_str, &main_origin)
+                {
+                    let (seq, mutations, ev) =
+                        self.cookie_store().apply_set_cookie_headers_controlled(
+                            &mut set_headers.iter(),
+                            &resp_uri,
+                            write_sync_ctx.is_some(),
+                        );
+                    header_seq = seq;
+                    set_evidence = ev;
+                    if !mutations.is_empty()
+                        && let Some(ref sync_ctx) = write_sync_ctx
+                    {
+                        commit_write_scope_mutations_to_main(&self.inner, sync_ctx, &mutations);
+                    }
+                } else if allow_eco_cookie_write {
+                    let filtered_mutations: Vec<SequencedCookieMutation> = set_headers
+                        .iter()
+                        .filter_map(|hv| parse_set_cookie_header_for_uri(hv, &resp_uri))
+                        .filter_map(|m| {
+                            let allowed = match &m {
+                                RecordedCookieMutation::Set(c) => {
+                                    !is_core_auth_cookie_name(&c.name)
+                                        && !c.name.trim().eq_ignore_ascii_case("_bypass_cache")
+                                        && !(c.domain.trim().trim_start_matches('.').eq_ignore_ascii_case("linux.do")
+                                            && c.name.trim().eq_ignore_ascii_case("cf_clearance"))
+                                        && eco_slot_key_for_cookie(&c.name, &c.domain).is_some()
+                                }
+                                RecordedCookieMutation::Remove { name, domain, .. } => {
+                                    !is_core_auth_cookie_name(name)
+                                        && eco_slot_key_for_cookie(name, domain).is_some()
+                                }
+                            };
+                            allowed.then(|| SequencedCookieMutation {
+                                seq: self.cookie_store().allocate_seq(),
+                                mutation: m,
+                            })
+                        })
+                        .collect();
+                    if !filtered_mutations.is_empty() {
+                        self.cookie_store()
+                            .apply_sequenced_mutations_if_newer(&filtered_mutations);
+                        if let Some(ref sync_ctx) = write_sync_ctx
+                        {
+                            commit_write_scope_mutations_to_main(
+                                &self.inner,
+                                sync_ctx,
+                                &filtered_mutations,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok((resp, resp_uri, header_seq, send_evidence, set_evidence, host_slot))
     }
 
     /// 计算给定请求 URL 对应的限流作用域（同当前主站归 `Main`，跨主机按规范化 host 分桶）。
@@ -820,27 +1541,101 @@ impl DiscourseClient {
         self.scope_for_url(&target_url)
     }
 
-    /// 设置主站静态资源与 S3 上传图的 CDN 域名配置。
+    /// 设置主站静态资源与 S3 上传图的 CDN 域名配置（兼容默认非清空保留语义）。
     pub fn set_media_cdn(
         &self,
         cdn_url: Option<String>,
         s3_cdn_url: Option<String>,
         s3_base_url: Option<String>,
     ) {
+        self.set_media_cdn_authoritative(cdn_url, s3_cdn_url, s3_base_url, false);
+    }
+
+    /// 权威更新 CDN 路由配置：仅当 `allow_clear == true`（来源为完整携带 `data-discourse-setup` 的整页）
+    /// 时允许把缺失字段显式清空为 `None`；变化时自动推进 `media_route_epoch`。
+    pub fn set_media_cdn_authoritative(
+        &self,
+        cdn_url: Option<String>,
+        s3_cdn_url: Option<String>,
+        s3_base_url: Option<String>,
+        allow_clear: bool,
+    ) {
+        let next_cdn = cdn_url.and_then(|s| normalize_cdn_base(&s));
+        let next_s3_cdn = s3_cdn_url.and_then(|s| normalize_cdn_base(&s));
+        let next_s3_base = s3_base_url
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+
+        let mut changed = false;
         if let Ok(mut guard) = self.media_cdn_lock().write() {
-            if let Some(cdn) = cdn_url.and_then(|s| normalize_cdn_base(&s)) {
-                guard.cdn_url = Some(cdn);
+            let prev = guard.clone();
+            if allow_clear {
+                guard.cdn_url = next_cdn;
+                guard.s3_cdn_url = next_s3_cdn;
+                guard.s3_base_url = next_s3_base;
+            } else {
+                if let Some(cdn) = next_cdn {
+                    guard.cdn_url = Some(cdn);
+                }
+                if let Some(s3_cdn) = next_s3_cdn {
+                    guard.s3_cdn_url = Some(s3_cdn);
+                }
+                if let Some(s3_base) = next_s3_base {
+                    guard.s3_base_url = Some(s3_base);
+                }
             }
-            if let Some(s3_cdn) = s3_cdn_url.and_then(|s| normalize_cdn_base(&s)) {
-                guard.s3_cdn_url = Some(s3_cdn);
-            }
-            if let Some(s3_base) = s3_base_url
-                .map(|s| s.trim().trim_end_matches('/').to_string())
-                .filter(|s| !s.is_empty())
-            {
-                guard.s3_base_url = Some(s3_base);
-            }
+            changed = *guard != prev;
         }
+        if changed && self.pinned_site.is_none() {
+            self.inner.media_route_epoch.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// 获取当前一致性媒体路由配置快照（包含当前站点根路径、CDN 配置及路线代次 `route_epoch`）。
+    pub fn media_route_snapshot(&self) -> MediaRouteSnapshot {
+        let cdn = self
+            .media_cdn_lock()
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        MediaRouteSnapshot {
+            base_url: self.base_url(),
+            cdn_url: cdn.cdn_url,
+            s3_cdn_url: cdn.s3_cdn_url,
+            s3_base_url: cdn.s3_base_url,
+            route_epoch: self.inner.media_route_epoch.load(Ordering::SeqCst),
+        }
+    }
+
+    fn is_public_anonymous_media_url_with_cfg(
+        &self,
+        url: &str,
+        base_url: &str,
+        cdn_cfg: &MediaCdnConfig,
+    ) -> bool {
+        let trimmed = url.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("/uploads/secure-uploads/")
+            || lower.contains("/secure-media-uploads/")
+            || lower.contains("/secure-uploads/")
+        {
+            return false;
+        }
+        let (rewritten, used_cdn) = rewrite_media_url_with_cdn(trimmed, base_url, cdn_cfg);
+        if used_cdn {
+            return true;
+        }
+        !is_strict_main_origin_for_auth(&rewritten, base_url)
+    }
+
+    /// 判断媒体 URL 按当前权威路由是否归属于匿名可复用公共媒体（否则视作需带主站会话或未识别外域）。
+    pub fn is_public_anonymous_media_url(&self, url: &str) -> bool {
+        let cdn_cfg = self
+            .media_cdn_lock()
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        self.is_public_anonymous_media_url_with_cfg(url, &self.base_url(), &cdn_cfg)
     }
 
     /// 将首页预加载提取出的 CDN 与最新 CSRF 配置同步到客户端内部状态。
@@ -853,6 +1648,19 @@ impl DiscourseClient {
         &self,
         cfg: &PreloadedSiteConfig,
         response_seq: u64,
+        direct_sync_ctx: Option<&WriteSyncContext>,
+    ) {
+        let Ok(uri) = format!("{}/", self.base_url()).parse::<Uri>() else {
+            return;
+        };
+        self.apply_preloaded_config_with_context_at_uri(cfg, response_seq, &uri, direct_sync_ctx);
+    }
+
+    fn apply_preloaded_config_with_context_at_uri(
+        &self,
+        cfg: &PreloadedSiteConfig,
+        response_seq: u64,
+        final_uri: &Uri,
         direct_sync_ctx: Option<&WriteSyncContext>,
     ) {
         let allow_main_cdn = if self.pinned_site.is_none() {
@@ -868,11 +1676,12 @@ impl DiscourseClient {
         } else {
             true
         };
-        if allow_main_cdn {
-            self.set_media_cdn(
+        if allow_main_cdn && is_strict_main_origin_for_auth(&final_uri.to_string(), &self.base_url()) {
+            self.set_media_cdn_authoritative(
                 cfg.cdn_url.clone(),
                 cfg.s3_cdn_url.clone(),
                 cfg.s3_base_url.clone(),
+                cfg.has_setup_meta,
             );
         }
         if let Some(csrf) = cfg
@@ -881,7 +1690,7 @@ impl DiscourseClient {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            self.commit_csrf_if_newer(csrf, response_seq, direct_sync_ctx);
+            let _ = self.commit_csrf_if_newer_checked(csrf, response_seq, final_uri, direct_sync_ctx);
         }
     }
 
@@ -936,14 +1745,6 @@ impl DiscourseClient {
             .clone()
     }
 
-    fn http_cdn(&self) -> Client {
-        self.inner
-            .http_cdn
-            .read()
-            .expect("CDN HTTP 客户端锁被污染")
-            .clone()
-    }
-
     /// 运行时热更新网络代理（支持 HTTP/HTTPS/SOCKS5；传 `None` 或空串恢复直连与系统代理）。
     pub fn set_proxy(&self, proxy_url: Option<&str>) -> Result<(), DiscourseError> {
         let normalized = proxy_url.map(str::trim).filter(|s| !s.is_empty());
@@ -954,7 +1755,7 @@ impl DiscourseClient {
             .map(|p| *p)
             .unwrap_or(Profile::Edge148);
         let (http, http_no_redirect, http_long_poll, http_cdn) =
-            build_http_clients(&self.inner.cookie_store, normalized, profile)?;
+            build_http_clients(normalized, profile)?;
         *self.inner.http.write().expect("HTTP 客户端写锁被污染") = http;
         *self
             .inner
@@ -1005,6 +1806,60 @@ impl DiscourseClient {
             .read()
             .map(|s| s.clone())
             .unwrap_or_else(|_| DEFAULT_USER_AGENT.to_string())
+    }
+
+    /// 返回当前客户端绑定的 `User-Agent` 快照。
+    pub fn current_user_agent(&self) -> String {
+        self.user_agent()
+    }
+
+    /// 返回当前客户端绑定的 `Accept-Language` 快照。
+    pub fn current_accept_language(&self) -> String {
+        self.accept_language()
+    }
+
+    /// 同步真实浏览器的 `User-Agent`、`Accept-Language` 与对应 TLS/HTTP2 指纹预设（不推进 `active_session_epoch`）。
+    pub fn sync_browser_identity(&self, user_agent: &str, accept_language: Option<&str>) {
+        if self.pinned_site.is_some() {
+            warn!("固定会话快照客户端禁止同步浏览器身份");
+            return;
+        }
+        if let Some(raw_lang) = accept_language {
+            self.set_accept_language(raw_lang);
+        }
+        let trimmed_ua = user_agent.trim();
+        if trimmed_ua.is_empty() {
+            return;
+        }
+        let mut ua_changed = false;
+        let mut next_ua_opt = None;
+        if let Ok(_gen_guard) = self.inner.session_mutation_lock.lock() {
+            ua_changed = self
+                .inner
+                .user_agent
+                .read()
+                .map(|prev| prev.as_str() != trimmed_ua)
+                .unwrap_or(true);
+            if let Ok(mut ua) = self.inner.user_agent.write() {
+                *ua = trimmed_ua.to_string();
+                next_ua_opt = Some(trimmed_ua.to_string());
+            }
+        }
+        self.rebuild_clients_for_ua_if_needed(next_ua_opt.as_deref(), ua_changed);
+    }
+
+    /// 仅导出当前未过期且非空的 `cf_clearance` 通行 Cookie（绝不导出 `_t`、`_forum_session` 等核心鉴权凭据）。
+    pub fn export_cf_clearance_cookies(&self) -> Vec<StoredCookie> {
+        let now_unix = self.cookie_store().current_unix_secs();
+        self.cookie_store()
+            .export_all()
+            .into_iter()
+            .filter(|c| {
+                c.name.trim().eq_ignore_ascii_case("cf_clearance")
+                    && !c.value.trim().is_empty()
+                    && !crate::cookie_store::is_cookie_expired(c, now_unix)
+            })
+            .collect()
     }
 
     pub fn base_url(&self) -> String {
@@ -1073,21 +1928,29 @@ impl DiscourseClient {
             };
             let (pinned_store, csrf_snapshot) = if preserved_sync.is_some() {
                 (
-                    Arc::new(SharedCookieStore::from_write_scope_snapshot(
+                    Arc::new(SharedCookieStore::from_write_scope_snapshot_with_seqs(
                         pinned.cookie_store.export_all(),
                         Arc::clone(self.inner.cookie_store.seq_counter()),
+                        pinned.cookie_store.effective_forum_session_seq(),
+                        pinned.cookie_store.effective_t_seq(),
                     )),
                     csrf_raw,
                 )
             } else {
-                // 独立序列源（从 1 起算）绝不继承原高水位 CSRF 序号，避免刷新后的新令牌因序号较小被自己拒写。
+                // 独立序列源（从 1 起算）绝不继承原高水位 CSRF 序号，并将有效 _forum_session 绑定重映射至隔离仓零水位。
+                let isolated_store = Arc::new(SharedCookieStore::from_snapshot(
+                    pinned.cookie_store.export_all(),
+                ));
+                let eff_seq = isolated_store.effective_forum_session_seq();
                 (
-                    Arc::new(SharedCookieStore::from_snapshot(
-                        pinned.cookie_store.export_all(),
-                    )),
+                    isolated_store,
                     CsrfTokenState {
                         token: csrf_raw.token,
                         seq: 0,
+                        bound_forum_session_digest: csrf_raw.bound_forum_session_digest,
+                        bound_forum_session_seq: eff_seq,
+                        bound_origin: csrf_raw.bound_origin,
+                        verified_commit: csrf_raw.verified_commit,
                     },
                 )
             };
@@ -1110,22 +1973,27 @@ impl DiscourseClient {
         let start_gen = gen_guard.as_ref().map(|g| **g).unwrap_or(0);
         let current_epoch = self.inner.active_session_epoch.load(Ordering::SeqCst);
         let origin = self.current_origin();
+        let expected_eco_gen = self.snapshot_eco_gens_locked();
         let write_sync = match write_sync_epoch {
             Some(None) => Some(WriteSyncContext {
                 expected_gen: start_gen,
                 expected_session_epoch: current_epoch,
                 expected_origin: origin.clone(),
+                expected_eco_gen,
             }),
             Some(Some(expected_session_epoch)) if expected_session_epoch == current_epoch => {
                 Some(WriteSyncContext {
                     expected_gen: start_gen,
                     expected_session_epoch,
                     expected_origin: origin.clone(),
+                    expected_eco_gen,
                 })
             }
             Some(Some(_)) | None => None,
         };
         let cookies = self.inner.cookie_store.export_all();
+        let eff_forum_seq = self.inner.cookie_store.effective_forum_session_seq();
+        let eff_t_seq = self.inner.cookie_store.effective_t_seq();
         let csrf_raw = self
             .inner
             .csrf_token
@@ -1134,19 +2002,27 @@ impl DiscourseClient {
             .unwrap_or_default();
         let (pinned_store, csrf_snapshot) = if write_sync.is_some() {
             (
-                Arc::new(SharedCookieStore::from_write_scope_snapshot(
+                Arc::new(SharedCookieStore::from_write_scope_snapshot_with_seqs(
                     cookies,
                     Arc::clone(self.inner.cookie_store.seq_counter()),
+                    eff_forum_seq,
+                    eff_t_seq,
                 )),
                 csrf_raw,
             )
         } else {
-            // 独立序列源的隔离仓只继承 Cookie 与令牌字符串，本地 CSRF 水位归零从 0 起步。
+            // 独立序列源的隔离仓只继承 Cookie 与已验证绑定属性，本地 CSRF 水位归零从 0 起步并重映射到隔离仓 _forum_session 水位。
+            let isolated_store = Arc::new(SharedCookieStore::from_snapshot(cookies));
+            let iso_forum_seq = isolated_store.effective_forum_session_seq();
             (
-                Arc::new(SharedCookieStore::from_snapshot(cookies)),
+                isolated_store,
                 CsrfTokenState {
                     token: csrf_raw.token,
                     seq: 0,
+                    bound_forum_session_digest: csrf_raw.bound_forum_session_digest,
+                    bound_forum_session_seq: iso_forum_seq,
+                    bound_origin: csrf_raw.bound_origin,
+                    verified_commit: csrf_raw.verified_commit,
                 },
             )
         };
@@ -1229,7 +2105,7 @@ impl DiscourseClient {
         }
     }
 
-    /// 无重启热切换当前连接的社区站点根 URL，并清空上一站点的 Cookie、CSRF、CDN 与限流状态。
+    /// 无重启热切换当前连接的社区站点根 URL，并同门原子清空上一站点的 Cookie、CSRF、CDN、元数据、归因隔离闸门与限流状态。
     pub fn switch_site_origin(&self, new_base_url: &str) {
         if self.pinned_site.is_some() {
             warn!("固定站点快照客户端禁止切换站点 origin");
@@ -1247,12 +2123,34 @@ impl DiscourseClient {
             if let Ok(mut guard) = self.inner.base_url.write() {
                 *guard = normalized;
             }
+            if let Ok(mut meta) = self.inner.persisted_session_meta.write() {
+                *meta = LivePersistedSessionMeta::default();
+            }
+            if let Ok(mut gate) = self.inner.recovery_persist_gate.lock() {
+                *gate = RecoveryPersistGateState::default();
+            }
             self.clear_session_fields();
             if let Ok(mut cdn) = self.inner.media_cdn.write() {
                 *cdn = MediaCdnConfig::default();
             }
+            self.inner.media_route_epoch.fetch_add(1, Ordering::SeqCst);
+            for slot in &self.inner.eco_service_revocation_gen {
+                slot.fetch_add(1, Ordering::SeqCst);
+            }
+            // 严守 `session_mutation_lock -> scheduler.inner` 同门清空限流 状态，消除跨站/切换竞争窗口。
+            self.inner.scheduler.reset_rate_limit_state();
         }
-        self.inner.scheduler.reset_rate_limit_state();
+    }
+
+    /// 返回当前客户端是否存在针对严格主站 Origin 的有效 `_t` 凭据。
+    pub fn has_auth_token_for_strict_main_origin(&self) -> bool {
+        let base = self.base_url();
+        if let Ok(uri) = format!("{base}/").parse::<Uri>() {
+            is_strict_main_origin_for_auth(&uri.to_string(), &base)
+                && self.cookie_store().has_auth_token_for_uri(&uri)
+        } else {
+            false
+        }
     }
 
     pub fn has_auth_token(&self) -> bool {
@@ -1261,6 +2159,231 @@ impl DiscourseClient {
         } else {
             self.cookie_store().has_auth_token()
         }
+    }
+
+    /// 供测试或恢复门在可控测试时钟下更新 `SharedCookieStore` 当前时间。
+    pub fn set_test_clock_unix_for_test(&self, unix_secs: Option<i64>) {
+        self.cookie_store().set_test_clock_unix_for_test(unix_secs);
+    }
+
+    /// 正交恢复持锁与写盘隔离原语：申请持锁票据（未结算期间禁止 `export_session_if_persistable` 写盘）。
+    pub fn begin_recovery_persist_hold(&self) -> u64 {
+        let _gen = self.inner.session_mutation_lock.lock().ok();
+        let mut gate = self
+            .inner
+            .recovery_persist_gate
+            .lock()
+            .expect("recovery_persist_gate 锁被污染");
+        gate.next_hold_id = gate.next_hold_id.saturating_add(1).max(1);
+        let id = gate.next_hold_id;
+        gate.unsettled_recovery_persist_holds.insert(id);
+        id
+    }
+
+    /// 取消未推进任何核心态变更的恢复持锁票据。
+    pub fn cancel_recovery_persist_hold(&self, hold_id: u64) {
+        let _gen = self.inner.session_mutation_lock.lock().ok();
+        if let Ok(mut gate) = self.inner.recovery_persist_gate.lock() {
+            gate.unsettled_recovery_persist_holds.remove(&hold_id);
+        }
+    }
+
+    /// 记录一次由后台恢复响应头自归因引入的核心凭据版本号并按需开启写盘隔离。
+    pub fn mark_self_attributed_recovery_core_rotation(
+        &self,
+        new_core_ver: u64,
+        expected_uid: Option<u64>,
+        quarantine: bool,
+    ) {
+        let _gen = self.inner.session_mutation_lock.lock().ok();
+        if let Ok(mut gate) = self.inner.recovery_persist_gate.lock() {
+            gate.self_attributed_recovery_core_ver = Some(new_core_ver);
+            if quarantine {
+                gate.persist_quarantined_until_verified = true;
+                gate.quarantine_origin = Some(self.base_url());
+                gate.quarantine_expected_uid = expected_uid;
+            }
+        }
+    }
+
+    /// 记录一次自归因“头轮换 + 正文 Parse”事件；连续第 3 次返回 `true` 表示终止跨代继承并继续隔离。
+    pub fn record_recovery_header_rotation_parse_failure(&self) -> bool {
+        let _gen = self.inner.session_mutation_lock.lock().ok();
+        if let Ok(mut gate) = self.inner.recovery_persist_gate.lock() {
+            gate.consecutive_header_rotation_parse_errors = gate
+                .consecutive_header_rotation_parse_errors
+                .saturating_add(1);
+            gate.persist_quarantined_until_verified = true;
+            return gate.consecutive_header_rotation_parse_errors >= 3;
+        }
+        false
+    }
+
+    /// 更新已吸收确认隔离的核心版本水位，收敛 A/`Unknown` 隔离边界。
+    pub fn note_absorbed_recovery_core_version(&self, core_ver: u64) {
+        let _gen = self.inner.session_mutation_lock.lock().ok();
+        if let Ok(mut gate) = self.inner.recovery_persist_gate.lock() {
+            gate.quarantine_absorbed_core_ver = Some(
+                gate.quarantine_absorbed_core_ver
+                    .map_or(core_ver, |prev| prev.max(core_ver)),
+            );
+        }
+    }
+
+    /// 单锁原子结算恢复持锁与写盘隔离：核验 `login_state`、UID、单锁瞬间 `core_auth_version` 未漂移及可选活 `_t`。
+    pub fn settle_recovery_persist_gate(
+        &self,
+        hold_id_opt: Option<u64>,
+        expected_uid: Option<u64>,
+        login_state: &PreloadedLoginState,
+        verified_core_auth_ver: u64,
+        require_live_auth_token: bool,
+    ) -> RecoveryPersistSettlement {
+        let _gen = self.inner.session_mutation_lock.lock().ok();
+        let Ok(mut gate) = self.inner.recovery_persist_gate.lock() else {
+            return RecoveryPersistSettlement::RejectedOrDrifted {
+                reason: "recovery_persist_gate_poisoned",
+            };
+        };
+        let uri_opt = format!("{}/", self.base_url()).parse::<Uri>().ok();
+        let (live_core_ver, has_live_t) = match uri_opt {
+            Some(ref uri) => {
+                let (_, _, has_t, core_ver) =
+                    self.cookie_store().snapshot_forum_session_state_for_uri(uri);
+                (core_ver, has_t)
+            }
+            None => (self.cookie_store().core_auth_version(), false),
+        };
+
+        if let Some(hold_id) = hold_id_opt {
+            gate.unsettled_recovery_persist_holds.remove(&hold_id);
+        }
+
+        match login_state {
+            PreloadedLoginState::ExplicitlyLoggedOut => {
+                gate.persist_quarantined_until_verified = true;
+                gate.consecutive_header_rotation_parse_errors = 0;
+                RecoveryPersistSettlement::RejectedOrDrifted {
+                    reason: "explicitly_logged_out",
+                }
+            }
+            PreloadedLoginState::Unknown => {
+                gate.quarantine_absorbed_core_ver = Some(
+                    gate.quarantine_absorbed_core_ver
+                        .map_or(verified_core_auth_ver, |p| p.max(verified_core_auth_ver)),
+                );
+                gate.persist_quarantined_until_verified = true;
+                RecoveryPersistSettlement::UnconfirmedKeepQuarantine {
+                    require_live_auth_token,
+                    reason: "login_state_unknown",
+                }
+            }
+            PreloadedLoginState::Authenticated { user_id } => {
+                if expected_uid.is_some_and(|exp| exp != *user_id) {
+                    gate.persist_quarantined_until_verified = true;
+                    gate.consecutive_header_rotation_parse_errors = 0;
+                    return RecoveryPersistSettlement::RejectedOrDrifted {
+                        reason: "uid_mismatch",
+                    };
+                }
+                if live_core_ver != verified_core_auth_ver {
+                    gate.persist_quarantined_until_verified = true;
+                    return RecoveryPersistSettlement::UnconfirmedKeepQuarantine {
+                        require_live_auth_token,
+                        reason: "core_auth_version_changed_before_settle",
+                    };
+                }
+                if require_live_auth_token && !has_live_t {
+                    gate.persist_quarantined_until_verified = true;
+                    return RecoveryPersistSettlement::UnconfirmedKeepQuarantine {
+                        require_live_auth_token: true,
+                        reason: "missing_live_auth_token",
+                    };
+                }
+                gate.persist_quarantined_until_verified = false;
+                gate.self_attributed_recovery_core_ver = None;
+                gate.quarantine_expected_uid = None;
+                gate.quarantine_origin = None;
+                gate.consecutive_header_rotation_parse_errors = 0;
+                RecoveryPersistSettlement::ConfirmedSameUser {
+                    user_id: *user_id,
+                    core_auth_version: live_core_ver,
+                }
+            }
+        }
+    }
+
+    pub fn is_recovery_persist_quarantined(&self) -> bool {
+        self.inner
+            .recovery_persist_gate
+            .lock()
+            .map(|g| g.persist_quarantined_until_verified)
+            .unwrap_or(true)
+    }
+
+    pub fn unsettled_recovery_persist_hold_count(&self) -> usize {
+        self.inner
+            .recovery_persist_gate
+            .lock()
+            .map(|g| g.unsettled_recovery_persist_holds.len())
+            .unwrap_or(0)
+    }
+
+    pub fn self_attributed_recovery_core_version(&self) -> Option<u64> {
+        self.inner
+            .recovery_persist_gate
+            .lock()
+            .ok()
+            .and_then(|g| g.self_attributed_recovery_core_ver)
+    }
+
+    /// 写入活会话锚定的 `persisted_instance_id`（清零旧 `cleared_fence_id`）。
+    pub fn set_persisted_instance_id(&self, instance_id: Option<String>) {
+        let _gen = self.inner.session_mutation_lock.lock().ok();
+        if let Ok(mut meta) = self.inner.persisted_session_meta.write() {
+            meta.persisted_instance_id = instance_id;
+            meta.cleared_fence_id = None;
+        }
+    }
+
+    /// 仅当当前活会话的 `persisted_instance_id` 仍等于 `expected_instance_id` 时原子回填 `cleared_fence_id`。
+    pub fn try_backfill_cleared_fence_id(
+        &self,
+        expected_instance_id: &str,
+        cleared_fence_id: String,
+    ) -> bool {
+        let _gen = self.inner.session_mutation_lock.lock().ok();
+        if let Ok(mut meta) = self.inner.persisted_session_meta.write()
+            && meta.persisted_instance_id.as_deref() == Some(expected_instance_id)
+        {
+            meta.cleared_fence_id = Some(cleared_fence_id);
+            return true;
+        }
+        false
+    }
+
+    /// 单锁原子导出可持久化会话：若正交恢复期仍存在未结算 hold 或处于写盘隔离状态，返回 `None`。
+    pub fn export_session_if_persistable(
+        &self,
+        current_user: &Option<CurrentUser>,
+    ) -> Option<PersistedSession> {
+        if self.pinned_site.is_some() {
+            return Some(self.export_session(current_user));
+        }
+        let _gen = self.inner.session_mutation_lock.lock().ok()?;
+        let blocked = self
+            .inner
+            .recovery_persist_gate
+            .lock()
+            .map(|g| {
+                g.persist_quarantined_until_verified
+                    || !g.unsettled_recovery_persist_holds.is_empty()
+            })
+            .unwrap_or(true);
+        if blocked {
+            return None;
+        }
+        Some(self.export_session_locked_or_pinned(current_user))
     }
 
     pub fn has_cf_clearance(&self) -> bool {
@@ -1301,10 +2424,20 @@ impl DiscourseClient {
         self.cookie_store().export_for_webview()
     }
 
-    /// 将持久化会话恢复到当前客户端（覆盖 Cookie、User-Agent、Accept-Language 与 CSRF，并同步 TLS 指纹）。
+    /// 将持久化会话恢复到当前客户端（生产路径忽略外部传入的裸 `csrf_token`，须通过证明门或安全交接建立写凭据）。
     ///
-    /// 若会谈与当前站点同源则保留内存中已有生态子站 Cookie，避免主站过盾或刷新会话时误抹 LDC/CDK 授权。
+    /// 若会话与当前站点严格同源则保留内存中已有生态子站 Cookie，避免主站过盾或刷新会话时误抹 LDC/CDK 授权。
     pub fn apply_session(&self, session: &PersistedSession) {
+        self.apply_session_internal(session, None);
+    }
+
+    /// 仅供单元测试注入预期已证明的 `session.csrf_token`，生产代码一律走 `apply_session` 或 `apply_session_handoff*`。
+    #[cfg(test)]
+    pub fn apply_session_with_test_csrf(&self, session: &PersistedSession) {
+        self.apply_session_internal(session, session.csrf_token.as_deref());
+    }
+
+    fn apply_session_internal(&self, session: &PersistedSession, test_verified_csrf: Option<&str>) {
         if self.pinned_site.is_some() {
             warn!("固定会话快照客户端禁止调用 apply_session 篡改凭据");
             return;
@@ -1323,13 +2456,25 @@ impl DiscourseClient {
             let cur_base = self.base_url();
             let sess_base = session.site_origin.trim().trim_end_matches('/');
             let same_origin = !sess_base.is_empty()
-                && sess_base.eq_ignore_ascii_case(cur_base.trim_end_matches('/'));
+                && is_strict_main_origin_for_auth(sess_base, &cur_base);
             if same_origin {
                 self.inner
                     .cookie_store
                     .replace_main_preserving_eco(session.cookies.clone());
             } else {
                 self.inner.cookie_store.replace_all(session.cookies.clone());
+                for slot in &self.inner.eco_service_revocation_gen {
+                    slot.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            if let Ok(mut meta) = self.inner.persisted_session_meta.write() {
+                *meta = LivePersistedSessionMeta {
+                    persisted_instance_id: session.persisted_instance_id.clone(),
+                    cleared_fence_id: session.cleared_fence_id.clone(),
+                };
+            }
+            if let Ok(mut gate) = self.inner.recovery_persist_gate.lock() {
+                *gate = RecoveryPersistGateState::default();
             }
             if let Some(ref lang) = session.accept_language {
                 let trimmed = lang.trim();
@@ -1351,17 +2496,47 @@ impl DiscourseClient {
                 }
             }
             let csrf_seq = self.inner.cookie_store.allocate_seq();
-            if let Ok(mut csrf) = self.inner.csrf_token.write() {
-                *csrf = CsrfTokenState {
-                    token: session.csrf_token.clone(),
+            let (digest, eff_forum_seq) = format!("{cur_base}/")
+                .parse::<Uri>()
+                .ok()
+                .map(|uri| {
+                    let (d, s, _, _) = self
+                        .inner
+                        .cookie_store
+                        .snapshot_forum_session_state_for_uri(&uri);
+                    (d, s)
+                })
+                .unwrap_or((None, self.inner.cookie_store.effective_forum_session_seq()));
+            let next_csrf = match test_verified_csrf.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(tok) => CsrfTokenState {
+                    token: Some(tok.to_string()),
                     seq: csrf_seq,
-                };
+                    bound_forum_session_digest: digest,
+                    bound_forum_session_seq: eff_forum_seq,
+                    bound_origin: Some(cur_base),
+                    verified_commit: true,
+                },
+                None => CsrfTokenState {
+                    token: None,
+                    seq: csrf_seq,
+                    bound_forum_session_digest: None,
+                    bound_forum_session_seq: eff_forum_seq,
+                    bound_origin: None,
+                    verified_commit: false,
+                },
+            };
+            if let Ok(mut csrf) = self.inner.csrf_token.write() {
+                *csrf = next_csrf;
             }
             if let Ok(mut failed) = self.inner.csrf_last_failed_at.lock() {
                 *failed = None;
             }
         }
-        if let Some(ref next_ua) = ua_snapshot_for_profile {
+        self.rebuild_clients_for_ua_if_needed(ua_snapshot_for_profile.as_deref(), ua_changed);
+    }
+
+    fn rebuild_clients_for_ua_if_needed(&self, next_ua_opt: Option<&str>, ua_changed: bool) {
+        if let Some(next_ua) = next_ua_opt {
             let ua_major = parse_ua_major(next_ua, "Edg/")
                 .or_else(|| parse_ua_major(next_ua, "Chrome/"));
             let sec_ch_ua = build_client_hints(next_ua)
@@ -1381,11 +2556,7 @@ impl DiscourseClient {
                     .read()
                     .ok()
                     .and_then(|p| p.clone());
-                match build_http_clients(
-                    &self.inner.cookie_store,
-                    proxy_snapshot.as_deref(),
-                    target_profile,
-                ) {
+                match build_http_clients(proxy_snapshot.as_deref(), target_profile) {
                     Ok((http, http_no_redirect, http_long_poll, http_cdn)) => {
                         *self.inner.http.write().expect("HTTP 客户端写锁被污染") = http;
                         *self
@@ -1425,11 +2596,22 @@ impl DiscourseClient {
         }
     }
 
-    /// 导出用于持久化的紧凑会话快照。
-    pub fn export_session(&self, current_user: &Option<CurrentUser>) -> PersistedSession {
+    fn export_session_locked_or_pinned(
+        &self,
+        current_user: &Option<CurrentUser>,
+    ) -> PersistedSession {
         let user_agent = self.user_agent();
         let csrf_token = self.read_csrf_token();
         let accept_language = Some(self.accept_language()).filter(|s| !s.is_empty());
+        let (persisted_instance_id, cleared_fence_id) = if self.pinned_site.is_none() {
+            self.inner
+                .persisted_session_meta
+                .read()
+                .map(|m| (m.persisted_instance_id.clone(), m.cleared_fence_id.clone()))
+                .unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
         PersistedSession {
             site_origin: self.base_url(),
             username: current_user.as_ref().map(|u| u.username.clone()),
@@ -1437,14 +2619,212 @@ impl DiscourseClient {
             csrf_token,
             accept_language,
             cookies: self.cookie_store().export_essential(),
+            persisted_instance_id,
+            cleared_fence_id,
+            persisted_write_tx_id: None,
         }
+    }
+
+    /// 导出用于持久化的紧凑会话快照。
+    pub fn export_session(&self, current_user: &Option<CurrentUser>) -> PersistedSession {
+        if self.pinned_site.is_none() {
+            let _gen = self.inner.session_mutation_lock.lock().ok();
+            return self.export_session_locked_or_pinned(current_user);
+        }
+        self.export_session_locked_or_pinned(current_user)
+    }
+
+    /// 导出用于跨客户端交接的严格同源 + 已验证 `_forum_session` 摘要绑定快照包。
+    pub fn export_session_handoff(
+        &self,
+        current_user: &Option<CurrentUser>,
+    ) -> SessionHandoffBundle {
+        let _gen = if self.pinned_site.is_none() {
+            self.inner.session_mutation_lock.lock().ok()
+        } else {
+            None
+        };
+        let origin = self.base_url();
+        let uri_opt = format!("{origin}/").parse::<Uri>().ok();
+        let csrf_commit = uri_opt.and_then(|uri| {
+            self.cookie_store().with_cookie_header_and_evidence(&uri, |_, ev| {
+                let Ok(csrf) = self.csrf_token_lock().read() else {
+                    return None;
+                };
+                let token = csrf.token.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+                if csrf.verified_commit
+                    && csrf.bound_origin.as_deref() == Some(origin.as_str())
+                    && csrf.bound_forum_session_seq == ev.forum_session_seq_after
+                    && csrf.bound_forum_session_digest == ev.forum_session_digest()
+                {
+                    Some(VerifiedCsrfCommit {
+                        token: token.to_string(),
+                        seq: csrf.seq,
+                        bound_forum_session_digest: csrf.bound_forum_session_digest,
+                        bound_forum_session_seq: csrf.bound_forum_session_seq,
+                        bound_origin: origin.clone(),
+                    })
+                } else {
+                    None
+                }
+            })
+        });
+        let session = self.export_session_locked_or_pinned(current_user);
+        SessionHandoffBundle {
+            session,
+            csrf_commit,
+            handed_off_origin: origin,
+        }
+    }
+
+    /// 接收安全会话交接包：精确同源 + 活仓 `_forum_session` 摘要核对 + 本地因果序号重映射安装。
+    pub fn apply_session_handoff(&self, bundle: &SessionHandoffBundle) {
+        self.apply_session_handoff_impl(bundle, false);
+    }
+
+    /// 接收安全会话交接包，并在同仓接续交接时保留单调更高 CSRF 序号不回退。
+    pub fn apply_session_handoff_preserving_seq(&self, bundle: &SessionHandoffBundle) {
+        self.apply_session_handoff_impl(bundle, true);
+    }
+
+    fn apply_session_handoff_impl(
+        &self,
+        bundle: &SessionHandoffBundle,
+        preserve_high_seq_floor: bool,
+    ) {
+        if self.pinned_site.is_some() {
+            warn!("固定会话快照客户端禁止调用 apply_session_handoff");
+            return;
+        }
+        let session = &bundle.session;
+        let ua_snapshot_for_profile = if !session.user_agent.trim().is_empty() {
+            Some(session.user_agent.clone())
+        } else {
+            None
+        };
+        let mut ua_changed = false;
+        if let Ok(mut gen_guard) = self.inner.session_mutation_lock.lock() {
+            *gen_guard = gen_guard.wrapping_add(1);
+            self.inner
+                .active_session_epoch
+                .fetch_add(1, Ordering::SeqCst);
+            let cur_base = self.base_url();
+            let same_origin = is_strict_main_origin_for_auth(&cur_base, &bundle.handed_off_origin)
+                && is_strict_main_origin_for_auth(&session.site_origin, &cur_base);
+            if same_origin {
+                self.inner
+                    .cookie_store
+                    .replace_main_preserving_eco(session.cookies.clone());
+            } else {
+                self.inner.cookie_store.replace_all(session.cookies.clone());
+                for slot in &self.inner.eco_service_revocation_gen {
+                    slot.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            if let Ok(mut meta) = self.inner.persisted_session_meta.write() {
+                *meta = LivePersistedSessionMeta {
+                    persisted_instance_id: session.persisted_instance_id.clone(),
+                    cleared_fence_id: session.cleared_fence_id.clone(),
+                };
+            }
+            if let Ok(mut gate) = self.inner.recovery_persist_gate.lock() {
+                *gate = RecoveryPersistGateState::default();
+            }
+            if let Some(ref lang) = session.accept_language {
+                let trimmed = lang.trim();
+                if !trimmed.is_empty()
+                    && let Ok(mut guard) = self.inner.accept_language.write()
+                {
+                    *guard = trimmed.to_string();
+                }
+            }
+            if let Some(ref next_ua) = ua_snapshot_for_profile {
+                ua_changed = self
+                    .inner
+                    .user_agent
+                    .read()
+                    .map(|prev| prev.as_str() != next_ua.as_str())
+                    .unwrap_or(true);
+                if let Ok(mut ua) = self.inner.user_agent.write() {
+                    *ua = next_ua.clone();
+                }
+            }
+
+            let (live_digest, live_forum_seq) = format!("{cur_base}/")
+                .parse::<Uri>()
+                .ok()
+                .map(|uri| {
+                    let (d, s, _, _) = self
+                        .inner
+                        .cookie_store
+                        .snapshot_forum_session_state_for_uri(&uri);
+                    (d, s)
+                })
+                .unwrap_or((None, self.inner.cookie_store.effective_forum_session_seq()));
+            let prev_csrf_seq = self
+                .inner
+                .csrf_token
+                .read()
+                .map(|g| g.seq)
+                .unwrap_or(0);
+            let mut allocated = self.inner.cookie_store.allocate_seq();
+            if preserve_high_seq_floor && allocated <= prev_csrf_seq {
+                while allocated <= prev_csrf_seq {
+                    allocated = self.inner.cookie_store.allocate_seq();
+                }
+            }
+
+            let accepted_commit = if same_origin {
+                bundle.csrf_commit.as_ref().filter(|commit| {
+                    !commit.token.trim().is_empty()
+                        && is_strict_main_origin_for_auth(&commit.bound_origin, &cur_base)
+                        && commit.bound_forum_session_digest == live_digest
+                })
+            } else {
+                None
+            };
+
+            let next_csrf = match accepted_commit {
+                Some(commit) => CsrfTokenState {
+                    token: Some(commit.token.clone()),
+                    seq: allocated,
+                    bound_forum_session_digest: live_digest,
+                    bound_forum_session_seq: live_forum_seq,
+                    bound_origin: Some(cur_base),
+                    verified_commit: true,
+                },
+                None => CsrfTokenState {
+                    token: None,
+                    seq: allocated,
+                    bound_forum_session_digest: None,
+                    bound_forum_session_seq: live_forum_seq,
+                    bound_origin: None,
+                    verified_commit: false,
+                },
+            };
+            if let Ok(mut csrf) = self.inner.csrf_token.write() {
+                *csrf = next_csrf;
+            }
+            if let Ok(mut failed) = self.inner.csrf_last_failed_at.lock() {
+                *failed = None;
+            }
+        }
+        self.rebuild_clients_for_ua_if_needed(ua_snapshot_for_profile.as_deref(), ua_changed);
     }
 
     fn clear_session_fields(&self) {
         self.cookie_store().clear();
         let seq = self.cookie_store().allocate_seq();
+        let eff_forum_seq = self.cookie_store().effective_forum_session_seq();
         if let Ok(mut csrf) = self.csrf_token_lock().write() {
-            *csrf = CsrfTokenState { token: None, seq };
+            *csrf = CsrfTokenState {
+                token: None,
+                seq,
+                bound_forum_session_digest: None,
+                bound_forum_session_seq: eff_forum_seq,
+                bound_origin: None,
+                verified_commit: false,
+            };
         }
         if let Ok(mut failed) = self.csrf_last_failed_lock().lock() {
             *failed = None;
@@ -1462,7 +2842,16 @@ impl DiscourseClient {
             self.inner
                 .active_session_epoch
                 .fetch_add(1, Ordering::SeqCst);
+            if let Ok(mut meta) = self.inner.persisted_session_meta.write() {
+                *meta = LivePersistedSessionMeta::default();
+            }
+            if let Ok(mut gate) = self.inner.recovery_persist_gate.lock() {
+                *gate = RecoveryPersistGateState::default();
+            }
             self.clear_session_fields();
+            for slot in &self.inner.eco_service_revocation_gen {
+                slot.fetch_add(1, Ordering::SeqCst);
+            }
         }
     }
 
@@ -1515,7 +2904,7 @@ impl DiscourseClient {
         let url = format!("{}/session/csrf", self.base_url());
         let http = self.http();
         let res = self
-            .send_request_once_with_client_and_seq(
+            .send_request_once_with_client_and_seq_and_uri(
                 &http,
                 Method::GET,
                 &url,
@@ -1527,8 +2916,8 @@ impl DiscourseClient {
             )
             .await;
 
-        let (_status, text, response_seq) = match res {
-            Ok(triple) => triple,
+        let (_status, text, response_seq, final_uri) = match res {
+            Ok(quad) => quad,
             Err(err) => {
                 if matches!(
                     err,
@@ -1562,11 +2951,11 @@ impl DiscourseClient {
                     },
                     DiscourseError::HttpStatus {
                         status: status @ 500..=599,
-                        body_preview,
+                        ..
                     } => DiscourseError::Transport {
                         stage: TransportStage::PreSend,
                         timed_out: false,
-                        message: format!("获取 CSRF 返回 HTTP {status}: {body_preview}"),
+                        message: format!("获取 CSRF 返回 HTTP {status}"),
                     },
                     DiscourseError::ResponseParse { status, message } => DiscourseError::Parse(
                         format!("获取 CSRF 响应解析失败（HTTP {status}）: {message}"),
@@ -1581,76 +2970,66 @@ impl DiscourseClient {
         if parsed.csrf.trim().is_empty() {
             return Err(DiscourseError::Parse("服务端返回的 CSRF token 为空".to_string()));
         }
-        self.commit_csrf_if_newer(&parsed.csrf, response_seq, direct_sync_ctx.as_ref());
+        self.commit_csrf_if_newer_checked(
+            &parsed.csrf,
+            response_seq,
+            &final_uri,
+            direct_sync_ctx.as_ref(),
+        )?;
         Ok(parsed.csrf)
     }
 
-    /// 使用系统浏览器 OAuth 返回的一次性登录口令兑换真实会话 `_t` Cookie。
+    /// 使用系统浏览器 OAuth 返回的一次性登录口令兑换真实会话 `_t` Cookie（经过统一 CSRF 写证明门与 `Policy::none()`）。
     pub async fn redeem_otp(&self, otp: &str) -> Result<(), DiscourseError> {
         let trimmed = otp.trim();
         if trimmed.is_empty() || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err(DiscourseError::Parse("一次性登录口令格式无效".to_string()));
         }
 
-        let csrf = self.refresh_csrf_token().await?;
+        // 先刷新并确保具备绑定到当前严格主站 `_forum_session` 的已证明 CSRF，不手传 `X-CSRF-Token` 旁路。
+        self.ensure_csrf_for_write().await?;
+        let url = format!("{}/session/otp/{trimmed}", self.base_url());
+        let mut extra = HeaderMap::new();
+        extra.insert(
+            ACCEPT,
+            HeaderValue::from_static("application/json, text/javascript, */*; q=0.01"),
+        );
+        extra.insert("Sec-Fetch-Site", HeaderValue::from_static("same-origin"));
+        extra.insert("Sec-Fetch-Mode", HeaderValue::from_static("cors"));
+        extra.insert("Sec-Fetch-Dest", HeaderValue::from_static("empty"));
+        extra.insert("X-Requested-With", HeaderValue::from_static("XMLHttpRequest"));
+        if let Ok(ref_val) = HeaderValue::from_str(&format!("{}/", self.base_url())) {
+            extra.insert(REFERER, ref_val);
+        }
+        if let Ok(origin_val) = HeaderValue::from_str(&self.base_url()) {
+            extra.insert(ORIGIN, origin_val);
+        }
+
+        let http_no_redirect = self.http_no_redirect();
         self.inner
             .scheduler
             .check_direct_admission_for_scope(&RateLimitScope::Main, RequestPriority::Normal)?;
-
-        let url = format!("{}/session/otp/{trimmed}", self.base_url());
-        let ua = self.user_agent();
-
-        let accept_lang = self.accept_language();
         self.inner
             .scheduler
             .record_direct_request_for_scope(&RateLimitScope::Main);
-        let http_no_redirect = self.http_no_redirect();
-        let mut builder = apply_browser_identity_headers(
-            http_no_redirect.post(&url),
-            &ua,
-            &accept_lang,
-            Some("u=1, i"),
-        )
-        .header(ACCEPT, "application/json, text/javascript, */*; q=0.01")
-        .header("Sec-Fetch-Site", "same-origin")
-        .header("Sec-Fetch-Mode", "cors")
-        .header("Sec-Fetch-Dest", "empty")
-        .header("X-Requested-With", "XMLHttpRequest")
-        .header("X-CSRF-Token", csrf);
+        let (status, text, _seq, final_uri) = self
+            .send_write_request_with_proof_gate_allow_statuses(
+                &http_no_redirect,
+                Method::POST,
+                &url,
+                Some(&extra),
+                None,
+                &[301, 302, 303, 307, 308],
+                None,
+                None,
+            )
+            .await?;
 
-        if let Ok(ref_val) = HeaderValue::from_str(&format!("{}/", self.base_url())) {
-            builder = builder.header(REFERER, ref_val);
-        }
-        if let Ok(origin_val) = HeaderValue::from_str(&self.base_url()) {
-            builder = builder.header(ORIGIN, origin_val);
-        }
-
-        let resp = self
-            .send_builder_with_cookie_scope(builder)
-            .await
-            .map_err(map_wreq_send_error)?;
-
-        let final_url = resp.uri().to_string();
-        let status = resp.status().as_u16();
-        let meta = extract_response_meta(&resp);
-        let text = resp
-            .text()
-            .await
-            .map_err(map_wreq_body_error)?;
-
-        if let Some(err) = self.classify_response_challenge_or_rate_limit(
-            &Method::POST,
-            &url,
-            &final_url,
-            status,
-            &meta,
-            &text,
-            None,
-        ) {
-            return Err(err);
-        }
-
-        if ((200..400).contains(&status)) && self.has_auth_token() {
+        let final_url = final_uri.to_string();
+        if (200..400).contains(&status)
+            && is_strict_main_origin_for_auth(&final_url, &self.base_url())
+            && self.has_auth_token_for_strict_main_origin()
+        {
             let final_host = extract_url_host(&final_url).unwrap_or("");
             let route_template = extract_route_template(&final_url);
             let scope = self.scope_for_url(&final_url);
@@ -1669,10 +3048,9 @@ impl DiscourseClient {
             return Err(DiscourseError::Unauthorized);
         }
 
-        let preview: String = text.chars().take(180).collect();
         Err(DiscourseError::HttpStatus {
             status,
-            body_preview: preview,
+            body_preview: summarize_body_for_log(&text),
         })
     }
 
@@ -1700,8 +3078,8 @@ impl DiscourseClient {
             .send_text_allow_statuses(Method::GET, &url, None, None, &[])
             .await?;
         parse_site_info_json(&text, &self.base_url()).map_err(|e| {
-            let preview: String = text.chars().take(120).collect();
-            warn!(url = %sanitize_url_for_log(&url), body_preview = %preview, "解析 /site.json 失败: {e}");
+            let summary = summarize_body_for_log(&text);
+            warn!(url = %sanitize_url_for_log(&url), body_summary = %summary, "解析 /site.json 失败: {e}");
             DiscourseError::Parse(e.to_string())
         })
     }
@@ -1785,8 +3163,8 @@ impl DiscourseClient {
             .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
             .await?;
         parse_topic_list_json(&text, &self.base_url(), page).map_err(|e| {
-            let preview: String = text.chars().take(120).collect();
-            warn!(url = %sanitize_url_for_log(url.as_str()), page, body_preview = %preview, "解析话题列表 JSON 失败: {e}");
+            let summary = summarize_body_for_log(&text);
+            warn!(url = %sanitize_url_for_log(url.as_str()), page, body_summary = %summary, "解析话题列表 JSON 失败: {e}");
             DiscourseError::Parse(e.to_string())
         })
     }
@@ -1874,8 +3252,8 @@ impl DiscourseClient {
             .send_text_with_priority(Method::GET, &url, extra, None, &[], Some(priority))
             .await?;
         parse_topic_detail_json(&text, &self.base_url()).map_err(|e| {
-            let preview: String = text.chars().take(120).collect();
-            warn!(topic_id, body_preview = %preview, "解析话题详情 JSON 失败: {e}");
+            let summary = summarize_body_for_log(&text);
+            warn!(topic_id, body_summary = %summary, "解析话题详情 JSON 失败: {e}");
             DiscourseError::Parse(e.to_string())
         })
     }
@@ -1890,8 +3268,8 @@ impl DiscourseClient {
             .send_text_allow_statuses(Method::GET, &url, None, None, &[])
             .await?;
         parse_readonly_topic_stream_json(&text).map_err(|e| {
-            let preview: String = text.chars().take(120).collect();
-            warn!(topic_id, body_preview = %preview, "解析只读话题流快照 JSON 失败: {e}");
+            let summary = summarize_body_for_log(&text);
+            warn!(topic_id, body_summary = %summary, "解析只读话题流快照 JSON 失败: {e}");
             DiscourseError::Parse(e.to_string())
         })
     }
@@ -1917,8 +3295,8 @@ impl DiscourseClient {
             .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
             .await?;
         parse_post_stream_json(&text, &self.base_url()).map_err(|e| {
-            let preview: String = text.chars().take(120).collect();
-            warn!(topic_id, body_preview = %preview, "解析楼层流 JSON 失败: {e}");
+            let summary = summarize_body_for_log(&text);
+            warn!(topic_id, body_summary = %summary, "解析楼层流 JSON 失败: {e}");
             DiscourseError::Parse(e.to_string())
         })
     }
@@ -2429,6 +3807,17 @@ impl DiscourseClient {
         unread_only: bool,
         offset: u32,
     ) -> Result<NotificationListData, DiscourseError> {
+        self.fetch_notifications_with_priority(unread_only, offset, RequestPriority::Normal)
+            .await
+    }
+
+    /// 按指定请求优先级拉取当前登录用户的通知列表（支持后台预热传 `RequestPriority::Low`）。
+    pub async fn fetch_notifications_with_priority(
+        &self,
+        unread_only: bool,
+        offset: u32,
+        priority: RequestPriority,
+    ) -> Result<NotificationListData, DiscourseError> {
         let mut url = Url::parse(&format!("{}/notifications.json", self.base_url()))
             .map_err(|e| DiscourseError::Parse(e.to_string()))?;
         {
@@ -2442,21 +3831,38 @@ impl DiscourseClient {
             }
         }
         let (_status, text) = self
-            .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
+            .send_text_with_priority(
+                Method::GET,
+                url.as_str(),
+                None,
+                None,
+                &[],
+                Some(priority),
+            )
             .await?;
         parse_notifications_json(&text, &self.base_url())
             .map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
-    /// 标记单条通知为已读（若 `id == None` 则标记全部为已读）。
+    /// 标记单条通知为已读（若 `id == None` 则标记全部为已读，默认常规优先级）。
     pub async fn mark_notifications_read(&self, id: Option<u64>) -> Result<(), DiscourseError> {
+        self.mark_notifications_read_with_priority(id, RequestPriority::Normal)
+            .await
+    }
+
+    /// 按指定调度优先级标记单条通知或全部通知为已读。
+    pub async fn mark_notifications_read_with_priority(
+        &self,
+        id: Option<u64>,
+        priority: RequestPriority,
+    ) -> Result<(), DiscourseError> {
         let scope = self.begin_pinned_write_session();
         let client = scope.client();
         client.ensure_csrf_for_write().await?;
         let url = format!("{}/notifications/mark-read", client.base_url());
         let form = id.map(|nid| vec![("id".to_string(), nid.to_string())]);
         let _ = client
-            .send_text_allow_statuses(Method::PUT, &url, None, form, &[])
+            .send_text_with_priority(Method::PUT, &url, None, form, &[], Some(priority))
             .await?;
         Ok(())
     }
@@ -2541,12 +3947,37 @@ impl DiscourseClient {
         long_polling_base_url: Option<&str>,
         shared_session_key: Option<&str>,
     ) -> Result<Vec<MessageBusEvent>, DiscourseError> {
+        let (events, _, _) = self
+            .poll_message_bus_with_config_with_evidence(
+                client_id,
+                channels,
+                seq,
+                long_polling_base_url,
+                shared_session_key,
+            )
+            .await?;
+        Ok(events)
+    }
+
+    /// 执行受控 MessageBus 长轮询并同步返回发送取材与响应写回的冻结 `CookieSetEvidence`。
+    pub(crate) async fn poll_message_bus_with_config_with_evidence(
+        &self,
+        client_id: &str,
+        channels: &[(String, i64)],
+        seq: u64,
+        long_polling_base_url: Option<&str>,
+        shared_session_key: Option<&str>,
+    ) -> Result<(Vec<MessageBusEvent>, CookieSetEvidence, CookieSetEvidence), DiscourseError> {
         if channels.is_empty() {
-            return Ok(Vec::new());
+            return Ok((
+                Vec::new(),
+                CookieSetEvidence::default(),
+                CookieSetEvidence::default(),
+            ));
         }
         let poll_base_owned = long_polling_base_url
             .map(|s| s.trim().trim_end_matches('/'))
-            .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+            .filter(|s| is_allowed_secure_or_loopback_origin(s))
             .map(str::to_string)
             .unwrap_or_else(|| self.base_url());
         let url = format!("{poll_base_owned}/message-bus/{client_id}/poll");
@@ -2559,15 +3990,21 @@ impl DiscourseClient {
         let mut extra = HeaderMap::new();
         extra.insert("X-SILENCE-LOGGER", HeaderValue::from_static("true"));
         extra.insert("Dont-Chunk", HeaderValue::from_static("true"));
-        if let Some(key) = shared_session_key.map(str::trim).filter(|s| !s.is_empty())
-            && let Ok(val) = HeaderValue::from_str(key)
-        {
-            extra.insert("X-Shared-Session-Key", val);
+        if let Some(key) = shared_session_key.map(str::trim).filter(|s| !s.is_empty()) {
+            // 跨域或同源携 key 发个人频道长轮询前，强制检查当前主站确有有效 `_t`，防无态或漂移空打 401。
+            if !self.has_auth_token_for_strict_main_origin() {
+                return Err(DiscourseError::MessageBusBindingStale {
+                    reason: "携带 X-Shared-Session-Key 前缺乏有效主站 _t 凭据".to_string(),
+                });
+            }
+            if let Ok(val) = HeaderValue::from_str(key) {
+                extra.insert("X-Shared-Session-Key", val);
+            }
         }
 
         let long_poll = self.http_long_poll();
-        let (_status, text) = self
-            .send_request_with_client(
+        let (_status, text, _seq, _final_uri, send_ev, set_ev) = self
+            .send_request_with_client_and_seq_full(
                 &long_poll,
                 Method::POST,
                 &url,
@@ -2578,18 +4015,30 @@ impl DiscourseClient {
                 None,
             )
             .await?;
-        parse_message_bus_events(&text).map_err(|e| DiscourseError::Parse(e.to_string()))
+        let events =
+            parse_message_bus_events(&text).map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        Ok((events, send_ev, set_ev))
     }
 
-    /// 获取用户公开档案卡片（`/u/{username}.json`）。
+    /// 获取用户公开档案卡片（`/u/{username}.json`，默认常规优先级）。
     pub async fn fetch_user_profile(&self, username: &str) -> Result<UserProfile, DiscourseError> {
+        self.fetch_user_profile_with_priority(username, RequestPriority::Normal)
+            .await
+    }
+
+    /// 按指定调度优先级获取用户公开档案卡片（`/u/{username}.json`）。
+    pub async fn fetch_user_profile_with_priority(
+        &self,
+        username: &str,
+        priority: RequestPriority,
+    ) -> Result<UserProfile, DiscourseError> {
         let mut url = Url::parse(&format!("{}/u", self.base_url()))
             .map_err(|e| DiscourseError::Parse(e.to_string()))?;
         url.path_segments_mut()
             .map_err(|_| DiscourseError::Parse("构造用户主页路径失败".to_string()))?
             .push(&format!("{}.json", username.trim()));
         let (_status, text) = self
-            .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
+            .send_text_with_priority(Method::GET, url.as_str(), None, None, &[], Some(priority))
             .await?;
         parse_user_profile_json(&text, &self.base_url())
             .map_err(|e| DiscourseError::Parse(e.to_string()))
@@ -2612,11 +4061,26 @@ impl DiscourseClient {
         parse_user_summary_json(&text).map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
-    /// 获取用户快捷名片信息（`GET /u/{username}/card.json`）。
+    /// 获取用户快捷名片信息（`GET /u/{username}/card.json`，默认常规优先级）。
     pub async fn fetch_user_card(
         &self,
         username: &str,
         include_post_count_for: Option<u64>,
+    ) -> Result<UserCardInfo, DiscourseError> {
+        self.fetch_user_card_with_priority(
+            username,
+            include_post_count_for,
+            RequestPriority::Normal,
+        )
+        .await
+    }
+
+    /// 按指定调度优先级获取用户快捷名片信息（`GET /u/{username}/card.json`）。
+    pub async fn fetch_user_card_with_priority(
+        &self,
+        username: &str,
+        include_post_count_for: Option<u64>,
+        priority: RequestPriority,
     ) -> Result<UserCardInfo, DiscourseError> {
         let mut url = Url::parse(&format!("{}/u", self.base_url()))
             .map_err(|e| DiscourseError::Parse(e.to_string()))?;
@@ -2629,7 +4093,7 @@ impl DiscourseClient {
                 .append_pair("include_post_count_for", &tid.to_string());
         }
         let (_status, text) = self
-            .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
+            .send_text_with_priority(Method::GET, url.as_str(), None, None, &[], Some(priority))
             .await?;
         parse_user_card_json(&text, &self.base_url())
             .map_err(|e| DiscourseError::Parse(e.to_string()))
@@ -2811,8 +4275,8 @@ impl DiscourseClient {
             .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
             .await?;
         parse_topic_list_json(&text, &self.base_url(), page).map_err(|e| {
-            let preview: String = text.chars().take(120).collect();
-            warn!(url = %sanitize_url_for_log(url.as_str()), page, body_preview = %preview, "解析话题列表 JSON 失败: {e}");
+            let summary = summarize_body_for_log(&text);
+            warn!(url = %sanitize_url_for_log(url.as_str()), page, body_summary = %summary, "解析话题列表 JSON 失败: {e}");
             DiscourseError::Parse(e.to_string())
         })
     }
@@ -3237,8 +4701,8 @@ impl DiscourseClient {
                 "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             ),
         );
-        let (_status, html, response_seq) = self
-            .send_text_with_priority_and_response_seq(
+        let (_status, html, response_seq, final_uri) = self
+            .send_text_with_priority_and_response_seq_and_uri(
                 Method::GET,
                 &url,
                 Some(extra),
@@ -3249,7 +4713,12 @@ impl DiscourseClient {
             )
             .await?;
         let cfg = parse_preloaded_site_config_html(&html).map_err(DiscourseError::Parse)?;
-        self.apply_preloaded_config_with_context(&cfg, response_seq, direct_sync_ctx.as_ref());
+        self.apply_preloaded_config_with_context_at_uri(
+            &cfg,
+            response_seq,
+            &final_uri,
+            direct_sync_ctx.as_ref(),
+        );
         Ok(cfg)
     }
 
@@ -3265,8 +4734,8 @@ impl DiscourseClient {
             ),
         );
         extra.insert("Sec-Fetch-Site", HeaderValue::from_static("none"));
-        let (_status, html, response_seq) = self
-            .send_text_with_priority_and_response_seq(
+        let (_status, html, response_seq, final_uri) = self
+            .send_text_with_priority_and_response_seq_and_uri(
                 Method::GET,
                 &url,
                 Some(extra),
@@ -3278,9 +4747,10 @@ impl DiscourseClient {
             .await?;
         let snap =
             parse_preloaded_home_html(&html, &self.base_url()).map_err(DiscourseError::Parse)?;
-        self.apply_preloaded_config_with_context(
+        self.apply_preloaded_config_with_context_at_uri(
             &snap.config,
             response_seq,
+            &final_uri,
             direct_sync_ctx.as_ref(),
         );
         info!(
@@ -3581,16 +5051,10 @@ impl DiscourseClient {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         if !(200..300).contains(&status) {
-            let preview: String = resp
-                .text()
-                .await
-                .unwrap_or_default()
-                .chars()
-                .take(160)
-                .collect();
+            let summary = summarize_body_for_log(&resp.text().await.unwrap_or_default());
             return Err(DiscourseError::HttpStatus {
                 status,
-                body_preview: preview,
+                body_preview: summary,
             });
         }
         Ok(etag)
@@ -3755,205 +5219,412 @@ impl DiscourseClient {
         }
     }
 
-    /// 通用二进制资源拉取（优先透明分流到无 Cookie 的 CDN，失败后在非退避期带调度许可回退原站）。
-    pub async fn fetch_raw_resource(
+    /// 公开公共媒体专用：挂载空白只读 Cookie 仓按跳手动跟踪（最多 5 跳），全程零发送/零写入任何 Cookie 并按跳释放物理占槽。
+    pub async fn fetch_public_anonymous_resource_hop_by_hop(
         &self,
-        url: &str,
-    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), DiscourseError> {
-        let cdn_cfg = self
-            .media_cdn_lock()
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-        let (target_url, used_cdn) = rewrite_media_url_with_cdn(url, &self.base_url(), &cdn_cfg);
-        let use_cookies = is_exact_main_host(&target_url, &self.base_url());
-
-        let first_res = self
-            .fetch_raw_resource_once(&target_url, use_cookies, &cdn_cfg, None)
-            .await;
-
-        let retry_fallback = match &first_res {
-            Err(_) => used_cdn,
-            Ok((status, _, _)) => used_cdn && matches!(*status, 403 | 404 | 500..=599),
+        start_url: &str,
+    ) -> Result<AnonymousMediaFetchOutcome, DiscourseError> {
+        let base_url = self.base_url();
+        let requires_main_auth = |u: &str| {
+            is_secure_media_path(u)
+                || (!is_loopback_url(u) && is_strict_main_origin_for_auth(u, &base_url))
         };
-        if retry_fallback {
-            let fallback_scope = self.scope_for_url(url);
-            if !self.is_cf_or_rate_limited_for_scope(&fallback_scope)
-                && let Ok(permit) = self.acquire_media_permit_for_url(url).await
-            {
-                debug!(
-                    cdn_url = %sanitize_url_for_log(&target_url),
-                    origin_url = %sanitize_url_for_log(url),
-                    scope = %fallback_scope.label(),
-                    permit_wait_ms = permit.wait_ms(),
-                    "CDN 媒体拉取未成功，已获调度许可并回退原地址重试一次"
-                );
-                let fallback_cookies = is_exact_main_host(url, &self.base_url());
-                return self
-                    .fetch_raw_resource_once(url, fallback_cookies, &cdn_cfg, Some(&permit))
-                    .await;
+        let mut curr = start_url.trim().to_string();
+        for hop in 0..=5 {
+            if !is_allowed_secure_or_loopback_origin(&curr) {
+                return Err(DiscourseError::Parse(format!(
+                    "拒绝以非安全协议请求公共媒体: {}",
+                    sanitize_url_for_log(&curr)
+                )));
             }
-        }
-        first_res
-    }
-
-    async fn fetch_raw_resource_once(
-        &self,
-        target_url: &str,
-        use_cookies: bool,
-        cdn_cfg: &MediaCdnConfig,
-        permit: Option<&SchedulerPermit>,
-    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), DiscourseError> {
-        let req_scope = self.scope_for_url(target_url);
-        self.inner
-            .scheduler
-            .check_direct_admission_for_scope(&req_scope, RequestPriority::Low)?;
-
-        let ua = self.user_agent();
-
-        let accept_lang = self.accept_language();
-        let same_origin = is_exact_main_host(target_url, &self.base_url());
-
-        let http = if use_cookies {
-            self.http()
-        } else {
-            self.http_cdn()
-        };
-        let mut req = apply_browser_identity_headers(
-            http.get(target_url),
-            &ua,
-            &accept_lang,
-            Some("i"),
-        )
-        .header(
-            ACCEPT,
-            HeaderValue::from_static(
-                "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
-            ),
-        )
-        .header("Sec-Fetch-Dest", HeaderValue::from_static("image"))
-        .header("Sec-Fetch-Mode", HeaderValue::from_static("no-cors"))
-        .header(
-            "Sec-Fetch-Site",
-            HeaderValue::from_static(if same_origin {
-                "same-origin"
-            } else {
-                "cross-site"
-            }),
-        );
-
-        if is_site_or_configured_cdn(target_url, &self.base_url(), cdn_cfg)
-            && let Ok(ref_val) = HeaderValue::from_str(&format!("{}/", self.base_url()))
-        {
-            req = req.header(REFERER, ref_val);
-        }
-
-        let resp = match self.send_builder_with_cookie_scope(req).await {
-            Ok(resp) => resp,
-            Err(err) => {
-                warn!(
-                    url = %sanitize_url_for_log(target_url),
-                    scope = %req_scope.label(),
-                    timeout = err.is_timeout(),
-                    "二进制资源请求失败: {err}"
-                );
-                return Err(map_wreq_send_error(err));
+            if requires_main_auth(&curr) {
+                return Ok(AnonymousMediaFetchOutcome::RequiresAuthenticatedMainOrigin { url: curr });
             }
-        };
-        let final_url = resp.uri().to_string();
-        let status = resp.status().as_u16();
-        let meta = extract_response_meta(&resp);
-        let headers: Vec<(String, String)> = resp
-            .headers()
-            .iter()
-            .filter_map(|(k, v)| {
-                v.to_str()
-                    .ok()
-                    .map(|vs| (k.as_str().to_string(), vs.to_string()))
-            })
-            .collect();
-        let bytes = match resp.bytes().await {
-            Ok(b) => b.to_vec(),
-            Err(err) => {
-                warn!(
-                    url = %sanitize_url_for_log(&final_url),
-                    status,
-                    timeout = err.is_timeout(),
-                    "读取二进制资源失败: {err}"
-                );
-                return Err(map_wreq_body_error(err));
+
+            let req_scope = self.scope_for_url(&curr);
+            let permit = self.acquire_media_permit_for_url(&curr).await?;
+            self.inner
+                .scheduler
+                .check_direct_admission_for_scope(&req_scope, RequestPriority::Low)?;
+            let rem = self.inner.scheduler.rate_limit_remaining_for_scope(&req_scope);
+            if !rem.is_zero() {
+                return Err(DiscourseError::RateLimited {
+                    retry_after_secs: Some(ceil_duration_secs(rem)),
+                });
             }
-        };
+            let reset_epoch = self.inner.scheduler.reset_epoch();
+            let client = self.build_readonly_client(20)?;
 
-        let final_host = extract_url_host(&final_url).unwrap_or("");
-        let route_template = extract_route_template(&final_url);
-        let final_scope = self.scope_for_url(&final_url);
-        let permit_wait_ms = permit.map(SchedulerPermit::wait_ms);
-        let granted_at_unix_ms = permit.map(SchedulerPermit::granted_at_unix_ms);
-
-        if status == 429 {
-            let prefix_len = bytes.len().min(8192);
-            let body_prefix = String::from_utf8_lossy(&bytes[..prefix_len]);
-            let _ = self.classify_response_challenge_or_rate_limit(
-                &Method::GET,
-                target_url,
-                &final_url,
-                status,
-                &meta,
-                &body_prefix,
-                permit,
-            );
-        } else if (matches!(status, 403 | 503) || meta.cf_mitigated.is_some())
-            && is_cf_challenge(
-                status,
-                meta.cf_mitigated.as_deref(),
-                meta.content_type.as_deref(),
-                &String::from_utf8_lossy(&bytes[..bytes.len().min(8192)]),
+            let ua = self.user_agent();
+            let accept_lang = self.accept_language();
+            let req = apply_browser_identity_headers(
+                client.get(&curr),
+                &ua,
+                &accept_lang,
+                Some("i"),
             )
-        {
-            let body_prefix = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]);
-            let preview = summarize_body_for_log(&body_prefix);
-            warn!(
-                method = "GET",
-                url = %sanitize_url_for_log(&final_url),
-                final_host,
-                route_template = %route_template,
-                scope = %final_scope.label(),
-                cooldown_source = "media_cf_challenge",
-                ?permit_wait_ms,
-                ?granted_at_unix_ms,
-                status,
-                cf_mitigated = ?meta.cf_mitigated,
-                content_type = ?meta.content_type,
-                cf_ray = ?meta.cf_ray,
-                server = ?meta.server,
-                body_preview = %preview,
-                "媒体资源命中 Cloudflare 拦截"
-            );
-        } else if (200..300).contains(&status) {
+            .header(
+                ACCEPT,
+                HeaderValue::from_static(
+                    "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+                ),
+            )
+            .header("Sec-Fetch-Dest", HeaderValue::from_static("image"))
+            .header("Sec-Fetch-Mode", HeaderValue::from_static("no-cors"))
+            .header("Sec-Fetch-Site", HeaderValue::from_static("cross-site"));
+
+            let (resp, final_resp_uri, _seq, _send_ev, _set_ev, host_slot) = self
+                .send_builder_controlled_with_cookie_mode(
+                    req,
+                    &curr,
+                    &CookieInjectionMode::None,
+                    false,
+                    false,
+                    None,
+                )
+                .await?;
+            let final_url = final_resp_uri.to_string();
+            let status = resp.status().as_u16();
+            let location = resp
+                .headers()
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+            let meta = extract_response_meta(&resp);
+            let headers: Vec<(String, String)> = resp
+                .headers()
+                .iter()
+                .filter_map(|(k, v)| {
+                    v.to_str()
+                        .ok()
+                        .map(|vs| (k.as_str().to_string(), vs.to_string()))
+                })
+                .collect();
+
+            if (300..400).contains(&status) {
+                drop(resp);
+                drop(host_slot);
+                drop(permit);
+                let loc = location.ok_or_else(|| DiscourseError::HttpStatus {
+                    status,
+                    body_preview: format!("公共媒体重定向响应 HTTP {status} 缺少 Location 头"),
+                })?;
+                if hop == 5 {
+                    return Ok(AnonymousMediaFetchOutcome::RedirectLimitExceeded);
+                }
+                let next_url = Url::parse(&curr)
+                    .map_err(|e| DiscourseError::Parse(e.to_string()))?
+                    .join(loc.trim())
+                    .map_err(|e| DiscourseError::Parse(format!("解析公共媒体重定向失败: {e}")))?
+                    .to_string();
+                if requires_main_auth(&next_url) {
+                    return Ok(
+                        AnonymousMediaFetchOutcome::RequiresAuthenticatedMainOrigin {
+                            url: next_url,
+                        },
+                    );
+                }
+                curr = next_url;
+                continue;
+            }
+
+            let bytes = resp.bytes().await.map_err(map_wreq_body_error)?.to_vec();
+            drop(host_slot);
+            if status == 429 || matches!(status, 403 | 503) || meta.cf_mitigated.is_some() {
+                let prefix = String::from_utf8_lossy(&bytes[..bytes.len().min(8192)]);
+                if let Some(err) = self.classify_response_challenge_or_rate_limit_in_epoch(
+                    &Method::GET,
+                    &curr,
+                    &final_url,
+                    status,
+                    &meta,
+                    &prefix,
+                    Some(&permit),
+                    Some(reset_epoch),
+                ) {
+                    return Err(err);
+                }
+            }
             debug!(
                 method = "GET",
                 url = %sanitize_url_for_log(&final_url),
-                final_host,
-                route_template = %route_template,
-                scope = %final_scope.label(),
-                ?permit_wait_ms,
-                ?granted_at_unix_ms,
+                scope = %req_scope.label(),
                 status,
                 bytes = bytes.len(),
-                "媒体资源请求完成"
+                "公共匿名媒体拉取完成"
             );
+            return Ok(AnonymousMediaFetchOutcome::Ok {
+                status,
+                headers,
+                bytes,
+                final_url,
+            });
         }
-
-        Ok((status, headers, bytes))
+        Ok(AnonymousMediaFetchOutcome::RedirectLimitExceeded)
     }
 
-    /// 下载并返回原始字节流与 `Content-Type`（用于灯箱保存/复制图片）。
-    pub async fn fetch_raw_bytes(
+    /// 以空白只读 Cookie 逐跳拉取公共匿名媒体字节与 `Content-Type`。
+    pub async fn fetch_public_anonymous_bytes_hop_by_hop(
         &self,
         url: &str,
     ) -> Result<(Vec<u8>, Option<String>), DiscourseError> {
-        let (status, headers, bytes) = self.fetch_raw_resource(url).await?;
+        let (status, headers, bytes) = match self.fetch_public_anonymous_resource_hop_by_hop(url).await? {
+            AnonymousMediaFetchOutcome::Ok {
+                status,
+                headers,
+                bytes,
+                ..
+            } => (status, headers, bytes),
+            AnonymousMediaFetchOutcome::RedirectLimitExceeded => {
+                return Err(DiscourseError::Parse("公共媒体重定向超过最大 5 跳限制".to_string()));
+            }
+            AnonymousMediaFetchOutcome::RequiresAuthenticatedMainOrigin { .. } => {
+                return Err(DiscourseError::Unauthorized);
+            }
+        };
+        if status == 429 {
+            let retry_after_secs = headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+                .and_then(|(_, v)| parse_retry_after_secs(v));
+            return Err(DiscourseError::RateLimited { retry_after_secs });
+        }
+        if !(200..300).contains(&status) {
+            return Err(DiscourseError::HttpStatus {
+                status,
+                body_preview: format!("下载公共图片资源返回 HTTP {status}"),
+            });
+        }
+        let content_type = headers
+            .into_iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v);
+        Ok((bytes, content_type))
+    }
+
+    /// 按同步物化快照拉取主站受保护只读媒体（持内层 permit 后做第 3 层 CF/429 双检、跨源不可逆剥离凭据并支持可控 5 跳）。
+    pub async fn fetch_main_origin_readonly_media_with_snapshot(
+        &self,
+        mut snapshot: MediaAuthSnapshot,
+        target_url: &str,
+    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), DiscourseError> {
+        let cdn_cfg = MediaCdnConfig {
+            cdn_url: snapshot.cdn_url.clone(),
+            s3_cdn_url: snapshot.s3_cdn_url.clone(),
+            s3_base_url: snapshot.s3_base_url.clone(),
+        };
+        let mut curr = target_url.trim().to_string();
+        for hop in 0..=5 {
+            if !is_allowed_secure_or_loopback_origin(&curr) {
+                return Err(DiscourseError::Parse(format!(
+                    "拒绝以非安全协议请求只读媒体: {}",
+                    sanitize_url_for_log(&curr)
+                )));
+            }
+            if !is_strict_main_origin_for_auth(&curr, &snapshot.origin) {
+                snapshot.strip_credentials();
+            }
+            if self.pinned_site.is_none() && self.active_session_epoch() != snapshot.session_epoch {
+                return Err(DiscourseError::Unauthorized);
+            }
+
+            let req_scope = RateLimitScope::from_url(&curr, &snapshot.origin);
+            let permit = self.inner.scheduler.acquire_media_permit_for_scope(req_scope.clone()).await?;
+
+            // 第 3 层防线：拿完内层调度许可后、正式发包前再次双检会话代次、CF 与 429 冷却。
+            if self.pinned_site.is_none() && self.active_session_epoch() != snapshot.session_epoch {
+                return Err(DiscourseError::Unauthorized);
+            }
+            self.inner
+                .scheduler
+                .check_direct_admission_for_scope(&req_scope, RequestPriority::Low)?;
+            if self.inner.scheduler.is_cf_verifying() && req_scope == RateLimitScope::Main {
+                return Err(DiscourseError::RateLimited {
+                    retry_after_secs: Some(5),
+                });
+            }
+            let rem = self.inner.scheduler.rate_limit_remaining_for_scope(&req_scope);
+            if !rem.is_zero() {
+                return Err(DiscourseError::RateLimited {
+                    retry_after_secs: Some(ceil_duration_secs(rem)),
+                });
+            }
+
+            let reset_epoch = self.inner.scheduler.reset_epoch();
+            let use_cookies =
+                !snapshot.credentials_stripped && is_strict_main_origin_for_auth(&curr, &snapshot.origin);
+            let cookie_mode = if use_cookies {
+                CookieInjectionMode::ReadOnly(ReadOnlyCookieStore::from_cookies(
+                    snapshot.cookies.clone(),
+                ))
+            } else {
+                CookieInjectionMode::None
+            };
+            let client = self.build_readonly_client(20)?;
+            let mut req = apply_browser_identity_headers(
+                client.get(&curr),
+                &snapshot.user_agent,
+                &snapshot.accept_language,
+                Some("i"),
+            )
+            .header(
+                ACCEPT,
+                HeaderValue::from_static(
+                    "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+                ),
+            )
+            .header("Sec-Fetch-Dest", HeaderValue::from_static("image"))
+            .header("Sec-Fetch-Mode", HeaderValue::from_static("no-cors"))
+            .header(
+                "Sec-Fetch-Site",
+                HeaderValue::from_static(if use_cookies { "same-origin" } else { "cross-site" }),
+            );
+            if is_site_or_configured_cdn(&curr, &snapshot.origin, &cdn_cfg)
+                && let Ok(ref_val) = HeaderValue::from_str(&format!("{}/", snapshot.origin))
+            {
+                req = req.header(REFERER, ref_val);
+            }
+
+            let (resp, final_resp_uri, _seq, _send_ev, _set_ev, host_slot) = self
+                .send_builder_controlled_with_cookie_mode(
+                    req,
+                    &curr,
+                    &cookie_mode,
+                    false,
+                    false,
+                    None,
+                )
+                .await?;
+            let final_url = final_resp_uri.to_string();
+            let status = resp.status().as_u16();
+            let location = resp
+                .headers()
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+            let meta = extract_response_meta(&resp);
+            let headers: Vec<(String, String)> = resp
+                .headers()
+                .iter()
+                .filter_map(|(k, v)| {
+                    v.to_str()
+                        .ok()
+                        .map(|vs| (k.as_str().to_string(), vs.to_string()))
+                })
+                .collect();
+
+            if (300..400).contains(&status) {
+                drop(resp);
+                drop(host_slot);
+                drop(permit);
+                let loc = location.ok_or_else(|| DiscourseError::HttpStatus {
+                    status,
+                    body_preview: format!("受保护媒体重定向 HTTP {status} 缺少 Location 头"),
+                })?;
+                if hop == 5 {
+                    return Err(DiscourseError::Parse("只读媒体重定向超过最大 5 跳限制".to_string()));
+                }
+                let next_url = Url::parse(&curr)
+                    .map_err(|e| DiscourseError::Parse(e.to_string()))?
+                    .join(loc.trim())
+                    .map_err(|e| DiscourseError::Parse(format!("解析只读媒体重定向失败: {e}")))?
+                    .to_string();
+                if !is_strict_main_origin_for_auth(&next_url, &snapshot.origin) {
+                    snapshot.strip_credentials();
+                }
+                curr = next_url;
+                continue;
+            }
+
+            let bytes = resp.bytes().await.map_err(map_wreq_body_error)?.to_vec();
+            drop(host_slot);
+            if status == 429 || matches!(status, 403 | 503) || meta.cf_mitigated.is_some() {
+                let prefix = String::from_utf8_lossy(&bytes[..bytes.len().min(8192)]);
+                let _ = self.classify_response_challenge_or_rate_limit_in_epoch(
+                    &Method::GET,
+                    &curr,
+                    &final_url,
+                    status,
+                    &meta,
+                    &prefix,
+                    Some(&permit),
+                    Some(reset_epoch),
+                );
+            }
+            return Ok((status, headers, bytes));
+        }
+        Err(DiscourseError::Parse("只读媒体重定向超限".to_string()))
+    }
+
+    /// 媒体专用只读快照拉取：公共媒体走逐跳匿名路径，主站受保护媒体仅用 `ReadOnlyCookieStore` 快照发送、响应绝不回写共享仓。
+    pub async fn fetch_raw_resource_readonly_cookies(
+        &self,
+        url: &str,
+    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), DiscourseError> {
+        let entry_ctx = self.capture_media_entry_context(url);
+        if entry_ctx.is_public_anonymous {
+            let first = self
+                .fetch_public_anonymous_resource_hop_by_hop(&entry_ctx.target_url)
+                .await;
+            match first {
+                Ok(AnonymousMediaFetchOutcome::Ok {
+                    status,
+                    headers,
+                    bytes,
+                    ..
+                }) => {
+                    let retry_fallback =
+                        entry_ctx.used_cdn && matches!(status, 403 | 404 | 500..=599);
+                    if retry_fallback {
+                        let fallback_scope = self.scope_for_url(url);
+                        if !self.is_cf_or_rate_limited_for_scope(&fallback_scope) {
+                            let snap =
+                                self.materialize_main_origin_fallback_auth_snapshot(&entry_ctx, url)?;
+                            return self
+                                .fetch_main_origin_readonly_media_with_snapshot(snap, url)
+                                .await;
+                        }
+                    }
+                    return Ok((status, headers, bytes));
+                }
+                Ok(AnonymousMediaFetchOutcome::RequiresAuthenticatedMainOrigin {
+                    url: auth_url,
+                }) => {
+                    let snap = self
+                        .materialize_main_origin_fallback_auth_snapshot(&entry_ctx, &auth_url)?;
+                    return self
+                        .fetch_main_origin_readonly_media_with_snapshot(snap, &auth_url)
+                        .await;
+                }
+                Ok(AnonymousMediaFetchOutcome::RedirectLimitExceeded) => {
+                    return Err(DiscourseError::Parse("公共媒体重定向超过最大 5 跳限制".to_string()));
+                }
+                Err(err) => {
+                    if entry_ctx.used_cdn {
+                        let fallback_scope = self.scope_for_url(url);
+                        if !self.is_cf_or_rate_limited_for_scope(&fallback_scope) {
+                            let snap =
+                                self.materialize_main_origin_fallback_auth_snapshot(&entry_ctx, url)?;
+                            return self
+                                .fetch_main_origin_readonly_media_with_snapshot(snap, url)
+                                .await;
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        let snapshot = self.materialize_media_auth_snapshot(&entry_ctx)?;
+        self.fetch_main_origin_readonly_media_with_snapshot(snapshot, &entry_ctx.target_url)
+            .await
+    }
+
+    /// 严格只读 Cookie 模式下载原始媒体字节与 `Content-Type`。
+    pub async fn fetch_raw_bytes_readonly_cookies(
+        &self,
+        url: &str,
+    ) -> Result<(Vec<u8>, Option<String>), DiscourseError> {
+        let (status, headers, bytes) = self.fetch_raw_resource_readonly_cookies(url).await?;
         if status == 429 {
             let retry_after_secs = headers
                 .iter()
@@ -3974,13 +5645,34 @@ impl DiscourseClient {
         Ok((bytes, content_type))
     }
 
+    fn is_csrf_bound_and_verified_for_current_session(&self) -> bool {
+        let base = self.base_url();
+        let Ok(uri) = format!("{base}/").parse::<Uri>() else {
+            return false;
+        };
+        if !is_strict_main_origin_for_auth(&uri.to_string(), &base) {
+            return false;
+        }
+        self.cookie_store()
+            .with_cookie_header_and_evidence(&uri, |_, ev| {
+                let Ok(csrf_guard) = self.csrf_token_lock().read() else {
+                    return false;
+                };
+                let has_tok = csrf_guard
+                    .token
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+                has_tok
+                    && csrf_guard.verified_commit
+                    && csrf_guard.bound_origin.as_deref() == Some(base.as_str())
+                    && csrf_guard.bound_forum_session_seq == ev.forum_session_seq_after
+                    && csrf_guard.bound_forum_session_digest == ev.forum_session_digest()
+            })
+    }
+
     async fn ensure_csrf_for_write(&self) -> Result<(), DiscourseError> {
-        let missing = self
-            .read_csrf_token()
-            .as_deref()
-            .unwrap_or("")
-            .is_empty();
-        if missing
+        if !self.is_csrf_bound_and_verified_for_current_session()
             && let Err(err) = self.refresh_csrf_token().await
         {
             // 写操作本身尚未发出；若前置拉取 CSRF 发生传输/5xx/解析类异常，降级为发送前失败避免误触发对账
@@ -4087,6 +5779,37 @@ impl DiscourseClient {
     }
 
     #[allow(clippy::too_many_arguments)]
+    async fn send_text_with_priority_and_response_seq_and_uri(
+        &self,
+        method: Method,
+        url: &str,
+        extra_headers: Option<HeaderMap>,
+        form: Option<Vec<(String, String)>>,
+        allowed_non_2xx: &[u16],
+        priority: Option<RequestPriority>,
+        request_timeout: Option<Duration>,
+    ) -> Result<(u16, String, u64, Uri), DiscourseError> {
+        let http = if is_write_method(&method) {
+            self.http_no_redirect()
+        } else {
+            self.http()
+        };
+        let (status, text, seq, uri, _send_ev, _set_ev) = self
+            .send_request_with_client_and_seq_full(
+                &http,
+                method,
+                url,
+                extra_headers,
+                form.map(RequestPayload::Form),
+                allowed_non_2xx,
+                priority,
+                request_timeout,
+            )
+            .await?;
+        Ok((status, text, seq, uri))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn send_text_with_priority_and_response_seq(
         &self,
         method: Method,
@@ -4097,22 +5820,18 @@ impl DiscourseClient {
         priority: Option<RequestPriority>,
         request_timeout: Option<Duration>,
     ) -> Result<(u16, String, u64), DiscourseError> {
-        let http = if is_write_method(&method) {
-            self.http_no_redirect()
-        } else {
-            self.http()
-        };
-        self.send_request_with_client_and_seq(
-            &http,
-            method,
-            url,
-            extra_headers,
-            form.map(RequestPayload::Form),
-            allowed_non_2xx,
-            priority,
-            request_timeout,
-        )
-        .await
+        let (status, text, seq, _uri) = self
+            .send_text_with_priority_and_response_seq_and_uri(
+                method,
+                url,
+                extra_headers,
+                form,
+                allowed_non_2xx,
+                priority,
+                request_timeout,
+            )
+            .await?;
+        Ok((status, text, seq))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4127,8 +5846,8 @@ impl DiscourseClient {
         priority: Option<RequestPriority>,
         request_timeout: Option<Duration>,
     ) -> Result<(u16, String), DiscourseError> {
-        let (status, text, _seq) = self
-            .send_request_with_client_and_seq(
+        let (status, text, _seq, _uri, _send_ev, _set_ev) = self
+            .send_request_with_client_and_seq_full(
                 http_client,
                 method,
                 url,
@@ -4142,8 +5861,66 @@ impl DiscourseClient {
         Ok((status, text))
     }
 
+    fn requires_csrf_proof_gate(method: &Method, url: &str, extra_headers: Option<&HeaderMap>) -> bool {
+        if !is_write_method(method) || is_message_bus_poll_url(url) {
+            return false;
+        }
+        let is_user_api_revoke = extra_headers.is_some_and(|h| h.contains_key("user-api-key"))
+            && url_path_ends_with(url, "/user-api-key/revoke");
+        !is_user_api_revoke
+    }
+
     #[allow(clippy::too_many_arguments)]
-    async fn send_request_with_client_and_seq(
+    async fn send_write_request_with_proof_gate_allow_statuses(
+        &self,
+        http_client: &Client,
+        method: Method,
+        url: &str,
+        extra_headers: Option<&HeaderMap>,
+        payload: Option<RequestPayload>,
+        allowed_non_2xx: &[u16],
+        permit: Option<&SchedulerPermit>,
+        request_timeout: Option<Duration>,
+    ) -> Result<(u16, String, u64, Uri), DiscourseError> {
+        let retry_payload = payload.clone();
+        match self
+            .send_request_once_core(
+                http_client,
+                method.clone(),
+                url,
+                extra_headers,
+                payload,
+                allowed_non_2xx,
+                permit,
+                request_timeout,
+            )
+            .await
+        {
+            Ok((status, text, seq, uri, _, _)) => Ok((status, text, seq, uri)),
+            Err(SendOnceCoreErr::CsrfBindingStaleBeforeSend) => {
+                // 未发包前并发响应轮换了 `_forum_session`：仅刷新一次 CSRF 并重取同锁配对后发送。
+                self.clear_local_csrf_token_preserving_seq();
+                self.refresh_csrf_token().await?;
+                self.send_request_once_core(
+                    http_client,
+                    method,
+                    url,
+                    extra_headers,
+                    retry_payload,
+                    allowed_non_2xx,
+                    permit,
+                    request_timeout,
+                )
+                .await
+                .map(|(status, text, seq, uri, _, _)| (status, text, seq, uri))
+                .map_err(|e| e.into_discourse_error())
+            }
+            Err(SendOnceCoreErr::Other(err)) => Err(err),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_request_with_client_and_seq_full(
         &self,
         http_client: &Client,
         method: Method,
@@ -4153,7 +5930,21 @@ impl DiscourseClient {
         allowed_non_2xx: &[u16],
         priority: Option<RequestPriority>,
         request_timeout: Option<Duration>,
-    ) -> Result<(u16, String, u64), DiscourseError> {
+    ) -> Result<(u16, String, u64, Uri, CookieSetEvidence, CookieSetEvidence), DiscourseError> {
+        if extra_headers
+            .as_ref()
+            .is_some_and(|h| h.contains_key("x-csrf-token"))
+        {
+            return Err(DiscourseError::Parse(
+                "禁止绕过统一写证明门手动传入 X-CSRF-Token 头".to_string(),
+            ));
+        }
+
+        let needs_csrf = Self::requires_csrf_proof_gate(&method, url, extra_headers.as_ref());
+        if needs_csrf {
+            self.ensure_csrf_for_write().await?;
+        }
+
         let req_scope = self.scope_for_url(url);
         let permit = match priority {
             Some(p) => Some(
@@ -4165,6 +5956,7 @@ impl DiscourseClient {
             None => None,
         };
 
+        let mut pre_send_retry_payload = payload.clone();
         let mut retry_payload: Option<Option<RequestPayload>> =
             if is_write_method(&method) && !allowed_non_2xx.contains(&403) {
                 match &payload {
@@ -4177,8 +5969,8 @@ impl DiscourseClient {
                 None
             };
 
-        let first_res = self
-            .send_request_once_with_client_and_seq(
+        let first_attempt = self
+            .send_request_once_core(
                 http_client,
                 method.clone(),
                 url,
@@ -4189,6 +5981,29 @@ impl DiscourseClient {
                 request_timeout,
             )
             .await;
+
+        let first_res = match first_attempt {
+            Ok(ok) => Ok(ok),
+            Err(SendOnceCoreErr::CsrfBindingStaleBeforeSend) => {
+                // 未发出网络字节前检测到 `_forum_session` 已轮换，清旧并刷新 CSRF 后发送。
+                self.clear_local_csrf_token_preserving_seq();
+                self.refresh_csrf_token().await?;
+                let next_payload = pre_send_retry_payload.take();
+                self.send_request_once_core(
+                    http_client,
+                    method.clone(),
+                    url,
+                    extra_headers.as_ref(),
+                    next_payload,
+                    allowed_non_2xx,
+                    permit.as_ref(),
+                    request_timeout,
+                )
+                .await
+                .map_err(|e| e.into_discourse_error())
+            }
+            Err(SendOnceCoreErr::Other(err)) => Err(err),
+        };
 
         // 写操作（High）仅在非冷却/非过盾期允许对 403 BAD CSRF 重放一次，严禁因超时、5xx 或 RateLimited 自动重放
         if let Err(DiscourseError::HttpStatus {
@@ -4221,7 +6036,7 @@ impl DiscourseClient {
                         "写请求命中 403 BAD CSRF，已刷新 CSRF Token 并自动重放一次"
                     );
                     return self
-                        .send_request_once_with_client_and_seq(
+                        .send_request_once_core(
                             http_client,
                             method,
                             url,
@@ -4231,7 +6046,8 @@ impl DiscourseClient {
                             permit.as_ref(),
                             request_timeout,
                         )
-                        .await;
+                        .await
+                        .map_err(|e| e.into_discourse_error());
                 }
                 Err(refresh_err) => {
                     warn!(
@@ -4261,8 +6077,8 @@ impl DiscourseClient {
         permit: Option<&SchedulerPermit>,
         request_timeout: Option<Duration>,
     ) -> Result<(u16, String), DiscourseError> {
-        let (status, text, _seq) = self
-            .send_request_once_with_client_and_seq(
+        let (status, text, _seq, _uri) = self
+            .send_request_once_with_client_and_seq_and_uri(
                 http_client,
                 method,
                 url,
@@ -4277,7 +6093,7 @@ impl DiscourseClient {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn send_request_once_with_client_and_seq(
+    async fn send_request_once_with_client_and_seq_and_uri(
         &self,
         http_client: &Client,
         method: Method,
@@ -4287,248 +6103,424 @@ impl DiscourseClient {
         allowed_non_2xx: &[u16],
         permit: Option<&SchedulerPermit>,
         request_timeout: Option<Duration>,
-    ) -> Result<(u16, String, u64), DiscourseError> {
-        let ua = self.user_agent();
-        let accept_lang = self.accept_language();
+    ) -> Result<(u16, String, u64, Uri), DiscourseError> {
+        self.send_request_once_core(
+            http_client,
+            method,
+            url,
+            extra_headers,
+            payload,
+            allowed_non_2xx,
+            permit,
+            request_timeout,
+        )
+        .await
+        .map(|(s, t, seq, uri, _, _)| (s, t, seq, uri))
+        .map_err(|e| e.into_discourse_error())
+    }
 
-        let is_html_doc = extra_headers
-            .and_then(|h| h.get(ACCEPT))
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|s| s.contains("text/html"));
-        let extra_site = extra_headers
-            .and_then(|h| h.get("sec-fetch-site"))
-            .and_then(|v| v.to_str().ok());
-        let has_extra_accept = extra_headers.is_some_and(|h| h.contains_key(ACCEPT));
-        let has_extra_priority = extra_headers.is_some_and(|h| h.contains_key("priority"));
-        let has_extra_dest = extra_headers.is_some_and(|h| h.contains_key("sec-fetch-dest"));
-        let has_extra_mode = extra_headers.is_some_and(|h| h.contains_key("sec-fetch-mode"));
-        let has_extra_user = extra_headers.is_some_and(|h| h.contains_key("sec-fetch-user"));
-        let has_extra_upgrade =
-            extra_headers.is_some_and(|h| h.contains_key("upgrade-insecure-requests"));
-        let has_extra_present = extra_headers.is_some_and(|h| h.contains_key("discourse-present"));
-        let has_extra_xhr = extra_headers.is_some_and(|h| h.contains_key("x-requested-with"));
-        let has_extra_referer = extra_headers.is_some_and(|h| h.contains_key(REFERER));
-        let has_extra_origin = extra_headers.is_some_and(|h| h.contains_key(ORIGIN));
-
-        let default_prio = if has_extra_priority {
-            None
-        } else if is_html_doc {
-            Some("u=0, i")
-        } else {
-            Some("u=1, i")
-        };
-
-        let mut builder = apply_browser_identity_headers(
-            http_client.request(method.clone(), url),
-            &ua,
-            &accept_lang,
-            default_prio,
-        );
-
-        if !has_extra_accept {
-            builder = builder.header(ACCEPT, "application/json, text/javascript, */*; q=0.01");
+    #[allow(clippy::too_many_arguments)]
+    async fn send_request_once_core(
+        &self,
+        http_client: &Client,
+        method: Method,
+        url: &str,
+        extra_headers: Option<&HeaderMap>,
+        payload: Option<RequestPayload>,
+        allowed_non_2xx: &[u16],
+        permit: Option<&SchedulerPermit>,
+        request_timeout: Option<Duration>,
+    ) -> Result<(u16, String, u64, Uri, CookieSetEvidence, CookieSetEvidence), SendOnceCoreErr> {
+        if extra_headers.is_some_and(|h| h.contains_key("x-csrf-token")) {
+            return Err(SendOnceCoreErr::Other(DiscourseError::Parse(
+                "禁止绕过统一写证明门手动传入 X-CSRF-Token 头".to_string(),
+            )));
         }
-        if extra_site.is_none() {
-            builder = builder.header(
-                "Sec-Fetch-Site",
-                compute_sec_fetch_site(url, &self.base_url()),
+
+        let main_origin = self.base_url();
+        let is_write = is_write_method(&method);
+        let is_mb_poll = is_message_bus_poll_url(url);
+        let is_user_api_revoke = extra_headers.is_some_and(|h| h.contains_key("user-api-key"))
+            && url_path_ends_with(url, "/user-api-key/revoke");
+        let needs_csrf_gate = is_write && !is_mb_poll && !is_user_api_revoke;
+
+        if is_mb_poll
+            && extra_headers.is_some_and(|h| h.contains_key("x-shared-session-key"))
+            && !self.has_auth_token_for_strict_main_origin()
+        {
+            return Err(SendOnceCoreErr::Other(
+                DiscourseError::MessageBusBindingStale {
+                    reason: "携带 X-Shared-Session-Key 时缺少有效主站 _t 凭据".to_string(),
+                },
+            ));
+        }
+
+        let mut curr_url = url.to_string();
+        let mut hop_referer: Option<String> = None;
+        let max_hops = if is_write { 0 } else { 10 };
+
+        for hop in 0..=max_hops {
+            let ua = self.user_agent();
+            let accept_lang = self.accept_language();
+
+            let is_html_doc = extra_headers
+                .and_then(|h| h.get(ACCEPT))
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| s.contains("text/html"));
+            let extra_site = extra_headers
+                .and_then(|h| h.get("sec-fetch-site"))
+                .and_then(|v| v.to_str().ok());
+            let has_extra_accept = extra_headers.is_some_and(|h| h.contains_key(ACCEPT));
+            let has_extra_priority = extra_headers.is_some_and(|h| h.contains_key("priority"));
+            let has_extra_dest = extra_headers.is_some_and(|h| h.contains_key("sec-fetch-dest"));
+            let has_extra_mode = extra_headers.is_some_and(|h| h.contains_key("sec-fetch-mode"));
+            let has_extra_user = extra_headers.is_some_and(|h| h.contains_key("sec-fetch-user"));
+            let has_extra_upgrade =
+                extra_headers.is_some_and(|h| h.contains_key("upgrade-insecure-requests"));
+            let has_extra_present =
+                extra_headers.is_some_and(|h| h.contains_key("discourse-present"));
+            let has_extra_xhr = extra_headers.is_some_and(|h| h.contains_key("x-requested-with"));
+            let has_extra_referer = extra_headers.is_some_and(|h| h.contains_key(REFERER));
+            let has_extra_origin = extra_headers.is_some_and(|h| h.contains_key(ORIGIN));
+
+            let default_prio = if has_extra_priority {
+                None
+            } else if is_html_doc {
+                Some("u=0, i")
+            } else {
+                Some("u=1, i")
+            };
+
+            let mut builder = apply_browser_identity_headers(
+                http_client.request(method.clone(), &curr_url),
+                &ua,
+                &accept_lang,
+                default_prio,
             );
-        }
 
-        if is_html_doc {
-            if !has_extra_dest {
-                builder = builder.header("Sec-Fetch-Dest", "document");
+            if !has_extra_accept {
+                builder = builder.header(ACCEPT, "application/json, text/javascript, */*; q=0.01");
             }
-            if !has_extra_mode {
-                builder = builder.header("Sec-Fetch-Mode", "navigate");
+            if extra_site.is_none() || hop > 0 {
+                let rel_base = hop_referer.as_deref().unwrap_or(&main_origin);
+                builder = builder.header("Sec-Fetch-Site", compute_sec_fetch_site(&curr_url, rel_base));
             }
-            if !has_extra_user {
-                builder = builder.header("Sec-Fetch-User", "?1");
-            }
-            if !has_extra_upgrade {
-                builder = builder.header("Upgrade-Insecure-Requests", "1");
-            }
-        } else {
-            if !has_extra_dest {
-                builder = builder.header("Sec-Fetch-Dest", "empty");
-            }
-            if !has_extra_mode {
-                builder = builder.header("Sec-Fetch-Mode", "cors");
-            }
-            if !has_extra_present {
-                builder = builder.header("Discourse-Present", "true");
-            }
-            if !has_extra_xhr {
-                builder = builder.header("X-Requested-With", "XMLHttpRequest");
-            }
-        }
 
-        if !has_extra_referer
-            && extra_site != Some("none")
-            && let Ok(ref_val) = HeaderValue::from_str(&format!("{}/", self.base_url()))
-        {
-            builder = builder.header(REFERER, ref_val);
-        }
-
-        if method != Method::GET && method != Method::HEAD {
-            if !has_extra_origin
-                && let Ok(origin_val) = HeaderValue::from_str(&self.base_url())
-            {
-                builder = builder.header(ORIGIN, origin_val);
-            }
-            if !extra_headers.is_some_and(|h| h.contains_key("x-csrf-token"))
-                && let Some(csrf) = self.read_csrf_token().filter(|s| !s.is_empty())
-                && let Ok(csrf_val) = HeaderValue::from_str(&csrf)
-            {
-                builder = builder.header("X-CSRF-Token", csrf_val);
-            }
-        }
-
-        if let Some(extra) = extra_headers {
-            builder = builder.headers(extra.clone());
-        }
-        match payload {
-            Some(RequestPayload::Form(form_fields)) => {
-                builder = builder.form(&form_fields);
-            }
-            Some(RequestPayload::Json(json_val)) => {
-                builder = builder.json(&json_val);
-            }
-            Some(RequestPayload::Multipart {
-                fields,
-                file_field,
-                filename,
-                content_type,
-                bytes,
-            }) => {
-                let mut form = wreq::multipart::Form::new();
-                for (k, v) in fields {
-                    form = form.text(k, v);
+            if is_html_doc {
+                if !has_extra_dest {
+                    builder = builder.header("Sec-Fetch-Dest", "document");
                 }
-                let mut part = wreq::multipart::Part::bytes(bytes).file_name(filename);
-                if !content_type.trim().is_empty() {
-                    part = part
-                        .mime_str(content_type.trim())
-                        .map_err(|e| DiscourseError::Network(format!("无效 MIME 类型: {e}")))?;
+                if !has_extra_mode {
+                    builder = builder.header("Sec-Fetch-Mode", "navigate");
                 }
-                form = form.part(file_field, part);
-                builder = builder.multipart(form);
+                if !has_extra_user {
+                    builder = builder.header("Sec-Fetch-User", "?1");
+                }
+                if !has_extra_upgrade {
+                    builder = builder.header("Upgrade-Insecure-Requests", "1");
+                }
+            } else {
+                if !has_extra_dest {
+                    builder = builder.header("Sec-Fetch-Dest", "empty");
+                }
+                if !has_extra_mode {
+                    builder = builder.header("Sec-Fetch-Mode", "cors");
+                }
+                if !has_extra_present {
+                    builder = builder.header("Discourse-Present", "true");
+                }
+                if !has_extra_xhr {
+                    builder = builder.header("X-Requested-With", "XMLHttpRequest");
+                }
             }
-            None => {}
-        }
-        if let Some(timeout) = request_timeout {
-            builder = builder.timeout(timeout);
-        }
 
-        let header_seq = Arc::new(AtomicU64::new(0));
-        let safe_req_url = sanitize_url_for_log(url);
-        let resp = match self
-            .send_builder_with_cookie_scope_and_seq(builder, Arc::clone(&header_seq))
-            .await
-        {
-            Ok(resp) => resp,
-            Err(err) => {
-                let mapped = map_wreq_send_error(err);
-                error!(
-                    method = %method,
-                    url = %safe_req_url,
-                    timeout = mapped.is_timeout(),
-                    uncertain = mapped.is_write_outcome_uncertain(),
-                    "HTTP 请求发送失败: {mapped}"
-                );
-                return Err(mapped);
+            if hop > 0 {
+                if let Some(ref refr) = hop_referer
+                    && is_strict_main_origin_for_auth(refr, &main_origin)
+                    && let Ok(ref_val) = HeaderValue::from_str(refr)
+                {
+                    builder = builder.header(REFERER, ref_val);
+                }
+            } else if !has_extra_referer
+                && extra_site != Some("none")
+                && let Ok(ref_val) = HeaderValue::from_str(&format!("{main_origin}/"))
+            {
+                builder = builder.header(REFERER, ref_val);
             }
-        };
 
-        // 响应头已在 `RoutingCookieStore::set_cookies` 中当场按单请求局部提取并原子同步回主存储；
-        // 此处锚定用于后续 CSRF 提交校验的因果序号。
-        let mut response_seq = header_seq.load(Ordering::SeqCst);
-        if response_seq == 0 {
-            response_seq = self.cookie_store().allocate_seq();
-        }
+            if let Some(extra) = extra_headers {
+                builder = builder.headers(extra.clone());
+            }
 
-        let final_url = resp.uri().to_string();
-        let safe_url = sanitize_url_for_log(&final_url);
-        let status = resp.status().as_u16();
-        let location = resp
-            .headers()
-            .get(LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let meta = extract_response_meta(&resp);
+            if is_write {
+                if !has_extra_origin
+                    && let Ok(origin_val) = HeaderValue::from_str(&main_origin)
+                {
+                    builder = builder.header(ORIGIN, origin_val);
+                }
+                if let Some(ref p) = payload {
+                    match p {
+                        RequestPayload::Form(form_fields) => {
+                            builder = builder.form(form_fields);
+                        }
+                        RequestPayload::Json(json_val) => {
+                            builder = builder.json(json_val);
+                        }
+                        RequestPayload::Multipart {
+                            fields,
+                            file_field,
+                            filename,
+                            content_type,
+                            bytes,
+                        } => {
+                            let mut form = wreq::multipart::Form::new();
+                            for (k, v) in fields {
+                                form = form.text(k.clone(), v.clone());
+                            }
+                            let mut part =
+                                wreq::multipart::Part::bytes(bytes.clone()).file_name(filename.clone());
+                            if !content_type.trim().is_empty() {
+                                part = part.mime_str(content_type.trim()).map_err(|e| {
+                                    SendOnceCoreErr::Other(DiscourseError::Network(format!(
+                                        "无效 MIME 类型: {e}"
+                                    )))
+                                })?;
+                            }
+                            form = form.part(file_field.clone(), part);
+                            builder = builder.multipart(form);
+                        }
+                    }
+                }
+            }
+            if let Some(timeout) = request_timeout {
+                builder = builder.timeout(timeout);
+            }
 
-        let text = match resp.text().await {
-            Ok(text) => text,
-            Err(err) => {
-                let mapped = map_wreq_body_error(err);
-                error!(
+            let curr_uri: Uri = curr_url.parse().map_err(|e| {
+                SendOnceCoreErr::Other(DiscourseError::Parse(format!("请求 URI 无效: {e}")))
+            })?;
+            let on_strict_main = is_strict_main_origin_for_auth(&curr_url, &main_origin);
+
+            let (cookie_mode, csrf_to_inject, allow_main_write) = if needs_csrf_gate {
+                if !on_strict_main {
+                    return Err(SendOnceCoreErr::Other(DiscourseError::Parse(
+                        "写请求目标超出主站严格 Origin，已拒绝发送".to_string(),
+                    )));
+                }
+                let paired = self.cookie_store().with_cookie_header_and_evidence(
+                    &curr_uri,
+                    |hdr, ev| {
+                        let Ok(csrf_guard) = self.csrf_token_lock().read() else {
+                            return Err(SendOnceCoreErr::CsrfBindingStaleBeforeSend);
+                        };
+                        let Some(tok) = csrf_guard
+                            .token
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            return Err(SendOnceCoreErr::CsrfBindingStaleBeforeSend);
+                        };
+                        if !csrf_guard.verified_commit
+                            || csrf_guard.bound_origin.as_deref() != Some(main_origin.as_str())
+                            || csrf_guard.bound_forum_session_seq != ev.forum_session_seq_after
+                            || csrf_guard.bound_forum_session_digest != ev.forum_session_digest()
+                        {
+                            return Err(SendOnceCoreErr::CsrfBindingStaleBeforeSend);
+                        }
+                        Ok((
+                            CookieInjectionMode::PreformattedFromShared(
+                                hdr.map(str::to_string),
+                                ev.clone(),
+                            ),
+                            Some(tok.to_string()),
+                        ))
+                    },
+                )?;
+                (paired.0, paired.1, true)
+            } else if is_user_api_revoke {
+                (CookieInjectionMode::None, None, false)
+            } else if on_strict_main {
+                (CookieInjectionMode::SharedStore, None, true)
+            } else {
+                (CookieInjectionMode::None, None, false)
+            };
+
+            let reset_epoch = self.inner.scheduler.reset_epoch();
+            let safe_req_url = sanitize_url_for_log(&curr_url);
+            let (resp, final_resp_uri, header_seq, send_ev, set_ev, host_slot) = match self
+                .send_builder_controlled_with_cookie_mode(
+                    builder,
+                    &curr_url,
+                    &cookie_mode,
+                    allow_main_write,
+                    false,
+                    csrf_to_inject.as_deref(),
+                )
+                .await
+            {
+                Ok(tuple) => tuple,
+                Err(mapped) => {
+                    error!(
+                        method = %method,
+                        url = %safe_req_url,
+                        timeout = mapped.is_timeout(),
+                        uncertain = mapped.is_write_outcome_uncertain(),
+                        "HTTP 请求发送失败: {mapped}"
+                    );
+                    return Err(SendOnceCoreErr::Other(mapped));
+                }
+            };
+
+            let mut response_seq = header_seq;
+            if response_seq == 0 {
+                response_seq = self.cookie_store().allocate_seq();
+            }
+
+            let final_url = final_resp_uri.to_string();
+            let safe_url = sanitize_url_for_log(&final_url);
+            let status = resp.status().as_u16();
+            let location = resp
+                .headers()
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let meta = extract_response_meta(&resp);
+
+            let follow_get_redirect = !is_write
+                && matches!(status, 301 | 302 | 303 | 307 | 308)
+                && !allowed_non_2xx.contains(&status);
+            if follow_get_redirect && hop < max_hops {
+                drop(resp);
+                drop(host_slot);
+                let loc = location.ok_or_else(|| {
+                    SendOnceCoreErr::Other(DiscourseError::HttpStatus {
+                        status,
+                        body_preview: format!("请求 {safe_req_url} 返回 HTTP {status} 但缺少 Location 头"),
+                    })
+                })?;
+                let next_url = Url::parse(&curr_url)
+                    .map_err(|e| SendOnceCoreErr::Other(DiscourseError::Parse(e.to_string())))?
+                    .join(&loc)
+                    .map_err(|e| {
+                        SendOnceCoreErr::Other(DiscourseError::Parse(format!(
+                            "解析重定向地址失败: {e}"
+                        )))
+                    })?
+                    .to_string();
+                if !is_allowed_secure_or_loopback_origin(&next_url) {
+                    return Err(SendOnceCoreErr::Other(DiscourseError::Parse(format!(
+                        "拒绝重定向至非安全协议地址: {}",
+                        sanitize_url_for_log(&next_url)
+                    ))));
+                }
+                let next_scope = self.scope_for_url(&next_url);
+                self.inner
+                    .scheduler
+                    .check_direct_admission_for_scope(&next_scope, RequestPriority::Normal)
+                    .map_err(SendOnceCoreErr::Other)?;
+                let rem = self.inner.scheduler.rate_limit_remaining_for_scope(&next_scope);
+                if !rem.is_zero() {
+                    return Err(SendOnceCoreErr::Other(DiscourseError::RateLimited {
+                        retry_after_secs: Some(ceil_duration_secs(rem)),
+                    }));
+                }
+                hop_referer = Some(curr_url);
+                curr_url = next_url;
+                continue;
+            }
+
+            let text = match resp.text().await {
+                Ok(text) => text,
+                Err(err) => {
+                    drop(host_slot);
+                    let mapped = map_wreq_body_error(err);
+                    error!(
+                        method = %method,
+                        url = %safe_url,
+                        status,
+                        timeout = mapped.is_timeout(),
+                        uncertain = mapped.is_write_outcome_uncertain(),
+                        "读取响应正文失败: {mapped}"
+                    );
+                    return Err(SendOnceCoreErr::Other(mapped));
+                }
+            };
+            drop(host_slot);
+
+            if let Some(err) = self.classify_response_challenge_or_rate_limit_in_epoch(
+                &method,
+                &curr_url,
+                &final_url,
+                status,
+                &meta,
+                &text,
+                permit,
+                Some(reset_epoch),
+            ) {
+                return Err(SendOnceCoreErr::Other(err));
+            }
+
+            let final_host = extract_url_host(&final_url).unwrap_or("");
+            let route_template = extract_route_template(&final_url);
+            let final_scope = self.scope_for_url(&final_url);
+            let permit_wait_ms = permit.map(SchedulerPermit::wait_ms);
+            let granted_at_unix_ms = permit.map(SchedulerPermit::granted_at_unix_ms);
+
+            if (200..300).contains(&status) || allowed_non_2xx.contains(&status) {
+                debug!(
                     method = %method,
                     url = %safe_url,
+                    final_host,
+                    route_template = %route_template,
+                    scope = %final_scope.label(),
+                    ?permit_wait_ms,
+                    ?granted_at_unix_ms,
                     status,
-                    timeout = mapped.is_timeout(),
-                    uncertain = mapped.is_write_outcome_uncertain(),
-                    "读取响应正文失败: {mapped}"
+                    "Discourse 请求完成"
                 );
-                return Err(mapped);
+                return Ok((status, text, response_seq, final_resp_uri, send_ev, set_ev));
             }
-        };
 
-        if let Some(err) = self.classify_response_challenge_or_rate_limit(
-            &method,
-            url,
-            &final_url,
-            status,
-            &meta,
-            &text,
-            permit,
-        ) {
-            return Err(err);
-        }
+            if status == 401 {
+                warn!(
+                    method = %method,
+                    url = %safe_url,
+                    final_host,
+                    route_template = %route_template,
+                    scope = %final_scope.label(),
+                    "接口返回 401 Unauthorized"
+                );
+                return Err(SendOnceCoreErr::Other(DiscourseError::Unauthorized));
+            }
 
-        let final_host = extract_url_host(&final_url).unwrap_or("");
-        let route_template = extract_route_template(&final_url);
-        let final_scope = self.scope_for_url(&final_url);
-        let permit_wait_ms = permit.map(SchedulerPermit::wait_ms);
-        let granted_at_unix_ms = permit.map(SchedulerPermit::granted_at_unix_ms);
+            if (300..400).contains(&status) {
+                let safe_location = location.as_deref().map(sanitize_url_for_log);
+                let redacted_summary = summarize_body_for_log(&text);
+                let body_preview = match safe_location.as_deref() {
+                    Some(loc) if !loc.is_empty() => {
+                        format!("请求被重定向至 {loc}（HTTP {status}，未自动跟随）")
+                    }
+                    _ => redacted_summary,
+                };
+                warn!(
+                    method = %method,
+                    url = %safe_url,
+                    final_host,
+                    route_template = %route_template,
+                    scope = %final_scope.label(),
+                    status,
+                    location = ?safe_location,
+                    "收到 30x 重定向响应且未自动跟随"
+                );
+                return Err(SendOnceCoreErr::Other(DiscourseError::HttpStatus {
+                    status,
+                    body_preview,
+                }));
+            }
 
-        if (200..300).contains(&status) || allowed_non_2xx.contains(&status) {
-            debug!(
-                method = %method,
-                url = %safe_url,
-                final_host,
-                route_template = %route_template,
-                scope = %final_scope.label(),
-                ?permit_wait_ms,
-                ?granted_at_unix_ms,
-                status,
-                "Discourse 请求完成"
-            );
-            return Ok((status, text, response_seq));
-        }
-
-        if status == 401 {
-            warn!(
-                method = %method,
-                url = %safe_url,
-                final_host,
-                route_template = %route_template,
-                scope = %final_scope.label(),
-                "接口返回 401 Unauthorized"
-            );
-            return Err(DiscourseError::Unauthorized);
-        }
-
-        if (300..400).contains(&status) {
-            let safe_location = location.as_deref().map(sanitize_url_for_log);
-            let preview: String = text.chars().take(180).collect();
-            let body_preview = match safe_location.as_deref() {
-                Some(loc) if !loc.is_empty() => {
-                    format!("请求被重定向至 {loc}（HTTP {status}，未自动跟随）")
-                }
-                _ if !preview.is_empty() => preview,
-                _ => format!("服务端返回重定向状态 HTTP {status}（缺少 Location 头）"),
-            };
+            let summary = summarize_body_for_log(&text);
             warn!(
                 method = %method,
                 url = %safe_url,
@@ -4536,30 +6528,19 @@ impl DiscourseClient {
                 route_template = %route_template,
                 scope = %final_scope.label(),
                 status,
-                location = ?safe_location,
-                "收到 30x 重定向响应且未自动跟随"
+                body_len = text.len(),
+                body_summary = %summary,
+                "Discourse 返回非 2xx HTTP 状态"
             );
-            return Err(DiscourseError::HttpStatus {
+            return Err(SendOnceCoreErr::Other(DiscourseError::HttpStatus {
                 status,
-                body_preview,
-            });
+                body_preview: summary,
+            }));
         }
 
-        let preview: String = text.chars().take(180).collect();
-        warn!(
-            method = %method,
-            url = %safe_url,
-            final_host,
-            route_template = %route_template,
-            scope = %final_scope.label(),
-            status,
-            body_preview = %preview,
-            "Discourse 返回非 2xx HTTP 状态"
-        );
-        Err(DiscourseError::HttpStatus {
-            status,
-            body_preview: preview,
-        })
+        Err(SendOnceCoreErr::Other(DiscourseError::Parse(
+            "GET 重定向超过最大 10 跳限制".to_string(),
+        )))
     }
 
     /// 统一 HTTP 429 与 Cloudflare 挑战响应分类器（全路径收敛入口）。
@@ -4567,6 +6548,7 @@ impl DiscourseClient {
     /// 策略纠偏：所有 `status == 429` 且命中 `cf::is_cf_challenge` 的响应一律走对应目标桶的挑战型
     /// 429 冷却并返回 `DiscourseError::RateLimited`，绝不返回 `CfChallenge` 触发自动过盾；
     /// 自动过盾仅保留给 403/503 等门禁型挑战。
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn classify_response_challenge_or_rate_limit(
         &self,
@@ -4577,6 +6559,30 @@ impl DiscourseClient {
         meta: &ResponseMeta,
         body: &str,
         permit: Option<&SchedulerPermit>,
+    ) -> Option<DiscourseError> {
+        self.classify_response_challenge_or_rate_limit_in_epoch(
+            method,
+            request_url,
+            final_url,
+            status,
+            meta,
+            body,
+            permit,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn classify_response_challenge_or_rate_limit_in_epoch(
+        &self,
+        method: &Method,
+        request_url: &str,
+        final_url: &str,
+        status: u16,
+        meta: &ResponseMeta,
+        body: &str,
+        permit: Option<&SchedulerPermit>,
+        reset_epoch: Option<u64>,
     ) -> Option<DiscourseError> {
         let effective_url = if final_url.trim().is_empty() {
             request_url
@@ -4600,11 +6606,18 @@ impl DiscourseClient {
 
         if is_cf {
             if status == 429 {
-                let wait = self
-                    .inner
-                    .scheduler
-                    .report_cf_rate_challenge_for_scope(&scope, meta.retry_after);
-                let wait_secs = ceil_duration_secs(wait);
+                let wait_opt = match reset_epoch {
+                    Some(epoch) => self
+                        .inner
+                        .scheduler
+                        .report_cf_rate_challenge_for_scope_in_epoch(&scope, meta.retry_after, epoch),
+                    None => Some(
+                        self.inner
+                            .scheduler
+                            .report_cf_rate_challenge_for_scope(&scope, meta.retry_after),
+                    ),
+                };
+                let retry_after_secs = wait_opt.map(ceil_duration_secs).or(meta.retry_after);
                 warn!(
                     method = %method,
                     url = %safe_url,
@@ -4612,7 +6625,7 @@ impl DiscourseClient {
                     route_template = %route_template,
                     scope = %scope.label(),
                     cooldown_source = "cf_challenge_429",
-                    wait_secs,
+                    wait_secs = ?retry_after_secs,
                     ?permit_wait_ms,
                     ?granted_at_unix_ms,
                     cf_mitigated = ?meta.cf_mitigated,
@@ -4620,12 +6633,11 @@ impl DiscourseClient {
                     retry_after = ?meta.retry_after,
                     cf_ray = ?meta.cf_ray,
                     server = ?meta.server,
-                    body_preview = %preview,
+                    body_len = body.len(),
+                    body_summary = %preview,
                     "请求命中 Cloudflare 429 速率质询，进入目标作用域冷却"
                 );
-                return Some(DiscourseError::RateLimited {
-                    retry_after_secs: Some(wait_secs),
-                });
+                return Some(DiscourseError::RateLimited { retry_after_secs });
             }
 
             warn!(
@@ -4643,7 +6655,8 @@ impl DiscourseClient {
                 retry_after = ?meta.retry_after,
                 cf_ray = ?meta.cf_ray,
                 server = ?meta.server,
-                body_preview = %preview,
+                body_len = body.len(),
+                body_summary = %preview,
                 "请求命中 Cloudflare 门禁挑战"
             );
             return Some(DiscourseError::CfChallenge {
@@ -4653,11 +6666,18 @@ impl DiscourseClient {
         }
 
         if status == 429 {
-            let wait = self
-                .inner
-                .scheduler
-                .report_rate_limited_for_scope(&scope, meta.retry_after);
-            let wait_secs = ceil_duration_secs(wait);
+            let wait_opt = match reset_epoch {
+                Some(epoch) => self
+                    .inner
+                    .scheduler
+                    .report_rate_limited_for_scope_in_epoch(&scope, meta.retry_after, epoch),
+                None => Some(
+                    self.inner
+                        .scheduler
+                        .report_rate_limited_for_scope(&scope, meta.retry_after),
+                ),
+            };
+            let retry_after_secs = wait_opt.map(ceil_duration_secs).or(meta.retry_after);
             let cooldown_source = if meta.retry_after.is_some() {
                 "http_429_retry_after"
             } else {
@@ -4670,7 +6690,7 @@ impl DiscourseClient {
                 route_template = %route_template,
                 scope = %scope.label(),
                 cooldown_source,
-                wait_secs,
+                wait_secs = ?retry_after_secs,
                 ?permit_wait_ms,
                 ?granted_at_unix_ms,
                 cf_mitigated = ?meta.cf_mitigated,
@@ -4678,12 +6698,11 @@ impl DiscourseClient {
                 retry_after = ?meta.retry_after,
                 cf_ray = ?meta.cf_ray,
                 server = ?meta.server,
-                body_preview = %preview,
+                body_len = body.len(),
+                body_summary = %preview,
                 "接口触发 429 速率限制，进入目标作用域冷却"
             );
-            return Some(DiscourseError::RateLimited {
-                retry_after_secs: Some(wait_secs),
-            });
+            return Some(DiscourseError::RateLimited { retry_after_secs });
         }
 
         None
@@ -4711,6 +6730,286 @@ impl DiscourseClient {
     pub fn clear_eco_cookies_for_service(&self, kind: crate::tier3_services::EcoServiceKind) {
         self.cookie_store()
             .remove_eco_cookies_for_slot(kind.cookie_slot_key());
+    }
+
+    /// 获取当前生态三槽（`[Connect, Credit, Cdk]`）的撤销代次快照。
+    pub fn eco_service_revocation_gens(&self) -> [u64; 3] {
+        if let Ok(_guard) = self.inner.session_mutation_lock.lock() {
+            return self.snapshot_eco_gens_locked();
+        }
+        self.snapshot_eco_gens_locked()
+    }
+
+    /// 撤销单个生态槽位：在 `session_mutation_lock` 锁域内递增对应代次并清除共享主仓该槽 Cookie。
+    pub fn revoke_eco_service(&self, slot_key: &str) -> u64 {
+        let Ok(_guard) = self.inner.session_mutation_lock.lock() else {
+            return 0;
+        };
+        let next = if let Some(idx) = eco_slot_index(slot_key) {
+            self.inner.eco_service_revocation_gen[idx]
+                .fetch_add(1, Ordering::SeqCst)
+                .wrapping_add(1)
+        } else {
+            0
+        };
+        self.inner.cookie_store.remove_eco_slot(slot_key);
+        next
+    }
+
+    /// 同时撤销全部生态槽位并从共享主仓清除全部生态子域与 `.linux.do` 官方精确生态 Cookie。
+    pub fn revoke_all_eco_services(&self) -> [u64; 3] {
+        let Ok(_guard) = self.inner.session_mutation_lock.lock() else {
+            return self.snapshot_eco_gens_locked();
+        };
+        let mut next = [0u64; 3];
+        for (i, slot) in self.inner.eco_service_revocation_gen.iter().enumerate() {
+            next[i] = slot.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        }
+        self.inner.cookie_store.remove_all_eco_cookies();
+        next
+    }
+
+    /// 主仓唯一生态条件提交原语：在 `session_mutation_lock` 原子核验 `origin`、`session_epoch` 与关联槽 `eco_service_revocation_gen`；
+    /// 严禁提交主站核心 Cookie（`_t` / `_forum_session` / `_bypass_cache`）与父域 `.linux.do` 的 `cf_clearance`。
+    pub fn commit_eco_cookies_if_valid(
+        &self,
+        expected_origin: &str,
+        expected_session_epoch: u64,
+        expected_eco_gen: [u64; 3],
+        allowed_slots: &[&str],
+        cookies: &[StoredCookie],
+    ) -> EcoCommitResult {
+        let Ok(_guard) = self.inner.session_mutation_lock.lock() else {
+            return EcoCommitResult::StaleRejected;
+        };
+        let cur_origin = self.scheduler_main_base_url();
+        if !cur_origin
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case(expected_origin.trim().trim_end_matches('/'))
+        {
+            return EcoCommitResult::StaleRejected;
+        }
+        if self.inner.active_session_epoch.load(Ordering::SeqCst) != expected_session_epoch {
+            return EcoCommitResult::StaleRejected;
+        }
+        for slot in allowed_slots {
+            if let Some(idx) = eco_slot_index(slot)
+                && self.inner.eco_service_revocation_gen[idx].load(Ordering::SeqCst)
+                    != expected_eco_gen[idx]
+            {
+                return EcoCommitResult::StaleRejected;
+            }
+        }
+
+        let filtered: Vec<StoredCookie> = cookies
+            .iter()
+            .filter(|c| {
+                if c.value.trim().is_empty() {
+                    return false;
+                }
+                let name_trimmed = c.name.trim();
+                if is_core_auth_cookie_name(name_trimmed)
+                    || name_trimmed.eq_ignore_ascii_case("_bypass_cache")
+                {
+                    return false;
+                }
+                let domain_clean = c
+                    .domain
+                    .trim()
+                    .trim_start_matches('.')
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
+                if domain_clean == "linux.do" && name_trimmed.eq_ignore_ascii_case("cf_clearance") {
+                    return false;
+                }
+                eco_slot_key_for_cookie(&c.name, &c.domain)
+                    .is_some_and(|slot| allowed_slots.contains(&slot))
+            })
+            .cloned()
+            .collect();
+
+        if filtered.is_empty() {
+            return EcoCommitResult::FilteredEmpty;
+        }
+        self.inner.cookie_store.upsert_many(&filtered);
+        EcoCommitResult::Committed
+    }
+
+    pub(crate) fn build_readonly_client(
+        &self,
+        timeout_secs: u64,
+    ) -> Result<Client, DiscourseError> {
+        self.build_readonly_client_with_profile(timeout_secs, None)
+    }
+
+    pub(crate) fn build_readonly_client_with_profile(
+        &self,
+        timeout_secs: u64,
+        profile_override: Option<Profile>,
+    ) -> Result<Client, DiscourseError> {
+        let profile = profile_override.unwrap_or_else(|| {
+            self.inner
+                .active_profile
+                .read()
+                .map(|p| *p)
+                .unwrap_or(Profile::Edge148)
+        });
+        let proxy_guard = self.inner.proxy_url.read().ok();
+        let proxy_url = proxy_guard.as_deref().and_then(|o| o.as_deref());
+        build_single_client(timeout_secs, proxy_url, profile)
+    }
+
+    /// 生态接口专用：零 `cookie_provider` + `redirect::Policy::none()` 手工附带只读 `Cookie` 发单发请求，
+    /// 响应头中的 `Set-Cookie` 仅显式解析返回给调用方，绝不自动跟随重定向或隐式写入共享仓。
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn send_eco_single_shot_readonly(
+        &self,
+        method: Method,
+        url: &str,
+        readonly_cookies: Vec<StoredCookie>,
+        extra_headers: Option<HeaderMap>,
+        json_body: Option<&serde_json::Value>,
+        priority: RequestPriority,
+    ) -> Result<EcoSingleShotResponse, DiscourseError> {
+        self.send_eco_single_shot_readonly_with_identity(
+            method,
+            url,
+            readonly_cookies,
+            extra_headers,
+            json_body,
+            None,
+            priority,
+        )
+        .await
+    }
+
+    /// 与 `send_eco_single_shot_readonly` 契约一致，额外支持按生态过盾现场身份覆写 `User-Agent` / `Accept-Language` / TLS 指纹。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn send_eco_single_shot_readonly_with_identity(
+        &self,
+        method: Method,
+        url: &str,
+        readonly_cookies: Vec<StoredCookie>,
+        extra_headers: Option<HeaderMap>,
+        json_body: Option<&serde_json::Value>,
+        identity_override: Option<&EcoBrowserIdentityOverride>,
+        priority: RequestPriority,
+    ) -> Result<EcoSingleShotResponse, DiscourseError> {
+        if !is_allowed_secure_or_loopback_origin(url) {
+            return Err(DiscourseError::Parse(format!(
+                "生态请求拒绝非安全协议地址: {}",
+                sanitize_url_for_log(url)
+            )));
+        }
+        let req_uri: Uri = url
+            .parse()
+            .map_err(|e| DiscourseError::Parse(format!("生态请求 URI 无效: {e}")))?;
+        let permit = self.acquire_scheduler_permit_for_url(url, priority).await?;
+        let reset_epoch = self.inner.scheduler.reset_epoch();
+        let now_unix = self.cookie_store().current_unix_secs();
+        let has_cf_clearance_sent = readonly_cookies.iter().any(|c| {
+            c.name.trim().eq_ignore_ascii_case("cf_clearance")
+                && crate::cookie_store::cookie_matches_uri(c, &req_uri, now_unix)
+        });
+        let ro_store = ReadOnlyCookieStore::from_cookies(readonly_cookies);
+        let (default_ua, default_lang) = self.current_ua_and_lang_for_tier3();
+        let (ua, lang, profile_override) = match identity_override {
+            Some(ov) if !ov.user_agent.trim().is_empty() => {
+                let effective_ua = ov.user_agent.trim().to_string();
+                let profile = resolve_browser_emulation(&effective_ua);
+                let effective_lang = ov
+                    .accept_language
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or(default_lang);
+                (effective_ua, effective_lang, Some(profile))
+            }
+            _ => (default_ua, default_lang, None),
+        };
+        let client = self.build_readonly_client_with_profile(20, profile_override)?;
+        let is_xhr = extra_headers
+            .as_ref()
+            .is_some_and(|h| h.contains_key("x-requested-with"))
+            || json_body.is_some();
+        let default_prio = if is_xhr { Some("u=1, i") } else { None };
+
+        let mut builder =
+            apply_browser_identity_headers(client.request(method.clone(), url), &ua, &lang, default_prio);
+        if let Some(headers) = extra_headers {
+            builder = builder.headers(headers);
+        }
+        if let Some(body) = json_body {
+            builder = builder.json(body);
+        }
+
+        let cookie_mode = CookieInjectionMode::ReadOnly(ro_store);
+        let (resp, final_resp_uri, _seq, _send_ev, _set_ev, host_slot) = self
+            .send_builder_controlled_with_cookie_mode(
+                builder,
+                url,
+                &cookie_mode,
+                false,
+                false,
+                None,
+            )
+            .await?;
+        let final_url = final_resp_uri.to_string();
+        let status = resp.status().as_u16();
+        let location = resp
+            .headers()
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let meta = extract_response_meta(&resp);
+        let set_cookies: Vec<RecordedCookieMutation> = resp
+            .headers()
+            .get_all(SET_COOKIE)
+            .iter()
+            .filter_map(|hv| parse_set_cookie_header_for_uri(hv, &req_uri))
+            .collect();
+        let body = resp.text().await.map_err(map_wreq_body_error)?;
+        drop(host_slot);
+
+        if !(300..400).contains(&status)
+            && let Some(err) = self.classify_response_challenge_or_rate_limit_in_epoch(
+                &method,
+                url,
+                &final_url,
+                status,
+                &meta,
+                &body,
+                Some(&permit),
+                Some(reset_epoch),
+            )
+        {
+            return Err(err);
+        }
+
+        let safe_url = sanitize_url_for_log(&final_url);
+        let final_host = extract_url_host(&final_url).unwrap_or("");
+        let route_template = extract_route_template(&final_url);
+        let final_scope = self.scope_for_url(&final_url);
+        debug!(
+            method = %method,
+            url = %safe_url,
+            final_host,
+            route_template = %route_template,
+            scope = %final_scope.label(),
+            status,
+            has_cf_clearance_sent,
+            "只读生态单发请求完成"
+        );
+
+        Ok(EcoSingleShotResponse {
+            status,
+            final_url,
+            location,
+            body,
+            set_cookies,
+        })
     }
 
     /// 增量合并一组 Cookie（如内置浏览器或生态 OAuth 授权产生的子站会话）而不重置主站 Cookie。
@@ -4746,10 +7045,13 @@ impl DiscourseClient {
         self.inner.scheduler.acquire_for_scope(scope, priority).await
     }
 
+    pub(crate) fn scheduler_reset_epoch(&self) -> u64 {
+        self.inner.scheduler.reset_epoch()
+    }
+
     pub(crate) fn build_external_client_for_tier3(
         &self,
         timeout_secs: u64,
-        with_cookies: bool,
     ) -> Result<Client, DiscourseError> {
         let profile = self
             .inner
@@ -4760,15 +7062,9 @@ impl DiscourseClient {
         let mut builder = Client::builder()
             .emulation(build_emulation_for_profile(profile))
             .orig_headers(build_chromium_orig_headers())
-            .redirect(wreq::redirect::Policy::limited(10))
+            .redirect(wreq::redirect::Policy::none())
             .timeout(Duration::from_secs(timeout_secs))
             .connect_timeout(Duration::from_secs(15));
-        if with_cookies {
-            let routing_store: Arc<dyn wreq::cookie::CookieStore> = Arc::new(RoutingCookieStore {
-                default_store: Arc::clone(self.cookie_store()),
-            });
-            builder = builder.cookie_provider(routing_store);
-        }
         if let Ok(guard) = self.inner.proxy_url.read()
             && let Some(raw) = guard.as_deref()
         {
@@ -4784,6 +7080,20 @@ impl DiscourseClient {
             .map_err(|e| DiscourseError::Network(format!("构建扩展 HTTP 客户端失败: {e}")))
     }
 
+    pub(crate) fn send_builder_uri_cookie_mode(
+        &self,
+        raw_url: &str,
+    ) -> (CookieInjectionMode, bool, bool) {
+        let main_origin = self.base_url();
+        if is_strict_main_origin_for_auth(raw_url, &main_origin) {
+            (CookieInjectionMode::SharedStore, true, false)
+        } else if is_allowed_eco_origin_url(raw_url) {
+            (CookieInjectionMode::SharedStore, false, true)
+        } else {
+            (CookieInjectionMode::None, false, false)
+        }
+    }
+
     /// 以不自动重定向客户端发送请求，用于精确追踪 SSO/OAuth 跳转与提取 `Location`。
     pub(crate) async fn send_no_redirect_for_tier3(
         &self,
@@ -4792,6 +7102,12 @@ impl DiscourseClient {
         extra_headers: Option<HeaderMap>,
         json_body: Option<&serde_json::Value>,
     ) -> Result<(u16, Option<String>, String), DiscourseError> {
+        if !is_allowed_secure_or_loopback_origin(raw_url) {
+            return Err(DiscourseError::Parse(format!(
+                "拒绝向非安全协议地址发送跳转请求: {}",
+                sanitize_url_for_log(raw_url)
+            )));
+        }
         let client = self.http_no_redirect();
         let (ua, lang) = self.current_ua_and_lang_for_tier3();
         let is_xhr = extra_headers
@@ -4882,14 +7198,23 @@ impl DiscourseClient {
         if let Some(body) = json_body {
             builder = builder.json(body);
         }
+        let reset_epoch = self.inner.scheduler.reset_epoch();
         let permit = self
             .acquire_scheduler_permit_for_url(raw_url, RequestPriority::Normal)
             .await?;
-        let resp = self
-            .send_builder_with_cookie_scope(builder)
-            .await
-            .map_err(map_wreq_send_error)?;
-        let final_url = resp.uri().to_string();
+        let (cookie_mode, allow_main_write, allow_eco_write) =
+            self.send_builder_uri_cookie_mode(raw_url);
+        let (resp, final_resp_uri, _seq, _send_ev, _set_ev, host_slot) = self
+            .send_builder_controlled_with_cookie_mode(
+                builder,
+                raw_url,
+                &cookie_mode,
+                allow_main_write,
+                allow_eco_write,
+                None,
+            )
+            .await?;
+        let final_url = final_resp_uri.to_string();
         let status = resp.status().as_u16();
         let location = resp
             .headers()
@@ -4901,9 +7226,10 @@ impl DiscourseClient {
             .text()
             .await
             .map_err(map_wreq_body_error)?;
+        drop(host_slot);
 
         if !(300..400).contains(&status)
-            && let Some(err) = self.classify_response_challenge_or_rate_limit(
+            && let Some(err) = self.classify_response_challenge_or_rate_limit_in_epoch(
                 &method,
                 raw_url,
                 &final_url,
@@ -4911,6 +7237,7 @@ impl DiscourseClient {
                 &meta,
                 &text,
                 Some(&permit),
+                Some(reset_epoch),
             )
         {
             return Err(err);
@@ -5004,28 +7331,6 @@ impl DiscourseClient {
             sanitize_url_for_log(&curr)
         )))
     }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn classify_tier3_response(
-        &self,
-        method: &Method,
-        raw_url: &str,
-        final_url: &str,
-        status: u16,
-        meta: &ResponseMeta,
-        text: &str,
-        permit: Option<&SchedulerPermit>,
-    ) -> Option<DiscourseError> {
-        self.classify_response_challenge_or_rate_limit(
-            method,
-            raw_url,
-            final_url,
-            status,
-            meta,
-            text,
-            permit,
-        )
-    }
 }
 
 struct PinnedWriteScope<'a> {
@@ -5067,9 +7372,28 @@ fn commit_write_scope_mutations_to_main(
     if !write_sync_matches_inner_locked(inner, &gen_guard, sync_ctx) {
         return;
     }
+    let filtered: Vec<SequencedCookieMutation> = mutations
+        .iter()
+        .filter(|item| {
+            let slot_opt = match &item.mutation {
+                RecordedCookieMutation::Set(c) => eco_slot_key_for_cookie(&c.name, &c.domain),
+                RecordedCookieMutation::Remove { name, domain, .. } => {
+                    eco_slot_key_for_cookie(name, domain)
+                }
+            };
+            match slot_opt.and_then(eco_slot_index) {
+                Some(idx) => {
+                    inner.eco_service_revocation_gen[idx].load(Ordering::SeqCst)
+                        == sync_ctx.expected_eco_gen[idx]
+                }
+                None => true,
+            }
+        })
+        .cloned()
+        .collect();
     inner
         .cookie_store
-        .apply_sequenced_mutations_if_newer(mutations);
+        .apply_sequenced_mutations_if_newer(&filtered);
 }
 
 fn is_write_method(method: &Method) -> bool {
@@ -5130,6 +7454,20 @@ fn parse_create_post_outcome_checked(
         .map_err(|err_msg| classify_write_parse_error(status, text, err_msg))
 }
 
+fn is_allowed_secure_or_loopback_origin(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    match parsed.scheme() {
+        "https" => parsed.host_str().is_some_and(|h| !h.trim().is_empty()),
+        "http" => parsed.host_str().is_some_and(|h| {
+            let clean = h.trim().trim_matches(['[', ']']);
+            clean.eq_ignore_ascii_case("localhost") || clean == "127.0.0.1" || clean == "::1"
+        }),
+        _ => false,
+    }
+}
+
 fn normalize_cdn_base(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -5142,6 +7480,9 @@ fn normalize_cdn_base(raw: &str) -> Option<String> {
     } else {
         format!("https://{trimmed}")
     };
+    if !is_allowed_secure_or_loopback_origin(&with_scheme) {
+        return None;
+    }
     let parsed = Url::parse(&with_scheme).ok()?;
     let host = parsed.host_str()?.trim();
     if host.is_empty() {
@@ -5150,16 +7491,93 @@ fn normalize_cdn_base(raw: &str) -> Option<String> {
     Some(with_scheme.trim_end_matches('/').to_string())
 }
 
-fn is_exact_main_host(url: &str, base_url: &str) -> bool {
-    Url::parse(url)
+enum SendOnceCoreErr {
+    CsrfBindingStaleBeforeSend,
+    Other(DiscourseError),
+}
+
+impl SendOnceCoreErr {
+    fn into_discourse_error(self) -> DiscourseError {
+        match self {
+            Self::CsrfBindingStaleBeforeSend => DiscourseError::Parse(
+                "写前 CSRF 绑定未就绪或已被并发 _forum_session 轮换失效".to_string(),
+            ),
+            Self::Other(e) => e,
+        }
+    }
+}
+
+/// 严格判断目标 URL 与主站 Origin 是否同协议、同 Host、同端口（防跨端口或跨子域 Cookie/CSRF 误注入与落仓）。
+pub fn is_strict_main_origin_for_auth(target: &str, main_origin: &str) -> bool {
+    let Ok(target_url) = Url::parse(target.trim()) else {
+        return false;
+    };
+    let Ok(main_url) = Url::parse(main_origin.trim()) else {
+        return false;
+    };
+    let Some(t_host) = target_url.host_str() else {
+        return false;
+    };
+    let Some(m_host) = main_url.host_str() else {
+        return false;
+    };
+    target_url.scheme().eq_ignore_ascii_case(main_url.scheme())
+        && canonical_host_for_deny_and_scope(t_host) == canonical_host_for_deny_and_scope(m_host)
+        && target_url.port_or_known_default() == main_url.port_or_known_default()
+}
+
+fn is_loopback_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    matches!(
+        canonical_host_for_deny_and_scope(host).as_str(),
+        "localhost" | "127.0.0.1" | "::1"
+    )
+}
+
+fn is_secure_media_path(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.contains("/uploads/secure-uploads/")
+        || lower.contains("/secure-media-uploads/")
+        || lower.contains("/secure-uploads/")
+}
+
+fn is_message_bus_poll_url(raw: &str) -> bool {
+    Url::parse(raw.trim()).ok().is_some_and(|u| {
+        let p = u.path();
+        p.contains("/message-bus/") && p.ends_with("/poll")
+    })
+}
+
+fn url_path_ends_with(raw: &str, suffix: &str) -> bool {
+    Url::parse(raw.trim())
         .ok()
-        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
-        .zip(
-            Url::parse(base_url)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_ascii_lowercase)),
-        )
-        .is_some_and(|(a, b)| a == b)
+        .is_some_and(|u| u.path().ends_with(suffix))
+}
+
+fn is_allowed_eco_origin_url(raw: &str) -> bool {
+    let Ok(u) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    let Some(host) = u.host_str() else {
+        return false;
+    };
+    let canon = canonical_host_for_deny_and_scope(host);
+    if matches!(
+        canon.as_str(),
+        "connect.linux.do" | "credit.linux.do" | "cdk.linux.do"
+    ) {
+        return u.scheme().eq_ignore_ascii_case("https");
+    }
+    matches!(canon.as_str(), "localhost" | "127.0.0.1" | "::1")
+}
+
+fn is_exact_main_host(url: &str, base_url: &str) -> bool {
+    is_strict_main_origin_for_auth(url, base_url)
 }
 
 fn is_site_or_configured_cdn(url: &str, base_url: &str, cdn: &MediaCdnConfig) -> bool {
@@ -5553,8 +7971,22 @@ pub(crate) fn extract_route_template(raw_url: &str) -> String {
 }
 
 pub(crate) fn summarize_body_for_log(body: &str) -> String {
-    let normalized: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
-    normalized.chars().take(120).collect()
+    let upper = body.to_ascii_uppercase();
+    if upper.contains("BAD CSRF") {
+        return "BAD CSRF".to_string();
+    }
+    let trimmed = body.trim_start();
+    if trimmed.is_empty() {
+        return "[redacted empty body]".to_string();
+    }
+    let kind = if trimmed.starts_with('<') {
+        "html"
+    } else if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        "json"
+    } else {
+        "text"
+    };
+    format!("[redacted {kind} body, len={}]", body.len())
 }
 
 /// 解析 RFC 9110 HTTP-date（IMF-fixdate / RFC 2822、RFC 850 及常见 Cookie 连字符变体、asctime）。
@@ -6039,7 +8471,7 @@ mod tests {
         assert_eq!(client.export_eco_cookies().len(), 1);
 
         // 同源刷新主会话 Cookie 时，不能把内存里的生态子站授权 Cookie 抹掉
-        client.apply_session(&PersistedSession {
+        client.apply_session_with_test_csrf(&PersistedSession {
             site_origin: "https://linux.do".to_string(),
             username: Some("tester".to_string()),
             user_agent: DEFAULT_USER_AGENT.to_string(),
@@ -6054,6 +8486,7 @@ mod tests {
                 http_only: true,
                 expires_at_unix: None,
             }],
+            ..Default::default()
         });
         assert!(client.has_auth_token());
         assert!(client.has_eco_cookies(crate::tier3_services::EcoServiceKind::Ldc));
@@ -6197,7 +8630,7 @@ mod tests {
                 max_per_window: 10,
                 window_seconds: 2,
             });
-            client.apply_session(&PersistedSession {
+            client.apply_session_with_test_csrf(&PersistedSession {
                 site_origin: base.clone(),
                 username: Some("alice".to_string()),
                 user_agent: DEFAULT_USER_AGENT.to_string(),
@@ -6212,6 +8645,7 @@ mod tests {
                     http_only: true,
                     expires_at_unix: None,
                 }],
+                ..Default::default()
             });
 
             // 1. 先排队后收到 429：首请求占并发=1，Normal(徽章) 与 Low(频道) 排队后必须被清退不漏发
@@ -6291,7 +8725,10 @@ mod tests {
             //    (a) 持有 cf_clearance 时非 CF 挑战媒体 429 不得误计为挑战型冷却
             client.inner.scheduler.reset_rate_limit_state();
             let media_url = format!("{base}/user_avatar/plain.png");
-            let (m_status, _, _) = client.fetch_raw_resource(&media_url).await.unwrap();
+            let (m_status, _, _) = client
+                .fetch_raw_resource_readonly_cookies(&media_url)
+                .await
+                .unwrap();
             assert_eq!(m_status, 429);
             assert!(client.is_cf_or_rate_limited());
             assert_eq!(client.cf_rate_challenge_remaining(), Duration::ZERO);
@@ -6299,7 +8736,10 @@ mod tests {
             //    (b) 带 CF 挑战正文片段的媒体 429 精确走挑战型冷却
             client.inner.scheduler.reset_rate_limit_state();
             let media_cf_url = format!("{base}/user_avatar/cf.png");
-            let (m_cf_status, _, _) = client.fetch_raw_resource(&media_cf_url).await.unwrap();
+            let (m_cf_status, _, _) = client
+                .fetch_raw_resource_readonly_cookies(&media_cf_url)
+                .await
+                .unwrap();
             assert_eq!(m_cf_status, 429);
             assert!(client.cf_rate_challenge_remaining() > Duration::from_secs(60));
 
@@ -6430,13 +8870,14 @@ mod tests {
             drop(unused_listener);
 
             let closed_client = DiscourseClient::new(format!("http://127.0.0.1:{closed_port}")).unwrap();
-            closed_client.apply_session(&PersistedSession {
+            closed_client.apply_session_with_test_csrf(&PersistedSession {
                 site_origin: format!("http://127.0.0.1:{closed_port}"),
                 username: Some("alice".to_string()),
                 user_agent: DEFAULT_USER_AGENT.to_string(),
                 csrf_token: Some("csrf-ok".to_string()),
                 accept_language: None,
                 cookies: vec![],
+                ..Default::default()
             });
             let pre_send_err = closed_client
                 .create_reply(1, "hello", None, None)
@@ -6619,13 +9060,14 @@ mod tests {
 
             let base = format!("http://127.0.0.1:{port}");
             let client = DiscourseClient::new(&base).unwrap();
-            client.apply_session(&PersistedSession {
+            client.apply_session_with_test_csrf(&PersistedSession {
                 site_origin: base.clone(),
                 username: Some("alice".to_string()),
                 user_agent: DEFAULT_USER_AGENT.to_string(),
                 csrf_token: Some("csrf-ok".to_string()),
                 accept_language: None,
                 cookies: vec![],
+                ..Default::default()
             });
 
             // 1. 明确业务拒绝（422 与 200 success=false）：is_write_outcome_uncertain == false
@@ -6677,6 +9119,7 @@ mod tests {
                 csrf_token: None,
                 accept_language: None,
                 cookies: vec![],
+                ..Default::default()
             });
             let before_preflight = hits.load(std::sync::atomic::Ordering::SeqCst);
             let preflight_500 = no_csrf_client
@@ -6886,7 +9329,7 @@ mod tests {
             let site_b = format!("http://localhost:{port_b}");
 
             let client = DiscourseClient::new(&site_a).unwrap();
-            client.apply_session(&PersistedSession {
+            client.apply_session_with_test_csrf(&PersistedSession {
                 site_origin: site_a.clone(),
                 username: Some("alice".to_string()),
                 user_agent: DEFAULT_USER_AGENT.to_string(),
@@ -6901,6 +9344,7 @@ mod tests {
                     http_only: true,
                     expires_at_unix: None,
                 }],
+                ..Default::default()
             });
 
             // 固定快照：共享同一 HTTP 池，但切站不漂移且保留站点 A 凭据
@@ -6909,7 +9353,7 @@ mod tests {
             assert_eq!(pinned.current_origin(), site_a);
 
             client.switch_site_origin(&site_b);
-            client.apply_session(&PersistedSession {
+            client.apply_session_with_test_csrf(&PersistedSession {
                 site_origin: site_b.clone(),
                 username: Some("bob".to_string()),
                 user_agent: DEFAULT_USER_AGENT.to_string(),
@@ -6924,6 +9368,7 @@ mod tests {
                     http_only: true,
                     expires_at_unix: None,
                 }],
+                ..Default::default()
             });
 
             assert_eq!(client.current_origin(), site_b);
@@ -7132,7 +9577,7 @@ mod tests {
             let site_b = format!("http://localhost:{port_b}");
 
             let client = DiscourseClient::new(&site_a).unwrap();
-            client.apply_session(&PersistedSession {
+            client.apply_session_with_test_csrf(&PersistedSession {
                 site_origin: site_a.clone(),
                 username: Some("alice".to_string()),
                 user_agent: DEFAULT_USER_AGENT.to_string(),
@@ -7147,6 +9592,7 @@ mod tests {
                     http_only: true,
                     expires_at_unix: None,
                 }],
+                ..Default::default()
             });
 
             let snap_a = client.pinned_to_current_session();
@@ -7156,7 +9602,7 @@ mod tests {
 
             // 同站切号为 bob（新 Cookie + 新 CSRF + 新 UA）
             let ua_b = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
-            client.apply_session(&PersistedSession {
+            client.apply_session_with_test_csrf(&PersistedSession {
                 site_origin: site_a.clone(),
                 username: Some("bob".to_string()),
                 user_agent: ua_b.to_string(),
@@ -7171,11 +9617,12 @@ mod tests {
                     http_only: true,
                     expires_at_unix: None,
                 }],
+                ..Default::default()
             });
 
             // 跨站切到 site_b，再清空主客户端
             client.switch_site_origin(&site_b);
-            client.apply_session(&PersistedSession {
+            client.apply_session_with_test_csrf(&PersistedSession {
                 site_origin: site_b.clone(),
                 username: Some("carol".to_string()),
                 user_agent: ua_b.to_string(),
@@ -7190,6 +9637,7 @@ mod tests {
                     http_only: true,
                     expires_at_unix: None,
                 }],
+                ..Default::default()
             });
             let before_clear_auth_ver = client.auth_cookie_version();
             client.clear_session();
@@ -7202,6 +9650,7 @@ mod tests {
                 csrf_token: Some("csrf-evil".to_string()),
                 accept_language: Some("fr-FR".to_string()),
                 cookies: vec![],
+                ..Default::default()
             });
             snap_a.switch_site_origin(&site_b);
             snap_a.set_accept_language("fr-FR");
@@ -7343,6 +9792,7 @@ mod tests {
                     http_only: true,
                     expires_at_unix: None,
                 }],
+                ..Default::default()
             });
 
             let c_bg = shared_client.clone();
@@ -7354,7 +9804,7 @@ mod tests {
                 .unwrap();
 
             // 预检挂起期间抢先同站换号再切站
-            shared_client.apply_session(&PersistedSession {
+            shared_client.apply_session_with_test_csrf(&PersistedSession {
                 site_origin: site_race.clone(),
                 username: Some("bob".to_string()),
                 user_agent: DEFAULT_USER_AGENT.to_string(),
@@ -7369,9 +9819,10 @@ mod tests {
                     http_only: true,
                     expires_at_unix: None,
                 }],
+                ..Default::default()
             });
             shared_client.switch_site_origin(&site_other);
-            shared_client.apply_session(&PersistedSession {
+            shared_client.apply_session_with_test_csrf(&PersistedSession {
                 site_origin: site_other.clone(),
                 username: Some("bob".to_string()),
                 user_agent: DEFAULT_USER_AGENT.to_string(),
@@ -7386,6 +9837,7 @@ mod tests {
                     http_only: true,
                     expires_at_unix: None,
                 }],
+                ..Default::default()
             });
 
             let _ = csrf_go_tx.send(());
@@ -7444,6 +9896,7 @@ mod tests {
                     http_only: true,
                     expires_at_unix: None,
                 }],
+                ..Default::default()
             });
             let ver_before = renew_client.auth_cookie_version();
             renew_client.mark_notifications_read(Some(99)).await.unwrap();
@@ -7466,7 +9919,7 @@ mod tests {
 
     #[test]
     fn mock_http_prevents_write_scope_reverse_overwrite_of_cookie_and_csrf() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -7490,6 +9943,8 @@ mod tests {
             let h1_body_rx = Arc::new(tokio::sync::Mutex::new(Some(h1_body_rx)));
 
             let csrf_hits = Arc::new(AtomicUsize::new(0));
+            let csrf_phase = Arc::new(AtomicBool::new(false));
+            let csrf_phase_srv = Arc::clone(&csrf_phase);
 
             let srv = tokio::spawn(async move {
                 loop {
@@ -7503,6 +9958,7 @@ mod tests {
                     let h1_hdr_tx = Arc::clone(&h1_hdr_tx);
                     let h1_body_rx = Arc::clone(&h1_body_rx);
                     let csrf_hits = Arc::clone(&csrf_hits);
+                    let csrf_phase_c = Arc::clone(&csrf_phase_srv);
 
                     tokio::spawn(async move {
                         let mut buf = Vec::new();
@@ -7562,6 +10018,16 @@ mod tests {
                                 let _ = stream.write_all(raw.as_bytes()).await;
                             }
                         } else if req_line.starts_with("GET /session/csrf") {
+                            if !csrf_phase_c.load(Ordering::SeqCst) {
+                                let body = r#"{"csrf":"csrf-w2-preflight"}"#;
+                                let raw = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = stream.write_all(raw.as_bytes()).await;
+                                return;
+                            }
                             let idx = csrf_hits.fetch_add(1, Ordering::SeqCst);
                             match idx {
                                 0 => {
@@ -7632,7 +10098,7 @@ mod tests {
 
             let base = format!("http://127.0.0.1:{port}");
             let client = DiscourseClient::new(&base).unwrap();
-            client.apply_session(&PersistedSession {
+            client.apply_session_with_test_csrf(&PersistedSession {
                 site_origin: base.clone(),
                 username: Some("alice".to_string()),
                 user_agent: DEFAULT_USER_AGENT.to_string(),
@@ -7647,6 +10113,7 @@ mod tests {
                     http_only: true,
                     expires_at_unix: None,
                 }],
+                ..Default::default()
             });
 
             // 1. Cookie 逆序防护：W1 先收到响应头但卡在读取正文，W2 后发先至更新主存储后，W1 完成绝不覆写 W2
@@ -7706,6 +10173,7 @@ mod tests {
 
             // 2. CSRF 逆序防护：C1 先收到 /session/csrf 响应头（带 sess_c1_older）但正文迟到；
             // C2 后收头先完成提交 (sess_c2_newer, csrf-2-newer)；C1 晚完成不得盖掉 csrf-2-newer
+            csrf_phase.store(true, Ordering::SeqCst);
             let c_csrf1 = client.clone();
             let c1_task = tokio::spawn(async move { c_csrf1.refresh_csrf_token().await });
             tokio::time::timeout(Duration::from_secs(5), c1_hdr_rx)
@@ -7722,7 +10190,10 @@ mod tests {
             );
 
             let _ = c1_body_tx.send(());
-            let _ = c1_task.await.unwrap().unwrap();
+            assert!(
+                c1_task.await.unwrap().is_err(),
+                "慢完成的 C1 所绑定 _forum_session 已被更新响应覆盖，refresh_csrf_token 必须明确报错"
+            );
             assert_eq!(
                 client.export_session(&None).csrf_token.as_deref(),
                 Some("csrf-2-newer"),
@@ -7845,7 +10316,7 @@ mod tests {
             let client = DiscourseClient::new(&base).unwrap();
             // 先把主客户端序列水位推进到 > 20
             for idx in 1..=25_u32 {
-                client.apply_session(&PersistedSession {
+                client.apply_session_with_test_csrf(&PersistedSession {
                     site_origin: base.clone(),
                     username: Some("alice".to_string()),
                     user_agent: DEFAULT_USER_AGENT.to_string(),
@@ -7860,6 +10331,7 @@ mod tests {
                         http_only: true,
                         expires_at_unix: None,
                     }],
+                    ..Default::default()
                 });
             }
             let main_csrf_seq = client.inner.csrf_token.read().unwrap().seq;
@@ -8045,7 +10517,7 @@ mod tests {
             });
 
             let client = DiscourseClient::new(&base).unwrap();
-            client.apply_session(&PersistedSession {
+            client.apply_session_with_test_csrf(&PersistedSession {
                 site_origin: base.clone(),
                 username: Some("alice".to_string()),
                 user_agent: DEFAULT_USER_AGENT.to_string(),
@@ -8071,6 +10543,7 @@ mod tests {
                         expires_at_unix: None,
                     },
                 ],
+                ..Default::default()
             });
 
             // (a) 未切号期间：条件回写写客户端收到的新 _t / _forum_session 与刷新后 CSRF 必须同步回主客户端
@@ -8128,7 +10601,7 @@ mod tests {
                 .unwrap();
 
             // 在途期间主客户端同站切号为 bob
-            client.apply_session(&PersistedSession {
+            client.apply_session_with_test_csrf(&PersistedSession {
                 site_origin: base.clone(),
                 username: Some("bob".to_string()),
                 user_agent: DEFAULT_USER_AGENT.to_string(),
@@ -8154,6 +10627,7 @@ mod tests {
                         expires_at_unix: None,
                     },
                 ],
+                ..Default::default()
             });
             assert!(client.active_session_epoch() > epoch_a);
 
@@ -8313,7 +10787,7 @@ mod tests {
             });
 
             let client = DiscourseClient::new(&base).unwrap();
-            client.apply_session(&PersistedSession {
+            client.apply_session_with_test_csrf(&PersistedSession {
                 site_origin: base.clone(),
                 username: Some("alice".to_string()),
                 user_agent: DEFAULT_USER_AGENT.to_string(),
@@ -8328,6 +10802,7 @@ mod tests {
                     http_only: true,
                     expires_at_unix: None,
                 }],
+                ..Default::default()
             });
 
             let epoch = client.active_session_epoch();
@@ -8456,13 +10931,21 @@ mod tests {
                                 body
                             );
                             let _ = stream.write_all(raw.as_bytes()).await;
+                        } else if req_line.starts_with("GET /session/csrf") {
+                            let body = r#"{"csrf":"csrf-a-upload-rebound"}"#;
+                            let raw = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(raw.as_bytes()).await;
                         }
                     });
                 }
             });
 
             let client = DiscourseClient::new(&base).unwrap();
-            client.apply_session(&PersistedSession {
+            client.apply_session_with_test_csrf(&PersistedSession {
                 site_origin: base.clone(),
                 username: Some("alice".to_string()),
                 user_agent: DEFAULT_USER_AGENT.to_string(),
@@ -8488,6 +10971,7 @@ mod tests {
                         expires_at_unix: None,
                     },
                 ],
+                ..Default::default()
             });
 
             // (a) 未切号：经由 pinned_write_client_for_session 调用 upload_composer_bytes，轮换后的 _t / _forum_session 同步回主仓
@@ -8528,7 +11012,7 @@ mod tests {
                 .expect("在途上传应已到达服务端")
                 .unwrap();
 
-            client.apply_session(&PersistedSession {
+            client.apply_session_with_test_csrf(&PersistedSession {
                 site_origin: base.clone(),
                 username: Some("bob".to_string()),
                 user_agent: DEFAULT_USER_AGENT.to_string(),
@@ -8543,6 +11027,7 @@ mod tests {
                     http_only: true,
                     expires_at_unix: None,
                 }],
+                ..Default::default()
             });
 
             let _ = race_go_tx.send(());
@@ -8679,7 +11164,7 @@ mod tests {
             });
 
             let client = DiscourseClient::new(&base).unwrap();
-            client.apply_session(&PersistedSession {
+            client.apply_session_with_test_csrf(&PersistedSession {
                 site_origin: base.clone(),
                 username: Some("alice".to_string()),
                 user_agent: DEFAULT_USER_AGENT.to_string(),
@@ -8705,6 +11190,7 @@ mod tests {
                         expires_at_unix: None,
                     },
                 ],
+                ..Default::default()
             });
 
             let epoch_a = client.active_session_epoch();
@@ -8766,7 +11252,7 @@ mod tests {
                 .expect("在途冻结 GET 应已到达服务端")
                 .unwrap();
 
-            client.apply_session(&PersistedSession {
+            client.apply_session_with_test_csrf(&PersistedSession {
                 site_origin: base.clone(),
                 username: Some("bob".to_string()),
                 user_agent: DEFAULT_USER_AGENT.to_string(),
@@ -8792,6 +11278,7 @@ mod tests {
                         expires_at_unix: None,
                     },
                 ],
+                ..Default::default()
             });
 
             let _ = race_go_tx.send(());
@@ -8884,7 +11371,7 @@ mod tests {
             });
 
             let client = DiscourseClient::new(&base).unwrap();
-            client.apply_session(&PersistedSession {
+            client.apply_session_with_test_csrf(&PersistedSession {
                 site_origin: base.clone(),
                 username: Some("alice".to_string()),
                 user_agent: DEFAULT_USER_AGENT.to_string(),
@@ -8899,6 +11386,7 @@ mod tests {
                     http_only: true,
                     expires_at_unix: Some(1_000_000_000),
                 }],
+                ..Default::default()
             });
 
             let pinned = client.pinned_session_client_for_current_session();
@@ -8919,6 +11407,823 @@ mod tests {
             // 第 3 次：_t 实际换值 -> core_auth_cookie_version 递增
             let _ = pinned.fetch_user_profile("alice").await.unwrap();
             assert_eq!(client.core_auth_cookie_version(), core_0 + 1);
+
+            srv.abort();
+        });
+    }
+
+    #[test]
+    fn authoritative_cdn_clear_and_eco_revocation_commit_and_redaction_work() {
+        let client = DiscourseClient::new("https://linux.do").unwrap();
+
+        // 1. CDN 权威页允许清空，非权威更新保留既有 CDN
+        let epoch_0 = client.media_route_snapshot().route_epoch;
+        client.apply_preloaded_config(&PreloadedSiteConfig {
+            cdn_url: Some("https://cdn.ldstatic.com".to_string()),
+            s3_cdn_url: Some("https://cdn3.ldstatic.com".to_string()),
+            s3_base_url: Some("https://s3.linux.do".to_string()),
+            has_setup_meta: true,
+            ..Default::default()
+        });
+        let snap_1 = client.media_route_snapshot();
+        assert!(snap_1.route_epoch > epoch_0);
+        assert_eq!(snap_1.cdn_url.as_deref(), Some("https://cdn.ldstatic.com"));
+
+        // 非权威片段（has_setup_meta=false）缺少 CDN 字段不得清空已有 CDN
+        client.apply_preloaded_config(&PreloadedSiteConfig {
+            has_setup_meta: false,
+            ..Default::default()
+        });
+        assert_eq!(
+            client.media_route_snapshot().cdn_url.as_deref(),
+            Some("https://cdn.ldstatic.com")
+        );
+
+        // 权威整页（has_setup_meta=true）显式缺失 CDN 字段允许清空
+        client.apply_preloaded_config(&PreloadedSiteConfig {
+            has_setup_meta: true,
+            ..Default::default()
+        });
+        let snap_cleared = client.media_route_snapshot();
+        assert!(snap_cleared.cdn_url.is_none());
+        assert!(snap_cleared.route_epoch > snap_1.route_epoch);
+
+        // 2. HTTP 非 loopback long_polling_base_url 禁止降级；https://ping.ldstatic.com 与 127.0.0.1 允许
+        assert!(!is_allowed_secure_or_loopback_origin("http://ping.ldstatic.com"));
+        assert!(is_allowed_secure_or_loopback_origin("https://ping.ldstatic.com"));
+        assert!(is_allowed_secure_or_loopback_origin("http://127.0.0.1:8080"));
+        assert!(normalize_cdn_base("http://cdn.ldstatic.com").is_none());
+
+        // 3. 条件生态提交：绝不接受 _t / _bypass_cache / .linux.do cf_clearance，撤销代次立即拦截旧提交
+        let epoch = client.active_session_epoch();
+        let gens = client.eco_service_revocation_gens();
+        let evil_and_valid = vec![
+            StoredCookie {
+                name: "_t".to_string(),
+                value: "hijack_main_t".to_string(),
+                domain: ".linux.do".to_string(),
+                path: "/".to_string(),
+                secure: true,
+                http_only: true,
+                expires_at_unix: None,
+            },
+            StoredCookie {
+                name: "cf_clearance".to_string(),
+                value: "hijack_parent_cf".to_string(),
+                domain: ".linux.do".to_string(),
+                path: "/".to_string(),
+                secure: true,
+                http_only: false,
+                expires_at_unix: None,
+            },
+            StoredCookie {
+                name: "linux_do_credit_session_id".to_string(),
+                value: "ldc_valid_secret".to_string(),
+                domain: "credit.linux.do".to_string(),
+                path: "/".to_string(),
+                secure: true,
+                http_only: true,
+                expires_at_unix: None,
+            },
+        ];
+        assert_eq!(
+            client.commit_eco_cookies_if_valid(
+                "https://linux.do",
+                epoch,
+                gens,
+                &[ECO_CREDIT_SECRET_KEY],
+                &evil_and_valid,
+            ),
+            EcoCommitResult::Committed
+        );
+        let stored = client.cookie_store().export_all();
+        assert!(!stored.iter().any(|c| c.name == "_t"));
+        assert!(!stored.iter().any(|c| c.name == "cf_clearance"));
+        assert!(stored
+            .iter()
+            .any(|c| c.name == "linux_do_credit_session_id" && c.value == "ldc_valid_secret"));
+
+        client.revoke_eco_service(ECO_CREDIT_SECRET_KEY);
+        assert_eq!(
+            client.commit_eco_cookies_if_valid(
+                "https://linux.do",
+                epoch,
+                gens,
+                &[ECO_CREDIT_SECRET_KEY],
+                &evil_and_valid,
+            ),
+            EcoCommitResult::StaleRejected
+        );
+
+        // 4. 响应体脱敏摘要（绝不漏出敏感 token，但保留 BAD CSRF 以不破坏 403 自动重放）
+        let secret_body = r#"{"secret":"sk-live-987654","token":"t_abc"}"#;
+        let summary = summarize_body_for_log(secret_body);
+        assert!(!summary.contains("sk-live-987654"));
+        assert!(!summary.contains("t_abc"));
+        assert!(summary.contains("[redacted json body"));
+        assert_eq!(summarize_body_for_log("BAD CSRF"), "BAD CSRF");
+    }
+
+    #[test]
+    fn real_http_redacts_tracing_logs_and_enforces_anonymous_media_and_readonly_eco_single_shot() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tracing::{
+            Metadata, Subscriber,
+            field::{Field, Visit},
+            span::{Attributes, Id, Record},
+        };
+
+        struct VecVisitor<'a>(&'a mut String);
+        impl Visit for VecVisitor<'_> {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                self.0.push_str(&format!(" {}={:?}", field.name(), value));
+            }
+            fn record_str(&mut self, field: &Field, value: &str) {
+                self.0.push_str(&format!(" {}={value}", field.name()));
+            }
+        }
+
+        struct CaptureSubscriber {
+            logs: Arc<Mutex<Vec<String>>>,
+            next_id: AtomicU64,
+        }
+        impl Subscriber for CaptureSubscriber {
+            fn enabled(&self, _: &Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(self.next_id.fetch_add(1, Ordering::Relaxed))
+            }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut line = event.metadata().name().to_string();
+                let mut visitor = VecVisitor(&mut line);
+                event.record(&mut visitor);
+                self.logs.lock().unwrap().push(line);
+            }
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+
+        let captured_logs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let subscriber = CaptureSubscriber {
+            logs: Arc::clone(&captured_logs),
+            next_id: AtomicU64::new(1),
+        };
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let base = format!("http://{addr}");
+
+            let media_saw_cookie = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let eco_follow_hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+            let media_saw_cookie_srv = Arc::clone(&media_saw_cookie);
+            let eco_follow_hit_srv = Arc::clone(&eco_follow_hit);
+
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let media_saw = Arc::clone(&media_saw_cookie_srv);
+                    let eco_hit = Arc::clone(&eco_follow_hit_srv);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let path = req_text
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let has_cookie = req_text
+                            .lines()
+                            .any(|l| l.to_ascii_lowercase().starts_with("cookie:"));
+
+                        let resp = if path.starts_with("/pub-redir") {
+                            if has_cookie {
+                                media_saw.store(true, Ordering::SeqCst);
+                            }
+                            "HTTP/1.1 302 Found\r\nLocation: /pub-img\r\nSet-Cookie: _t=evil_inject; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                        } else if path.starts_with("/pub-img") {
+                            if has_cookie {
+                                media_saw.store(true, Ordering::SeqCst);
+                            }
+                            "HTTP/1.1 200 OK\r\nSet-Cookie: _t=evil_inject_2; Path=/\r\nContent-Type: image/png\r\nContent-Length: 4\r\nConnection: close\r\n\r\nPNG!".to_string()
+                        } else if path.starts_with("/secret-err") {
+                            let body = r#"{"secret":"SECRET_BODY_TOKEN_NEVER_LOG"}"#;
+                            format!(
+                                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        } else if path.starts_with("/eco-302") {
+                            "HTTP/1.1 302 Found\r\nLocation: /eco-never-follow\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                        } else if path.starts_with("/eco-never-follow") {
+                            eco_hit.store(true, Ordering::SeqCst);
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string()
+                        } else if path.starts_with("/api/v1/oauth/user-info") {
+                            let body = r#"{"data":{"id":42,"username":"Alice","available_balance":"10.0"}}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nSet-Cookie: linux_do_credit_session_id=ldc_rot_v2; Path=/; HttpOnly\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        } else {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                        };
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let client = DiscourseClient::new(&base).unwrap();
+            client.apply_session(&PersistedSession {
+                site_origin: base.clone(),
+                username: Some("Alice".to_string()),
+                user_agent: DEFAULT_USER_AGENT.to_string(),
+                csrf_token: Some("csrf-init".to_string()),
+                accept_language: None,
+                cookies: vec![StoredCookie {
+                    name: "_t".to_string(),
+                    value: "main_secret_t".to_string(),
+                    domain: "127.0.0.1".to_string(),
+                    path: "/".to_string(),
+                    secure: false,
+                    http_only: true,
+                    expires_at_unix: None,
+                }],
+                ..Default::default()
+            });
+
+            // 1. 公共匿名媒体逐跳：零 Cookie 发送且零回写主仓
+            let (bytes, ct) = client
+                .fetch_public_anonymous_bytes_hop_by_hop(&format!("{base}/pub-redir"))
+                .await
+                .unwrap();
+            assert_eq!(bytes, b"PNG!");
+            assert_eq!(ct.as_deref(), Some("image/png"));
+            assert!(!media_saw_cookie.load(Ordering::SeqCst));
+            assert!(client
+                .cookie_store()
+                .export_all()
+                .iter()
+                .all(|c| c.value == "main_secret_t"));
+
+            // 2. 服务端 500 带敏感正文：错误文本与真实捕获的 tracing 日志中均绝不包含敏感串
+            let err_500 = client
+                .send_text_allow_statuses(
+                    Method::GET,
+                    &format!("{base}/secret-err"),
+                    None,
+                    None,
+                    &[],
+                )
+                .await
+                .unwrap_err();
+            assert!(!err_500.to_string().contains("SECRET_BODY_TOKEN_NEVER_LOG"));
+
+            // 3. 单发无重定向生态请求不跟随 302
+            let resp_302 = client
+                .send_eco_single_shot_readonly(
+                    Method::GET,
+                    &format!("{base}/eco-302"),
+                    Vec::new(),
+                    None,
+                    None,
+                    RequestPriority::Normal,
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp_302.status, 302);
+            assert!(!eco_follow_hit.load(Ordering::SeqCst));
+
+            // 4. 只读生态拉取返回显式 Set-Cookie 增量而不写入共享主仓
+            let ldc_res = client
+                .fetch_ldc_account_readonly_at_origin(&base, Vec::new(), RequestPriority::Normal)
+                .await
+                .unwrap();
+            assert_eq!(ldc_res.value.user_id, Some(42));
+            assert_eq!(ldc_res.set_cookies.len(), 1);
+            assert!(!client
+                .cookie_store()
+                .export_all()
+                .iter()
+                .any(|c| c.name == "linux_do_credit_session_id"));
+
+            srv.abort();
+        });
+
+        let all_logs = captured_logs.lock().unwrap().join("\n");
+        assert!(
+            !all_logs.contains("SECRET_BODY_TOKEN_NEVER_LOG"),
+            "真实 tracing 日志禁止泄漏响应敏感正文: {all_logs}"
+        );
+    }
+
+    #[test]
+    fn session_handoff_csrf_gate_redacted_debug_and_recovery_persist_gate_work() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let base = format!("http://127.0.0.1:{port}");
+            let csrf_counter = Arc::new(AtomicU64::new(0));
+            let csrf_counter_c = Arc::clone(&csrf_counter);
+            let saw_otp = Arc::new(AtomicBool::new(false));
+            let saw_otp_c = Arc::clone(&saw_otp);
+
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let cc = Arc::clone(&csrf_counter_c);
+                    let otp_flag = Arc::clone(&saw_otp_c);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let line = req.lines().next().unwrap_or("");
+                        let lower = req.to_ascii_lowercase();
+                        let raw = if line.starts_with("GET /session/csrf") {
+                            let idx = cc.fetch_add(1, Ordering::SeqCst) + 1;
+                            let body = format!(r#"{{"csrf":"csrf-srv-{idx}"}}"#);
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        } else if line.starts_with("POST /session/otp/") {
+                            otp_flag.store(true, Ordering::SeqCst);
+                            if lower.contains("x-csrf-token: csrf-srv-") {
+                                "HTTP/1.1 200 OK\r\nSet-Cookie: _t=otp_secret_t; Path=/; HttpOnly\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string()
+                            } else {
+                                "HTTP/1.1 403 Forbidden\r\nContent-Length: 8\r\nConnection: close\r\n\r\nBAD CSRF".to_string()
+                            }
+                        } else if line.starts_with("POST /notifications/mark-read")
+                            || line.starts_with("PUT /notifications/mark-read")
+                        {
+                            if lower.contains("x-csrf-token: csrf-srv-") {
+                                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string()
+                            } else {
+                                "HTTP/1.1 403 Forbidden\r\nContent-Length: 8\r\nConnection: close\r\n\r\nBAD CSRF".to_string()
+                            }
+                        } else {
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string()
+                        };
+                        let _ = stream.write_all(raw.as_bytes()).await;
+                    });
+                }
+            });
+
+            // 1. 生产 apply_session 忽略裸 csrf_token；extra_headers["x-csrf-token"] 旁路被硬拒
+            let src = DiscourseClient::new(&base).unwrap();
+            src.apply_session(&PersistedSession {
+                site_origin: base.clone(),
+                username: Some("alice".to_string()),
+                user_agent: DEFAULT_USER_AGENT.to_string(),
+                csrf_token: Some("raw-unverified-csrf-should-be-ignored".to_string()),
+                accept_language: None,
+                cookies: vec![
+                    StoredCookie {
+                        name: "_forum_session".to_string(),
+                        value: "sess_alpha".to_string(),
+                        domain: "127.0.0.1".to_string(),
+                        path: "/".to_string(),
+                        secure: false,
+                        http_only: true,
+                        expires_at_unix: Some(2_000_000_000),
+                    },
+                ],
+                ..Default::default()
+            });
+            assert!(src.read_csrf_token().is_none(), "生产 apply_session 必须忽略持久化中的裸 csrf_token");
+
+            let mut manual_csrf_headers = HeaderMap::new();
+            manual_csrf_headers.insert("x-csrf-token", HeaderValue::from_static("bypass-attempt"));
+            let bypass_err = src
+                .send_text_allow_statuses(
+                    Method::POST,
+                    &format!("{base}/notifications/mark-read"),
+                    Some(manual_csrf_headers),
+                    None,
+                    &[],
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(bypass_err, DiscourseError::Parse(_)));
+
+            // 2. redeem_otp 经过统一 CSRF 证明门并成功兑换 _t
+            src.set_test_clock_unix_for_test(Some(1_500_000_000));
+            src.redeem_otp("deadbeef12").await.unwrap();
+            assert!(saw_otp.load(Ordering::SeqCst));
+            assert!(src.has_auth_token_for_strict_main_origin());
+
+            // 3. 精确同源 + 双向大序号差交接，且全链路脱敏 Debug 不吐明文
+            let handoff = src.export_session_handoff(&None);
+            let dbg_handoff = format!("{handoff:?}");
+            assert!(!dbg_handoff.contains("csrf-srv-"));
+            assert!(!dbg_handoff.contains("otp_secret_t"));
+
+            // 跨端口同主机拒落 CSRF commit
+            let wrong_port_origin = format!("http://127.0.0.1:{}", port.saturating_add(1));
+            let wrong_dst = DiscourseClient::new(&wrong_port_origin).unwrap();
+            wrong_dst.apply_session_handoff(&handoff);
+            assert!(wrong_dst.read_csrf_token().is_none());
+
+            // 同源高水位目标接收低水位源交接，必须重映射本地 seq 使后续 refresh_csrf_token 可落仓
+            let high_dst = DiscourseClient::new(&base).unwrap();
+            for _ in 0..30 {
+                let _ = high_dst.cookie_store().allocate_seq();
+            }
+            high_dst.set_test_clock_unix_for_test(Some(1_500_000_000));
+            high_dst.apply_session_handoff(&handoff);
+            assert!(high_dst.read_csrf_token().is_some());
+            let refreshed = high_dst.refresh_csrf_token().await.unwrap();
+            assert_eq!(high_dst.read_csrf_token().as_deref(), Some(refreshed.as_str()));
+
+            // 过期 _forum_session 交接拒落 csrf_commit，但同会话后续刷新仍可写
+            let exp_dst = DiscourseClient::new(&base).unwrap();
+            exp_dst.set_test_clock_unix_for_test(Some(2_500_000_000));
+            exp_dst.apply_session_handoff(&handoff);
+            assert!(exp_dst.read_csrf_token().is_none());
+            exp_dst.set_test_clock_unix_for_test(Some(1_500_000_000));
+            exp_dst.mark_notifications_read(Some(1)).await.unwrap();
+
+            // 4. 正交恢复期 hold、写盘隔离与单锁结算
+            let hold_id = src.begin_recovery_persist_hold();
+            assert!(src.export_session_if_persistable(&None).is_none());
+            src.mark_self_attributed_recovery_core_rotation(src.core_auth_cookie_version(), Some(7), true);
+            assert_eq!(
+                src.settle_recovery_persist_gate(
+                    Some(hold_id),
+                    Some(7),
+                    &PreloadedLoginState::Unknown,
+                    src.core_auth_cookie_version(),
+                    true,
+                ),
+                RecoveryPersistSettlement::UnconfirmedKeepQuarantine {
+                    require_live_auth_token: true,
+                    reason: "login_state_unknown",
+                }
+            );
+            assert!(src.is_recovery_persist_quarantined());
+            assert!(src.export_session_if_persistable(&None).is_none());
+
+            // 版本漂移拒解隔离
+            let cur_core = src.core_auth_cookie_version();
+            assert_eq!(
+                src.settle_recovery_persist_gate(
+                    None,
+                    Some(7),
+                    &PreloadedLoginState::Authenticated { user_id: 7 },
+                    cur_core + 99,
+                    true,
+                ),
+                RecoveryPersistSettlement::UnconfirmedKeepQuarantine {
+                    require_live_auth_token: true,
+                    reason: "core_auth_version_changed_before_settle",
+                }
+            );
+            // 异 UID 失权
+            assert_eq!(
+                src.settle_recovery_persist_gate(
+                    None,
+                    Some(7),
+                    &PreloadedLoginState::Authenticated { user_id: 8 },
+                    cur_core,
+                    true,
+                ),
+                RecoveryPersistSettlement::RejectedOrDrifted {
+                    reason: "uid_mismatch",
+                }
+            );
+            // 全匹配解隔离
+            assert_eq!(
+                src.settle_recovery_persist_gate(
+                    None,
+                    Some(7),
+                    &PreloadedLoginState::Authenticated { user_id: 7 },
+                    cur_core,
+                    true,
+                ),
+                RecoveryPersistSettlement::ConfirmedSameUser {
+                    user_id: 7,
+                    core_auth_version: cur_core,
+                }
+            );
+            assert!(!src.is_recovery_persist_quarantined());
+            assert!(src.export_session_if_persistable(&None).is_some());
+
+            // 5. EcoIsolatedClient 严格 Origin 越界拒绝
+            let eco_iso = EcoIsolatedClient::from_main_client(&src, &base, Vec::new()).unwrap();
+            let err_oob = eco_iso
+                .send_single_shot(
+                    Method::GET,
+                    &format!("http://127.0.0.1:{}/oob", port.saturating_add(5)),
+                    None,
+                    None,
+                    RequestPriority::Normal,
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(err_oob, DiscourseError::Parse(_)));
+
+            // 6. MediaAuthSnapshot 不可逆凭据剥离
+            let media_ctx = src.capture_media_entry_context(&format!("{base}/uploads/secure-uploads/a.png"));
+            assert!(!media_ctx.is_public_anonymous);
+            let mut media_snap = src.materialize_media_auth_snapshot(&media_ctx).unwrap();
+            assert!(!media_snap.credentials_stripped);
+            assert!(!format!("{media_snap:?}").contains("otp_secret_t"));
+            media_snap.strip_credentials();
+            assert!(media_snap.credentials_stripped);
+            assert!(media_snap.cookies.is_empty());
+
+            // 7. CancellableSendFuture 在外部取消标志置位后即时中断
+            let cancel_flag = Arc::new(AtomicBool::new(true));
+            let pending_fut = std::future::pending::<Result<(), DiscourseError>>();
+            let cancellable = CancellableSendFuture::new(pending_fut, Some(cancel_flag));
+            assert!(matches!(
+                cancellable.await,
+                Err(DiscourseError::Transport {
+                    stage: TransportStage::PostSend,
+                    ..
+                })
+            ));
+
+            srv.abort();
+        });
+    }
+
+    #[test]
+    fn public_anonymous_media_blocks_non_loopback_main_origin_and_fallback_snapshot_enforces_strict_origin()
+    {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let client = DiscourseClient::new("https://linux.do").unwrap();
+            client.apply_session(&PersistedSession {
+                site_origin: "https://linux.do".to_string(),
+                username: Some("alice".to_string()),
+                user_agent: DEFAULT_USER_AGENT.to_string(),
+                csrf_token: Some("csrf-xyz".to_string()),
+                accept_language: None,
+                cookies: vec![
+                    StoredCookie {
+                        name: "_t".to_string(),
+                        value: "secret_t_tok".to_string(),
+                        domain: "linux.do".to_string(),
+                        path: "/".to_string(),
+                        secure: true,
+                        http_only: true,
+                        expires_at_unix: None,
+                    },
+                    StoredCookie {
+                        name: "cf_clearance".to_string(),
+                        value: "secret_cf_clear".to_string(),
+                        domain: ".linux.do".to_string(),
+                        path: "/".to_string(),
+                        secure: true,
+                        http_only: true,
+                        expires_at_unix: None,
+                    },
+                ],
+                ..Default::default()
+            });
+            client.set_media_cdn_authoritative(
+                Some("https://cdn.ldstatic.com".to_string()),
+                None,
+                None,
+                true,
+            );
+
+            let orig_avatar = "https://linux.do/user_avatar/linux.do/u/96/1.png";
+            let ctx = client.capture_media_entry_context(orig_avatar);
+            assert_eq!(
+                ctx.target_url,
+                "https://cdn.ldstatic.com/user_avatar/linux.do/u/96/1.png"
+            );
+            assert!(ctx.used_cdn);
+            assert!(ctx.is_public_anonymous);
+
+            // 结构性兜底：严禁零 Cookie 匿名直连非 loopback 主站
+            let outcome = client
+                .fetch_public_anonymous_resource_hop_by_hop(orig_avatar)
+                .await
+                .unwrap();
+            assert!(matches!(
+                outcome,
+                AnonymousMediaFetchOutcome::RequiresAuthenticatedMainOrigin { ref url }
+                    if url == orig_avatar
+            ));
+
+            // 回退物化快照严格校验目标 URL 同源主站且携带当前会话 Cookie
+            let ok_snap = client
+                .materialize_main_origin_fallback_auth_snapshot(&ctx, orig_avatar)
+                .unwrap();
+            assert!(!ok_snap.credentials_stripped);
+            assert_eq!(ok_snap.target_url, orig_avatar);
+            assert!(ok_snap.cookies.iter().any(|c| c.name == "_t"));
+            assert!(ok_snap.cookies.iter().any(|c| c.name == "cf_clearance"));
+
+            let cdn_err = client
+                .materialize_main_origin_fallback_auth_snapshot(
+                    &ctx,
+                    "https://cdn.ldstatic.com/user_avatar/linux.do/u/96/1.png",
+                )
+                .unwrap_err();
+            assert!(matches!(cdn_err, DiscourseError::Unauthorized));
+
+            let evil_err = client
+                .materialize_main_origin_fallback_auth_snapshot(&ctx, "https://evil.example/a.png")
+                .unwrap_err();
+            assert!(matches!(evil_err, DiscourseError::Unauthorized));
+        });
+    }
+
+    #[test]
+    fn sync_browser_identity_and_readonly_eco_identity_override_work() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let base = format!("http://127.0.0.1:{port}");
+            let captured_reqs = Arc::new(Mutex::new(Vec::<String>::new()));
+            let captured_reqs_srv = Arc::clone(&captured_reqs);
+
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let reqs = Arc::clone(&captured_reqs_srv);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 8192];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                        reqs.lock().unwrap().push(raw);
+                        let body = r#"{"data":{"id":77,"username":"Alice","available_balance":"88.8"}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nSet-Cookie: linux_do_credit_session_id=ldc_rot_v3; Path=/; HttpOnly\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let client = DiscourseClient::new(&base).unwrap();
+            let future_exp = chrono::Utc::now().timestamp() + 3600;
+            let past_exp = chrono::Utc::now().timestamp() - 60;
+            client.apply_session(&PersistedSession {
+                site_origin: base.clone(),
+                username: Some("Alice".to_string()),
+                user_agent: DEFAULT_USER_AGENT.to_string(),
+                csrf_token: None,
+                accept_language: None,
+                cookies: vec![
+                    StoredCookie {
+                        name: "_t".to_string(),
+                        value: "main_secret_tok".to_string(),
+                        domain: "127.0.0.1".to_string(),
+                        path: "/".to_string(),
+                        secure: false,
+                        http_only: true,
+                        expires_at_unix: Some(future_exp),
+                    },
+                    StoredCookie {
+                        name: "_forum_session".to_string(),
+                        value: "forum_sid_secret".to_string(),
+                        domain: "127.0.0.1".to_string(),
+                        path: "/".to_string(),
+                        secure: false,
+                        http_only: true,
+                        expires_at_unix: Some(future_exp),
+                    },
+                    StoredCookie {
+                        name: "cf_clearance".to_string(),
+                        value: "cf_valid_main".to_string(),
+                        domain: "127.0.0.1".to_string(),
+                        path: "/".to_string(),
+                        secure: false,
+                        http_only: true,
+                        expires_at_unix: Some(future_exp),
+                    },
+                    StoredCookie {
+                        name: "cf_clearance".to_string(),
+                        value: "cf_expired_old".to_string(),
+                        domain: "sub.127.0.0.1".to_string(),
+                        path: "/".to_string(),
+                        secure: false,
+                        http_only: true,
+                        expires_at_unix: Some(past_exp),
+                    },
+                ],
+                ..Default::default()
+            });
+
+            // 1. 验证 sync_browser_identity 不推进 session_epoch 且真实更新 UA / Client Hints / Accept-Language
+            let epoch_before = client.active_session_epoch();
+            let ua_158 = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0";
+            client.sync_browser_identity(ua_158, Some("en-US,en;q=0.9"));
+            assert_eq!(client.active_session_epoch(), epoch_before);
+            assert_eq!(client.current_user_agent(), ua_158);
+            assert_eq!(client.current_accept_language(), "en-US,en;q=0.9");
+
+            // 2. 验证 export_cf_clearance_cookies 仅导出未过期 cf_clearance，绝不泄漏 _t / _forum_session / 过期条目
+            let exported_cfs = client.export_cf_clearance_cookies();
+            assert_eq!(exported_cfs.len(), 1);
+            assert_eq!(exported_cfs[0].name, "cf_clearance");
+            assert_eq!(exported_cfs[0].value, "cf_valid_main");
+
+            // 3. 无覆写发只读 LDC 请求 -> 命中 sync 后的 Edg/158
+            let slot_cookie = StoredCookie {
+                name: "linux_do_credit_session_id".to_string(),
+                value: "ldc_slot_secret".to_string(),
+                domain: "127.0.0.1".to_string(),
+                path: "/".to_string(),
+                secure: false,
+                http_only: true,
+                expires_at_unix: None,
+            };
+            let mut base_wire = vec![slot_cookie.clone()];
+            base_wire.extend(exported_cfs);
+            let res_sync = client
+                .fetch_ldc_account_readonly_at_origin_with_identity(
+                    &base,
+                    base_wire,
+                    None,
+                    RequestPriority::Normal,
+                )
+                .await
+                .unwrap();
+            assert_eq!(res_sync.value.user_id, Some(77));
+
+            // 4. 带 EcoBrowserIdentityOverride (Edg/159 + zh-HK) 发只读请求 -> 精确透传覆写身份且不污染主仓
+            let ua_159 = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0";
+            let override_identity = EcoBrowserIdentityOverride {
+                user_agent: ua_159.to_string(),
+                accept_language: Some("zh-HK,zh;q=0.9".to_string()),
+            };
+            let res_ov = client
+                .fetch_ldc_account_readonly_at_origin_with_identity(
+                    &base,
+                    vec![
+                        slot_cookie,
+                        StoredCookie {
+                            name: "cf_clearance".to_string(),
+                            value: "cf_webview_fresh".to_string(),
+                            domain: "127.0.0.1".to_string(),
+                            path: "/".to_string(),
+                            secure: false,
+                            http_only: true,
+                            expires_at_unix: Some(future_exp),
+                        },
+                    ],
+                    Some(&override_identity),
+                    RequestPriority::Normal,
+                )
+                .await
+                .unwrap();
+            assert_eq!(res_ov.value.user_id, Some(77));
+            assert_eq!(res_ov.set_cookies.len(), 1);
+
+            let reqs = captured_reqs.lock().unwrap();
+            assert_eq!(reqs.len(), 2);
+            let req0_lc = reqs[0].to_ascii_lowercase();
+            assert!(req0_lc.contains("edg/158.0.0.0"));
+            assert!(req0_lc.contains("\"microsoft edge\";v=\"158\""));
+            assert!(req0_lc.contains("accept-language: en-us,en;q=0.9"));
+            assert!(req0_lc.contains("cf_clearance=cf_valid_main"));
+            assert!(!req0_lc.contains("main_secret_tok"));
+            assert!(!req0_lc.contains("forum_sid_secret"));
+
+            let req1_lc = reqs[1].to_ascii_lowercase();
+            assert!(req1_lc.contains("edg/159.0.0.0"));
+            assert!(req1_lc.contains("\"microsoft edge\";v=\"159\""));
+            assert!(req1_lc.contains("accept-language: zh-hk,zh;q=0.9"));
+            assert!(req1_lc.contains("cf_clearance=cf_webview_fresh"));
+            assert!(req1_lc.contains("linux_do_credit_session_id=ldc_slot_secret"));
+            assert!(!req1_lc.contains("main_secret_tok"));
+
+            // 共享主仓零写入生态 Set-Cookie
+            assert!(
+                !client
+                    .cookie_store()
+                    .export_all()
+                    .iter()
+                    .any(|c| c.name == "linux_do_credit_session_id")
+            );
 
             srv.abort();
         });

@@ -840,9 +840,11 @@ impl WorkspaceView {
                                         .text_size(px(14.5))
                                         .text_color(palette.text_muted)
                                         .child(
-                                            Icon::new(IconName::LoaderCircle)
-                                                .size(px(22.))
-                                                .text_color(palette.accent),
+                                            crate::views::components::render_loading_spinner(
+                                                "topic-detail-loading",
+                                                px(22.),
+                                                Some(palette.accent),
+                                            ),
                                         )
                                         .when_some(active_topic_title_hint.clone(), |col, title| {
                                             col.child(
@@ -1406,27 +1408,52 @@ impl WorkspaceView {
                             is_topic && matches!(tab.load_state, TopicTabLoadState::Loading { .. });
                         let is_topic_failed =
                             is_topic && matches!(tab.load_state, TopicTabLoadState::Failed(_));
-                        let type_icon: Icon = match &tab.kind {
+                        let type_icon_color = if is_topic_failed {
+                            palette.error
+                        } else if is_topic_loading || is_pinned || active {
+                            palette.accent
+                        } else {
+                            palette.text_muted
+                        };
+                        let type_icon: AnyElement = match &tab.kind {
                             WorkspaceTabKind::Topic(_) => {
                                 if is_topic_loading {
-                                    Icon::new(IconName::LoaderCircle).size(px(12.5))
+                                    crate::views::components::render_loading_spinner(
+                                        gpui_kit::SharedString::from(format!(
+                                            "ws-tab-loading-{dom_key}"
+                                        )),
+                                        px(12.5),
+                                        Some(type_icon_color),
+                                    )
                                 } else if is_topic_failed {
-                                    Icon::new(IconName::TriangleAlert).size(px(12.5))
+                                    Icon::new(IconName::TriangleAlert)
+                                        .size(px(12.5))
+                                        .text_color(type_icon_color)
+                                        .into_any_element()
                                 } else if is_pinned {
-                                    Icon::new(LucideIcon::Pin).size(px(12.5))
+                                    Icon::new(LucideIcon::Pin)
+                                        .size(px(12.5))
+                                        .text_color(type_icon_color)
+                                        .into_any_element()
                                 } else {
-                                    Icon::new(LucideIcon::FileText).size(px(12.5))
+                                    Icon::new(LucideIcon::FileText)
+                                        .size(px(12.5))
+                                        .text_color(type_icon_color)
+                                        .into_any_element()
                                 }
                             }
-                            WorkspaceTabKind::Profile(_) => {
-                                Icon::new(LucideIcon::User).size(px(12.5))
-                            }
-                            WorkspaceTabKind::Settings => {
-                                Icon::new(IconName::Settings).size(px(12.5))
-                            }
-                            WorkspaceTabKind::LdStore => {
-                                Icon::new(LucideIcon::ShoppingBag).size(px(12.5))
-                            }
+                            WorkspaceTabKind::Profile(_) => Icon::new(LucideIcon::User)
+                                .size(px(12.5))
+                                .text_color(type_icon_color)
+                                .into_any_element(),
+                            WorkspaceTabKind::Settings => Icon::new(IconName::Settings)
+                                .size(px(12.5))
+                                .text_color(type_icon_color)
+                                .into_any_element(),
+                            WorkspaceTabKind::LdStore => Icon::new(LucideIcon::ShoppingBag)
+                                .size(px(12.5))
+                                .text_color(type_icon_color)
+                                .into_any_element(),
                         };
                         h_flex()
                             .id(SharedString::from(format!("ws-tab-{dom_key}")))
@@ -1482,13 +1509,7 @@ impl WorkspaceView {
                                     view.switch_workspace_tab(kind_switch.clone(), cx);
                                 }
                             }))
-                            .child(type_icon.text_color(if is_topic_failed {
-                                palette.error
-                            } else if is_topic_loading || is_pinned || active {
-                                palette.accent
-                            } else {
-                                palette.text_muted
-                            }))
+                            .child(type_icon)
                             .child(
                                 div()
                                     .flex_auto()
@@ -1562,11 +1583,9 @@ impl WorkspaceView {
                             .ghost()
                             .small()
                             .disabled(self.loading_earlier_posts)
-                            .icon(if self.loading_earlier_posts {
-                                IconName::LoaderCircle
-                            } else {
-                                IconName::ChevronUp
-                            })
+                            .icon(IconName::ChevronUp)
+                            .loading(self.loading_earlier_posts)
+                            .loading_icon(IconName::LoaderCircle)
                             .label(if self.loading_earlier_posts {
                                 "加载中..."
                             } else {
@@ -1786,25 +1805,60 @@ impl WorkspaceView {
                                 .child("已关闭"),
                         )
                     })
-                    .children(detail.tags.iter().map(|tag| {
+                    .children(detail.tags.iter().enumerate().map(|(idx, tag)| {
+                        let active = self.selected_tag.as_deref() == Some(tag.as_str());
+                        let tag_for_click = tag.clone();
                         h_flex()
+                            .id(("detail-topic-tag", idx))
                             .items_center()
                             .gap_1p5()
                             .px_2p5()
                             .py(px(3.))
                             .rounded_full()
-                            .bg(palette.surface1)
+                            .border_1()
+                            .cursor_pointer()
+                            .bg(if active {
+                                palette.accent_soft
+                            } else {
+                                palette.surface1
+                            })
+                            .border_color(if active {
+                                palette.accent.opacity(0.5)
+                            } else {
+                                palette.border.opacity(0.45)
+                            })
+                            .when(!active, |el| {
+                                el.hover(|s| {
+                                    s.bg(palette.surface2)
+                                        .border_color(palette.accent.opacity(0.45))
+                                })
+                            })
+                            .tooltip(build_text_tooltip(format!(
+                                "点击在帖子列表中筛选 #{tag} 标签"
+                            )))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.select_tag(tag_for_click.clone(), cx);
+                            }))
                             .child(
                                 div()
                                     .w(px(5.))
                                     .h(px(5.))
                                     .rounded_full()
-                                    .bg(palette.text_muted.opacity(0.65)),
+                                    .bg(if active {
+                                        palette.accent
+                                    } else {
+                                        palette.text_muted.opacity(0.65)
+                                    }),
                             )
                             .child(
                                 div()
                                     .text_size(px(13.))
-                                    .text_color(palette.text_secondary)
+                                    .when(active, |el| el.font_medium())
+                                    .text_color(if active {
+                                        palette.accent
+                                    } else {
+                                        palette.text_secondary
+                                    })
                                     .child(tag.clone()),
                             )
                     })),
@@ -2578,10 +2632,17 @@ impl WorkspaceView {
                                                     });
                                                 })
                                                 .child(if replies_loading {
-                                                    Icon::new(IconName::LoaderCircle).size(px(13.))
+                                                    crate::views::components::render_loading_spinner(
+                                                        gpui_kit::SharedString::from(format!(
+                                                            "post-replies-loading-{post_id}"
+                                                        )),
+                                                        px(13.),
+                                                        None,
+                                                    )
                                                 } else {
                                                     Icon::new(LucideIcon::MessageSquare)
                                                         .size(px(13.))
+                                                        .into_any_element()
                                                 })
                                                 .child(format!("{count} 条回复"))
                                                 .child(
@@ -3205,7 +3266,11 @@ impl WorkspaceView {
                     .gap_2()
                     .text_size(px(13.))
                     .text_color(palette.text_muted)
-                    .child(Icon::new(IconName::LoaderCircle).size(px(15.)))
+                    .child(crate::views::components::render_loading_spinner(
+                        "detail-loading-more-posts",
+                        px(15.),
+                        Some(palette.text_muted),
+                    ))
                     .child("正在自动加载后续楼层...")
                     .into_any_element()
             } else if self.posts_load_more_failed && remaining_count > 0 {
@@ -6366,7 +6431,11 @@ mod tests {
                 read: true,
                 ios_device_name: None,
                 boosts: vec![],
+                boosts_loaded: false,
                 can_boost: false,
+                can_boost_loaded: false,
+                deleted_at: None,
+                hidden: false,
                 polls: vec![],
                 polls_votes: HashMap::new(),
                 version: 1,

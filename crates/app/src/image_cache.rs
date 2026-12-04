@@ -55,10 +55,16 @@ pub(crate) enum CacheSlotState {
 #[derive(Debug, Clone)]
 pub(crate) struct CacheEntryMeta {
     pub url: Option<String>,
+    pub context_epoch: u64,
     pub state: CacheSlotState,
     pub access_seq: u64,
     pub last_frame_gen: u64,
     pub last_touched_at: Instant,
+}
+
+/// 生成绑定 `context_epoch` 的隔离图像资源缓存键，避免切站/切号/路由变更跨代碰撞。
+pub(crate) fn context_scoped_resource_key(context_epoch: u64, resource: &Resource) -> u64 {
+    hash(&(context_epoch, resource))
 }
 
 /// 判定某缓存项是否处于当前帧或上一帧的活跃可见保护期内。
@@ -94,6 +100,7 @@ pub(crate) struct LruImageLedger {
     pub max_entries: usize,
     pub max_failed_entries: usize,
     pub max_in_flight: usize,
+    pub context_epoch: u64,
     pub current_frame_gen: u64,
     pub access_seq: u64,
     pub window_hidden: bool,
@@ -127,10 +134,26 @@ impl LruImageLedger {
             max_entries,
             max_failed_entries,
             max_in_flight,
+            context_epoch: 1,
             current_frame_gen: 1,
             access_seq: 0,
             window_hidden: false,
         }
+    }
+
+    /// 推进解码上下文世代并清除全部不属于新世代的槽位，返回 `(new_epoch, removed_keys)`。
+    pub(crate) fn advance_context_epoch(&mut self) -> (u64, Vec<u64>) {
+        self.context_epoch = self.context_epoch.wrapping_add(1).max(1);
+        let target_epoch = self.context_epoch;
+        let stale_keys: Vec<u64> = self
+            .slots
+            .iter()
+            .filter_map(|(&k, meta)| (meta.context_epoch != target_epoch).then_some(k))
+            .collect();
+        for &key in &stale_keys {
+            self.remove_slot(key);
+        }
+        (target_epoch, stale_keys)
     }
 
     fn next_access_seq(&mut self) -> u64 {
@@ -173,6 +196,7 @@ impl LruImageLedger {
         let seq = self.next_access_seq();
         let meta = CacheEntryMeta {
             url,
+            context_epoch: self.context_epoch,
             state: CacheSlotState::InFlight,
             access_seq: seq,
             last_frame_gen: self.current_frame_gen,
@@ -375,6 +399,38 @@ impl LruImageLedger {
         keys
     }
 
+    /// 精确清理磁盘上报已移除来源 URL 对应的内存贴图槽位（自动剥离 `"pub:v1:"` 命名空间前缀）。
+    pub(crate) fn remove_by_source_urls(&mut self, removed_urls: &[String]) -> Vec<u64> {
+        let targets: HashSet<&str> = removed_urls
+            .iter()
+            .map(|u| linuxdo_media::strip_public_cache_namespace(u.as_str()))
+            .filter(|u| !u.is_empty())
+            .collect();
+        if targets.is_empty() {
+            return Vec::new();
+        }
+        self.remove_by_url_predicate(|url| {
+            targets.contains(linuxdo_media::strip_public_cache_namespace(url))
+        })
+    }
+
+    /// 清理台账中句柄已缺失的孤儿 `InFlight` 槽位，避免永远滞留占用在途计数。
+    pub(crate) fn prune_orphan_in_flight<F>(&mut self, mut has_handle: F) -> Vec<u64>
+    where
+        F: FnMut(u64) -> bool,
+    {
+        let orphan_keys: Vec<u64> = self
+            .slots
+            .iter()
+            .filter(|&(&k, meta)| matches!(meta.state, CacheSlotState::InFlight) && !has_handle(k))
+            .map(|(&k, _)| k)
+            .collect();
+        for &k in &orphan_keys {
+            self.remove_slot(k);
+        }
+        orphan_keys
+    }
+
     pub(crate) fn alive_image_ids(&self) -> HashSet<ImageId> {
         self.slots
             .values()
@@ -399,6 +455,7 @@ impl LruImageLedger {
 struct SlotHandles {
     item: ImageCacheItem,
     decoded: Option<Arc<RenderImage>>,
+    context_epoch: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -453,6 +510,26 @@ impl LruImageCache {
         }
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn context_epoch(&self) -> u64 {
+        self.ledger.context_epoch
+    }
+
+    /// 推进解码上下文世代（切站、切号或路由刷新时调用），淘汰旧世代解码并安全退役纹理。
+    #[allow(dead_code)]
+    pub(crate) fn advance_context_epoch(&mut self, window: Option<&mut Window>, cx: &mut App) -> u64 {
+        let (next_epoch, removed_keys) = self.ledger.advance_context_epoch();
+        self.collect_evicted_handles(removed_keys);
+        let stale_handle_keys: Vec<u64> = self
+            .handles
+            .iter()
+            .filter_map(|(&k, h)| (h.context_epoch != next_epoch).then_some(k))
+            .collect();
+        self.collect_evicted_handles(stale_handle_keys);
+        self.finish_retirement(window, cx);
+        next_epoch
+    }
+
     /// 每次根视图开始渲染前推进帧代次，保护当前可见图不被淘汰。
     pub(crate) fn begin_render_frame(&mut self, window: &mut Window) {
         self.ledger.begin_frame();
@@ -475,6 +552,11 @@ impl LruImageCache {
     }
 
     fn reconcile_in_flight(&mut self, now: Instant) {
+        let handles = &self.handles;
+        let _pruned = self
+            .ledger
+            .prune_orphan_in_flight(|k| handles.contains_key(&k));
+        let active_epoch = self.ledger.context_epoch;
         let in_flight_keys: Vec<u64> = self
             .ledger
             .slots
@@ -482,7 +564,20 @@ impl LruImageCache {
             .filter_map(|(&k, meta)| matches!(meta.state, CacheSlotState::InFlight).then_some(k))
             .collect();
         for key in in_flight_keys {
-            let res = self.handles.get(&key).and_then(|s| s.item.get());
+            let Some(slot) = self.handles.get(&key) else {
+                self.ledger.remove_slot(key);
+                continue;
+            };
+            let slot_epoch = slot.context_epoch;
+            let res = slot.item.get();
+            if slot_epoch != active_epoch {
+                if let Some(Ok(img)) = res {
+                    self.stage_pending_drops.push(img);
+                }
+                self.ledger.remove_slot(key);
+                self.collect_evicted_handles(vec![key]);
+                continue;
+            }
             match res {
                 Some(Ok(img)) => {
                     let bytes = estimate_render_image_bytes(&img);
@@ -511,6 +606,16 @@ impl LruImageCache {
         result: &Option<Result<Arc<RenderImage>, ImageCacheError>>,
         now: Instant,
     ) {
+        let active_epoch = self.ledger.context_epoch;
+        let slot_epoch = self.handles.get(&key).map(|s| s.context_epoch);
+        if slot_epoch != Some(active_epoch) {
+            if let Some(Ok(img)) = result {
+                self.stage_pending_drops.push(Arc::clone(img));
+            }
+            self.ledger.remove_slot(key);
+            self.collect_evicted_handles(vec![key]);
+            return;
+        }
         match result {
             Some(Ok(img)) => {
                 let target_id = img.id;
@@ -644,6 +749,17 @@ impl LruImageCache {
         self.finish_retirement(window, cx);
     }
 
+    pub(crate) fn clear_by_source_urls(
+        &mut self,
+        removed_urls: &[String],
+        window: Option<&mut Window>,
+        cx: &mut App,
+    ) {
+        let removed_keys = self.ledger.remove_by_source_urls(removed_urls);
+        self.collect_evicted_handles(removed_keys);
+        self.finish_retirement(window, cx);
+    }
+
     /// 窗口隐藏至系统托盘后收缩像素预算，并立即释放已淘汰贴图，防止闲置期间无后续重绘导致图集长期驻留。
     pub(crate) fn enter_tray_hidden_mode(
         &mut self,
@@ -702,7 +818,8 @@ impl ImageCache for LruImageCache {
         cx: &mut App,
     ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
         let now = Instant::now();
-        let key = hash(resource);
+        let active_epoch = self.ledger.context_epoch;
+        let key = context_scoped_resource_key(active_epoch, resource);
         let url = match resource {
             Resource::Uri(uri) => Some(uri.as_ref().to_string()),
             _ => None,
@@ -740,6 +857,7 @@ impl ImageCache for LruImageCache {
             SlotHandles {
                 item,
                 decoded: None,
+                context_epoch: active_epoch,
             },
         );
         self.ledger.insert_in_flight(key, url, now);
@@ -910,5 +1028,74 @@ mod tests {
         let filtered = filter_retirement_candidates(vec![img_a.clone(), img_a_dup, img_b], &alive);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].id, img_a.id);
+    }
+
+    #[test]
+    fn lru_ledger_context_epoch_isolation_evicts_stale_slots_and_separates_keys() {
+        let t0 = Instant::now();
+        let res = Resource::Uri("https://cdn.linux.do/avatar.png".into());
+        let k1 = context_scoped_resource_key(1, &res);
+        let k2 = context_scoped_resource_key(2, &res);
+        assert_ne!(k1, k2);
+
+        let mut ledger = LruImageLedger::with_limits(1024, 16, 8, 8);
+        assert_eq!(ledger.context_epoch, 1);
+        ledger.insert_in_flight(k1, Some("https://cdn.linux.do/avatar.png".into()), t0);
+        ledger.set_slot_state(
+            k1,
+            CacheSlotState::Decoded {
+                image_id: ImageId(101),
+                bytes: 256,
+            },
+        );
+        assert_eq!(ledger.decoded_count, 1);
+        assert_eq!(ledger.decoded_bytes, 256);
+
+        let (next_epoch, removed) = ledger.advance_context_epoch();
+        assert_eq!(next_epoch, 2);
+        assert_eq!(removed, vec![k1]);
+        assert!(ledger.slots.is_empty());
+        assert_eq!(ledger.decoded_count, 0);
+        assert_eq!(ledger.decoded_bytes, 0);
+    }
+
+    #[test]
+    fn orphan_in_flight_prune_and_pub_v1_source_url_clear_remove_only_a_preserving_b() {
+        let t0 = Instant::now();
+        let mut ledger = LruImageLedger::with_limits(4096, 16, 8, 8);
+        ledger.insert_in_flight(10, Some("https://cdn.linux.do/a.png".into()), t0);
+        ledger.set_slot_state(
+            10,
+            CacheSlotState::Decoded {
+                image_id: ImageId(10),
+                bytes: 64,
+            },
+        );
+        ledger.insert_in_flight(20, Some("https://cdn.linux.do/b.png".into()), t0);
+        ledger.set_slot_state(
+            20,
+            CacheSlotState::Decoded {
+                image_id: ImageId(20),
+                bytes: 64,
+            },
+        );
+        // 孤儿 in-flight 句柄缺失（k=30）与保留在途句柄（k=40）
+        ledger.insert_in_flight(30, Some("https://cdn.linux.do/orphan.png".into()), t0);
+        ledger.insert_in_flight(40, Some("https://cdn.linux.do/live_inflight.png".into()), t0);
+        assert_eq!(ledger.in_flight_count, 2);
+
+        let live_handles: HashSet<u64> = [10, 20, 40].into_iter().collect();
+        let pruned = ledger.prune_orphan_in_flight(|k| live_handles.contains(&k));
+        assert_eq!(pruned, vec![30]);
+        assert!(!ledger.slots.contains_key(&30));
+        assert!(ledger.slots.contains_key(&40));
+        assert_eq!(ledger.in_flight_count, 1);
+
+        // 传入带 pub:v1: 前缀的 A URL，精准清 A 并完整保留 B
+        let removed_a = ledger.remove_by_source_urls(&["pub:v1:https://cdn.linux.do/a.png".into()]);
+        assert_eq!(removed_a, vec![10]);
+        assert!(!ledger.slots.contains_key(&10));
+        assert!(ledger.slots.contains_key(&20));
+        assert_eq!(ledger.decoded_count, 1);
     }
 }

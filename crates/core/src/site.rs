@@ -73,6 +73,21 @@ impl ForumSite {
         matches!(self, Self::LinuxDo)
     }
 
+    /// 返回当前站点允许在外部浏览器打开的历史通知页 URL（严格限定两站白名单并校验用户名）。
+    pub fn web_notifications_history_url(&self, username: &str) -> Option<String> {
+        let trimmed = username.trim();
+        if trimmed.is_empty() || trimmed.contains("..") {
+            return None;
+        }
+        if !trimmed
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-'))
+        {
+            return None;
+        }
+        Some(format!("{}/u/{trimmed}/notifications", self.base_url()))
+    }
+
     /// 根据主机名解析所属社区站点（兼容 `www.` 前缀与大小写）。
     pub fn from_host(host: &str) -> Option<Self> {
         let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();

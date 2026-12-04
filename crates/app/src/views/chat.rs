@@ -1945,6 +1945,12 @@ impl WorkspaceView {
                                         chat.loading_channels
                                     })
                                     .icon(IconName::RefreshCw)
+                                    .loading(if chat.browsing_channels {
+                                        chat.browse_loading
+                                    } else {
+                                        chat.loading_channels
+                                    })
+                                    .loading_icon(IconName::RefreshCw)
                                     .tooltip("刷新频道列表")
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         if view.chat_overlay.browsing_channels {
@@ -2011,7 +2017,11 @@ impl WorkspaceView {
                                 .gap_2()
                                 .text_size(px(13.))
                                 .text_color(palette.text_muted)
-                                .child(Icon::new(IconName::LoaderCircle))
+                                .child(crate::views::components::render_loading_spinner(
+                                    "chat-browse-channels-loading",
+                                    px(16.),
+                                    Some(palette.text_muted),
+                                ))
                                 .child("正在检索公开频道...")
                                 .into_any_element()
                         } else if let Some(err) = &chat.browse_error {
@@ -2120,7 +2130,11 @@ impl WorkspaceView {
                             .gap_2()
                             .text_size(px(13.))
                             .text_color(palette.text_muted)
-                            .child(Icon::new(IconName::LoaderCircle))
+                            .child(crate::views::components::render_loading_spinner(
+                                "chat-channels-loading",
+                                px(16.),
+                                Some(palette.text_muted),
+                            ))
                             .child("加载频道列表中...")
                             .into_any_element()
                     } else if let Some(err) = &chat.channels_error {
@@ -2371,7 +2385,11 @@ impl WorkspaceView {
                             .gap_2()
                             .text_size(px(13.))
                             .text_color(palette.text_muted)
-                            .child(Icon::new(IconName::LoaderCircle))
+                            .child(crate::views::components::render_loading_spinner(
+                                "chat-search-loading",
+                                px(16.),
+                                Some(palette.text_muted),
+                            ))
                             .child("正在搜索聊天消息...")
                             .into_any_element()
                     } else if let Some(err) = &chat.search_error {
@@ -2486,7 +2504,11 @@ impl WorkspaceView {
                             .gap_2()
                             .text_size(px(13.))
                             .text_color(palette.text_muted)
-                            .child(Icon::new(IconName::LoaderCircle))
+                            .child(crate::views::components::render_loading_spinner(
+                                "chat-messages-loading",
+                                px(16.),
+                                Some(palette.text_muted),
+                            ))
                             .child("正在拉取频道近期消息...")
                             .into_any_element()
                     } else if let Some(err) = &chat.messages_error {
@@ -2755,7 +2777,11 @@ impl WorkspaceView {
                             .gap_2()
                             .text_size(px(12.5))
                             .text_color(palette.text_muted)
-                            .child(Icon::new(IconName::LoaderCircle))
+                            .child(crate::views::components::render_loading_spinner(
+                                "chat-thread-loading",
+                                px(16.),
+                                Some(palette.text_muted),
+                            ))
                             .child("正在加载话题串...")
                             .into_any_element()
                     } else if let Some(err) = &chat.thread_error {
@@ -2894,7 +2920,15 @@ impl WorkspaceView {
                         .bg(palette.accent_soft)
                         .text_size(px(11.5))
                         .text_color(palette.accent)
-                        .child(Icon::new(IconName::LoaderCircle).size(px(12.)))
+                        .child(crate::views::components::render_loading_spinner(
+                            if is_thread {
+                                "chat-thread-upload-loading"
+                            } else {
+                                "chat-main-upload-loading"
+                            },
+                            px(12.),
+                            Some(palette.accent),
+                        ))
                         .child(format!("正在上传 {uploading_count} 个文件...")),
                 )
             })

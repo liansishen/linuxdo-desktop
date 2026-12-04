@@ -853,9 +853,11 @@ impl WorkspaceView {
                                                         )
                                                         .when(ac.loading, |r| {
                                                             r.child(
-                                                                Icon::new(IconName::LoaderCircle)
-                                                                    .size(px(11.))
-                                                                    .text_color(palette.text_muted),
+                                                                crate::views::components::render_loading_spinner(
+                                                                    "composer-ac-loading",
+                                                                    px(11.),
+                                                                    Some(palette.text_muted),
+                                                                ),
                                                             )
                                                         }),
                                                 )
@@ -1105,11 +1107,9 @@ impl WorkspaceView {
                                             || has_in_flight_submit
                                             || account_switching,
                                     )
-                                    .icon(if state.submitting || has_in_flight_submit {
-                                        IconName::LoaderCircle
-                                    } else {
-                                        IconName::Check
-                                    })
+                                    .icon(IconName::Check)
+                                    .loading(state.submitting || has_in_flight_submit)
+                                    .loading_icon(IconName::LoaderCircle)
                                     .label(if account_switching {
                                         "切换账号中...".to_string()
                                     } else if state.submitting {

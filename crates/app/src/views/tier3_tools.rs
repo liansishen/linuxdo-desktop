@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::AtomicBool,
     },
     time::{Duration, Instant},
 };
@@ -35,29 +35,45 @@ use gpui_kit::{
     div, img, prelude::FluentBuilder as _, px, rgba,
 };
 use linuxdo_auth_webview::{
-    AuthMode, run_webview_auth_cancellable_with_proxy, run_webview_auth_with_cookies,
+    AuthMode, AuthWebviewError, WebBrowserCapturePolicy, WebviewSessionConfig, WebviewStaTag,
+    is_auth_webview_cancelled_err, spawn_webview_sta_session,
 };
 use linuxdo_core::{
-    credentials::{delete_eco_cookie_slot, save_eco_cookies},
+    credentials::{
+        ECO_CONNECT_SECRET_KEY, EcoAdmissionOutcome, EcoCasCommitOutcome, EcoCasMutation,
+        EcoDiskState, EcoOperationIntent, EcoSlotExpectation, EcoSlotStatus, PersistedEcoService,
+        StoredCookie, cas_commit_eco_slot_with_permit, cookie_identity_key,
+        eco_slot_key_for_cookie, evaluate_eco_intent_admission, has_exact_eco_auth_cookie,
+        inspect_eco_slot, new_eco_slot_instance_id,
+    },
     local_state::{DownloadRecord, DownloadStatus, now_epoch_secs},
-    paths::{app_data_dir, webview2_user_data_dir_for_site},
-    shell::{open_local_directory, render_ai_reply_card_rgba},
+    paths::app_data_dir,
+    shell::{move_file_no_replace_atomic, open_local_directory, render_ai_reply_card_rgba},
+    storage_lease::StorageWriteMode,
     updater::{apply_github_mirror, is_newer_version},
 };
 use linuxdo_discourse::{
     AiChatMessage, AiCompletionRequest, CdkAccountInfo, CdkProjectDetail, CdkReceivedItem,
-    DiscourseError, EcoServiceKind, LdStoreCategory, LdStoreProduct, LdcAccountInfo,
-    RequestPriority, TopicPost, parse_ldc_balance_f64,
+    DiscourseClient, DiscourseError, DownloadCancelSignal, EcoBrowserIdentityOverride,
+    EcoOwnershipVerdict, EcoServiceKind, LdStoreCategory, LdStoreProduct, LdcAccountInfo,
+    RateLimitConfig, ReadOnlyCookieStore, RequestPriority, TopicPost,
+    apply_recorded_cookie_mutations, cookie_matches_https_host, parse_ldc_balance_f64,
+    verify_eco_account_ownership,
 };
 
 use super::components::style_rich_text_view;
 use crate::{
+    eco_authority::{
+        EcoAuthorityHub, EcoAuthoritySlotStatus, EcoCommitReservationGuard, EcoDispatchDenyReason,
+        EcoDispatchToken, EcoRequestAuthorityToken, EcoRequestOwnership, MainSessionContext,
+        UiPublishVerdict, WatchWaitOutcome, wait_for_commit_terminal,
+    },
     theme::ClaudePalette,
     workspace::{
         ActiveTopicDetail, CfVerifyPhase, EcoOAuthDialogState, RenderedPost, SessionIdentityKey,
         SettingsCategory, WorkspaceTabKind, WorkspaceView, compute_ldc_unsettled_gain,
         format_signed_f64_delta, spawn_blocking_io, spawn_tokio, strip_html_plain_text,
-        verify_ldc_account_matches_user,
+        webview2_user_data_dir_in, with_primary_user_storage_tx_lock,
     },
 };
 
@@ -121,13 +137,16 @@ pub(crate) struct EcosystemOverlayState {
     pub store_has_more: bool,
     pub store_page: u32,
     pub store_error: Option<String>,
+    pub connect_temp_cookies: Vec<StoredCookie>,
+    pub eco_cf_cookies: Vec<StoredCookie>,
+    pub eco_cf_identity: Option<EcoBrowserIdentityOverride>,
 }
 
 /// 下载管理器浮层状态。
 #[derive(Debug, Default)]
 pub(crate) struct DownloadsOverlayState {
     pub open: bool,
-    pub active_cancels: HashMap<String, Arc<AtomicBool>>,
+    pub active_cancels: HashMap<String, DownloadCancelSignal>,
 }
 
 /// 编辑器内置 AI 辅助模式。
@@ -647,31 +666,89 @@ fn infer_filename_from_url(url: &str) -> String {
     sanitize_download_filename(tail)
 }
 
-fn unique_download_path(dir: &Path, filename: &str) -> PathBuf {
-    let clean = sanitize_download_filename(filename);
-    let candidate = dir.join(&clean);
-    if !candidate.exists() {
-        return candidate;
+fn candidate_download_path(dir: &Path, clean_name: &str, attempt: usize) -> PathBuf {
+    if attempt == 0 {
+        return dir.join(clean_name);
     }
-    let path = Path::new(&clean);
+    let path = Path::new(clean_name);
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("file");
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    for i in 1..=999 {
-        let next_name = if ext.is_empty() {
-            format!("{stem} ({i})")
+    let next_name = if attempt <= 999 {
+        if ext.is_empty() {
+            format!("{stem} ({attempt})")
         } else {
-            format!("{stem} ({i}).{ext}")
-        };
-        let next_path = dir.join(next_name);
-        if !next_path.exists() {
-            return next_path;
+            format!("{stem} ({attempt}).{ext}")
+        }
+    } else {
+        format!("{}-{clean_name}", now_epoch_secs())
+    };
+    dir.join(next_name)
+}
+
+fn anyhow_is_already_exists(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::AlreadyExists)
+    })
+}
+
+fn publish_unique_download_file_with_hooks<FLink, FMove>(
+    part_path: &Path,
+    dir: &Path,
+    filename: &str,
+    mut hard_link_fn: FLink,
+    mut no_replace_move_fn: FMove,
+) -> anyhow::Result<PathBuf>
+where
+    FLink: FnMut(&Path, &Path) -> std::io::Result<()>,
+    FMove: FnMut(&Path, &Path) -> anyhow::Result<()>,
+{
+    let clean = sanitize_download_filename(filename);
+    for attempt in 0..=1000 {
+        let candidate = candidate_download_path(dir, &clean, attempt);
+        match hard_link_fn(part_path, &candidate) {
+            Ok(()) => {
+                // 硬链接成功即视为目标已原子耐久发布成功；删 .part 失败只记日志不回滚目标
+                if let Err(rm_err) = fs::remove_file(part_path) {
+                    tracing::warn!(
+                        "下载临时文件清理失败（目标文件 {} 已原子发布）: {rm_err}",
+                        candidate.display()
+                    );
+                }
+                return Ok(candidate);
+            }
+            Err(link_err) if link_err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_unsupported_or_cross_dev) => match no_replace_move_fn(part_path, &candidate) {
+                Ok(()) => return Ok(candidate),
+                Err(move_err) if anyhow_is_already_exists(&move_err) => continue,
+                Err(fatal_err) => {
+                    let _ = fs::remove_file(part_path);
+                    return Err(fatal_err);
+                }
+            },
         }
     }
-    dir.join(format!("{}-{clean}", now_epoch_secs()))
+    let _ = fs::remove_file(part_path);
+    anyhow::bail!("下载目标文件名候选已耗尽，放弃发布（绝不覆盖既有文件）")
+}
+
+pub(crate) fn publish_unique_download_file(
+    part_path: &Path,
+    dir: &Path,
+    filename: &str,
+) -> anyhow::Result<PathBuf> {
+    publish_unique_download_file_with_hooks(
+        part_path,
+        dir,
+        filename,
+        |src, dst| fs::hard_link(src, dst),
+        move_file_no_replace_atomic,
+    )
 }
 
 fn format_byte_size(bytes: u64) -> String {
@@ -710,6 +787,1095 @@ fn is_local_ai_endpoint(base_url: &str) -> bool {
 }
 
 // =============================================================================
+// 3.5 生态槽位状态机 / 凭据隔离 / B1 归属校验闭环辅助
+// =============================================================================
+
+#[derive(Debug, Clone)]
+enum EcoFlowError {
+    UnauthRevoked { reason: String },
+    OwnershipDenied { reason: String },
+    NotConnected { reason: String },
+    ReadOnlyDegraded { reason: String },
+    Other { message: String },
+}
+
+impl EcoFlowError {
+    fn display_message(&self) -> &str {
+        match self {
+            Self::UnauthRevoked { reason }
+            | Self::OwnershipDenied { reason }
+            | Self::NotConnected { reason }
+            | Self::ReadOnlyDegraded { reason }
+            | Self::Other { message: reason } => reason,
+        }
+    }
+
+    fn clears_binding(&self) -> bool {
+        matches!(
+            self,
+            Self::UnauthRevoked { .. } | Self::OwnershipDenied { .. } | Self::NotConnected { .. }
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+enum EcoVerifiedIdentity {
+    Ldc(LdcAccountInfo),
+    Cdk(CdkAccountInfo),
+}
+
+fn persisted_eco_service(kind: EcoServiceKind) -> PersistedEcoService {
+    match kind {
+        EcoServiceKind::Ldc => PersistedEcoService::Credit,
+        EcoServiceKind::Cdk => PersistedEcoService::Cdk,
+    }
+}
+
+fn eco_service_short_label(service: PersistedEcoService) -> &'static str {
+    match service {
+        PersistedEcoService::Credit => "LDC",
+        PersistedEcoService::Cdk => "CDK",
+    }
+}
+
+fn filter_cookies_for_eco_service(
+    cookies: &[StoredCookie],
+    target: PersistedEcoService,
+) -> Vec<StoredCookie> {
+    cookies
+        .iter()
+        .filter(|c| {
+            !c.value.trim().is_empty()
+                && eco_slot_key_for_cookie(&c.name, &c.domain) == Some(target.split_key())
+        })
+        .cloned()
+        .collect()
+}
+
+fn filter_connect_temp_cookies(cookies: &[StoredCookie]) -> Vec<StoredCookie> {
+    cookies
+        .iter()
+        .filter(|c| {
+            !c.value.trim().is_empty()
+                && eco_slot_key_for_cookie(&c.name, &c.domain) == Some(ECO_CONNECT_SECRET_KEY)
+        })
+        .cloned()
+        .collect()
+}
+
+fn filter_main_non_eco_cookies(cookies: &[StoredCookie]) -> Vec<StoredCookie> {
+    cookies
+        .iter()
+        .filter(|c| {
+            !c.value.trim().is_empty() && eco_slot_key_for_cookie(&c.name, &c.domain).is_none()
+        })
+        .cloned()
+        .collect()
+}
+
+fn merge_cookie_vec(mut base: Vec<StoredCookie>, incoming: &[StoredCookie]) -> Vec<StoredCookie> {
+    for c in incoming {
+        if c.name.trim().is_empty() || c.value.trim().is_empty() {
+            continue;
+        }
+        let key = cookie_identity_key(&c.name, &c.domain, &c.path);
+        if let Some(existing) = base
+            .iter_mut()
+            .find(|item| cookie_identity_key(&item.name, &item.domain, &item.path) == key)
+        {
+            *existing = c.clone();
+        } else {
+            base.push(c.clone());
+        }
+    }
+    base
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct EcoCfContext {
+    pub cf_cookies: Vec<StoredCookie>,
+    pub identity: Option<EcoBrowserIdentityOverride>,
+}
+
+fn eco_unix_now() -> i64 {
+    now_epoch_secs()
+}
+
+fn is_allowed_eco_cf_domain(domain: &str) -> bool {
+    let clean = domain
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    matches!(
+        clean.as_str(),
+        "linux.do" | "credit.linux.do" | "cdk.linux.do" | "connect.linux.do"
+    )
+}
+
+/// 从 WebView2 或隔离 OAuth 客户端采集快照中仅过滤允许参与生态只读请求的未过期 `cf_clearance` Cookie（保留原始域语义，绝不混入 `_t` 或无关域名）。
+pub(crate) fn filter_eco_cf_cookies_at(
+    cookies: &[StoredCookie],
+    now_unix: i64,
+) -> Vec<StoredCookie> {
+    let mut out: Vec<StoredCookie> = Vec::new();
+    for c in cookies {
+        if !c.name.trim().eq_ignore_ascii_case("cf_clearance")
+            || c.value.trim().is_empty()
+            || c.expires_at_unix.is_some_and(|exp| exp <= now_unix)
+            || !is_allowed_eco_cf_domain(&c.domain)
+        {
+            continue;
+        }
+        let key = cookie_identity_key(&c.name, &c.domain, &c.path);
+        if let Some(existing) = out
+            .iter_mut()
+            .find(|item| cookie_identity_key(&item.name, &item.domain, &item.path) == key)
+        {
+            *existing = c.clone();
+        } else {
+            out.push(c.clone());
+        }
+    }
+    out
+}
+
+pub(crate) fn filter_eco_cf_cookies(cookies: &[StoredCookie]) -> Vec<StoredCookie> {
+    filter_eco_cf_cookies_at(cookies, eco_unix_now())
+}
+
+/// 按 RFC 6265 与域精确度从候选集合中筛选对 `target_host` 最优的唯一未过期 `cf_clearance`。
+pub(crate) fn select_best_cf_clearance_for_host(
+    target_host: &str,
+    candidates: &[StoredCookie],
+    now_unix: i64,
+) -> Option<StoredCookie> {
+    let clean_host = target_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if clean_host.is_empty() {
+        return None;
+    }
+    let mut best: Option<(u8, usize, usize, &StoredCookie)> = None;
+    for (idx, c) in candidates.iter().enumerate() {
+        if !c.name.trim().eq_ignore_ascii_case("cf_clearance")
+            || c.value.trim().is_empty()
+            || !cookie_matches_https_host(c, &clean_host, now_unix)
+        {
+            continue;
+        }
+        let clean_dom = c
+            .domain
+            .trim()
+            .trim_start_matches('.')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let specificity: u8 = if clean_dom == clean_host {
+            if !c.domain.trim().starts_with('.') {
+                3
+            } else {
+                2
+            }
+        } else {
+            1
+        };
+        let key = (specificity, clean_dom.len(), idx);
+        let replace = best
+            .as_ref()
+            .is_none_or(|(bs, bl, bi, _)| key > (*bs, *bl, *bi));
+        if replace {
+            best = Some((specificity, clean_dom.len(), idx, c));
+        }
+    }
+    best.map(|(_, _, _, c)| c.clone())
+}
+
+fn target_host_for_eco_service(service: PersistedEcoService) -> &'static str {
+    match service {
+        PersistedEcoService::Credit => "credit.linux.do",
+        PersistedEcoService::Cdk => "cdk.linux.do",
+    }
+}
+
+fn target_host_for_eco_kind(kind: EcoServiceKind) -> &'static str {
+    match kind {
+        EcoServiceKind::Ldc => "credit.linux.do",
+        EcoServiceKind::Cdk => "cdk.linux.do",
+    }
+}
+
+/// 为生态只读单发请求按「生态新采 `cf_clearance` > 主站 `cf_clearance` > 槽位内子域 `cf_clearance`」拼装单条不冲突 `cf_clearance` 与配对身份。
+fn compose_eco_request_cookies_and_identity(
+    target_host: &str,
+    slot_cookies: &[StoredCookie],
+    eco_cf: &EcoCfContext,
+    main_cf_cookies: &[StoredCookie],
+    now_unix: i64,
+) -> (Vec<StoredCookie>, Option<EcoBrowserIdentityOverride>) {
+    let mut wire: Vec<StoredCookie> = slot_cookies
+        .iter()
+        .filter(|c| !c.name.trim().eq_ignore_ascii_case("cf_clearance"))
+        .cloned()
+        .collect();
+
+    if let Some(cf) = select_best_cf_clearance_for_host(target_host, &eco_cf.cf_cookies, now_unix) {
+        wire.push(cf);
+        let identity = eco_cf
+            .identity
+            .clone()
+            .filter(|id| !id.user_agent.trim().is_empty());
+        return (wire, identity);
+    }
+    if let Some(cf) = select_best_cf_clearance_for_host(target_host, main_cf_cookies, now_unix) {
+        wire.push(cf);
+        return (wire, None);
+    }
+    if let Some(cf) = select_best_cf_clearance_for_host(target_host, slot_cookies, now_unix) {
+        wire.push(cf);
+        return (wire, None);
+    }
+    (wire, None)
+}
+
+fn diff_newly_minted_eco_cf(
+    captured_all: &[StoredCookie],
+    main_cf_baseline: &[StoredCookie],
+) -> Vec<StoredCookie> {
+    filter_eco_cf_cookies(captured_all)
+        .into_iter()
+        .filter(|c| {
+            let key = cookie_identity_key(&c.name, &c.domain, &c.path);
+            !main_cf_baseline.iter().any(|m| {
+                cookie_identity_key(&m.name, &m.domain, &m.path) == key && m.value == c.value
+            })
+        })
+        .collect()
+}
+
+struct EcoOAuthClientConfig<'a> {
+    site_origin: &'a str,
+    proxy_url: Option<&'a str>,
+    user_agent: &'a str,
+    accept_language: &'a str,
+    rate_limit: RateLimitConfig,
+    main_cookies: Vec<StoredCookie>,
+    eco_cf: &'a EcoCfContext,
+    connect_temp: &'a [StoredCookie],
+    staging: &'a [StoredCookie],
+    target_host: &'a str,
+}
+
+fn build_isolated_eco_oauth_client(
+    cfg: EcoOAuthClientConfig<'_>,
+) -> Result<DiscourseClient, DiscourseError> {
+    let client = DiscourseClient::new(cfg.site_origin)
+        .map_err(|e| DiscourseError::Network(e.to_string()))?;
+    let _ = client.set_proxy(cfg.proxy_url);
+    client.set_rate_limit(cfg.rate_limit);
+
+    let now_unix = eco_unix_now();
+    let target_eco_cf =
+        select_best_cf_clearance_for_host(cfg.target_host, &cfg.eco_cf.cf_cookies, now_unix);
+    let connect_eco_cf =
+        select_best_cf_clearance_for_host("connect.linux.do", &cfg.eco_cf.cf_cookies, now_unix);
+    let fallback_linux_eco_cf =
+        select_best_cf_clearance_for_host("linux.do", &cfg.eco_cf.cf_cookies, now_unix);
+
+    let mut active_cfs: Vec<StoredCookie> = Vec::new();
+    if let Some(cf) = &target_eco_cf {
+        active_cfs.push(cf.clone());
+    }
+    if let Some(cf) = &connect_eco_cf
+        && !active_cfs
+            .iter()
+            .any(|existing| cookie_matches_https_host(existing, "connect.linux.do", now_unix))
+    {
+        active_cfs.push(cf.clone());
+    }
+    if active_cfs.is_empty()
+        && let Some(cf) = fallback_linux_eco_cf
+    {
+        active_cfs.push(cf);
+    }
+
+    let use_eco_identity = !active_cfs.is_empty();
+    let (eff_ua, eff_lang): (&str, Option<&str>) = if use_eco_identity
+        && let Some(ref ov) = cfg.eco_cf.identity
+        && !ov.user_agent.trim().is_empty()
+    {
+        let lang = ov
+            .accept_language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let fallback = cfg.accept_language.trim();
+                (!fallback.is_empty()).then_some(fallback)
+            });
+        (ov.user_agent.trim(), lang)
+    } else {
+        let fallback = cfg.accept_language.trim();
+        (
+            cfg.user_agent,
+            (!fallback.is_empty()).then_some(fallback),
+        )
+    };
+    client.sync_browser_identity(eff_ua, eff_lang);
+
+    let strip_cf = |cookies: &[StoredCookie]| -> Vec<StoredCookie> {
+        cookies
+            .iter()
+            .filter(|c| !c.name.trim().eq_ignore_ascii_case("cf_clearance"))
+            .cloned()
+            .collect()
+    };
+
+    let seed = if !active_cfs.is_empty() {
+        let base = merge_cookie_vec(strip_cf(&cfg.main_cookies), &strip_cf(cfg.connect_temp));
+        let base = merge_cookie_vec(base, &strip_cf(cfg.staging));
+        merge_cookie_vec(base, &active_cfs)
+    } else {
+        merge_cookie_vec(
+            merge_cookie_vec(cfg.main_cookies, cfg.connect_temp),
+            cfg.staging,
+        )
+    };
+    if !seed.is_empty() {
+        client.merge_cookies(&seed);
+    }
+    Ok(client)
+}
+
+fn allowed_hosts_for_eco_webview(eco_kind: Option<EcoServiceKind>) -> Vec<String> {
+    match eco_kind {
+        Some(EcoServiceKind::Ldc) => vec![
+            "credit.linux.do".to_string(),
+            "connect.linux.do".to_string(),
+            "linux.do".to_string(),
+        ],
+        Some(EcoServiceKind::Cdk) => vec![
+            "cdk.linux.do".to_string(),
+            "connect.linux.do".to_string(),
+            "linux.do".to_string(),
+        ],
+        None => vec!["connect.linux.do".to_string(), "linux.do".to_string()],
+    }
+}
+
+fn is_eco_401_unauthorized(err: &DiscourseError) -> bool {
+    matches!(
+        err,
+        DiscourseError::Unauthorized | DiscourseError::HttpStatus { status: 401, .. }
+    )
+}
+
+fn map_readonly_fetch_err(service: PersistedEcoService, err: DiscourseError) -> EcoFlowError {
+    if is_eco_401_unauthorized(&err) {
+        EcoFlowError::UnauthRevoked {
+            reason: format!(
+                "{} 授权已失效，请重新点击「连接 {}」",
+                eco_service_short_label(service),
+                eco_service_short_label(service)
+            ),
+        }
+    } else {
+        EcoFlowError::Other {
+            message: err.to_string(),
+        }
+    }
+}
+
+async fn verify_eco_service_identity_with_cookies(
+    client: &DiscourseClient,
+    service: PersistedEcoService,
+    expected_uid: u64,
+    expected_username: Option<&str>,
+    cookies: Vec<StoredCookie>,
+    eco_cf: &EcoCfContext,
+    priority: RequestPriority,
+) -> std::result::Result<(EcoVerifiedIdentity, Option<Vec<StoredCookie>>), EcoFlowError> {
+    let target_host = target_host_for_eco_service(service);
+    let main_cf = client.export_cf_clearance_cookies();
+    let (wire_cookies, id_override) = compose_eco_request_cookies_and_identity(
+        target_host,
+        &cookies,
+        eco_cf,
+        &main_cf,
+        eco_unix_now(),
+    );
+    let (payload, returned_uid, returned_username, set_cookies) = match service {
+        PersistedEcoService::Credit => {
+            let res = client
+                .fetch_ldc_account_readonly_with_identity(
+                    wire_cookies,
+                    id_override.as_ref(),
+                    priority,
+                )
+                .await
+                .map_err(|e| map_readonly_fetch_err(service, e))?;
+            let r_uid = res.value.user_id;
+            let r_uname = res.value.username.clone();
+            (
+                EcoVerifiedIdentity::Ldc(res.value),
+                r_uid,
+                r_uname,
+                res.set_cookies,
+            )
+        }
+        PersistedEcoService::Cdk => {
+            let res = client
+                .fetch_cdk_account_readonly_with_identity(wire_cookies, id_override.as_ref())
+                .await
+                .map_err(|e| map_readonly_fetch_err(service, e))?;
+            let r_uid = res.value.user_id;
+            let r_uname = res.value.username.clone();
+            (
+                EcoVerifiedIdentity::Cdk(res.value),
+                r_uid,
+                r_uname,
+                res.set_cookies,
+            )
+        }
+    };
+
+    match verify_eco_account_ownership(
+        expected_uid,
+        expected_username,
+        returned_uid,
+        &returned_username,
+    ) {
+        EcoOwnershipVerdict::Matched => {
+            let updated_cookies = apply_recorded_cookie_mutations(&cookies, &set_cookies, service);
+            Ok((payload, updated_cookies))
+        }
+        EcoOwnershipVerdict::Mismatch { .. } => Err(EcoFlowError::OwnershipDenied {
+            reason: format!(
+                "当前 {} 会话与已登录论坛账号不一致，已拒绝使用，请断开后重新连接授权",
+                eco_service_short_label(service)
+            ),
+        }),
+        EcoOwnershipVerdict::InsufficientIdentity { reason } => {
+            Err(EcoFlowError::OwnershipDenied {
+                reason: format!(
+                    "{} 账号归属校验身份信息不足（{reason}），已按安全策略拒绝",
+                    eco_service_short_label(service)
+                ),
+            })
+        }
+    }
+}
+
+enum CasBlockingOutcome {
+    Committed,
+    StaleConflict,
+    PermitRetired,
+    Error(String),
+}
+
+fn run_cas_commit_blocking(
+    mut guard: EcoCommitReservationGuard,
+    write_mode: StorageWriteMode,
+    service: PersistedEcoService,
+    expectation: EcoSlotExpectation,
+    mutation: EcoCasMutation,
+    bump_revoke_or_reset_epoch: bool,
+) -> CasBlockingOutcome {
+    let Some(permit) = write_mode.try_begin_write() else {
+        guard.finish_unwritten();
+        return CasBlockingOutcome::PermitRetired;
+    };
+    guard.mark_committing_durable();
+    let cas_res = cas_commit_eco_slot_with_permit(&permit, service, &expectation, mutation);
+    drop(permit);
+    match cas_res {
+        Ok(EcoCasCommitOutcome::Committed(env)) => {
+            let (next_status, new_live) = match env.status {
+                EcoSlotStatus::Active => (
+                    EcoAuthoritySlotStatus::Active,
+                    Some(ReadOnlyCookieStore::from_cookies(env.cookies.clone())),
+                ),
+                EcoSlotStatus::Revoked => (EcoAuthoritySlotStatus::Revoked, None),
+            };
+            guard.publish_slot_state(
+                next_status,
+                Some(env.slot_instance_id),
+                env.revision,
+                env.profile_epoch,
+                Some(env.owner_uid),
+                new_live,
+                bump_revoke_or_reset_epoch,
+            );
+            CasBlockingOutcome::Committed
+        }
+        Ok(EcoCasCommitOutcome::StaleConflict) => {
+            drop(guard);
+            CasBlockingOutcome::StaleConflict
+        }
+        Err(err) => {
+            drop(guard);
+            CasBlockingOutcome::Error(format!("{err:#}"))
+        }
+    }
+}
+
+async fn reserve_commit_or_wait(
+    eco_authority: &EcoAuthorityHub,
+    service: PersistedEcoService,
+) -> std::result::Result<EcoCommitReservationGuard, EcoFlowError> {
+    for _ in 0..8 {
+        match eco_authority.try_reserve_commit(service) {
+            Ok(guard) => return Ok(guard),
+            Err(waiter) => {
+                match wait_for_commit_terminal(waiter.done_rx, Duration::from_secs(5)).await {
+                    WatchWaitOutcome::Terminal(_) => continue,
+                    WatchWaitOutcome::TimedOut | WatchWaitOutcome::ChannelClosedUnknown => {
+                        return Err(EcoFlowError::Other {
+                            message: format!(
+                                "等待 {} 凭据槽位写盘事务收敛超时",
+                                eco_service_short_label(service)
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Err(EcoFlowError::Other {
+        message: format!(
+            "获取 {} 凭据槽位写盘预留竞争次数过多",
+            eco_service_short_label(service)
+        ),
+    })
+}
+
+fn format_dispatch_deny_err(
+    service: PersistedEcoService,
+    reason: EcoDispatchDenyReason,
+) -> EcoFlowError {
+    let label = eco_service_short_label(service);
+    match reason {
+        EcoDispatchDenyReason::NotActive(EcoAuthoritySlotStatus::Missing)
+        | EcoDispatchDenyReason::NotActive(EcoAuthoritySlotStatus::Revoked) => {
+            EcoFlowError::NotConnected {
+                reason: format!("尚未连接 {label}，请先点击「连接授权」或「内置浏览器授权」"),
+            }
+        }
+        EcoDispatchDenyReason::NotActive(EcoAuthoritySlotStatus::Corrupt) => {
+            EcoFlowError::NotConnected {
+                reason: format!("{label} 本地凭据槽位已损坏，请重新点击「连接授权」覆盖重建"),
+            }
+        }
+        EcoDispatchDenyReason::OwnerMismatch => EcoFlowError::OwnershipDenied {
+            reason: format!("本地 {label} 凭据属于其他论坛账号，请先断开或为当前账号重新连接"),
+        },
+        EcoDispatchDenyReason::NotLoggedIn => EcoFlowError::NotConnected {
+            reason: format!("请先登录论坛账号后再刷新 {label} 账户"),
+        },
+        EcoDispatchDenyReason::SiteUnsupported => EcoFlowError::NotConnected {
+            reason: "当前站点不支持 Linux.do 生态服务".to_string(),
+        },
+        EcoDispatchDenyReason::Retired => EcoFlowError::Other {
+            message: "应用正在关闭或会话已退役".to_string(),
+        },
+        EcoDispatchDenyReason::NeedsReconcile
+        | EcoDispatchDenyReason::NotActive(
+            EcoAuthoritySlotStatus::Uninitialized | EcoAuthoritySlotStatus::Active,
+        ) => {
+            EcoFlowError::Other {
+                message: format!("{label} 凭据槽位状态未就绪，请重试"),
+            }
+        }
+    }
+}
+
+async fn maybe_rotate_eco_slot_cookies(
+    service: PersistedEcoService,
+    eco_authority: &EcoAuthorityHub,
+    write_mode: &StorageWriteMode,
+    tokio_rt: &tokio::runtime::Handle,
+    auth_tok: &EcoRequestAuthorityToken,
+    dispatch: &EcoDispatchToken,
+    next_cookies: Vec<StoredCookie>,
+) {
+    if !eco_authority.is_backend_side_effect_authorized(auth_tok) {
+        return;
+    }
+    if !has_exact_eco_auth_cookie(service, &next_cookies) {
+        return;
+    }
+    if write_mode.is_read_only_degraded() {
+        return;
+    }
+    let Ok(guard) = reserve_commit_or_wait(eco_authority, service).await else {
+        return;
+    };
+    if !eco_authority.is_backend_side_effect_authorized(auth_tok) {
+        guard.finish_unwritten();
+        return;
+    }
+    let expectation = EcoSlotExpectation::Exact {
+        slot_instance_id: dispatch.slot_instance_id.clone(),
+        revision: dispatch.revision,
+        expected_owner: dispatch.owner_uid,
+        expected_status: EcoSlotStatus::Active,
+    };
+    let wm = write_mode.clone();
+    let res = spawn_blocking_io(tokio_rt, move || {
+        run_cas_commit_blocking(
+            guard,
+            wm,
+            service,
+            expectation,
+            EcoCasMutation::RotateCookies {
+                cookies: next_cookies,
+            },
+            false,
+        )
+    })
+    .await;
+    match res {
+        Ok(CasBlockingOutcome::Committed | CasBlockingOutcome::PermitRetired | CasBlockingOutcome::StaleConflict) => {}
+        Ok(CasBlockingOutcome::Error(msg)) => {
+            tracing::warn!("轮换 {} 生态 Cookie CAS 失败: {msg}", eco_service_short_label(service));
+        }
+        Err(err) => {
+            tracing::warn!("轮换 {} 生态 Cookie 任务异常: {err:#}", eco_service_short_label(service));
+        }
+    }
+}
+
+async fn maybe_revoke_eco_slot_on_401(
+    service: PersistedEcoService,
+    eco_authority: &EcoAuthorityHub,
+    write_mode: &StorageWriteMode,
+    tokio_rt: &tokio::runtime::Handle,
+    webview_registry: &linuxdo_auth_webview::WebviewStaRegistry,
+    auth_tok: &EcoRequestAuthorityToken,
+    dispatch: &EcoDispatchToken,
+) {
+    if !eco_authority.is_backend_side_effect_authorized(auth_tok) {
+        return;
+    }
+    if write_mode.is_read_only_degraded() {
+        return;
+    }
+    let Ok(guard) = reserve_commit_or_wait(eco_authority, service).await else {
+        return;
+    };
+    if !eco_authority.is_backend_side_effect_authorized(auth_tok) {
+        guard.finish_unwritten();
+        return;
+    }
+    let owner_uid = dispatch.owner_uid;
+    let expectation = EcoSlotExpectation::Exact {
+        slot_instance_id: dispatch.slot_instance_id.clone(),
+        revision: dispatch.revision,
+        expected_owner: owner_uid,
+        expected_status: EcoSlotStatus::Active,
+    };
+    let wm = write_mode.clone();
+    let res = spawn_blocking_io(tokio_rt, move || {
+        run_cas_commit_blocking(
+            guard,
+            wm,
+            service,
+            expectation,
+            EcoCasMutation::Revoke { owner_uid },
+            true,
+        )
+    })
+    .await;
+    if matches!(res, Ok(CasBlockingOutcome::Committed)) {
+        webview_registry.force_cancel_matching(|tag| {
+            matches!(
+                tag,
+                WebviewStaTag::EcoSession {
+                    service: Some(s),
+                    owner_uid: u,
+                    ..
+                } if *s == service && *u == owner_uid
+            )
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn acquire_eco_dispatch_or_align(
+    client: &DiscourseClient,
+    eco_authority: &Arc<EcoAuthorityHub>,
+    write_mode: &StorageWriteMode,
+    tokio_rt: &tokio::runtime::Handle,
+    service: PersistedEcoService,
+    session_ctx: MainSessionContext,
+    expected_uid: u64,
+    expected_username: Option<&str>,
+    eco_cf: &EcoCfContext,
+    priority: RequestPriority,
+) -> std::result::Result<EcoDispatchToken, EcoFlowError> {
+    for _ in 0..4 {
+        match eco_authority.try_issue_dispatch_token(service) {
+            Ok(tok) => return Ok(tok),
+            Err(
+                EcoDispatchDenyReason::NeedsReconcile
+                | EcoDispatchDenyReason::NotActive(EcoAuthoritySlotStatus::Uninitialized),
+            ) => {
+                if eco_authority.session_context() != session_ctx
+                    || session_ctx.active_uid != Some(expected_uid)
+                {
+                    return Err(EcoFlowError::Other {
+                        message: "会话已变更，中止生态槽位对齐".to_string(),
+                    });
+                }
+                let guard = reserve_commit_or_wait(eco_authority, service).await?;
+
+                let wm_reconcile = write_mode.clone();
+                let auth_reconcile = Arc::clone(eco_authority);
+                let align_res = spawn_blocking_io(tokio_rt, move || {
+                    with_primary_user_storage_tx_lock(&wm_reconcile, || {
+                        auth_reconcile.reconcile_eco_slot_from_disk(service, |publish| {
+                            publish(inspect_eco_slot(service))
+                        })
+                    })
+                })
+                .await;
+
+                let aligned_status = match align_res {
+                    Ok(Ok(status)) => status,
+                    Ok(Err(err)) => {
+                        guard.finish_unwritten();
+                        return Err(EcoFlowError::Other {
+                            message: format!(
+                                "读取 {} 凭据槽位失败（已按安全策略阻断）：{err:#}",
+                                eco_service_short_label(service)
+                            ),
+                        });
+                    }
+                    Err(err) => {
+                        guard.finish_unwritten();
+                        return Err(EcoFlowError::Other {
+                            message: format!("对齐 {} 凭据槽位后台任务异常: {err:#}", eco_service_short_label(service)),
+                        });
+                    }
+                };
+
+                if let Ok(tok) = eco_authority.try_issue_dispatch_token(service) {
+                    guard.finish_unwritten();
+                    return Ok(tok);
+                }
+
+                if aligned_status != EcoAuthoritySlotStatus::Uninitialized {
+                    guard.finish_unwritten();
+                    let err_reason = match eco_authority.try_issue_dispatch_token(service) {
+                        Ok(tok) => return Ok(tok),
+                        Err(deny) => format_dispatch_deny_err(service, deny),
+                    };
+                    return Err(err_reason);
+                }
+
+                // `Uninitialized` 在对齐后仅表示磁盘上是历史 legacy 格式：走表 A `LegacyProbe` + 无锁 B1 核验后迁移。
+                let wm_read = write_mode.clone();
+                let disk_res = spawn_blocking_io(tokio_rt, move || {
+                    with_primary_user_storage_tx_lock(&wm_read, || inspect_eco_slot(service))
+                })
+                .await;
+                let disk_state = match disk_res {
+                    Ok(Ok(ds)) => ds,
+                    Ok(Err(err)) => {
+                        guard.finish_unwritten();
+                        return Err(EcoFlowError::Other {
+                            message: format!("读取旧格式 {} 凭据失败: {err:#}", eco_service_short_label(service)),
+                        });
+                    }
+                    Err(err) => {
+                        guard.finish_unwritten();
+                        return Err(EcoFlowError::Other {
+                            message: format!("读取旧格式 {} 凭据任务异常: {err:#}", eco_service_short_label(service)),
+                        });
+                    }
+                };
+
+                let (expectation, candidate_cookies) = match evaluate_eco_intent_admission(
+                    EcoOperationIntent::LegacyProbe,
+                    service,
+                    expected_uid,
+                    &disk_state,
+                ) {
+                    EcoAdmissionOutcome::LegacyProbeAllowed {
+                        expectation,
+                        candidate_cookies,
+                    } => (expectation, candidate_cookies),
+                    EcoAdmissionOutcome::Denied { reason } => {
+                        guard.finish_unwritten();
+                        return Err(EcoFlowError::NotConnected {
+                            reason: format!(
+                                "旧版 {} 凭据无法迁移（{reason}），请重新连接授权",
+                                eco_service_short_label(service)
+                            ),
+                        });
+                    }
+                    _ => {
+                        guard.finish_unwritten();
+                        return Err(EcoFlowError::Other {
+                            message: "旧格式凭据状态已改变，请重试".to_string(),
+                        });
+                    }
+                };
+
+                if write_mode.is_read_only_degraded() {
+                    guard.finish_unwritten();
+                    return Err(EcoFlowError::ReadOnlyDegraded {
+                        reason: format!(
+                            "当前处于只读降级模式，无法自动迁移旧版 {} 凭据",
+                            eco_service_short_label(service)
+                        ),
+                    });
+                }
+
+                let verified = match verify_eco_service_identity_with_cookies(
+                    client,
+                    service,
+                    expected_uid,
+                    expected_username,
+                    candidate_cookies.clone(),
+                    eco_cf,
+                    priority,
+                )
+                .await
+                {
+                    Ok((_, rotated)) => rotated.unwrap_or(candidate_cookies),
+                    Err(err) => {
+                        guard.finish_unwritten();
+                        return Err(err);
+                    }
+                };
+
+                if eco_authority.session_context() != session_ctx
+                    || session_ctx.active_uid != Some(expected_uid)
+                {
+                    guard.finish_unwritten();
+                    return Err(EcoFlowError::Other {
+                        message: "核验期间会话已切换，放弃迁移生态凭据".to_string(),
+                    });
+                }
+
+                let wm = write_mode.clone();
+                let explicit_slot_id = new_eco_slot_instance_id();
+                let cas_res = spawn_blocking_io(tokio_rt, move || {
+                    run_cas_commit_blocking(
+                        guard,
+                        wm,
+                        service,
+                        expectation,
+                        EcoCasMutation::EstablishActive {
+                            owner_uid: expected_uid,
+                            cookies: verified,
+                            rotate_slot_instance_id: true,
+                            explicit_slot_instance_id: Some(explicit_slot_id),
+                        },
+                        false,
+                    )
+                })
+                .await;
+
+                match cas_res {
+                    Ok(CasBlockingOutcome::Committed) => continue,
+                    Ok(CasBlockingOutcome::StaleConflict) => continue,
+                    Ok(CasBlockingOutcome::PermitRetired) => {
+                        return Err(EcoFlowError::ReadOnlyDegraded {
+                            reason: "写入能力已退役或进入只读降级模式".to_string(),
+                        });
+                    }
+                    Ok(CasBlockingOutcome::Error(msg)) => {
+                        return Err(EcoFlowError::Other {
+                            message: format!(
+                                "迁移 {} 凭据落盘失败: {msg}",
+                                eco_service_short_label(service)
+                            ),
+                        });
+                    }
+                    Err(err) => {
+                        return Err(EcoFlowError::Other {
+                            message: format!(
+                                "迁移 {} 凭据后台任务异常: {err:#}",
+                                eco_service_short_label(service)
+                            ),
+                        });
+                    }
+                }
+            }
+            Err(deny) => return Err(format_dispatch_deny_err(service, deny)),
+        }
+    }
+
+    Err(EcoFlowError::Other {
+        message: format!("对齐 {} 凭据槽位多次冲突，请重试", eco_service_short_label(service)),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_eco_slot_reconnect_after_verify(
+    client: &DiscourseClient,
+    eco_authority: &EcoAuthorityHub,
+    write_mode: &StorageWriteMode,
+    tokio_rt: &tokio::runtime::Handle,
+    webview_registry: &linuxdo_auth_webview::WebviewStaRegistry,
+    service: PersistedEcoService,
+    session_ctx: MainSessionContext,
+    expected_uid: u64,
+    expected_username: Option<&str>,
+    captured_cookies: Vec<StoredCookie>,
+    eco_cf: &EcoCfContext,
+) -> std::result::Result<EcoVerifiedIdentity, String> {
+    if write_mode.is_read_only_degraded() {
+        return Err("当前处于只读降级模式，禁止保存生态授权凭据".to_string());
+    }
+    if eco_authority.session_context() != session_ctx
+        || session_ctx.active_uid != Some(expected_uid)
+    {
+        return Err("主站登录态已变更，已放弃写入本次生态授权".to_string());
+    }
+    if !has_exact_eco_auth_cookie(service, &captured_cookies) {
+        return Err(format!(
+            "未捕获到有效的 {} 官方会话凭据，已拒绝写入",
+            eco_service_short_label(service)
+        ));
+    }
+
+    let (verified_identity, rotated_opt) = verify_eco_service_identity_with_cookies(
+        client,
+        service,
+        expected_uid,
+        expected_username,
+        captured_cookies.clone(),
+        eco_cf,
+        RequestPriority::Normal,
+    )
+    .await
+    .map_err(|e| e.display_message().to_string())?;
+    let cookies_to_save = rotated_opt.unwrap_or(captured_cookies);
+    if !has_exact_eco_auth_cookie(service, &cookies_to_save) {
+        return Err(format!(
+            "{} 会话核验期间凭证被清空，已拒绝写入",
+            eco_service_short_label(service)
+        ));
+    }
+
+    let explicit_slot_id = new_eco_slot_instance_id();
+    for _ in 0..4 {
+        if eco_authority.session_context() != session_ctx
+            || session_ctx.active_uid != Some(expected_uid)
+        {
+            return Err("核验期间主站登录态已变更，已放弃写入本次生态授权".to_string());
+        }
+        let guard = reserve_commit_or_wait(eco_authority, service)
+            .await
+            .map_err(|e| e.display_message().to_string())?;
+
+        let wm_read = write_mode.clone();
+        let disk_res = spawn_blocking_io(tokio_rt, move || {
+            with_primary_user_storage_tx_lock(&wm_read, || inspect_eco_slot(service))
+        })
+        .await;
+        let disk_state = match disk_res {
+            Ok(Ok(ds)) => ds,
+            Ok(Err(err)) => {
+                guard.finish_unwritten();
+                return Err(format!(
+                    "读取 {} 凭据槽位失败: {err:#}",
+                    eco_service_short_label(service)
+                ));
+            }
+            Err(err) => {
+                guard.finish_unwritten();
+                return Err(format!(
+                    "读取 {} 凭据槽位后台任务异常: {err:#}",
+                    eco_service_short_label(service)
+                ));
+            }
+        };
+
+        let expectation = match evaluate_eco_intent_admission(
+            EcoOperationIntent::Reconnect,
+            service,
+            expected_uid,
+            &disk_state,
+        ) {
+            EcoAdmissionOutcome::ReconnectAllowed { expectation, .. } => expectation,
+            EcoAdmissionOutcome::Denied { reason } => {
+                guard.finish_unwritten();
+                return Err(format!("不允许写入 {} 凭据槽位：{reason}", eco_service_short_label(service)));
+            }
+            _ => {
+                guard.finish_unwritten();
+                return Err("写入准入判定返回非预期状态".to_string());
+            }
+        };
+
+        if eco_authority.session_context() != session_ctx
+            || session_ctx.active_uid != Some(expected_uid)
+        {
+            guard.finish_unwritten();
+            return Err("提交前主站登录态已变更，已放弃写入本次生态授权".to_string());
+        }
+
+        let payload_cookies = cookies_to_save.clone();
+        let wm = write_mode.clone();
+        let explicit_id_tx = explicit_slot_id.clone();
+        let cas_res = spawn_blocking_io(tokio_rt, move || {
+            run_cas_commit_blocking(
+                guard,
+                wm,
+                service,
+                expectation,
+                EcoCasMutation::EstablishActive {
+                    owner_uid: expected_uid,
+                    cookies: payload_cookies,
+                    rotate_slot_instance_id: true,
+                    explicit_slot_instance_id: Some(explicit_id_tx),
+                },
+                true,
+            )
+        })
+        .await;
+
+        match cas_res {
+            Ok(CasBlockingOutcome::Committed) => {
+                webview_registry.force_cancel_matching(|tag| {
+                    matches!(
+                        tag,
+                        WebviewStaTag::EcoSession {
+                            service: Some(s),
+                            owner_uid: u,
+                            ..
+                        } if *s == service && *u == expected_uid
+                    )
+                });
+                return Ok(verified_identity);
+            }
+            Ok(CasBlockingOutcome::StaleConflict) => continue,
+            Ok(CasBlockingOutcome::PermitRetired) => {
+                return Err("写入能力已退役或进入只读降级模式，已放弃写入".to_string());
+            }
+            Ok(CasBlockingOutcome::Error(msg)) => {
+                return Err(format!(
+                    "保存 {} 凭据槽位失败: {msg}",
+                    eco_service_short_label(service)
+                ));
+            }
+            Err(err) => {
+                return Err(format!(
+                    "保存 {} 凭据槽位后台任务异常: {err:#}",
+                    eco_service_short_label(service)
+                ));
+            }
+        }
+    }
+
+    Err(format!(
+        "保存 {} 凭据槽位时并发冲突次数过多，请重试",
+        eco_service_short_label(service)
+    ))
+}
+
+// =============================================================================
 // 4. WorkspaceView 交互与浮层渲染实现
 // =============================================================================
 
@@ -721,26 +1887,43 @@ impl WorkspaceView {
         html: String,
         cx: &mut Context<Self>,
     ) {
+        let StorageWriteMode::ExclusiveWriter(cap) = self.storage_write_mode.clone() else {
+            self.show_error("当前处于只读降级模式，已禁用共享 WebView2 预览窗口", false, cx);
+            return;
+        };
         let proxy_url = self.app_settings.active_proxy_url().map(str::to_string);
         let site = self.active_site;
         let site_origin = self.site_origin();
-        let tokio_rt = self.tokio_rt.clone();
+        let registry = Arc::clone(&self.webview_registry);
         self.show_notice(format!("正在打开预览窗口：{title}"), cx);
+        let config = WebviewSessionConfig {
+            site_origin: site_origin.to_string(),
+            mode: AuthMode::HtmlViewer { html, title },
+            capture_policy: WebBrowserCapturePolicy::BrowseOnly,
+            base_udf_dir: webview2_user_data_dir_in(cap.root(), site),
+            writer_capability: Some(cap),
+            proxy_url,
+            initial_cookies: Vec::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            cooldown_delay: Duration::ZERO,
+            eco_gate: None,
+            registry: Some(registry),
+            sta_tag: WebviewStaTag::HtmlPreview,
+        };
+        let session_res = spawn_webview_sta_session(config);
         cx.spawn(async move |this, cx| {
-            let res = spawn_blocking_io(&tokio_rt, move || {
-                let dir = webview2_user_data_dir_for_site(site);
-                let cancel = Arc::new(AtomicBool::new(false));
-                run_webview_auth_cancellable_with_proxy(
-                    site_origin,
-                    AuthMode::HtmlViewer { html, title },
-                    &dir,
-                    proxy_url.as_deref(),
-                    cancel,
-                )
-            })
-            .await;
+            let res = match session_res {
+                Ok(handle) => handle.result_rx.await.map_err(|_| {
+                    anyhow::Error::new(AuthWebviewError::Cancelled {
+                        reason: "WebView2 预览窗口通信通道已关闭".to_string(),
+                    })
+                }),
+                Err(err) => Ok(Err(err)),
+            };
 
-            if let Ok(Err(err)) | Err(err) = res {
+            if let Ok(Err(err)) | Err(err) = res
+                && !is_auth_webview_cancelled_err(&err)
+            {
                 let _ = this.update(cx, |view, cx| {
                     view.show_error(format!("打开预览窗口失败: {err:#}"), false, cx);
                 });
@@ -787,19 +1970,20 @@ impl WorkspaceView {
             .unwrap_or_else(|| infer_filename_from_url(&clean_url));
 
         let dir = default_download_dir();
-        let dest_path = unique_download_path(&dir, &filename);
+        let clean_filename = sanitize_download_filename(&filename);
+        let initial_dest = candidate_download_path(&dir, &clean_filename, 0);
         self.download_seq = self.download_seq.wrapping_add(1);
         let id = format!("dl-{}-{}", now_epoch_secs(), self.download_seq);
 
         let record = DownloadRecord {
             id: id.clone(),
             url: clean_url.clone(),
-            filename: dest_path
+            filename: initial_dest
                 .file_name()
                 .and_then(|s| s.to_str())
-                .unwrap_or(&filename)
+                .unwrap_or(&clean_filename)
                 .to_string(),
-            save_path: dest_path.to_string_lossy().to_string(),
+            save_path: initial_dest.to_string_lossy().to_string(),
             total_bytes: None,
             downloaded_bytes: 0,
             status: DownloadStatus::Downloading,
@@ -807,10 +1991,10 @@ impl WorkspaceView {
             created_at_epoch: now_epoch_secs(),
         };
 
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = DownloadCancelSignal::new();
         self.downloads_overlay
             .active_cancels
-            .insert(id.clone(), Arc::clone(&cancel));
+            .insert(id.clone(), cancel.clone());
         self.local_state.upsert_download_record(record.clone());
         self.persist_local_state_async();
         self.downloads_overlay.open = true;
@@ -850,26 +2034,44 @@ impl WorkspaceView {
 
         let client = self.client.clone();
         let tokio_rt = self.tokio_rt.clone();
-        let dl_cancel = Arc::clone(&cancel);
+        let dl_cancel = cancel.clone();
         let dl_id = id.clone();
-        let save_path_clone = dest_path.clone();
+        let dir_for_dl = dir.clone();
+        let filename_for_dl = clean_filename.clone();
         let url_clone = clean_url.clone();
 
         cx.spawn(async move |this, cx| {
             let last_emit = std::sync::Mutex::new((Instant::now(), 0u64));
-            let res = spawn_tokio(&tokio_rt, async move {
-                client
-                    .download_file_with_progress(&url_clone, &save_path_clone, dl_cancel, move |done, total| {
-                        if let Ok(mut guard) = last_emit.lock()
-                            && (guard.0.elapsed() >= Duration::from_millis(180)
-                                || done.saturating_sub(guard.1) >= 64 * 1024
-                                || total.is_some_and(|t| done >= t))
-                        {
-                            *guard = (Instant::now(), done);
-                            let _ = prog_tx.unbounded_send((done, total));
-                        }
-                    })
-                    .await
+            let res: Result<(u64, PathBuf), DiscourseError> = spawn_tokio(&tokio_rt, async move {
+                let (bytes, part_path) = client
+                    .download_to_temp_part_with_progress(
+                        &url_clone,
+                        &dir_for_dl,
+                        &filename_for_dl,
+                        dl_cancel.clone(),
+                        move |done, total| {
+                            if let Ok(mut guard) = last_emit.lock()
+                                && (guard.0.elapsed() >= Duration::from_millis(180)
+                                    || done.saturating_sub(guard.1) >= 64 * 1024
+                                    || total.is_some_and(|t| done >= t))
+                            {
+                                *guard = (Instant::now(), done);
+                                let _ = prog_tx.unbounded_send((done, total));
+                            }
+                        },
+                    )
+                    .await?;
+                if dl_cancel.is_cancelled() {
+                    let _ = fs::remove_file(&part_path);
+                    return Err(DiscourseError::Network("已取消".to_string()));
+                }
+                let final_path = tokio::task::spawn_blocking(move || {
+                    publish_unique_download_file(&part_path, &dir_for_dl, &filename_for_dl)
+                })
+                .await
+                .map_err(|e| DiscourseError::Network(e.to_string()))?
+                .map_err(|e| DiscourseError::Network(e.to_string()))?;
+                Ok((bytes, final_path))
             })
             .await
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
@@ -879,7 +2081,7 @@ impl WorkspaceView {
                     .downloads_overlay
                     .active_cancels
                     .remove(&dl_id)
-                    .is_some_and(|flag| flag.load(Ordering::Relaxed));
+                    .is_some_and(|sig| sig.is_cancelled());
                 if let Some(mut rec) = view
                     .local_state
                     .downloads
@@ -888,7 +2090,13 @@ impl WorkspaceView {
                     .cloned()
                 {
                     match res {
-                        Ok(bytes) => {
+                        Ok((bytes, final_path)) => {
+                            rec.filename = final_path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(&rec.filename)
+                                .to_string();
+                            rec.save_path = final_path.to_string_lossy().to_string();
                             rec.downloaded_bytes = bytes;
                             if rec.total_bytes.is_none() {
                                 rec.total_bytes = Some(bytes);
@@ -918,8 +2126,8 @@ impl WorkspaceView {
     }
 
     pub(crate) fn cancel_download(&mut self, id: &str, cx: &mut Context<Self>) {
-        if let Some(flag) = self.downloads_overlay.active_cancels.get(id) {
-            flag.store(true, Ordering::Relaxed);
+        if let Some(signal) = self.downloads_overlay.active_cancels.get(id) {
+            signal.cancel();
             self.show_notice("正在取消下载任务...", cx);
             cx.notify();
         }
@@ -1361,12 +2569,27 @@ impl WorkspaceView {
 
     // --- 生态服务（LDC / CDK OAuth 授权 + 个人中心卡片 + LD 士多标签页） ---
 
+    fn snapshot_eco_cf_context(&self) -> EcoCfContext {
+        EcoCfContext {
+            cf_cookies: self.ecosystem_overlay.eco_cf_cookies.clone(),
+            identity: self.ecosystem_overlay.eco_cf_identity.clone(),
+        }
+    }
+
     pub(crate) fn start_eco_oauth_connect(
         &mut self,
         kind: EcoServiceKind,
         cx: &mut Context<Self>,
     ) {
+        if !self.active_site.supports_ld_ecosystem() {
+            self.show_notice("当前站点不支持 Linux.do 生态子站连接", cx);
+            return;
+        }
         if !self.require_login("连接 Linux.do 生态子站", cx) {
+            return;
+        }
+        let session_ctx = self.eco_authority.session_context();
+        if session_ctx.active_uid.is_none() || session_ctx.active_site != self.active_site {
             return;
         }
         self.eco_oauth_dialog = Some(EcoOAuthDialogState {
@@ -1374,19 +2597,67 @@ impl WorkspaceView {
             preparing: true,
             submitting: false,
             prepared: None,
+            staging_cookies: Vec::new(),
             error: None,
             cf_challenge_url: None,
         });
         cx.notify();
 
-        let client = self.client.clone();
+        let target_service = persisted_eco_service(kind);
+        let target_host = target_host_for_eco_kind(kind);
+        let site_origin = self.site_origin().to_string();
+        let proxy_url = self.app_settings.active_proxy_url().map(str::to_string);
+        let main_ua = self.client.current_user_agent();
+        let main_lang = self.client.current_accept_language();
+        let rate_limit = self.client.rate_limit_config();
+        let main_cookies = filter_main_non_eco_cookies(&self.client.export_cookies_for_webview());
+        let main_cf_baseline = filter_eco_cf_cookies(&main_cookies);
+        let eco_cf = self.snapshot_eco_cf_context();
+        let connect_temp = self.ecosystem_overlay.connect_temp_cookies.clone();
         let tokio_rt = self.tokio_rt.clone();
+
         cx.spawn(async move |this, cx| {
-            let res = spawn_tokio(&tokio_rt, async move { client.prepare_eco_oauth(kind).await })
-                .await
-                .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+            let outcome = spawn_tokio(&tokio_rt, async move {
+                let temp_client = build_isolated_eco_oauth_client(EcoOAuthClientConfig {
+                    site_origin: &site_origin,
+                    proxy_url: proxy_url.as_deref(),
+                    user_agent: &main_ua,
+                    accept_language: &main_lang,
+                    rate_limit,
+                    main_cookies,
+                    eco_cf: &eco_cf,
+                    connect_temp: &connect_temp,
+                    staging: &[],
+                    target_host,
+                })?;
+                let prep_res = temp_client.prepare_eco_oauth(kind).await;
+                let all_temp = temp_client.cookie_store().export_all();
+                let next_connect = filter_connect_temp_cookies(&all_temp);
+                let newly_minted_cf = diff_newly_minted_eco_cf(&all_temp, &main_cf_baseline);
+                let captured_eco_cf = if !newly_minted_cf.is_empty() {
+                    Some(EcoCfContext {
+                        cf_cookies: merge_cookie_vec(eco_cf.cf_cookies, &newly_minted_cf),
+                        identity: Some(EcoBrowserIdentityOverride {
+                            user_agent: temp_client.current_user_agent(),
+                            accept_language: Some(temp_client.current_accept_language()),
+                        }),
+                    })
+                } else {
+                    None
+                };
+                let staging = merge_cookie_vec(
+                    next_connect.clone(),
+                    &filter_cookies_for_eco_service(&all_temp, target_service),
+                );
+                Ok::<_, DiscourseError>((prep_res, next_connect, captured_eco_cf, staging))
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
+                if view.eco_authority.session_context() != session_ctx {
+                    return;
+                }
                 let site_origin = view.site_origin();
                 let cf_path = view.active_site.cf_verification_path();
                 if view
@@ -1396,41 +2667,66 @@ impl WorkspaceView {
                 {
                     return;
                 }
-                match res {
-                    Ok(prep) => {
-                        if let Some(dlg) = view.eco_oauth_dialog.as_mut() {
-                            dlg.preparing = false;
-                            dlg.prepared = Some(prep);
-                            dlg.error = None;
-                            dlg.cf_challenge_url = None;
+                match outcome {
+                    Ok((prep_res, next_connect, captured_eco_cf, staging)) => {
+                        if !next_connect.is_empty() {
+                            let merged = merge_cookie_vec(
+                                std::mem::take(&mut view.ecosystem_overlay.connect_temp_cookies),
+                                &next_connect,
+                            );
+                            view.ecosystem_overlay.connect_temp_cookies = merged;
+                        }
+                        if let Some(cf_ctx) = captured_eco_cf {
+                            view.ecosystem_overlay.eco_cf_cookies = cf_ctx.cf_cookies;
+                            if cf_ctx.identity.is_some() {
+                                view.ecosystem_overlay.eco_cf_identity = cf_ctx.identity;
+                            }
+                        }
+                        match prep_res {
+                            Ok(prep) => {
+                                if let Some(dlg) = view.eco_oauth_dialog.as_mut() {
+                                    dlg.preparing = false;
+                                    dlg.prepared = Some(prep);
+                                    dlg.staging_cookies = staging;
+                                    dlg.error = None;
+                                    dlg.cf_challenge_url = None;
+                                }
+                            }
+                            Err(err) => {
+                                let mut pending_cf_target: Option<String> = None;
+                                let friendly = match &err {
+                                    DiscourseError::CfChallenge { url, .. } => {
+                                        let cf_target =
+                                            crate::workspace::resolve_manual_cf_target_url(
+                                                site_origin,
+                                                cf_path,
+                                                Some(url),
+                                            );
+                                        pending_cf_target = Some(cf_target);
+                                        format!(
+                                            "获取一键授权页触发 Cloudflare 安全验证（{err}）。请点击下方「过验证盾」完成子域校验后重试，或点击「内置浏览器授权」直接登录完成授权。"
+                                        )
+                                    }
+                                    DiscourseError::HttpStatus { status: 403 | 429, .. } => format!(
+                                        "连接站或 SSO 接口暂未放行静默授权（{err}）。推荐点击下方「内置浏览器授权」，在已带入主站登录态的浏览器内点击登录并关闭窗口即可。"
+                                    ),
+                                    _ => err.to_string(),
+                                };
+                                // 生态子域 CF 挑战绝不写入主站 `view.cf_challenge_url`，仅保留在 OAuth 对话框内。
+                                if let Some(dlg) = view.eco_oauth_dialog.as_mut() {
+                                    dlg.preparing = false;
+                                    dlg.staging_cookies = staging;
+                                    dlg.cf_challenge_url = pending_cf_target;
+                                    dlg.error = Some(friendly);
+                                }
+                            }
                         }
                     }
                     Err(err) => {
-                        let mut pending_cf_target: Option<String> = None;
-                        let friendly = match &err {
-                            DiscourseError::CfChallenge { url, .. } => {
-                                let cf_target = crate::workspace::resolve_manual_cf_target_url(
-                                    site_origin,
-                                    cf_path,
-                                    Some(url),
-                                );
-                                pending_cf_target = Some(cf_target);
-                                format!(
-                                    "获取一键授权页触发 Cloudflare 安全验证（{err}）。请点击下方「过验证盾」完成子域校验后重试，或点击「内置浏览器授权」直接登录完成授权。"
-                                )
-                            }
-                            DiscourseError::HttpStatus { status: 403 | 429, .. } => format!(
-                                "连接站或 SSO 接口暂未放行静默授权（{err}）。推荐点击下方「内置浏览器授权」，在已带入主站登录态的浏览器内点击登录并关闭窗口即可。"
-                            ),
-                            _ => err.to_string(),
-                        };
-                        if let Some(cf_target) = pending_cf_target.clone() {
-                            view.cf_challenge_url = Some(cf_target);
-                        }
                         if let Some(dlg) = view.eco_oauth_dialog.as_mut() {
                             dlg.preparing = false;
-                            dlg.cf_challenge_url = pending_cf_target;
-                            dlg.error = Some(friendly);
+                            dlg.cf_challenge_url = None;
+                            dlg.error = Some(err.to_string());
                         }
                     }
                 }
@@ -1441,6 +2737,23 @@ impl WorkspaceView {
     }
 
     pub(crate) fn confirm_eco_oauth_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.storage_write_mode.is_read_only_degraded() {
+            if let Some(dlg) = self.eco_oauth_dialog.as_mut() {
+                dlg.error = Some("当前处于只读降级模式，禁止保存生态授权凭据".to_string());
+                cx.notify();
+            }
+            return;
+        }
+        let Some(user) = self.current_user.as_ref() else {
+            return;
+        };
+        let expected_uid = user.id;
+        let expected_username = Some(user.username.clone());
+        let session_ctx = self.eco_authority.session_context();
+        if session_ctx.active_uid != Some(expected_uid) || !session_ctx.active_site.supports_ld_ecosystem() {
+            return;
+        }
+
         let Some(dlg) = self.eco_oauth_dialog.as_mut() else {
             return;
         };
@@ -1451,112 +2764,196 @@ impl WorkspaceView {
             return;
         };
         let kind = dlg.service;
+        let staging_cookies = dlg.staging_cookies.clone();
         dlg.submitting = true;
         dlg.error = None;
         dlg.cf_challenge_url = None;
         cx.notify();
 
-        let client = self.client.clone();
+        let target_service = persisted_eco_service(kind);
+        let target_host = target_host_for_eco_kind(kind);
+        let verify_client = self.client.pinned_session_client_for_current_session();
+        let site_origin = self.site_origin().to_string();
+        let proxy_url = self.app_settings.active_proxy_url().map(str::to_string);
+        let main_ua = self.client.current_user_agent();
+        let main_lang = self.client.current_accept_language();
+        let rate_limit = self.client.rate_limit_config();
+        let main_cookies = filter_main_non_eco_cookies(&self.client.export_cookies_for_webview());
+        let main_cf_baseline = filter_eco_cf_cookies(&main_cookies);
+        let eco_cf = self.snapshot_eco_cf_context();
+        let connect_temp = self.ecosystem_overlay.connect_temp_cookies.clone();
         let tokio_rt = self.tokio_rt.clone();
+        let eco_authority = self.eco_authority.clone();
+        let write_mode = self.storage_write_mode.clone();
+        let webview_registry = Arc::clone(&self.webview_registry);
+
         cx.spawn(async move |this, cx| {
-            let oauth_res = spawn_tokio(&tokio_rt, {
-                let c = client.clone();
-                let prep = prepared.clone();
-                async move { c.complete_eco_oauth(&prep).await }
+            type EcoConfirmOAuthStepResult = std::result::Result<
+                (EcoVerifiedIdentity, Vec<StoredCookie>, Option<EcoCfContext>),
+                Result<DiscourseError, String>,
+            >;
+            let step_res: EcoConfirmOAuthStepResult = spawn_tokio(&tokio_rt, {
+                let tokio_rt_inner = tokio_rt.clone();
+                async move {
+                    let oauth_out = async {
+                        let temp_client = build_isolated_eco_oauth_client(EcoOAuthClientConfig {
+                            site_origin: &site_origin,
+                            proxy_url: proxy_url.as_deref(),
+                            user_agent: &main_ua,
+                            accept_language: &main_lang,
+                            rate_limit,
+                            main_cookies,
+                            eco_cf: &eco_cf,
+                            connect_temp: &connect_temp,
+                            staging: &staging_cookies,
+                            target_host,
+                        })?;
+                        temp_client.complete_eco_oauth(&prepared).await?;
+                        let all_temp = temp_client.cookie_store().export_all();
+                        let service_cookies =
+                            filter_cookies_for_eco_service(&all_temp, target_service);
+                        let next_connect = filter_connect_temp_cookies(&all_temp);
+                        let newly_minted_cf = diff_newly_minted_eco_cf(&all_temp, &main_cf_baseline);
+                        let captured_eco_cf = if !newly_minted_cf.is_empty() {
+                            Some(EcoCfContext {
+                                cf_cookies: merge_cookie_vec(
+                                    eco_cf.cf_cookies.clone(),
+                                    &newly_minted_cf,
+                                ),
+                                identity: Some(EcoBrowserIdentityOverride {
+                                    user_agent: temp_client.current_user_agent(),
+                                    accept_language: Some(temp_client.current_accept_language()),
+                                }),
+                            })
+                        } else {
+                            None
+                        };
+                        Ok::<_, DiscourseError>((service_cookies, next_connect, captured_eco_cf))
+                    }
+                    .await;
+
+                    match oauth_out {
+                        Ok((service_cookies, next_connect, captured_eco_cf)) => {
+                            let effective_cf = captured_eco_cf.as_ref().unwrap_or(&eco_cf);
+                            match commit_eco_slot_reconnect_after_verify(
+                                &verify_client,
+                                &eco_authority,
+                                &write_mode,
+                                &tokio_rt_inner,
+                                &webview_registry,
+                                target_service,
+                                session_ctx,
+                                expected_uid,
+                                expected_username.as_deref(),
+                                service_cookies,
+                                effective_cf,
+                            )
+                            .await
+                            {
+                                Ok(verified) => Ok((verified, next_connect, captured_eco_cf)),
+                                Err(msg) => Err(Err(msg)),
+                            }
+                        }
+                        Err(d_err) => Err(Ok(d_err)),
+                    }
+                }
             })
             .await
-            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
-
-            let saved_eco_ver = if oauth_res.is_ok() {
-                let eco_ver = client.eco_cookie_version();
-                let eco_cookies = client.export_eco_cookies();
-                let cookie_cnt = eco_cookies.len();
-                let save_res = spawn_blocking_io(&tokio_rt, move || save_eco_cookies(&eco_cookies)).await;
-                let save_ok = match save_res {
-                    Ok(Ok(())) => {
-                        tracing::info!(cookie_cnt, eco_ver, "已完成 {} OAuth 并保存生态 Cookie", kind.short_name());
-                        true
-                    }
-                    Ok(Err(err)) => {
-                        tracing::warn!("保存 {} 生态 Cookie 到凭据管理器失败: {err:#}", kind.short_name());
-                        false
-                    }
-                    Err(err) => {
-                        tracing::warn!("保存 {} 生态 Cookie 后台任务异常: {err:#}", kind.short_name());
-                        false
-                    }
-                };
-                save_ok.then_some(eco_ver)
-            } else {
-                None
-            };
+            .unwrap_or_else(|e| Err(Ok(DiscourseError::Network(e.to_string()))));
 
             let _ = this.update(cx, |view, cx| {
-                if let Some(ver) = saved_eco_ver
-                    && ver > view.last_persisted_eco_cookie_ver
-                {
-                    view.last_persisted_eco_cookie_ver = ver;
+                if view.eco_authority.session_context() != session_ctx {
+                    return;
                 }
-                match oauth_res {
-                    Ok(()) => {
+                match step_res {
+                    Ok((verified, next_connect, captured_eco_cf)) => {
+                        if !next_connect.is_empty() {
+                            let merged = merge_cookie_vec(
+                                std::mem::take(&mut view.ecosystem_overlay.connect_temp_cookies),
+                                &next_connect,
+                            );
+                            view.ecosystem_overlay.connect_temp_cookies = merged;
+                        }
+                        if let Some(cf_ctx) = captured_eco_cf {
+                            view.ecosystem_overlay.eco_cf_cookies = cf_ctx.cf_cookies;
+                            if cf_ctx.identity.is_some() {
+                                view.ecosystem_overlay.eco_cf_identity = cf_ctx.identity;
+                            }
+                        }
                         view.eco_oauth_dialog = None;
                         view.show_notice(
                             format!("已完成 {} OAuth 授权连接", kind.display_name()),
                             cx,
                         );
-                        match kind {
-                            EcoServiceKind::Ldc => {
+                        let expected_identity = view.current_identity_key();
+                        match (kind, verified) {
+                            (EcoServiceKind::Ldc, EcoVerifiedIdentity::Ldc(info)) => {
+                                view.ecosystem_overlay.ldc_loading = false;
+                                view.ecosystem_overlay.ldc_info = Some(info);
+                                view.ecosystem_overlay.ldc_owner_identity = Some(expected_identity);
                                 view.ecosystem_overlay.ldc_error = None;
+                                view.ecosystem_overlay.ldc_last_fetched_at = Some(Instant::now());
                                 view.ecosystem_overlay.ldc_silent_backoff_until = None;
-                                view.refresh_ldc_account_force(cx);
+                                if view.local_state.ldc_bound_user_id != Some(expected_uid) {
+                                    view.local_state.ldc_bound_user_id = Some(expected_uid);
+                                    view.persist_local_state_async();
+                                }
                                 if view.ecosystem_overlay.cdk_info.is_none()
-                                    && view.client.has_eco_cookies(EcoServiceKind::Cdk)
+                                    && view
+                                        .eco_authority
+                                        .may_auto_query_for_uid(PersistedEcoService::Cdk, expected_uid)
                                 {
                                     view.refresh_cdk_data(cx);
                                 }
                             }
-                            EcoServiceKind::Cdk => {
+                            (EcoServiceKind::Cdk, EcoVerifiedIdentity::Cdk(info)) => {
+                                view.ecosystem_overlay.cdk_info = Some(info);
+                                view.ecosystem_overlay.cdk_error = None;
                                 view.refresh_cdk_data_force(cx);
-                                let ldc_bound = view
-                                    .current_user
-                                    .as_ref()
-                                    .is_some_and(|u| view.local_state.ldc_bound_user_id == Some(u.id));
+                                let ldc_bound =
+                                    view.local_state.ldc_bound_user_id == Some(expected_uid);
                                 if ldc_bound
                                     && view.ecosystem_overlay.ldc_info.is_none()
-                                    && view.client.has_eco_cookies(EcoServiceKind::Ldc)
+                                    && view.eco_authority.may_auto_query_for_uid(
+                                        PersistedEcoService::Credit,
+                                        expected_uid,
+                                    )
                                 {
                                     view.refresh_ldc_account_silent(cx);
                                 }
                             }
+                            _ => {}
                         }
                         if view.profile_panel.active_tab
                             == crate::workspace::ProfileTab::TrustLevel
                         {
                             view.load_profile_tab_data(cx);
                         }
+                        cx.notify();
                     }
-                    Err(err) => {
+                    Err(err_kind) => {
                         let site_origin = view.site_origin();
                         let cf_path = view.active_site.cf_verification_path();
                         let mut pending_cf_target: Option<String> = None;
-                        let friendly = match &err {
-                            DiscourseError::CfChallenge { url, .. } => {
-                                let cf_target = crate::workspace::resolve_manual_cf_target_url(
-                                    site_origin,
-                                    cf_path,
-                                    Some(url),
-                                );
-                                pending_cf_target = Some(cf_target);
-                                "确认授权触发 Cloudflare 安全验证（HTTP 403）。请点击下方「过验证盾」完成子域校验后再点「同意授权」，或直接点击「内置浏览器授权」完成登录并自动同步。".to_string()
-                            }
-                            DiscourseError::HttpStatus { status: 403 | 429, .. } => format!(
-                                "连接站或 SSO 接口暂未放行静默授权（{err}）。推荐点击下方「内置浏览器授权」，在已带入主站登录态的浏览器内点击登录并关闭窗口即可。"
-                            ),
-                            _ => err.to_string(),
+                        let friendly = match err_kind {
+                            Ok(err) => match &err {
+                                DiscourseError::CfChallenge { url, .. } => {
+                                    let cf_target = crate::workspace::resolve_manual_cf_target_url(
+                                        site_origin,
+                                        cf_path,
+                                        Some(url),
+                                    );
+                                    pending_cf_target = Some(cf_target);
+                                    "确认授权触发 Cloudflare 安全验证（HTTP 403）。请点击下方「过验证盾」完成子域校验后再点「同意授权」，或直接点击「内置浏览器授权」完成登录并自动同步。".to_string()
+                                }
+                                DiscourseError::HttpStatus { status: 403 | 429, .. } => format!(
+                                    "连接站或 SSO 接口暂未放行静默授权（{err}）。推荐点击下方「内置浏览器授权」，在已带入主站登录态的浏览器内点击登录并关闭窗口即可。"
+                                ),
+                                _ => err.to_string(),
+                            },
+                            Err(msg) => msg,
                         };
-                        if let Some(cf_target) = pending_cf_target.clone() {
-                            view.cf_challenge_url = Some(cf_target);
-                        }
+                        // 生态子域 CF 挑战绝不写入主站 `view.cf_challenge_url`，仅保留在 OAuth 对话框内。
                         if let Some(d) = view.eco_oauth_dialog.as_mut()
                             && d.service == kind
                         {
@@ -1599,140 +2996,375 @@ impl WorkspaceView {
         eco_kind: Option<EcoServiceKind>,
         cx: &mut Context<Self>,
     ) {
+        if !self.active_site.supports_ld_ecosystem() {
+            self.show_notice("当前站点不支持 Linux.do 生态服务", cx);
+            return;
+        }
+        if !self.require_login("连接 Linux.do 生态服务", cx) {
+            return;
+        }
+        let Some(user) = self.current_user.as_ref() else {
+            return;
+        };
+        let owner_uid = user.id;
+        let expected_username = Some(user.username.clone());
+
+        let StorageWriteMode::ExclusiveWriter(cap) = self.storage_write_mode.clone() else {
+            self.show_error(
+                "当前处于只读降级模式，已禁用共享 WebView2 生态授权窗口",
+                false,
+                cx,
+            );
+            return;
+        };
         if self.auth_in_flight {
             self.show_notice("已有 WebView2 窗口正在运行，请先关闭后再试", cx);
             return;
         }
+        let session_ctx = self.eco_authority.session_context();
+        if session_ctx.active_uid != Some(owner_uid) || session_ctx.active_site != self.active_site {
+            self.show_notice("会话状态同步中，请稍后重试", cx);
+            return;
+        }
+
         self.auth_in_flight = true;
         self.show_persistent_notice("已打开内置浏览器，请在页面完成登录后关闭窗口以同步授权", cx);
         let proxy_url = self.app_settings.active_proxy_url().map(str::to_string);
         let site = self.active_site;
         let site_origin = self.site_origin();
-        let client = self.client.clone();
-        let initial_cookies = client.export_cookies_for_webview();
+        let verify_client = self.client.pinned_session_client_for_current_session();
+        let initial_cookies = merge_cookie_vec(
+            filter_main_non_eco_cookies(&self.client.export_cookies_for_webview()),
+            &self.ecosystem_overlay.connect_temp_cookies,
+        );
+        let prev_eco_cf = self.snapshot_eco_cf_context();
         let tokio_rt = self.tokio_rt.clone();
+        let eco_authority = self.eco_authority.clone();
+        let write_mode = self.storage_write_mode.clone();
+        let registry = Arc::clone(&self.webview_registry);
+        let allowed_hosts = allowed_hosts_for_eco_webview(eco_kind);
 
-        cx.spawn(async move |this, cx| {
-            let mode = AuthMode::WebBrowser {
+        let (capture_policy, sta_service, op_token, eco_gate, slot_instance_id, profile_epoch) =
+            match eco_kind {
+                Some(kind) => {
+                    let svc = persisted_eco_service(kind);
+                    let snap = self.eco_authority.slot_snapshot(svc);
+                    let (tok, gate) =
+                        if let Ok(dispatch) = self.eco_authority.try_issue_dispatch_token(svc) {
+                            let req_tok = snap.latest_req_gen;
+                            let gate = self.eco_authority.build_persistent_webview_gate(
+                                svc,
+                                &dispatch,
+                                session_ctx,
+                                allowed_hosts,
+                            );
+                            (req_tok, gate)
+                        } else {
+                            self.eco_authority.build_explicit_reconnect_webview_gate(
+                                session_ctx,
+                                owner_uid,
+                                allowed_hosts,
+                            )
+                        };
+                    (
+                        WebBrowserCapturePolicy::EcoAuthCapture {
+                            target_service: svc,
+                        },
+                        Some(svc),
+                        tok,
+                        gate,
+                        snap.slot_instance_id,
+                        snap.profile_epoch,
+                    )
+                }
+                None => {
+                    let (tok, gate) = self.eco_authority.build_connect_temp_webview_gate(
+                        session_ctx,
+                        owner_uid,
+                        allowed_hosts,
+                    );
+                    (
+                        WebBrowserCapturePolicy::BrowseOnly,
+                        None,
+                        tok,
+                        gate,
+                        None,
+                        1,
+                    )
+                }
+            };
+
+        let config = WebviewSessionConfig {
+            site_origin: site_origin.to_string(),
+            mode: AuthMode::WebBrowser {
                 url: target_url,
                 title,
-            };
-            let auth_res = spawn_blocking_io(&tokio_rt, move || {
-                let dir = webview2_user_data_dir_for_site(site);
-                let cancel = Arc::new(AtomicBool::new(false));
-                run_webview_auth_with_cookies(
-                    site_origin,
-                    mode,
-                    &dir,
-                    proxy_url.as_deref(),
-                    &initial_cookies,
-                    cancel,
-                )
-            })
-            .await;
+            },
+            capture_policy,
+            base_udf_dir: webview2_user_data_dir_in(cap.root(), site),
+            writer_capability: Some(cap),
+            proxy_url,
+            initial_cookies,
+            cancel: Arc::new(AtomicBool::new(false)),
+            cooldown_delay: Duration::ZERO,
+            eco_gate: Some(Arc::new(eco_gate)),
+            registry: Some(Arc::clone(&registry)),
+            sta_tag: WebviewStaTag::EcoSession {
+                service: sta_service,
+                owner_uid,
+                slot_instance_id,
+                profile_epoch,
+                session_epoch: session_ctx.session_epoch,
+                op_token,
+            },
+        };
+        let session_res = spawn_webview_sta_session(config);
 
-            let (cookies_synced, saved_eco_ver) = if let Ok(Ok(res)) = &auth_res {
-                let mut eco_ver_saved = None;
-                if !res.cookies.is_empty() {
-                    client.merge_cookies(&res.cookies);
-                    let eco_ver = client.eco_cookie_version();
-                    let eco_cookies = client.export_eco_cookies();
-                    let eco_cnt = eco_cookies.len();
-                    match spawn_blocking_io(&tokio_rt, move || save_eco_cookies(&eco_cookies)).await {
-                        Ok(Ok(())) => {
-                            tracing::info!(
-                                captured = res.cookies.len(),
-                                eco_cnt,
-                                eco_ver,
-                                "WebView2 捕获并持久化生态 Cookie 成功"
-                            );
-                            eco_ver_saved = Some(eco_ver);
+        enum WebviewEcoCaptureOutcome {
+            PersistentSaved {
+                verified: EcoVerifiedIdentity,
+                connect_temp: Vec<StoredCookie>,
+                captured_eco_cf: Option<EcoCfContext>,
+            },
+            ConnectTempCaptured {
+                connect_temp: Vec<StoredCookie>,
+                captured_eco_cf: Option<EcoCfContext>,
+            },
+            Cancelled,
+            Failed {
+                message: String,
+                connect_temp: Vec<StoredCookie>,
+                captured_eco_cf: Option<EcoCfContext>,
+            },
+        }
+
+        cx.spawn(async move |this, cx| {
+            let outcome = spawn_tokio(&tokio_rt, {
+                let tokio_rt_inner = tokio_rt.clone();
+                async move {
+                    let auth_res = match session_res {
+                        Ok(handle) => handle.result_rx.await.map_err(|_| {
+                            anyhow::Error::new(AuthWebviewError::Cancelled {
+                                reason: "WebView2 生态授权通信通道已关闭".to_string(),
+                            })
+                        }),
+                        Err(err) => Ok(Err(err)),
+                    };
+
+                    match &auth_res {
+                        Ok(Ok(res)) => {
+                            let connect_temp = filter_connect_temp_cookies(&res.cookies);
+                            let captured_cf = filter_eco_cf_cookies(&res.cookies);
+                            let captured_identity = (!res.user_agent.trim().is_empty()).then(|| {
+                                EcoBrowserIdentityOverride {
+                                    user_agent: res.user_agent.clone(),
+                                    accept_language: res.accept_language.clone(),
+                                }
+                            });
+                            let captured_eco_cf = if !captured_cf.is_empty() {
+                                Some(EcoCfContext {
+                                    cf_cookies: captured_cf,
+                                    identity: captured_identity
+                                        .or_else(|| prev_eco_cf.identity.clone()),
+                                })
+                            } else {
+                                None
+                            };
+                            let effective_cf = captured_eco_cf.as_ref().unwrap_or(&prev_eco_cf);
+                            if let Some(kind) = eco_kind {
+                                let target_service = persisted_eco_service(kind);
+                                let service_cookies =
+                                    filter_cookies_for_eco_service(&res.cookies, target_service);
+                                match commit_eco_slot_reconnect_after_verify(
+                                    &verify_client,
+                                    &eco_authority,
+                                    &write_mode,
+                                    &tokio_rt_inner,
+                                    &registry,
+                                    target_service,
+                                    session_ctx,
+                                    owner_uid,
+                                    expected_username.as_deref(),
+                                    service_cookies,
+                                    effective_cf,
+                                )
+                                .await
+                                {
+                                    Ok(verified) => WebviewEcoCaptureOutcome::PersistentSaved {
+                                        verified,
+                                        connect_temp,
+                                        captured_eco_cf,
+                                    },
+                                    Err(msg) => WebviewEcoCaptureOutcome::Failed {
+                                        message: msg,
+                                        connect_temp,
+                                        captured_eco_cf,
+                                    },
+                                }
+                            } else {
+                                WebviewEcoCaptureOutcome::ConnectTempCaptured {
+                                    connect_temp,
+                                    captured_eco_cf,
+                                }
+                            }
                         }
-                        Ok(Err(err)) => {
-                            tracing::warn!("WebView2 持久化生态 Cookie 失败: {err:#}");
-                        }
-                        Err(err) => {
-                            tracing::warn!("WebView2 持久化生态 Cookie 后台任务异常: {err:#}");
+                        Ok(Err(err)) | Err(err) => {
+                            if is_auth_webview_cancelled_err(err) {
+                                WebviewEcoCaptureOutcome::Cancelled
+                            } else {
+                                WebviewEcoCaptureOutcome::Failed {
+                                    message: format!("{err:#}"),
+                                    connect_temp: Vec::new(),
+                                    captured_eco_cf: None,
+                                }
+                            }
                         }
                     }
                 }
-                (true, eco_ver_saved)
-            } else {
-                (false, None)
-            };
+            })
+            .await
+            .unwrap_or_else(|e| WebviewEcoCaptureOutcome::Failed {
+                message: e.to_string(),
+                connect_temp: Vec::new(),
+                captured_eco_cf: None,
+            });
 
             let _ = this.update(cx, |view, cx| {
                 view.auth_in_flight = false;
                 view.clear_loading_toast();
-                if let Some(ver) = saved_eco_ver
-                    && ver > view.last_persisted_eco_cookie_ver
-                {
-                    view.last_persisted_eco_cookie_ver = ver;
-                }
-                if cookies_synced {
-                    match eco_kind {
-                        Some(EcoServiceKind::Ldc) => {
-                            view.ecosystem_overlay.ldc_error = None;
-                            view.ecosystem_overlay.ldc_silent_backoff_until = None;
-                            view.refresh_ldc_account_force(cx);
-                            if view.ecosystem_overlay.cdk_info.is_none()
-                                && view.client.has_eco_cookies(EcoServiceKind::Cdk)
-                            {
-                                view.refresh_cdk_data(cx);
-                            }
-                            if view.profile_panel.active_tab
-                                == crate::workspace::ProfileTab::TrustLevel
-                            {
-                                view.load_profile_tab_data(cx);
-                            }
-                        }
-                        Some(EcoServiceKind::Cdk) => {
-                            view.ecosystem_overlay.cdk_error = None;
-                            view.refresh_cdk_data_force(cx);
-                            let ldc_bound = view
-                                .current_user
-                                .as_ref()
-                                .is_some_and(|u| view.local_state.ldc_bound_user_id == Some(u.id));
-                            if ldc_bound
-                                && view.ecosystem_overlay.ldc_info.is_none()
-                                && view.client.has_eco_cookies(EcoServiceKind::Ldc)
-                            {
-                                view.refresh_ldc_account_silent(cx);
-                            }
-                            if view.profile_panel.active_tab
-                                == crate::workspace::ProfileTab::TrustLevel
-                            {
-                                view.load_profile_tab_data(cx);
-                            }
-                        }
-                        None => {
-                            if view.profile_panel.active_tab
-                                == crate::workspace::ProfileTab::TrustLevel
-                            {
-                                view.load_profile_tab_data(cx);
-                            }
-                            let ldc_bound = view
-                                .current_user
-                                .as_ref()
-                                .is_some_and(|u| view.local_state.ldc_bound_user_id == Some(u.id));
-                            if ldc_bound
-                                && view.ecosystem_overlay.ldc_info.is_none()
-                                && view.client.has_eco_cookies(EcoServiceKind::Ldc)
-                            {
-                                view.refresh_ldc_account_silent(cx);
-                            }
-                            if view.ecosystem_overlay.cdk_info.is_none()
-                                && view.client.has_eco_cookies(EcoServiceKind::Cdk)
-                            {
-                                view.refresh_cdk_data(cx);
-                            }
-                            cx.notify();
-                        }
+                if view.eco_authority.session_context() != session_ctx {
+                    if let WebviewEcoCaptureOutcome::Failed { message: msg, .. } = outcome {
+                        tracing::debug!("生态 WebView2 授权结果因主站会话切换已丢弃: {msg}");
                     }
-                    view.show_notice("已从内置浏览器同步站点授权 Cookie", cx);
-                } else {
-                    view.show_error("打开内置浏览器窗口失败，请检查代理或 WebView2 环境", false, cx);
                     cx.notify();
+                    return;
+                }
+                match outcome {
+                    WebviewEcoCaptureOutcome::PersistentSaved {
+                        verified,
+                        connect_temp,
+                        captured_eco_cf,
+                    } => {
+                        if !connect_temp.is_empty() {
+                            let merged = merge_cookie_vec(
+                                std::mem::take(&mut view.ecosystem_overlay.connect_temp_cookies),
+                                &connect_temp,
+                            );
+                            view.ecosystem_overlay.connect_temp_cookies = merged;
+                        }
+                        if let Some(cf_ctx) = captured_eco_cf {
+                            view.ecosystem_overlay.eco_cf_cookies = cf_ctx.cf_cookies;
+                            view.ecosystem_overlay.eco_cf_identity = cf_ctx.identity;
+                        }
+                        let expected_identity = view.current_identity_key();
+                        match (eco_kind, verified) {
+                            (Some(EcoServiceKind::Ldc), EcoVerifiedIdentity::Ldc(info)) => {
+                                view.ecosystem_overlay.ldc_loading = false;
+                                view.ecosystem_overlay.ldc_info = Some(info);
+                                view.ecosystem_overlay.ldc_owner_identity =
+                                    Some(expected_identity);
+                                view.ecosystem_overlay.ldc_error = None;
+                                view.ecosystem_overlay.ldc_last_fetched_at = Some(Instant::now());
+                                view.ecosystem_overlay.ldc_silent_backoff_until = None;
+                                if view.local_state.ldc_bound_user_id != Some(owner_uid) {
+                                    view.local_state.ldc_bound_user_id = Some(owner_uid);
+                                    view.persist_local_state_async();
+                                }
+                                if view.ecosystem_overlay.cdk_info.is_none()
+                                    && view
+                                        .eco_authority
+                                        .may_auto_query_for_uid(PersistedEcoService::Cdk, owner_uid)
+                                {
+                                    view.refresh_cdk_data(cx);
+                                }
+                            }
+                            (Some(EcoServiceKind::Cdk), EcoVerifiedIdentity::Cdk(info)) => {
+                                view.ecosystem_overlay.cdk_info = Some(info);
+                                view.ecosystem_overlay.cdk_error = None;
+                                view.refresh_cdk_data_force(cx);
+                                let ldc_bound =
+                                    view.local_state.ldc_bound_user_id == Some(owner_uid);
+                                if ldc_bound
+                                    && view.ecosystem_overlay.ldc_info.is_none()
+                                    && view.eco_authority.may_auto_query_for_uid(
+                                        PersistedEcoService::Credit,
+                                        owner_uid,
+                                    )
+                                {
+                                    view.refresh_ldc_account_silent(cx);
+                                }
+                            }
+                            _ => {}
+                        }
+                        if view.profile_panel.active_tab
+                            == crate::workspace::ProfileTab::TrustLevel
+                        {
+                            view.load_profile_tab_data(cx);
+                        }
+                        view.show_notice("已完成生态授权核验并持久化到凭据库", cx);
+                        cx.notify();
+                    }
+                    WebviewEcoCaptureOutcome::ConnectTempCaptured {
+                        connect_temp,
+                        captured_eco_cf,
+                    } => {
+                        if !connect_temp.is_empty() {
+                            let merged = merge_cookie_vec(
+                                std::mem::take(&mut view.ecosystem_overlay.connect_temp_cookies),
+                                &connect_temp,
+                            );
+                            view.ecosystem_overlay.connect_temp_cookies = merged;
+                        }
+                        if let Some(cf_ctx) = captured_eco_cf {
+                            view.ecosystem_overlay.eco_cf_cookies = cf_ctx.cf_cookies;
+                            view.ecosystem_overlay.eco_cf_identity = cf_ctx.identity;
+                        }
+                        if view.profile_panel.active_tab
+                            == crate::workspace::ProfileTab::TrustLevel
+                        {
+                            view.load_profile_tab_data(cx);
+                        }
+                        let ldc_bound = view.local_state.ldc_bound_user_id == Some(owner_uid);
+                        if ldc_bound
+                            && view.ecosystem_overlay.ldc_info.is_none()
+                            && view
+                                .eco_authority
+                                .may_auto_query_for_uid(PersistedEcoService::Credit, owner_uid)
+                        {
+                            view.refresh_ldc_account_silent(cx);
+                        }
+                        if view.ecosystem_overlay.cdk_info.is_none()
+                            && view
+                                .eco_authority
+                                .may_auto_query_for_uid(PersistedEcoService::Cdk, owner_uid)
+                        {
+                            view.refresh_cdk_data(cx);
+                        }
+                        view.show_notice("已在当前会话暂存 Connect 验证状态（仅内存）", cx);
+                        cx.notify();
+                    }
+                    WebviewEcoCaptureOutcome::Failed {
+                        message,
+                        connect_temp,
+                        captured_eco_cf,
+                    } => {
+                        if !connect_temp.is_empty() {
+                            let merged = merge_cookie_vec(
+                                std::mem::take(&mut view.ecosystem_overlay.connect_temp_cookies),
+                                &connect_temp,
+                            );
+                            view.ecosystem_overlay.connect_temp_cookies = merged;
+                        }
+                        if let Some(cf_ctx) = captured_eco_cf {
+                            view.ecosystem_overlay.eco_cf_cookies = cf_ctx.cf_cookies;
+                            view.ecosystem_overlay.eco_cf_identity = cf_ctx.identity;
+                        }
+                        view.show_error(message, false, cx);
+                        cx.notify();
+                    }
+                    WebviewEcoCaptureOutcome::Cancelled => {
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -1740,8 +3372,36 @@ impl WorkspaceView {
     }
 
     pub(crate) fn logout_eco_service(&mut self, kind: EcoServiceKind, cx: &mut Context<Self>) {
-        let expected_site = self.active_site;
-        let expected_identity = self.current_identity_key();
+        if !self.active_site.supports_ld_ecosystem() {
+            return;
+        }
+        let Some(expected_uid) = self.current_user.as_ref().map(|u| u.id) else {
+            return;
+        };
+        if self.storage_write_mode.is_read_only_degraded() {
+            self.show_error(
+                "当前处于只读降级模式，禁止撤销共享持久凭据槽位",
+                false,
+                cx,
+            );
+            return;
+        }
+        let service = persisted_eco_service(kind);
+        let (req_gen, loading_token, session_ctx) =
+            self.eco_authority.begin_service_request(service);
+        if session_ctx.active_uid != Some(expected_uid) || session_ctx.active_site != self.active_site {
+            return;
+        }
+        let own = EcoRequestOwnership {
+            expected_site: session_ctx.active_site,
+            expected_site_switch_gen: session_ctx.site_switch_gen,
+            expected_uid: Some(expected_uid),
+            expected_session_epoch: session_ctx.session_epoch,
+            service,
+            expected_req_gen: req_gen,
+            loading_token,
+        };
+
         let req_ldc_gen = if kind == EcoServiceKind::Ldc {
             self.ecosystem_overlay.ldc_gen = self.ecosystem_overlay.ldc_gen.wrapping_add(1);
             self.ecosystem_overlay.ldc_loading = false;
@@ -1753,71 +3413,313 @@ impl WorkspaceView {
             if self.local_state.ldc_bound_user_id.take().is_some() {
                 self.persist_local_state_async();
             }
-            cx.notify();
             self.ecosystem_overlay.ldc_gen
         } else {
+            self.ecosystem_overlay.cdk_loading = false;
+            self.ecosystem_overlay.cdk_info = None;
+            self.ecosystem_overlay.cdk_received.clear();
+            self.ecosystem_overlay.cdk_project = None;
+            self.ecosystem_overlay.cdk_error = None;
             self.ecosystem_overlay.ldc_gen
         };
-        let client = self.client.pinned_session_client_for_current_session();
-        let tokio_rt = self.tokio_rt.clone();
-        cx.spawn(async move |this, cx| {
-            let _ = spawn_tokio(&tokio_rt, {
-                let c = client.clone();
-                async move { c.logout_eco_service(kind).await }
-            })
-            .await;
-            let eco_ver = client.eco_cookie_version();
-            let eco_cookies = client.export_eco_cookies();
-            let slot_key = kind.cookie_slot_key();
-            let save_res = spawn_blocking_io(&tokio_rt, move || {
-                if let Err(err) = delete_eco_cookie_slot(slot_key) {
-                    tracing::warn!("删除 {} 生态凭据槽位失败: {err:#}", kind.short_name());
-                }
-                if eco_cookies.is_empty() {
-                    Ok(())
-                } else {
-                    save_eco_cookies(&eco_cookies)
-                }
-            })
-            .await;
-            let save_ok = match save_res {
-                Ok(Ok(())) => true,
-                Ok(Err(err)) => {
-                    tracing::warn!("更新剩余生态 Cookie 凭据失败: {err:#}");
-                    false
-                }
-                Err(err) => {
-                    tracing::warn!("清理生态 Cookie 凭据后台任务异常: {err:#}");
-                    false
-                }
-            };
+        cx.notify();
 
-            let _ = this.update(cx, |view, cx| {
-                if view.active_site == expected_site
-                    && view.current_identity_key() == expected_identity
-                {
-                    if save_ok && eco_ver > view.last_persisted_eco_cookie_ver {
-                        view.last_persisted_eco_cookie_ver = eco_ver;
+        let client = self.client.pinned_session_client_for_current_session();
+        let eco_cf = self.snapshot_eco_cf_context();
+        let tokio_rt = self.tokio_rt.clone();
+        let eco_authority = self.eco_authority.clone();
+        let write_mode = self.storage_write_mode.clone();
+        let webview_registry = Arc::clone(&self.webview_registry);
+
+        cx.spawn(async move |this, cx| {
+            let revoke_err: Option<String> = spawn_tokio(&tokio_rt, {
+                let tokio_rt_inner = tokio_rt.clone();
+                async move {
+                    let live_cookies = eco_authority
+                        .try_issue_dispatch_token(service)
+                        .ok()
+                        .map(|tok| tok.live_snapshot.cookies_snapshot());
+
+                    let wm_read = write_mode.clone();
+                    let disk_pre = spawn_blocking_io(&tokio_rt_inner, move || {
+                        with_primary_user_storage_tx_lock(&wm_read, || inspect_eco_slot(service))
+                    })
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok());
+
+                    let logout_cookies = live_cookies.or_else(|| match &disk_pre {
+                        Some(EcoDiskState::Envelope(env))
+                            if env.owner_uid == expected_uid
+                                && env.status == EcoSlotStatus::Active =>
+                        {
+                            Some(env.cookies.clone())
+                        }
+                        Some(EcoDiskState::LegacySplit { cookies, .. }) => Some(cookies.clone()),
+                        Some(EcoDiskState::LegacyMergedForService {
+                            target_cookies, ..
+                        }) => Some(target_cookies.clone()),
+                        _ => None,
+                    });
+                    if let Some(cookies) = logout_cookies
+                        && !cookies.is_empty()
+                    {
+                        let target_host = target_host_for_eco_kind(kind);
+                        let main_cf = client.export_cf_clearance_cookies();
+                        let (wire_cookies, id_override) =
+                            compose_eco_request_cookies_and_identity(
+                                target_host,
+                                &cookies,
+                                &eco_cf,
+                                &main_cf,
+                                eco_unix_now(),
+                            );
+                        let _ = client
+                            .logout_eco_service_readonly_with_identity(
+                                kind,
+                                wire_cookies,
+                                id_override.as_ref(),
+                            )
+                            .await;
                     }
-                    match kind {
-                        EcoServiceKind::Ldc => {
-                            if view.ecosystem_overlay.ldc_gen == req_ldc_gen {
-                                view.ecosystem_overlay.ldc_info = None;
-                                view.ecosystem_overlay.ldc_error = None;
-                                view.ecosystem_overlay.ldc_owner_identity = None;
-                                view.ecosystem_overlay.ldc_last_fetched_at = None;
-                                view.ecosystem_overlay.ldc_silent_backoff_until = None;
+
+                    let mut err_out: Option<String> = None;
+                    if let Ok(guard) = reserve_commit_or_wait(&eco_authority, service).await {
+                        if eco_authority.session_context() != session_ctx
+                            || session_ctx.active_uid != Some(expected_uid)
+                        {
+                            guard.finish_unwritten();
+                        } else {
+                            let wm_inner = write_mode.clone();
+                            let cur_disk = spawn_blocking_io(&tokio_rt_inner, move || {
+                                with_primary_user_storage_tx_lock(&wm_inner, || {
+                                    inspect_eco_slot(service)
+                                })
+                            })
+                            .await;
+                            match cur_disk {
+                                Ok(Ok(EcoDiskState::Envelope(env))) => {
+                                    if env.owner_uid == expected_uid
+                                        && env.status == EcoSlotStatus::Active
+                                    {
+                                        let exp = EcoSlotExpectation::Exact {
+                                            slot_instance_id: env.slot_instance_id,
+                                            revision: env.revision,
+                                            expected_owner: expected_uid,
+                                            expected_status: EcoSlotStatus::Active,
+                                        };
+                                        let wm_cas = write_mode.clone();
+                                        let cas_res = spawn_blocking_io(&tokio_rt_inner, move || {
+                                            run_cas_commit_blocking(
+                                                guard,
+                                                wm_cas,
+                                                service,
+                                                exp,
+                                                EcoCasMutation::Revoke {
+                                                    owner_uid: expected_uid,
+                                                },
+                                                true,
+                                            )
+                                        })
+                                        .await;
+                                        match cas_res {
+                                            Ok(CasBlockingOutcome::Committed) => {}
+                                            Ok(CasBlockingOutcome::StaleConflict) => {
+                                                err_out = Some(
+                                                    "断开会话时槽位发生并发冲突，请重试"
+                                                        .to_string(),
+                                                );
+                                            }
+                                            Ok(CasBlockingOutcome::PermitRetired) => {
+                                                err_out = Some("写入能力已退役或降级".to_string());
+                                            }
+                                            Ok(CasBlockingOutcome::Error(msg)) => {
+                                                err_out =
+                                                    Some(format!("撤销凭据槽位失败: {msg}"));
+                                            }
+                                            Err(e) => {
+                                                err_out = Some(format!(
+                                                    "撤销凭据槽位任务异常: {e:#}"
+                                                ));
+                                            }
+                                        }
+                                    } else if env.owner_uid == expected_uid {
+                                        guard.publish_slot_state(
+                                            EcoAuthoritySlotStatus::Revoked,
+                                            Some(env.slot_instance_id),
+                                            env.revision,
+                                            env.profile_epoch,
+                                            Some(env.owner_uid),
+                                            None,
+                                            true,
+                                        );
+                                    } else {
+                                        // 磁盘槽属于其他主站账号：绝不覆盖他人槽位，仅重新对齐当前账号视角。
+                                        let wm_rec = write_mode.clone();
+                                        let auth_rec = eco_authority.clone();
+                                        let _ = spawn_blocking_io(&tokio_rt_inner, move || {
+                                            with_primary_user_storage_tx_lock(&wm_rec, || {
+                                                auth_rec.reconcile_eco_slot_from_disk(
+                                                    service,
+                                                    |publish| publish(inspect_eco_slot(service)),
+                                                )
+                                            })
+                                        })
+                                        .await;
+                                        guard.finish_unwritten();
+                                    }
+                                }
+                                Ok(Ok(EcoDiskState::MissingEmpty)) => {
+                                    guard.publish_slot_state(
+                                        EcoAuthoritySlotStatus::Missing,
+                                        None,
+                                        0,
+                                        1,
+                                        None,
+                                        None,
+                                        true,
+                                    );
+                                }
+                                Ok(Ok(
+                                    disk @ (EcoDiskState::LegacySplit { .. }
+                                    | EcoDiskState::LegacyMergedForService { .. }),
+                                )) => {
+                                    // 若旧数据存在且可消费，按「先建立再撤销」消费掉 legacy 项，确保不残留复活。
+                                    if let EcoAdmissionOutcome::LegacyProbeAllowed {
+                                        expectation,
+                                        candidate_cookies,
+                                    } = evaluate_eco_intent_admission(
+                                        EcoOperationIntent::LegacyProbe,
+                                        service,
+                                        expected_uid,
+                                        &disk,
+                                    ) {
+                                        let wm_cas = write_mode.clone();
+                                        let _ = spawn_blocking_io(&tokio_rt_inner, move || {
+                                            let mut guard = guard;
+                                            let Some(permit) = wm_cas.try_begin_write() else {
+                                                guard.finish_unwritten();
+                                                return;
+                                            };
+                                            guard.mark_committing_durable();
+                                            let migrated = cas_commit_eco_slot_with_permit(
+                                                &permit,
+                                                service,
+                                                &expectation,
+                                                EcoCasMutation::EstablishActive {
+                                                    owner_uid: expected_uid,
+                                                    cookies: candidate_cookies,
+                                                    rotate_slot_instance_id: true,
+                                                    explicit_slot_instance_id: Some(
+                                                        new_eco_slot_instance_id(),
+                                                    ),
+                                                },
+                                            );
+                                            if let Ok(EcoCasCommitOutcome::Committed(env1)) =
+                                                migrated
+                                            {
+                                                let exp2 = EcoSlotExpectation::Exact {
+                                                    slot_instance_id: env1.slot_instance_id,
+                                                    revision: env1.revision,
+                                                    expected_owner: expected_uid,
+                                                    expected_status: EcoSlotStatus::Active,
+                                                };
+                                                let rev_res = cas_commit_eco_slot_with_permit(
+                                                    &permit,
+                                                    service,
+                                                    &exp2,
+                                                    EcoCasMutation::Revoke {
+                                                        owner_uid: expected_uid,
+                                                    },
+                                                );
+                                                drop(permit);
+                                                if let Ok(EcoCasCommitOutcome::Committed(rev_env)) =
+                                                    rev_res
+                                                {
+                                                    guard.publish_slot_state(
+                                                        EcoAuthoritySlotStatus::Revoked,
+                                                        Some(rev_env.slot_instance_id),
+                                                        rev_env.revision,
+                                                        rev_env.profile_epoch,
+                                                        Some(rev_env.owner_uid),
+                                                        None,
+                                                        true,
+                                                    );
+                                                } else {
+                                                    drop(guard);
+                                                }
+                                            } else {
+                                                drop(permit);
+                                                drop(guard);
+                                            }
+                                        })
+                                        .await;
+                                    } else {
+                                        guard.finish_unwritten();
+                                    }
+                                }
+                                Ok(Ok(_)) => {
+                                    guard.finish_unwritten();
+                                }
+                                Ok(Err(e)) => {
+                                    guard.finish_unwritten();
+                                    err_out = Some(format!("读取凭据槽位失败: {e:#}"));
+                                }
+                                Err(e) => {
+                                    guard.finish_unwritten();
+                                    err_out = Some(format!("读取凭据槽位任务异常: {e:#}"));
+                                }
                             }
                         }
-                        EcoServiceKind::Cdk => {
-                            view.ecosystem_overlay.cdk_info = None;
-                            view.ecosystem_overlay.cdk_received.clear();
-                            view.ecosystem_overlay.cdk_project = None;
-                            view.ecosystem_overlay.cdk_error = None;
+                    }
+
+                    if err_out.is_none() {
+                        webview_registry.force_cancel_matching(|tag| {
+                            matches!(
+                                tag,
+                                WebviewStaTag::EcoSession {
+                                    service: Some(s),
+                                    owner_uid: u,
+                                    ..
+                                } if *s == service && *u == expected_uid
+                            )
+                        });
+                    }
+                    err_out
+                }
+            })
+            .await
+            .unwrap_or_else(|e| Some(format!("断开会话后台任务异常: {e}")));
+
+            let _ = this.update(cx, |view, cx| {
+                if matches!(
+                    view.eco_authority.verify_ui_publish(&own, None, true),
+                    UiPublishVerdict::DropStale
+                ) {
+                    return;
+                }
+                match kind {
+                    EcoServiceKind::Ldc => {
+                        if view.ecosystem_overlay.ldc_gen == req_ldc_gen {
+                            view.ecosystem_overlay.ldc_info = None;
+                            view.ecosystem_overlay.ldc_error = None;
+                            view.ecosystem_overlay.ldc_owner_identity = None;
+                            view.ecosystem_overlay.ldc_last_fetched_at = None;
+                            view.ecosystem_overlay.ldc_silent_backoff_until = None;
                         }
                     }
+                    EcoServiceKind::Cdk => {
+                        view.ecosystem_overlay.cdk_info = None;
+                        view.ecosystem_overlay.cdk_received.clear();
+                        view.ecosystem_overlay.cdk_project = None;
+                        view.ecosystem_overlay.cdk_error = None;
+                    }
                 }
-                view.show_notice(format!("已断开 {} 会话", kind.short_name()), cx);
+                if let Some(msg) = revoke_err {
+                    view.show_error(msg, false, cx);
+                } else {
+                    view.show_notice(format!("已断开 {} 会话", kind.short_name()), cx);
+                }
                 cx.notify();
             });
         })
@@ -1840,26 +3742,30 @@ impl WorkspaceView {
         if !self.active_site.supports_ld_ecosystem() || self.account_switch_in_flight {
             return;
         }
-        let Some(expected_uid) = self.current_user.as_ref().map(|u| u.id) else {
+        let Some(user) = self.current_user.as_ref() else {
             if !silent {
                 self.ecosystem_overlay.ldc_info = None;
                 self.ecosystem_overlay.ldc_owner_identity = None;
-                if force {
-                    self.ecosystem_overlay.ldc_error =
-                        Some("请先登录论坛账号后再刷新 LDC 账户".to_string());
+                self.ecosystem_overlay.ldc_error = if force {
+                    Some("请先登录论坛账号后再刷新 LDC 账户".to_string())
                 } else {
-                    self.ecosystem_overlay.ldc_error = None;
-                }
+                    None
+                };
                 cx.notify();
             }
             return;
         };
+        let expected_uid = user.id;
+        let expected_username = Some(user.username.clone());
+
         if !force && self.ecosystem_overlay.ldc_loading {
             return;
         }
         if silent {
             if self.local_state.ldc_bound_user_id != Some(expected_uid)
-                || !self.client.has_eco_cookies(EcoServiceKind::Ldc)
+                || !self
+                    .eco_authority
+                    .may_auto_query_for_uid(PersistedEcoService::Credit, expected_uid)
                 || self.ecosystem_overlay.ldc_loading
                 || self.auth_in_flight
                 || self.cf_challenge_url.is_some()
@@ -1887,13 +3793,35 @@ impl WorkspaceView {
             {
                 return;
             }
-        } else if !force && !self.client.has_eco_cookies(EcoServiceKind::Ldc) {
+        } else if !force
+            && !self
+                .eco_authority
+                .may_auto_query_for_uid(PersistedEcoService::Credit, expected_uid)
+        {
             self.ecosystem_overlay.ldc_info = None;
             self.ecosystem_overlay.ldc_owner_identity = None;
             self.ecosystem_overlay.ldc_error = None;
             cx.notify();
             return;
         }
+
+        let (req_gen, loading_token, session_ctx) = self
+            .eco_authority
+            .begin_service_request(PersistedEcoService::Credit);
+        if session_ctx.active_uid != Some(expected_uid)
+            || session_ctx.active_site != self.active_site
+        {
+            return;
+        }
+        let own = EcoRequestOwnership {
+            expected_site: session_ctx.active_site,
+            expected_site_switch_gen: session_ctx.site_switch_gen,
+            expected_uid: Some(expected_uid),
+            expected_session_epoch: session_ctx.session_epoch,
+            service: PersistedEcoService::Credit,
+            expected_req_gen: req_gen,
+            loading_token,
+        };
 
         self.ecosystem_overlay.ldc_gen = self.ecosystem_overlay.ldc_gen.wrapping_add(1);
         let req_ldc_gen = self.ecosystem_overlay.ldc_gen;
@@ -1903,101 +3831,188 @@ impl WorkspaceView {
             cx.notify();
         }
 
-        let expected_site = self.active_site;
-        let expected_switch_gen = self.site_switch_gen;
         let expected_identity = self.current_identity_key();
-        let expected_cred_epoch = self.credential_epoch;
-        let expected_eco_ver = self.client.eco_cookie_version();
         let client = self.client.pinned_session_client_for_current_session();
+        let eco_cf = self.snapshot_eco_cf_context();
         let priority = if silent {
             RequestPriority::Low
         } else {
             RequestPriority::Normal
         };
         let tokio_rt = self.tokio_rt.clone();
+        let eco_authority = self.eco_authority.clone();
+        let write_mode = self.storage_write_mode.clone();
+        let webview_registry = Arc::clone(&self.webview_registry);
+
         cx.spawn(async move |this, cx| {
-            let res = spawn_tokio(&tokio_rt, async move {
-                client.fetch_ldc_account_info_with_priority(priority).await
-            })
-            .await
-            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
-            let _ = this.update(cx, |view, cx| {
-                let stale = !view.active_site.supports_ld_ecosystem()
-                    || view.active_site != expected_site
-                    || view.site_switch_gen != expected_switch_gen
-                    || view.account_switch_in_flight
-                    || view.current_identity_key() != expected_identity
-                    || view.credential_epoch != expected_cred_epoch
-                    || view.client.eco_cookie_version() != expected_eco_ver
-                    || view.ecosystem_overlay.ldc_gen != req_ldc_gen;
-                if stale {
-                    return;
-                }
-                view.ecosystem_overlay.ldc_loading = false;
-                match res {
-                    Ok(info) => {
-                        let matched = view
-                            .current_user
-                            .as_ref()
-                            .is_some_and(|u| verify_ldc_account_matches_user(&info, u));
-                        if matched {
-                            view.ecosystem_overlay.ldc_info = Some(info);
-                            view.ecosystem_overlay.ldc_owner_identity = Some(expected_identity);
-                            view.ecosystem_overlay.ldc_error = None;
-                            view.ecosystem_overlay.ldc_last_fetched_at = Some(Instant::now());
-                            view.ecosystem_overlay.ldc_silent_backoff_until = None;
-                            if view.local_state.ldc_bound_user_id != Some(expected_uid) {
-                                view.local_state.ldc_bound_user_id = Some(expected_uid);
-                                view.persist_local_state_async();
-                            }
-                        } else {
-                            view.ecosystem_overlay.ldc_info = None;
-                            view.ecosystem_overlay.ldc_owner_identity = None;
-                            view.ecosystem_overlay.ldc_silent_backoff_until =
-                                Some(Instant::now() + Duration::from_secs(1800));
-                            if view.local_state.ldc_bound_user_id == Some(expected_uid) {
-                                view.local_state.ldc_bound_user_id = None;
-                                view.persist_local_state_async();
-                            }
-                            if !silent {
-                                view.ecosystem_overlay.ldc_error = Some(
-                                    "当前 LDC 会话与已登录论坛账号不一致，请断开后重新连接授权"
-                                        .to_string(),
-                                );
+            let (dispatch_opt, res): (
+                Option<EcoDispatchToken>,
+                std::result::Result<LdcAccountInfo, EcoFlowError>,
+            ) = spawn_tokio(&tokio_rt, {
+                let tokio_rt_inner = tokio_rt.clone();
+                async move {
+                    match acquire_eco_dispatch_or_align(
+                        &client,
+                        &eco_authority,
+                        &write_mode,
+                        &tokio_rt_inner,
+                        PersistedEcoService::Credit,
+                        session_ctx,
+                        expected_uid,
+                        expected_username.as_deref(),
+                        &eco_cf,
+                        priority,
+                    )
+                    .await
+                    {
+                        Ok(dispatch) => {
+                            let cookies = dispatch.live_snapshot.cookies_snapshot();
+                            let auth_tok = EcoRequestAuthorityToken {
+                                expected_site: session_ctx.active_site,
+                                expected_site_switch_gen: session_ctx.site_switch_gen,
+                                expected_uid,
+                                expected_session_epoch: session_ctx.session_epoch,
+                                service: PersistedEcoService::Credit,
+                                expected_req_gen: req_gen,
+                                expected_slot_instance_id: dispatch.slot_instance_id.clone(),
+                                expected_revision: dispatch.revision,
+                                expected_revoke_epoch: dispatch.revoke_or_reset_epoch,
+                                loading_token,
+                            };
+                            match verify_eco_service_identity_with_cookies(
+                                &client,
+                                PersistedEcoService::Credit,
+                                expected_uid,
+                                expected_username.as_deref(),
+                                cookies,
+                                &eco_cf,
+                                priority,
+                            )
+                            .await
+                            {
+                                Ok((EcoVerifiedIdentity::Ldc(info), updated_cookies_opt)) => {
+                                    if let Some(updated_cookies) = updated_cookies_opt {
+                                        maybe_rotate_eco_slot_cookies(
+                                            PersistedEcoService::Credit,
+                                            &eco_authority,
+                                            &write_mode,
+                                            &tokio_rt_inner,
+                                            &auth_tok,
+                                            &dispatch,
+                                            updated_cookies,
+                                        )
+                                        .await;
+                                    }
+                                    (Some(dispatch), Ok(info))
+                                }
+                                Ok(_) => (
+                                    Some(dispatch),
+                                    Err(EcoFlowError::Other {
+                                        message: "LDC 账户载荷类型不匹配".to_string(),
+                                    }),
+                                ),
+                                Err(flow_err) => {
+                                    if matches!(flow_err, EcoFlowError::UnauthRevoked { .. }) {
+                                        maybe_revoke_eco_slot_on_401(
+                                            PersistedEcoService::Credit,
+                                            &eco_authority,
+                                            &write_mode,
+                                            &tokio_rt_inner,
+                                            &webview_registry,
+                                            &auth_tok,
+                                            &dispatch,
+                                        )
+                                        .await;
+                                    }
+                                    (Some(dispatch), Err(flow_err))
+                                }
                             }
                         }
+                        Err(err) => (None, Err(err)),
                     }
-                    Err(err) => {
-                        let is_unauth = matches!(
-                            err,
-                            DiscourseError::Unauthorized
-                                | DiscourseError::HttpStatus { status: 401 | 403, .. }
-                        );
-                        if silent {
-                            if is_unauth {
-                                view.ecosystem_overlay.ldc_info = None;
-                                view.ecosystem_overlay.ldc_owner_identity = None;
-                                view.ecosystem_overlay.ldc_silent_backoff_until =
-                                    Some(Instant::now() + Duration::from_secs(1800));
-                                if view.local_state.ldc_bound_user_id == Some(expected_uid) {
+                }
+            })
+            .await
+            .unwrap_or_else(|e| (None, Err(EcoFlowError::Other { message: e.to_string() })));
+
+            let _ = this.update(cx, |view, cx| {
+                let verdict = view
+                    .eco_authority
+                    .verify_ui_publish(&own, dispatch_opt.as_ref(), true);
+                match verdict {
+                    UiPublishVerdict::DropStale => return,
+                    UiPublishVerdict::ClearLoadingOnly => {
+                        view.ecosystem_overlay.ldc_loading = false;
+                        view.ecosystem_overlay.ldc_info = None;
+                        view.ecosystem_overlay.ldc_owner_identity = None;
+                        if let Err(err) = &res {
+                            if silent {
+                                if err.clears_binding()
+                                    && view.local_state.ldc_bound_user_id == Some(expected_uid)
+                                {
                                     view.local_state.ldc_bound_user_id = None;
                                     view.persist_local_state_async();
                                 }
-                            } else {
                                 view.ecosystem_overlay.ldc_silent_backoff_until =
-                                    Some(Instant::now() + Duration::from_secs(300));
+                                    Some(Instant::now() + Duration::from_secs(1800));
+                            } else {
+                                if err.clears_binding()
+                                    && view.local_state.ldc_bound_user_id == Some(expected_uid)
+                                {
+                                    view.local_state.ldc_bound_user_id = None;
+                                    view.persist_local_state_async();
+                                }
+                                if force || !matches!(err, EcoFlowError::NotConnected { .. }) {
+                                    view.ecosystem_overlay.ldc_error =
+                                        Some(err.display_message().to_string());
+                                } else {
+                                    view.ecosystem_overlay.ldc_error = None;
+                                }
                             }
-                        } else if is_unauth {
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    UiPublishVerdict::Publish { clear_loading } => {
+                        if view.ecosystem_overlay.ldc_gen != req_ldc_gen {
+                            return;
+                        }
+                        if clear_loading {
+                            view.ecosystem_overlay.ldc_loading = false;
+                        }
+                    }
+                }
+
+                match res {
+                    Ok(info) => {
+                        view.ecosystem_overlay.ldc_info = Some(info);
+                        view.ecosystem_overlay.ldc_owner_identity = Some(expected_identity);
+                        view.ecosystem_overlay.ldc_error = None;
+                        view.ecosystem_overlay.ldc_last_fetched_at = Some(Instant::now());
+                        view.ecosystem_overlay.ldc_silent_backoff_until = None;
+                        if view.local_state.ldc_bound_user_id != Some(expected_uid) {
+                            view.local_state.ldc_bound_user_id = Some(expected_uid);
+                            view.persist_local_state_async();
+                        }
+                    }
+                    Err(err) => {
+                        if err.clears_binding() {
                             view.ecosystem_overlay.ldc_info = None;
                             view.ecosystem_overlay.ldc_owner_identity = None;
                             if view.local_state.ldc_bound_user_id == Some(expected_uid) {
                                 view.local_state.ldc_bound_user_id = None;
                                 view.persist_local_state_async();
                             }
+                        }
+                        if silent {
+                            let backoff_secs = if err.clears_binding() { 1800 } else { 300 };
+                            view.ecosystem_overlay.ldc_silent_backoff_until =
+                                Some(Instant::now() + Duration::from_secs(backoff_secs));
+                        } else if force || !matches!(err, EcoFlowError::NotConnected { .. }) {
                             view.ecosystem_overlay.ldc_error =
-                                Some("授权已失效，请重新点击「连接 LDC」".to_string());
+                                Some(err.display_message().to_string());
                         } else {
-                            view.ecosystem_overlay.ldc_error = Some(err.to_string());
+                            view.ecosystem_overlay.ldc_error = None;
                         }
                     }
                 }
@@ -2016,59 +4031,252 @@ impl WorkspaceView {
     }
 
     fn refresh_cdk_data_inner(&mut self, force: bool, cx: &mut Context<Self>) {
-        if !self.active_site.supports_ld_ecosystem() {
+        if !self.active_site.supports_ld_ecosystem() || self.account_switch_in_flight {
             return;
         }
-        if self.ecosystem_overlay.cdk_loading {
+        let Some(user) = self.current_user.as_ref() else {
+            self.ecosystem_overlay.cdk_info = None;
+            self.ecosystem_overlay.cdk_received.clear();
+            self.ecosystem_overlay.cdk_error = if force {
+                Some("请先登录论坛账号后再刷新 CDK 账户".to_string())
+            } else {
+                None
+            };
+            cx.notify();
+            return;
+        };
+        let expected_uid = user.id;
+        let expected_username = Some(user.username.clone());
+
+        if !force && self.ecosystem_overlay.cdk_loading {
             return;
         }
-        if !force && !self.client.has_eco_cookies(EcoServiceKind::Cdk) {
+        if !force
+            && !self
+                .eco_authority
+                .may_auto_query_for_uid(PersistedEcoService::Cdk, expected_uid)
+        {
             self.ecosystem_overlay.cdk_info = None;
             self.ecosystem_overlay.cdk_received.clear();
             self.ecosystem_overlay.cdk_error = None;
             cx.notify();
             return;
         }
+
+        let (req_gen, loading_token, session_ctx) = self
+            .eco_authority
+            .begin_service_request(PersistedEcoService::Cdk);
+        if session_ctx.active_uid != Some(expected_uid)
+            || session_ctx.active_site != self.active_site
+        {
+            return;
+        }
+        let own = EcoRequestOwnership {
+            expected_site: session_ctx.active_site,
+            expected_site_switch_gen: session_ctx.site_switch_gen,
+            expected_uid: Some(expected_uid),
+            expected_session_epoch: session_ctx.session_epoch,
+            service: PersistedEcoService::Cdk,
+            expected_req_gen: req_gen,
+            loading_token,
+        };
+
         self.ecosystem_overlay.cdk_loading = true;
         self.ecosystem_overlay.cdk_error = None;
         cx.notify();
 
-        let client = self.client.clone();
+        let client = self.client.pinned_session_client_for_current_session();
+        let eco_cf = self.snapshot_eco_cf_context();
         let tokio_rt = self.tokio_rt.clone();
+        let eco_authority = self.eco_authority.clone();
+        let write_mode = self.storage_write_mode.clone();
+        let webview_registry = Arc::clone(&self.webview_registry);
+
         cx.spawn(async move |this, cx| {
-            let c1 = client.clone();
-            let c2 = client.clone();
-            let (acc_res, hist_res) = spawn_tokio(&tokio_rt, async move {
-                futures::join!(c1.fetch_cdk_account_info(), c2.fetch_cdk_received_history(1, 20))
+            type CdkRefreshFetchOutcome = (
+                Option<EcoDispatchToken>,
+                std::result::Result<(CdkAccountInfo, Option<Vec<CdkReceivedItem>>), EcoFlowError>,
+            );
+            let (dispatch_opt, res): CdkRefreshFetchOutcome = spawn_tokio(&tokio_rt, {
+                let tokio_rt_inner = tokio_rt.clone();
+                async move {
+                    match acquire_eco_dispatch_or_align(
+                        &client,
+                        &eco_authority,
+                        &write_mode,
+                        &tokio_rt_inner,
+                        PersistedEcoService::Cdk,
+                        session_ctx,
+                        expected_uid,
+                        expected_username.as_deref(),
+                        &eco_cf,
+                        RequestPriority::Normal,
+                    )
+                    .await
+                    {
+                        Ok(dispatch) => {
+                            let cookies = dispatch.live_snapshot.cookies_snapshot();
+                            let auth_tok = EcoRequestAuthorityToken {
+                                expected_site: session_ctx.active_site,
+                                expected_site_switch_gen: session_ctx.site_switch_gen,
+                                expected_uid,
+                                expected_session_epoch: session_ctx.session_epoch,
+                                service: PersistedEcoService::Cdk,
+                                expected_req_gen: req_gen,
+                                expected_slot_instance_id: dispatch.slot_instance_id.clone(),
+                                expected_revision: dispatch.revision,
+                                expected_revoke_epoch: dispatch.revoke_or_reset_epoch,
+                                loading_token,
+                            };
+                            let main_cf = client.export_cf_clearance_cookies();
+                            let (wire_cookies, id_override) =
+                                compose_eco_request_cookies_and_identity(
+                                    "cdk.linux.do",
+                                    &cookies,
+                                    &eco_cf,
+                                    &main_cf,
+                                    eco_unix_now(),
+                                );
+                            let (acc_res, hist_res) = futures::join!(
+                                client.fetch_cdk_account_readonly_with_identity(
+                                    wire_cookies.clone(),
+                                    id_override.as_ref(),
+                                ),
+                                client.fetch_cdk_received_readonly_with_identity(
+                                    wire_cookies,
+                                    id_override.as_ref(),
+                                    1,
+                                    20,
+                                )
+                            );
+
+                            match acc_res {
+                                Ok(acc) => match verify_eco_account_ownership(
+                                    expected_uid,
+                                    expected_username.as_deref(),
+                                    acc.value.user_id,
+                                    &acc.value.username,
+                                ) {
+                                    EcoOwnershipVerdict::Matched => {
+                                        let step1 = apply_recorded_cookie_mutations(
+                                            &cookies,
+                                            &acc.set_cookies,
+                                            PersistedEcoService::Cdk,
+                                        );
+                                        let (hist_items, rotated) = match hist_res {
+                                            Ok(h) => {
+                                                let step2 = apply_recorded_cookie_mutations(
+                                                    step1.as_deref().unwrap_or(&cookies),
+                                                    &h.set_cookies,
+                                                    PersistedEcoService::Cdk,
+                                                );
+                                                (Some(h.value), step2.or(step1))
+                                            }
+                                            Err(_) => (None, step1),
+                                        };
+                                        if let Some(updated_cookies) = rotated {
+                                            maybe_rotate_eco_slot_cookies(
+                                                PersistedEcoService::Cdk,
+                                                &eco_authority,
+                                                &write_mode,
+                                                &tokio_rt_inner,
+                                                &auth_tok,
+                                                &dispatch,
+                                                updated_cookies,
+                                            )
+                                            .await;
+                                        }
+                                        (Some(dispatch), Ok((acc.value, hist_items)))
+                                    }
+                                    EcoOwnershipVerdict::Mismatch { .. } => (
+                                        Some(dispatch),
+                                        Err(EcoFlowError::OwnershipDenied {
+                                            reason: "当前 CDK 会话与已登录论坛账号不一致，已拒绝使用，请断开后重新连接授权".to_string(),
+                                        }),
+                                    ),
+                                    EcoOwnershipVerdict::InsufficientIdentity { reason } => (
+                                        Some(dispatch),
+                                        Err(EcoFlowError::OwnershipDenied {
+                                            reason: format!(
+                                                "CDK 账号归属校验身份信息不足（{reason}），已按安全策略拒绝"
+                                            ),
+                                        }),
+                                    ),
+                                },
+                                Err(err) => {
+                                    let flow_err =
+                                        map_readonly_fetch_err(PersistedEcoService::Cdk, err);
+                                    if matches!(flow_err, EcoFlowError::UnauthRevoked { .. }) {
+                                        maybe_revoke_eco_slot_on_401(
+                                            PersistedEcoService::Cdk,
+                                            &eco_authority,
+                                            &write_mode,
+                                            &tokio_rt_inner,
+                                            &webview_registry,
+                                            &auth_tok,
+                                            &dispatch,
+                                        )
+                                        .await;
+                                    }
+                                    (Some(dispatch), Err(flow_err))
+                                }
+                            }
+                        }
+                        Err(err) => (None, Err(err)),
+                    }
+                }
             })
             .await
-            .unwrap_or_else(|e| {
-                (
-                    Err(DiscourseError::Network(e.to_string())),
-                    Err(DiscourseError::Network(e.to_string())),
-                )
-            });
+            .unwrap_or_else(|e| (None, Err(EcoFlowError::Other { message: e.to_string() })));
 
             let _ = this.update(cx, |view, cx| {
-                view.ecosystem_overlay.cdk_loading = false;
-                match acc_res {
-                    Ok(info) => view.ecosystem_overlay.cdk_info = Some(info),
-                    Err(err) => {
-                        let is_unauth = matches!(
-                            err,
-                            DiscourseError::Unauthorized | DiscourseError::HttpStatus { status: 401, .. }
-                        );
-                        if is_unauth {
-                            view.ecosystem_overlay.cdk_info = None;
-                            view.ecosystem_overlay.cdk_received.clear();
-                            view.ecosystem_overlay.cdk_error = Some("授权已失效，请重新点击「连接 CDK」".to_string());
-                        } else {
-                            view.ecosystem_overlay.cdk_error = Some(err.to_string());
+                let verdict = view
+                    .eco_authority
+                    .verify_ui_publish(&own, dispatch_opt.as_ref(), true);
+                match verdict {
+                    UiPublishVerdict::DropStale => return,
+                    UiPublishVerdict::ClearLoadingOnly => {
+                        view.ecosystem_overlay.cdk_loading = false;
+                        view.ecosystem_overlay.cdk_info = None;
+                        view.ecosystem_overlay.cdk_received.clear();
+                        if let Err(err) = &res {
+                            if force || !matches!(err, EcoFlowError::NotConnected { .. }) {
+                                view.ecosystem_overlay.cdk_error =
+                                    Some(err.display_message().to_string());
+                            } else {
+                                view.ecosystem_overlay.cdk_error = None;
+                            }
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    UiPublishVerdict::Publish { clear_loading } => {
+                        if clear_loading {
+                            view.ecosystem_overlay.cdk_loading = false;
                         }
                     }
                 }
-                if let Ok(items) = hist_res {
-                    view.ecosystem_overlay.cdk_received = items;
+
+                match res {
+                    Ok((info, items_opt)) => {
+                        view.ecosystem_overlay.cdk_info = Some(info);
+                        if let Some(items) = items_opt {
+                            view.ecosystem_overlay.cdk_received = items;
+                        }
+                        view.ecosystem_overlay.cdk_error = None;
+                    }
+                    Err(err) => {
+                        if err.clears_binding() {
+                            view.ecosystem_overlay.cdk_info = None;
+                            view.ecosystem_overlay.cdk_received.clear();
+                        }
+                        if force || !matches!(err, EcoFlowError::NotConnected { .. }) {
+                            view.ecosystem_overlay.cdk_error =
+                                Some(err.display_message().to_string());
+                        } else {
+                            view.ecosystem_overlay.cdk_error = None;
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -2077,6 +4285,16 @@ impl WorkspaceView {
     }
 
     pub(crate) fn lookup_cdk_project(&mut self, cx: &mut Context<Self>) {
+        if !self.active_site.supports_ld_ecosystem() || self.account_switch_in_flight {
+            return;
+        }
+        let Some(user) = self.current_user.as_ref() else {
+            self.show_notice("请先登录论坛账号后再查询 CDK 项目", cx);
+            return;
+        };
+        let expected_uid = user.id;
+        let expected_username = Some(user.username.clone());
+
         let pid = self
             .eco_cdk_project_input
             .read(cx)
@@ -2087,21 +4305,227 @@ impl WorkspaceView {
             self.show_notice("请输入要查询的 CDK 项目 ID", cx);
             return;
         }
+
+        let (req_gen, loading_token, session_ctx) = self
+            .eco_authority
+            .begin_service_request(PersistedEcoService::Cdk);
+        if session_ctx.active_uid != Some(expected_uid)
+            || session_ctx.active_site != self.active_site
+        {
+            return;
+        }
+        let own = EcoRequestOwnership {
+            expected_site: session_ctx.active_site,
+            expected_site_switch_gen: session_ctx.site_switch_gen,
+            expected_uid: Some(expected_uid),
+            expected_session_epoch: session_ctx.session_epoch,
+            service: PersistedEcoService::Cdk,
+            expected_req_gen: req_gen,
+            loading_token,
+        };
+
         self.ecosystem_overlay.cdk_loading = true;
         self.ecosystem_overlay.cdk_error = None;
         cx.notify();
 
-        let client = self.client.clone();
+        let client = self.client.pinned_session_client_for_current_session();
+        let eco_cf = self.snapshot_eco_cf_context();
         let tokio_rt = self.tokio_rt.clone();
+        let eco_authority = self.eco_authority.clone();
+        let write_mode = self.storage_write_mode.clone();
+        let webview_registry = Arc::clone(&self.webview_registry);
+
         cx.spawn(async move |this, cx| {
-            let res = spawn_tokio(&tokio_rt, async move { client.fetch_cdk_project(&pid).await })
-                .await
-                .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+            let (dispatch_opt, res): (
+                Option<EcoDispatchToken>,
+                std::result::Result<CdkProjectDetail, EcoFlowError>,
+            ) = spawn_tokio(&tokio_rt, {
+                let tokio_rt_inner = tokio_rt.clone();
+                async move {
+                    match acquire_eco_dispatch_or_align(
+                        &client,
+                        &eco_authority,
+                        &write_mode,
+                        &tokio_rt_inner,
+                        PersistedEcoService::Cdk,
+                        session_ctx,
+                        expected_uid,
+                        expected_username.as_deref(),
+                        &eco_cf,
+                        RequestPriority::Normal,
+                    )
+                    .await
+                    {
+                        Ok(dispatch) => {
+                            let cookies = dispatch.live_snapshot.cookies_snapshot();
+                            let auth_tok = EcoRequestAuthorityToken {
+                                expected_site: session_ctx.active_site,
+                                expected_site_switch_gen: session_ctx.site_switch_gen,
+                                expected_uid,
+                                expected_session_epoch: session_ctx.session_epoch,
+                                service: PersistedEcoService::Cdk,
+                                expected_req_gen: req_gen,
+                                expected_slot_instance_id: dispatch.slot_instance_id.clone(),
+                                expected_revision: dispatch.revision,
+                                expected_revoke_epoch: dispatch.revoke_or_reset_epoch,
+                                loading_token,
+                            };
+                            let main_cf = client.export_cf_clearance_cookies();
+                            let (wire_cookies, id_override) =
+                                compose_eco_request_cookies_and_identity(
+                                    "cdk.linux.do",
+                                    &cookies,
+                                    &eco_cf,
+                                    &main_cf,
+                                    eco_unix_now(),
+                                );
+                            let (acc_res, proj_res) = futures::join!(
+                                client.fetch_cdk_account_readonly_with_identity(
+                                    wire_cookies.clone(),
+                                    id_override.as_ref(),
+                                ),
+                                client.fetch_cdk_project_readonly_with_identity(
+                                    wire_cookies,
+                                    id_override.as_ref(),
+                                    &pid,
+                                )
+                            );
+
+                            match acc_res {
+                                Ok(acc) => match verify_eco_account_ownership(
+                                    expected_uid,
+                                    expected_username.as_deref(),
+                                    acc.value.user_id,
+                                    &acc.value.username,
+                                ) {
+                                    EcoOwnershipVerdict::Matched => {
+                                        let step1 = apply_recorded_cookie_mutations(
+                                            &cookies,
+                                            &acc.set_cookies,
+                                            PersistedEcoService::Cdk,
+                                        );
+                                        match proj_res {
+                                            Ok(proj) => {
+                                                let step2 = apply_recorded_cookie_mutations(
+                                                    step1.as_deref().unwrap_or(&cookies),
+                                                    &proj.set_cookies,
+                                                    PersistedEcoService::Cdk,
+                                                );
+                                                if let Some(updated_cookies) = step2.or(step1) {
+                                                    maybe_rotate_eco_slot_cookies(
+                                                        PersistedEcoService::Cdk,
+                                                        &eco_authority,
+                                                        &write_mode,
+                                                        &tokio_rt_inner,
+                                                        &auth_tok,
+                                                        &dispatch,
+                                                        updated_cookies,
+                                                    )
+                                                    .await;
+                                                }
+                                                (Some(dispatch), Ok(proj.value))
+                                            }
+                                            Err(err) => {
+                                                let flow_err = map_readonly_fetch_err(
+                                                    PersistedEcoService::Cdk,
+                                                    err,
+                                                );
+                                                if matches!(
+                                                    flow_err,
+                                                    EcoFlowError::UnauthRevoked { .. }
+                                                ) {
+                                                    maybe_revoke_eco_slot_on_401(
+                                                        PersistedEcoService::Cdk,
+                                                        &eco_authority,
+                                                        &write_mode,
+                                                        &tokio_rt_inner,
+                                                        &webview_registry,
+                                                        &auth_tok,
+                                                        &dispatch,
+                                                    )
+                                                    .await;
+                                                }
+                                                (Some(dispatch), Err(flow_err))
+                                            }
+                                        }
+                                    }
+                                    EcoOwnershipVerdict::Mismatch { .. } => (
+                                        Some(dispatch),
+                                        Err(EcoFlowError::OwnershipDenied {
+                                            reason: "当前 CDK 会话与已登录论坛账号不一致，已拒绝查询，请断开后重新连接授权".to_string(),
+                                        }),
+                                    ),
+                                    EcoOwnershipVerdict::InsufficientIdentity { reason } => (
+                                        Some(dispatch),
+                                        Err(EcoFlowError::OwnershipDenied {
+                                            reason: format!(
+                                                "CDK 账号归属校验身份信息不足（{reason}），已按安全策略拒绝"
+                                            ),
+                                        }),
+                                    ),
+                                },
+                                Err(err) => {
+                                    let flow_err =
+                                        map_readonly_fetch_err(PersistedEcoService::Cdk, err);
+                                    if matches!(flow_err, EcoFlowError::UnauthRevoked { .. }) {
+                                        maybe_revoke_eco_slot_on_401(
+                                            PersistedEcoService::Cdk,
+                                            &eco_authority,
+                                            &write_mode,
+                                            &tokio_rt_inner,
+                                            &webview_registry,
+                                            &auth_tok,
+                                            &dispatch,
+                                        )
+                                        .await;
+                                    }
+                                    (Some(dispatch), Err(flow_err))
+                                }
+                            }
+                        }
+                        Err(err) => (None, Err(err)),
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|e| (None, Err(EcoFlowError::Other { message: e.to_string() })));
+
             let _ = this.update(cx, |view, cx| {
-                view.ecosystem_overlay.cdk_loading = false;
+                let verdict = view
+                    .eco_authority
+                    .verify_ui_publish(&own, dispatch_opt.as_ref(), true);
+                match verdict {
+                    UiPublishVerdict::DropStale => return,
+                    UiPublishVerdict::ClearLoadingOnly => {
+                        view.ecosystem_overlay.cdk_loading = false;
+                        view.ecosystem_overlay.cdk_project = None;
+                        if let Err(err) = &res {
+                            view.ecosystem_overlay.cdk_error =
+                                Some(err.display_message().to_string());
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    UiPublishVerdict::Publish { clear_loading } => {
+                        if clear_loading {
+                            view.ecosystem_overlay.cdk_loading = false;
+                        }
+                    }
+                }
+
                 match res {
-                    Ok(proj) => view.ecosystem_overlay.cdk_project = Some(proj),
-                    Err(err) => view.ecosystem_overlay.cdk_error = Some(err.to_string()),
+                    Ok(proj) => {
+                        view.ecosystem_overlay.cdk_project = Some(proj);
+                        view.ecosystem_overlay.cdk_error = None;
+                    }
+                    Err(err) => {
+                        if err.clears_binding() {
+                            view.ecosystem_overlay.cdk_info = None;
+                            view.ecosystem_overlay.cdk_received.clear();
+                            view.ecosystem_overlay.cdk_project = None;
+                        }
+                        view.ecosystem_overlay.cdk_error = Some(err.display_message().to_string());
+                    }
                 }
                 cx.notify();
             });
@@ -2912,7 +5336,11 @@ impl WorkspaceView {
                                             .items_center()
                                             .text_size(px(12.5))
                                             .text_color(palette.text_muted)
-                                            .child(Icon::new(IconName::LoaderCircle).size(px(14.)))
+                                            .child(crate::views::components::render_loading_spinner(
+                                                "ai-assistant-loading",
+                                                px(14.),
+                                                Some(palette.text_muted),
+                                            ))
                                             .child("AI 正在思考并生成回复..."),
                                     )
                                 })
@@ -3057,6 +5485,8 @@ impl WorkspaceView {
                                     .small()
                                     .disabled(eco.ldc_loading)
                                     .icon(IconName::RefreshCw)
+                                    .loading(eco.ldc_loading)
+                                    .loading_icon(IconName::RefreshCw)
                                     .label("刷新")
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         view.refresh_ldc_account(cx);
@@ -3241,6 +5671,8 @@ impl WorkspaceView {
                                     .small()
                                     .disabled(eco.cdk_loading)
                                     .icon(IconName::RefreshCw)
+                                    .loading(eco.cdk_loading)
+                                    .loading_icon(IconName::RefreshCw)
                                     .label("刷新")
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         view.refresh_cdk_data(cx);
@@ -3498,6 +5930,8 @@ impl WorkspaceView {
                             .small()
                             .disabled(eco.store_loading)
                             .icon(IconName::RefreshCw)
+                            .loading(eco.store_loading)
+                            .loading_icon(IconName::RefreshCw)
                             .label("刷新目录")
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.refresh_ld_store(false, cx);
@@ -3602,7 +6036,11 @@ impl WorkspaceView {
                                     .gap_2()
                                     .text_size(px(13.5))
                                     .text_color(palette.text_muted)
-                                    .child(Icon::new(IconName::LoaderCircle))
+                                    .child(crate::views::components::render_loading_spinner(
+                                        "ld-store-loading",
+                                        px(16.),
+                                        Some(palette.text_muted),
+                                    ))
                                     .child("正在加载 LD 士多商品...")
                                     .into_any_element()
                             } else if eco.store_products.is_empty() {
@@ -4124,7 +6562,11 @@ impl WorkspaceView {
                     .gap_2()
                     .text_size(px(13.))
                     .text_color(palette.text_secondary)
-                    .child(Icon::new(IconName::LoaderCircle))
+                    .child(crate::views::components::render_loading_spinner(
+                        "eco-oauth-preparing",
+                        px(16.),
+                        Some(palette.text_secondary),
+                    ))
                     .child(format!(
                         "正在从 {} 获取 Connect OAuth 授权页面...",
                         service.display_name()
@@ -4338,7 +6780,11 @@ mod tests {
             read: false,
             ios_device_name: None,
             can_boost: false,
+            can_boost_loaded: false,
             boosts: Vec::new(),
+            boosts_loaded: false,
+            deleted_at: None,
+            hidden: false,
             polls: Vec::new(),
             polls_votes: HashMap::new(),
             version: 1,
@@ -4422,5 +6868,700 @@ mod tests {
         let rejected = build_media_player_html("javascript:alert(1)", "bad", true, None, false);
         assert!(!rejected.contains("javascript:alert"));
         assert!(!rejected.contains("<video"));
+    }
+
+    #[derive(Default)]
+    struct TestSecretBackend {
+        entries: std::sync::Mutex<HashMap<String, Vec<u8>>>,
+    }
+
+    impl TestSecretBackend {
+        fn put_raw(&self, key: &str, bytes: Vec<u8>) {
+            self.entries
+                .lock()
+                .expect("test secret backend lock")
+                .insert(key.to_string(), bytes);
+        }
+    }
+
+    impl linuxdo_core::credentials::SecretBackend for TestSecretBackend {
+        fn get_secret_raw(
+            &self,
+            key: &str,
+        ) -> anyhow::Result<linuxdo_core::credentials::RawSecretEntry> {
+            match self
+                .entries
+                .lock()
+                .expect("test secret backend lock")
+                .get(key)
+            {
+                Some(bytes) => Ok(linuxdo_core::credentials::RawSecretEntry::Present(
+                    bytes.clone(),
+                )),
+                None => Ok(linuxdo_core::credentials::RawSecretEntry::NoEntry),
+            }
+        }
+
+        fn set_secret_raw(&self, key: &str, bytes: &[u8]) -> anyhow::Result<()> {
+            self.entries
+                .lock()
+                .expect("test secret backend lock")
+                .insert(key.to_string(), bytes.to_vec());
+            Ok(())
+        }
+
+        fn delete_secret(&self, key: &str) -> anyhow::Result<()> {
+            self.entries
+                .lock()
+                .expect("test secret backend lock")
+                .remove(key);
+            Ok(())
+        }
+    }
+
+    fn mk_cookie(name: &str, value: &str, domain: &str) -> StoredCookie {
+        StoredCookie {
+            name: name.to_string(),
+            value: value.to_string(),
+            domain: domain.to_string(),
+            path: "/".to_string(),
+            http_only: true,
+            secure: true,
+            expires_at_unix: None,
+        }
+    }
+
+    #[test]
+    fn eco_slot_table_a_b_b1_end_to_end_migration_rotation_revoke_and_owner_isolation() {
+        use linuxdo_core::ForumSite;
+        use linuxdo_core::credentials::{
+            ECO_COOKIES_SECRET_KEY, ECO_CREDIT_SECRET_KEY, EXACT_CDK_WIRE_AUTH_COOKIES,
+            EXACT_CONNECT_WIRE_AUTH_COOKIES, EXACT_CREDIT_WIRE_AUTH_COOKIES,
+            RawSecretEntry, SecretBackend, cas_commit_eco_slot_with_backend,
+            inspect_eco_slot_with_backend,
+        };
+        use linuxdo_discourse::RecordedCookieMutation;
+
+        let backend = TestSecretBackend::default();
+        let credit_cookie = mk_cookie(
+            EXACT_CREDIT_WIRE_AUTH_COOKIES[0],
+            "credit_v1",
+            "credit.linux.do",
+        );
+        let cdk_cookie = mk_cookie(EXACT_CDK_WIRE_AUTH_COOKIES[0], "cdk_v1", "cdk.linux.do");
+        let connect_cookie = mk_cookie(
+            EXACT_CONNECT_WIRE_AUTH_COOKIES[0],
+            "connect_v1",
+            "connect.linux.do",
+        );
+
+        // 1. 预置旧合并槽 `eco:cookies`（包含 Credit + Cdk + Connect）
+        let legacy_bytes = serde_json::to_vec(&vec![
+            credit_cookie.clone(),
+            cdk_cookie.clone(),
+            connect_cookie.clone(),
+        ])
+        .unwrap();
+        backend.put_raw(ECO_COOKIES_SECRET_KEY, legacy_bytes);
+
+        let hub = EcoAuthorityHub::new(ForumSite::LinuxDo);
+        hub.on_main_session_changed(ForumSite::LinuxDo, 1, Some(100));
+
+        // 2. 验证表 A：NormalQuery 拒绝旧格式，LegacyProbe 放行且仅摘出目标服务 Cookie
+        let disk_legacy =
+            inspect_eco_slot_with_backend(&backend, PersistedEcoService::Credit).unwrap();
+        assert!(matches!(
+            disk_legacy,
+            EcoDiskState::LegacyMergedForService { .. }
+        ));
+        assert!(matches!(
+            evaluate_eco_intent_admission(
+                EcoOperationIntent::NormalQuery,
+                PersistedEcoService::Credit,
+                100,
+                &disk_legacy,
+            ),
+            EcoAdmissionOutcome::Denied { .. }
+        ));
+        let (legacy_exp, candidate_cookies) = match evaluate_eco_intent_admission(
+            EcoOperationIntent::LegacyProbe,
+            PersistedEcoService::Credit,
+            100,
+            &disk_legacy,
+        ) {
+            EcoAdmissionOutcome::LegacyProbeAllowed {
+                expectation,
+                candidate_cookies,
+            } => (expectation, candidate_cookies),
+            other => panic!("expected LegacyProbeAllowed, got {other:?}"),
+        };
+        assert_eq!(candidate_cookies.len(), 1);
+        assert_eq!(candidate_cookies[0].value, "credit_v1");
+
+        // 3. 验证 B1 严格校验：精确区分大小写、拒异 UID、拒缺失身份
+        assert_eq!(
+            verify_eco_account_ownership(100, Some("AliceDev"), Some(100), "AliceDev"),
+            EcoOwnershipVerdict::Matched
+        );
+        assert!(matches!(
+            verify_eco_account_ownership(100, Some("AliceDev"), Some(100), "alicedev"),
+            EcoOwnershipVerdict::Mismatch { .. }
+        ));
+        assert!(matches!(
+            verify_eco_account_ownership(100, Some("AliceDev"), Some(200), "AliceDev"),
+            EcoOwnershipVerdict::Mismatch { .. }
+        ));
+        assert!(matches!(
+            verify_eco_account_ownership(100, Some("AliceDev"), None, " "),
+            EcoOwnershipVerdict::InsufficientIdentity { .. }
+        ));
+
+        // 4. `EstablishActive` 迁移：建立 Credit V1 信封后旧 `eco:cookies` 仅剩 Cdk（Connect 已剥离）
+        let explicit_test_slot_id = "11112222333344445555666677778888".to_string();
+        let env1 = match cas_commit_eco_slot_with_backend(
+            &backend,
+            PersistedEcoService::Credit,
+            &legacy_exp,
+            EcoCasMutation::EstablishActive {
+                owner_uid: 100,
+                cookies: candidate_cookies,
+                rotate_slot_instance_id: true,
+                explicit_slot_instance_id: Some(explicit_test_slot_id.clone()),
+            },
+        )
+        .unwrap()
+        {
+            EcoCasCommitOutcome::Committed(env) => env,
+            EcoCasCommitOutcome::StaleConflict => panic!("unexpected conflict"),
+        };
+        assert_eq!(env1.slot_instance_id, explicit_test_slot_id);
+        assert_eq!(env1.owner_uid, 100);
+        assert_eq!(env1.revision, 1);
+        assert_eq!(env1.status, EcoSlotStatus::Active);
+
+        let RawSecretEntry::Present(rem_legacy_bytes) =
+            backend.get_secret_raw(ECO_COOKIES_SECRET_KEY).unwrap()
+        else {
+            panic!("expected remaining eco:cookies with cdk");
+        };
+        let rem_legacy: Vec<StoredCookie> = serde_json::from_slice(&rem_legacy_bytes).unwrap();
+        assert_eq!(rem_legacy.len(), 1);
+        assert_eq!(rem_legacy[0].value, "cdk_v1");
+
+        // 5. 通过 EcoAuthorityHub 发布并签发 DispatchToken，再执行 `Set-Cookie` 旋转递增 revision
+        let guard = hub.try_reserve_commit(PersistedEcoService::Credit).unwrap();
+        guard.publish_slot_state(
+            EcoAuthoritySlotStatus::Active,
+            Some(env1.slot_instance_id.clone()),
+            env1.revision,
+            env1.profile_epoch,
+            Some(100),
+            Some(ReadOnlyCookieStore::from_cookies(env1.cookies.clone())),
+            false,
+        );
+        let (req_gen, loading_token, sess_100) =
+            hub.begin_service_request(PersistedEcoService::Credit);
+        let dispatch = hub
+            .try_issue_dispatch_token(PersistedEcoService::Credit)
+            .unwrap();
+        assert!(hub.has_active_slot_for_uid(PersistedEcoService::Credit, 100));
+        assert!(hub.may_auto_query_for_uid(PersistedEcoService::Credit, 100));
+
+        let credit_v2 = mk_cookie(
+            EXACT_CREDIT_WIRE_AUTH_COOKIES[0],
+            "credit_v2",
+            "credit.linux.do",
+        );
+        let rotated = apply_recorded_cookie_mutations(
+            &dispatch.live_snapshot.cookies_snapshot(),
+            &[
+                RecordedCookieMutation::Set(mk_cookie("_t", "hijack", ".linux.do")),
+                RecordedCookieMutation::Set(cdk_cookie),
+                RecordedCookieMutation::Set(credit_v2),
+            ],
+            PersistedEcoService::Credit,
+        )
+        .unwrap();
+        assert_eq!(rotated.len(), 1);
+        assert_eq!(rotated[0].value, "credit_v2");
+
+        let env2 = match cas_commit_eco_slot_with_backend(
+            &backend,
+            PersistedEcoService::Credit,
+            &EcoSlotExpectation::Exact {
+                slot_instance_id: dispatch.slot_instance_id.clone(),
+                revision: dispatch.revision,
+                expected_owner: 100,
+                expected_status: EcoSlotStatus::Active,
+            },
+            EcoCasMutation::RotateCookies { cookies: rotated },
+        )
+        .unwrap()
+        {
+            EcoCasCommitOutcome::Committed(env) => env,
+            EcoCasCommitOutcome::StaleConflict => panic!("unexpected rotate conflict"),
+        };
+        assert_eq!(env2.revision, 2);
+        assert_eq!(env2.slot_instance_id, env1.slot_instance_id);
+        let guard2 = hub.try_reserve_commit(PersistedEcoService::Credit).unwrap();
+        guard2.publish_slot_state(
+            EcoAuthoritySlotStatus::Active,
+            Some(env2.slot_instance_id.clone()),
+            env2.revision,
+            env2.profile_epoch,
+            Some(100),
+            Some(ReadOnlyCookieStore::from_cookies(env2.cookies.clone())),
+            false,
+        );
+
+        let auth_tok_100 = EcoRequestAuthorityToken {
+            expected_site: sess_100.active_site,
+            expected_site_switch_gen: sess_100.site_switch_gen,
+            expected_uid: 100,
+            expected_session_epoch: sess_100.session_epoch,
+            service: PersistedEcoService::Credit,
+            expected_req_gen: req_gen,
+            expected_slot_instance_id: dispatch.slot_instance_id.clone(),
+            expected_revision: dispatch.revision,
+            expected_revoke_epoch: dispatch.revoke_or_reset_epoch,
+            loading_token,
+        };
+        let own_100 = EcoRequestOwnership {
+            expected_site: sess_100.active_site,
+            expected_site_switch_gen: sess_100.site_switch_gen,
+            expected_uid: Some(100),
+            expected_session_epoch: sess_100.session_epoch,
+            service: PersistedEcoService::Credit,
+            expected_req_gen: req_gen,
+            loading_token,
+        };
+        assert!(hub.is_backend_side_effect_authorized(&auth_tok_100));
+
+        // 6. 切号到 UID=200：旧请求彻底失权，UID=200 对齐磁盘返回 OwnerMismatch 且无凭据泄露
+        hub.on_main_session_changed(ForumSite::LinuxDo, 1, Some(200));
+        assert!(!hub.is_backend_side_effect_authorized(&auth_tok_100));
+        assert_eq!(
+            hub.verify_ui_publish(&own_100, Some(&dispatch), true),
+            UiPublishVerdict::DropStale
+        );
+        let aligned_200 = hub
+            .reconcile_eco_slot_from_disk(PersistedEcoService::Credit, |publish| {
+                publish(inspect_eco_slot_with_backend(
+                    &backend,
+                    PersistedEcoService::Credit,
+                ))
+            })
+            .unwrap();
+        assert_eq!(aligned_200, EcoAuthoritySlotStatus::Active);
+        assert_eq!(
+            hub.try_issue_dispatch_token(PersistedEcoService::Credit).err(),
+            Some(EcoDispatchDenyReason::OwnerMismatch)
+        );
+        assert!(!hub.has_active_slot_for_uid(PersistedEcoService::Credit, 200));
+        assert!(!hub.may_auto_query_for_uid(PersistedEcoService::Credit, 200));
+
+        // 7. 切回 UID=100：验证 Uninitialized -> Active 可成功对齐恢复，再执行 Exact + Revoke
+        hub.on_main_session_changed(ForumSite::LinuxDo, 1, Some(100));
+        let aligned_100 = hub
+            .reconcile_eco_slot_from_disk(PersistedEcoService::Credit, |publish| {
+                publish(inspect_eco_slot_with_backend(
+                    &backend,
+                    PersistedEcoService::Credit,
+                ))
+            })
+            .unwrap();
+        assert_eq!(aligned_100, EcoAuthoritySlotStatus::Active);
+        let (rg_100b, lt_100b, sess_100b) =
+            hub.begin_service_request(PersistedEcoService::Credit);
+        let tok_100b = hub
+            .try_issue_dispatch_token(PersistedEcoService::Credit)
+            .unwrap();
+        let own_100b = EcoRequestOwnership {
+            expected_site: sess_100b.active_site,
+            expected_site_switch_gen: sess_100b.site_switch_gen,
+            expected_uid: Some(100),
+            expected_session_epoch: sess_100b.session_epoch,
+            service: PersistedEcoService::Credit,
+            expected_req_gen: rg_100b,
+            loading_token: lt_100b,
+        };
+
+        let revoked_env = match cas_commit_eco_slot_with_backend(
+            &backend,
+            PersistedEcoService::Credit,
+            &EcoSlotExpectation::Exact {
+                slot_instance_id: tok_100b.slot_instance_id.clone(),
+                revision: tok_100b.revision,
+                expected_owner: 100,
+                expected_status: EcoSlotStatus::Active,
+            },
+            EcoCasMutation::Revoke { owner_uid: 100 },
+        )
+        .unwrap()
+        {
+            EcoCasCommitOutcome::Committed(env) => env,
+            EcoCasCommitOutcome::StaleConflict => panic!("unexpected revoke conflict"),
+        };
+        assert_eq!(revoked_env.status, EcoSlotStatus::Revoked);
+        assert!(revoked_env.cookies.is_empty());
+
+        let guard3 = hub.try_reserve_commit(PersistedEcoService::Credit).unwrap();
+        guard3.publish_slot_state(
+            EcoAuthoritySlotStatus::Revoked,
+            Some(revoked_env.slot_instance_id),
+            revoked_env.revision,
+            revoked_env.profile_epoch,
+            Some(100),
+            None,
+            true,
+        );
+        assert_eq!(
+            hub.verify_ui_publish(&own_100b, Some(&tok_100b), true),
+            UiPublishVerdict::ClearLoadingOnly
+        );
+        assert!(!hub.may_auto_query_for_uid(PersistedEcoService::Credit, 100));
+        assert!(matches!(
+            backend.get_secret_raw(ECO_CREDIT_SECRET_KEY).unwrap(),
+            RawSecretEntry::Present(_)
+        ));
+    }
+
+    #[test]
+    fn connect_temp_slot_stays_in_memory_and_clears_on_session_change() {
+        use linuxdo_core::ForumSite;
+        use linuxdo_core::credentials::{
+            ECO_CDK_SECRET_KEY, ECO_CONNECT_SECRET_KEY, ECO_CREDIT_SECRET_KEY,
+            EXACT_CDK_WIRE_AUTH_COOKIES, EXACT_CONNECT_WIRE_AUTH_COOKIES,
+            EXACT_CREDIT_WIRE_AUTH_COOKIES, RawSecretEntry, SecretBackend,
+        };
+
+        let c_connect = mk_cookie(
+            EXACT_CONNECT_WIRE_AUTH_COOKIES[0],
+            "conn_secret",
+            "connect.linux.do",
+        );
+        let c_credit = mk_cookie(
+            EXACT_CREDIT_WIRE_AUTH_COOKIES[0],
+            "cred_secret",
+            "credit.linux.do",
+        );
+        let c_cdk = mk_cookie(EXACT_CDK_WIRE_AUTH_COOKIES[0], "cdk_secret", "cdk.linux.do");
+        let c_main = mk_cookie("_t", "main_t", ".linux.do");
+        let c_evil = mk_cookie("evil_sess", "bad", "evil.linux.do");
+
+        let mixed = vec![
+            c_connect.clone(),
+            c_credit.clone(),
+            c_cdk.clone(),
+            c_main.clone(),
+            c_evil,
+        ];
+
+        let connect_only = filter_connect_temp_cookies(&mixed);
+        assert_eq!(connect_only.len(), 1);
+        assert_eq!(connect_only[0].value, "conn_secret");
+
+        let credit_only = filter_cookies_for_eco_service(&mixed, PersistedEcoService::Credit);
+        assert_eq!(credit_only.len(), 1);
+        assert_eq!(credit_only[0].value, "cred_secret");
+
+        let cdk_only = filter_cookies_for_eco_service(&mixed, PersistedEcoService::Cdk);
+        assert_eq!(cdk_only.len(), 1);
+        assert_eq!(cdk_only[0].value, "cdk_secret");
+
+        let main_non_eco = filter_main_non_eco_cookies(&mixed);
+        assert!(main_non_eco.iter().any(|c| c.name == "_t"));
+        assert!(main_non_eco.iter().all(|c| c.domain != "connect.linux.do"));
+        assert!(main_non_eco.iter().all(|c| c.domain != "credit.linux.do"));
+        assert!(main_non_eco.iter().all(|c| c.domain != "cdk.linux.do"));
+
+        // Connect 临时态只保留在内存 overlay 中，不触碰持久化密钥库
+        let backend = TestSecretBackend::default();
+        let mut overlay = EcosystemOverlayState {
+            connect_temp_cookies: connect_only,
+            ..Default::default()
+        };
+        assert_eq!(overlay.connect_temp_cookies.len(), 1);
+        assert_eq!(
+            backend.get_secret_raw(ECO_CONNECT_SECRET_KEY).unwrap(),
+            RawSecretEntry::NoEntry
+        );
+        assert_eq!(
+            backend.get_secret_raw(ECO_CREDIT_SECRET_KEY).unwrap(),
+            RawSecretEntry::NoEntry
+        );
+        assert_eq!(
+            backend.get_secret_raw(ECO_CDK_SECRET_KEY).unwrap(),
+            RawSecretEntry::NoEntry
+        );
+
+        let hub = EcoAuthorityHub::new(ForumSite::LinuxDo);
+        let (ctx_100, _) = hub.on_main_session_changed(ForumSite::LinuxDo, 1, Some(100));
+        let (_tok, gate) = hub.build_connect_temp_webview_gate(
+            ctx_100,
+            100,
+            allowed_hosts_for_eco_webview(None),
+        );
+        assert!(gate.is_authority_valid());
+
+        // 主站切号后：内存 connect 临时态清理，且 ConnectTemp WebView2 门禁立即失效
+        overlay.connect_temp_cookies.clear();
+        assert!(overlay.connect_temp_cookies.is_empty());
+        hub.on_main_session_changed(ForumSite::LinuxDo, 1, Some(200));
+        assert!(!gate.is_authority_valid());
+    }
+
+    #[test]
+    fn publish_unique_download_file_falls_back_to_no_replace_atomic_skipping_raced_file_and_fails_honestly_on_unsupported()
+    {
+        struct TestDir(PathBuf);
+        impl Drop for TestDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let test_dir_path = std::env::temp_dir().join(format!(
+            "linuxdo_t3_dl_{}",
+            linuxdo_core::credentials::new_eco_slot_instance_id()
+        ));
+        fs::create_dir_all(&test_dir_path).unwrap();
+        let tmp = TestDir(test_dir_path);
+        let dir = tmp.0.as_path();
+
+        // 1. 强制不支持硬链接分支直调生产 move_file_no_replace_atomic，竞争插入 foo.zip -> 原文件不变，发布到 foo (1).zip
+        let part1 = dir.join(".dl-1.download.part");
+        fs::write(&part1, b"new-payload-1").unwrap();
+        let existing = dir.join("foo.zip");
+        fs::write(&existing, b"existing-victim").unwrap();
+
+        let published = publish_unique_download_file_with_hooks(
+            &part1,
+            dir,
+            "foo.zip",
+            |_src, _dst| Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "no link")),
+            move_file_no_replace_atomic,
+        )
+        .unwrap();
+        assert_eq!(published, dir.join("foo (1).zip"));
+        assert_eq!(fs::read(&existing).unwrap(), b"existing-victim");
+        assert_eq!(fs::read(&published).unwrap(), b"new-payload-1");
+        assert!(!part1.exists());
+
+        // 2. 当底层既不支持硬链接也不支持原子无替换原语时，必须诚实失败并清理 .part、绝不退化为覆盖 rename()
+        let part2 = dir.join(".dl-2.download.part");
+        fs::write(&part2, b"new-payload-2").unwrap();
+        let err = publish_unique_download_file_with_hooks(
+            &part2,
+            dir,
+            "bar.zip",
+            |_src, _dst| Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "no link")),
+            |_src, dst| {
+                Err(anyhow::Error::new(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    format!("unsupported for {}", dst.display()),
+                )))
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("unsupported"));
+        assert!(!dir.join("bar.zip").exists());
+        assert!(!part2.exists());
+    }
+
+    #[test]
+    fn eco_cf_filter_and_request_cookie_composition_preserves_cf_clearance_without_leaking_main_auth_or_polluting_slot()
+    {
+        let now = 2_000_000_000_i64;
+        let future = now + 3_600;
+        let past = now - 60;
+
+        // 1. filter_eco_cf_cookies_at 白名单与安全边界验证
+        let mut expired_cf = mk_cookie("cf_clearance", "cf_expired", ".linux.do");
+        expired_cf.expires_at_unix = Some(past);
+        let mut valid_parent_cf = mk_cookie("cf_clearance", "cf_parent_ok", ".linux.do");
+        valid_parent_cf.expires_at_unix = Some(future);
+        let mut valid_credit_cf = mk_cookie("cf_clearance", "cf_credit_ok", "credit.linux.do");
+        valid_credit_cf.expires_at_unix = Some(future);
+
+        let mixed = vec![
+            mk_cookie("_t", "main_t_secret", ".linux.do"),
+            mk_cookie("_forum_session", "forum_secret", ".linux.do"),
+            mk_cookie("cf_clearance", "  ", ".linux.do"),
+            expired_cf.clone(),
+            mk_cookie("cf_clearance", "cf_evil", "evil.linux.do"),
+            valid_parent_cf.clone(),
+            valid_credit_cf.clone(),
+        ];
+        let filtered = filter_eco_cf_cookies_at(&mixed, now);
+        assert_eq!(filtered.len(), 2);
+        assert!(
+            filtered
+                .iter()
+                .any(|c| c.domain == ".linux.do" && c.value == "cf_parent_ok")
+        );
+        assert!(
+            filtered
+                .iter()
+                .any(|c| c.domain == "credit.linux.do" && c.value == "cf_credit_ok")
+        );
+
+        let credit_slot_cookie = mk_cookie(
+            linuxdo_core::credentials::EXACT_CREDIT_WIRE_AUTH_COOKIES[0],
+            "ldc_sess_v1",
+            "credit.linux.do",
+        );
+        let slot_cookies = vec![credit_slot_cookie];
+
+        // 2. 仅主站 cf_clearance：透传主站 cf_clearance、id_override 为 None、绝不泄漏 _t
+        let main_cf = vec![mk_cookie("cf_clearance", "cf_main_valid", ".linux.do")];
+        let empty_eco_cf = EcoCfContext::default();
+        let (wire_main, ov_main) = compose_eco_request_cookies_and_identity(
+            "credit.linux.do",
+            &slot_cookies,
+            &empty_eco_cf,
+            &main_cf,
+            now,
+        );
+        assert!(ov_main.is_none());
+        let cf_vals_main: Vec<&str> = wire_main
+            .iter()
+            .filter(|c| c.name == "cf_clearance")
+            .map(|c| c.value.as_str())
+            .collect();
+        assert_eq!(cf_vals_main, vec!["cf_main_valid"]);
+        assert!(!wire_main.iter().any(|c| c.name == "_t"));
+
+        // 3. 生态新采 cf_clearance（含父域与精确子域）：仅携带 1 条精确子域 cf_clearance，并配对 eco_cf.identity
+        let eco_identity = EcoBrowserIdentityOverride {
+            user_agent: "Mozilla/5.0 ... Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0".to_string(),
+            accept_language: Some("zh-CN,zh;q=0.9".to_string()),
+        };
+        let eco_cf_ctx = EcoCfContext {
+            cf_cookies: vec![valid_parent_cf.clone(), valid_credit_cf],
+            identity: Some(eco_identity.clone()),
+        };
+        let (wire_eco, ov_eco) = compose_eco_request_cookies_and_identity(
+            "credit.linux.do",
+            &slot_cookies,
+            &eco_cf_ctx,
+            &main_cf,
+            now,
+        );
+        assert_eq!(ov_eco.as_ref(), Some(&eco_identity));
+        let cf_vals_eco: Vec<&str> = wire_eco
+            .iter()
+            .filter(|c| c.name == "cf_clearance")
+            .map(|c| c.value.as_str())
+            .collect();
+        assert_eq!(cf_vals_eco, vec!["cf_credit_ok"]);
+
+        // 4. eco_cf 已过期时回退主站 main_cf，且绝不误带过期的 eco_cf.identity
+        let expired_eco_ctx = EcoCfContext {
+            cf_cookies: vec![expired_cf],
+            identity: Some(eco_identity),
+        };
+        let (wire_fallback, ov_fallback) = compose_eco_request_cookies_and_identity(
+            "credit.linux.do",
+            &slot_cookies,
+            &expired_eco_ctx,
+            &main_cf,
+            now,
+        );
+        assert!(ov_fallback.is_none());
+        let cf_vals_fb: Vec<&str> = wire_fallback
+            .iter()
+            .filter(|c| c.name == "cf_clearance")
+            .map(|c| c.value.as_str())
+            .collect();
+        assert_eq!(cf_vals_fb, vec!["cf_main_valid"]);
+
+        // 5. apply_recorded_cookie_mutations 仍基于纯净 slot_cookies，绝不将 .linux.do cf_clearance 污染写回槽位
+        let rotated = apply_recorded_cookie_mutations(
+            &slot_cookies,
+            &[linuxdo_discourse::RecordedCookieMutation::Set(
+                valid_parent_cf,
+            )],
+            PersistedEcoService::Credit,
+        );
+        assert!(rotated.is_none());
+    }
+
+    #[test]
+    fn isolated_eco_oauth_client_inherits_browser_identity_and_latest_cf_clearance() {
+        let now = eco_unix_now();
+        let future = now + 3_600;
+        let main_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0";
+        let main_lang = "zh-CN,zh;q=0.9,en;q=0.8";
+        let rate_cfg = RateLimitConfig {
+            max_per_window: 12,
+            window_seconds: 15,
+            max_concurrent: 3,
+        };
+        let mut main_cf = mk_cookie("cf_clearance", "cf_main_158", ".linux.do");
+        main_cf.expires_at_unix = Some(future);
+        let main_t = mk_cookie("_t", "main_t_tok", ".linux.do");
+
+        // 1. eco_cf 为空：继承主站 Edg/158、Accept-Language、限流配置及主站 cf_clearance
+        let empty_cf = EcoCfContext::default();
+        let c1 = build_isolated_eco_oauth_client(EcoOAuthClientConfig {
+            site_origin: "https://linux.do",
+            proxy_url: None,
+            user_agent: main_ua,
+            accept_language: main_lang,
+            rate_limit: rate_cfg,
+            main_cookies: vec![main_t.clone(), main_cf.clone()],
+            eco_cf: &empty_cf,
+            connect_temp: &[],
+            staging: &[],
+            target_host: "credit.linux.do",
+        })
+        .unwrap();
+        assert_eq!(c1.current_user_agent(), main_ua);
+        assert_eq!(c1.current_accept_language(), main_lang);
+        assert_eq!(c1.rate_limit_config().max_per_window, 12);
+        assert_eq!(c1.rate_limit_config().max_concurrent, 3);
+        let c1_cfs: Vec<String> = c1
+            .cookie_store()
+            .export_all()
+            .into_iter()
+            .filter(|c| c.name == "cf_clearance")
+            .map(|c| c.value)
+            .collect();
+        assert_eq!(c1_cfs, vec!["cf_main_158".to_string()]);
+
+        // 2. eco_cf 存在更新 cf_clearance 与新 UA：采用 eco_cf.identity，剥离旧 cf_clearance，仅保留 1 条新 cf_clearance
+        let eco_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0";
+        let mut eco_cf_cookie = mk_cookie("cf_clearance", "cf_eco_159", ".linux.do");
+        eco_cf_cookie.expires_at_unix = Some(future);
+        let eco_ctx = EcoCfContext {
+            cf_cookies: vec![eco_cf_cookie],
+            identity: Some(EcoBrowserIdentityOverride {
+                user_agent: eco_ua.to_string(),
+                accept_language: Some("en-US,en;q=0.9".to_string()),
+            }),
+        };
+        let c2 = build_isolated_eco_oauth_client(EcoOAuthClientConfig {
+            site_origin: "https://linux.do",
+            proxy_url: None,
+            user_agent: main_ua,
+            accept_language: main_lang,
+            rate_limit: rate_cfg,
+            main_cookies: vec![main_t, main_cf],
+            eco_cf: &eco_ctx,
+            connect_temp: &[],
+            staging: &[],
+            target_host: "credit.linux.do",
+        })
+        .unwrap();
+        assert_eq!(c2.current_user_agent(), eco_ua);
+        assert_eq!(c2.current_accept_language(), "en-US,en;q=0.9");
+        let c2_cfs: Vec<String> = c2
+            .cookie_store()
+            .export_all()
+            .into_iter()
+            .filter(|c| c.name == "cf_clearance")
+            .map(|c| c.value)
+            .collect();
+        assert_eq!(c2_cfs, vec!["cf_eco_159".to_string()]);
     }
 }

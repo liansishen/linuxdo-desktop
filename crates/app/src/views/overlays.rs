@@ -1220,7 +1220,11 @@ impl WorkspaceView {
                 .gap_2()
                 .text_size(px(12.))
                 .text_color(palette.text_muted)
-                .child(Icon::new(IconName::LoaderCircle).size(px(14.)))
+                .child(crate::views::components::render_loading_spinner(
+                    "hover-user-card-loading",
+                    px(14.),
+                    Some(palette.text_muted),
+                ))
                 .child("正在加载用户卡片...")
                 .into_any_element()
         } else if let Some(info) = card_info {
@@ -2005,11 +2009,9 @@ impl WorkspaceView {
                                         .danger()
                                         .small()
                                         .disabled(submitting)
-                                        .icon(if submitting {
-                                            Icon::new(IconName::LoaderCircle)
-                                        } else {
-                                            Icon::new(LucideIcon::Flag)
-                                        })
+                                        .icon(Icon::new(LucideIcon::Flag))
+                                        .loading(submitting)
+                                        .loading_icon(IconName::LoaderCircle)
                                         .label(if submitting {
                                             "正在提交..."
                                         } else {
@@ -2134,11 +2136,9 @@ impl WorkspaceView {
                                                 .primary()
                                                 .small()
                                                 .disabled(submitting || current_len == 0 || over_limit)
-                                                .icon(if submitting {
-                                                    Icon::new(IconName::LoaderCircle)
-                                                } else {
-                                                    Icon::new(LucideIcon::Sparkles)
-                                                })
+                                                .icon(Icon::new(LucideIcon::Sparkles))
+                                                .loading(submitting)
+                                                .loading_icon(IconName::LoaderCircle)
                                                 .label(if submitting {
                                                     "正在发送..."
                                                 } else {

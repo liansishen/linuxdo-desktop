@@ -1,8 +1,38 @@
 //! 应用本地数据目录与持久化路径管理。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Result, bail};
 
 use crate::site::ForumSite;
+
+/// 返回稳定用户持久化存储根目录（失败时不回退到系统临时目录，防止写入降级到共享临时位置）。
+pub fn stable_user_storage_root_from(local_dir: Option<PathBuf>) -> Result<PathBuf> {
+    let Some(dir) = local_dir.filter(|p| !p.as_os_str().is_empty()) else {
+        bail!("无法获取系统本地应用数据目录（LocalAppData），拒绝回退到临时目录");
+    };
+    Ok(dir.join("linuxdo-desktop"))
+}
+
+/// 返回当前系统的稳定用户持久化存储根目录；若无法解析系统本地数据目录则返回错误。
+pub fn stable_user_storage_root() -> Result<PathBuf> {
+    stable_user_storage_root_from(dirs::data_local_dir())
+}
+
+/// 返回指定存储根目录下的唯一写入者租约文件路径。
+pub fn user_storage_writer_lease_path_in(root: &Path) -> PathBuf {
+    root.join("user_storage_writer.lease")
+}
+
+/// 返回指定存储根目录下的跨进程短事务锁文件路径。
+pub fn user_storage_tx_lock_path_in(root: &Path) -> PathBuf {
+    root.join("user_storage_tx.lock")
+}
+
+/// 返回指定存储根目录下的 WebView2 UDF 状态注册表目录路径。
+pub fn udf_registry_dir_in(root: &Path) -> PathBuf {
+    root.join("webview2_udf_registry")
+}
 
 /// 返回应用在本地 AppData 下的根目录。
 pub fn app_data_dir() -> PathBuf {
@@ -117,6 +147,35 @@ mod tests {
         assert!(
             list.iter()
                 .any(|p| p.ends_with("lxgw-wenkai-screen.ttf"))
+        );
+    }
+
+    #[test]
+    fn stable_user_storage_root_fails_when_local_dir_is_missing() {
+        let err = stable_user_storage_root_from(None).unwrap_err();
+        assert!(err.to_string().contains("拒绝回退到临时目录"));
+
+        let empty_err = stable_user_storage_root_from(Some(PathBuf::new())).unwrap_err();
+        assert!(empty_err.to_string().contains("拒绝回退到临时目录"));
+    }
+
+    #[test]
+    fn stable_user_storage_root_and_derived_paths_resolve_under_local_dir() {
+        let fake_local = PathBuf::from(r"C:\Users\Alice\AppData\Local");
+        let root = stable_user_storage_root_from(Some(fake_local.clone())).unwrap();
+        assert_eq!(root, fake_local.join("linuxdo-desktop"));
+        assert_ne!(root, std::env::temp_dir().join("linuxdo-desktop"));
+        assert_eq!(
+            user_storage_writer_lease_path_in(&root),
+            root.join("user_storage_writer.lease")
+        );
+        assert_eq!(
+            user_storage_tx_lock_path_in(&root),
+            root.join("user_storage_tx.lock")
+        );
+        assert_eq!(
+            udf_registry_dir_in(&root),
+            root.join("webview2_udf_registry")
         );
     }
 }

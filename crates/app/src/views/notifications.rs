@@ -111,6 +111,16 @@ impl WorkspaceView {
                                     h_flex()
                                         .items_center()
                                         .gap_1()
+                                         .child(
+                                            Button::new("notif-open-history-browser-btn")
+                                                .ghost()
+                                                .small()
+                                                .icon(IconName::ExternalLink)
+                                                .tooltip("在外部浏览器查看全部历史通知")
+                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                    view.open_notifications_history_in_browser(cx);
+                                                })),
+                                        )
                                         .child(
                                             Button::new("notif-mark-all-btn")
                                                 .ghost()
@@ -126,8 +136,18 @@ impl WorkspaceView {
                                             Button::new("notif-refresh-btn")
                                                 .ghost()
                                                 .small()
-                                                .disabled(state.loading)
+                                                .disabled(
+                                                    state.loading
+                                                        || (state.unread_only
+                                                            && state.unread_loading),
+                                                )
                                                 .icon(IconName::RefreshCw)
+                                                .loading(
+                                                    state.loading
+                                                        || (state.unread_only
+                                                            && state.unread_loading),
+                                                )
+                                                .loading_icon(IconName::RefreshCw)
                                                 .tooltip("刷新通知列表")
                                                 .on_click(cx.listener(|view, _, _, cx| {
                                                     view.load_notifications(cx);
@@ -251,13 +271,19 @@ impl WorkspaceView {
                                         ),
                                 ),
                         )
-                        // 3. 通知列表
+                        // 3. 通知列表（强制校验同身份且支持后台更新时无遮罩瞬时呈现缓存）
                         .child({
-                            let filtered_items: Vec<&NotificationItem> = state
-                                .items
-                                .iter()
-                                .filter(|item| state.type_filter.matches(item.notification_type))
-                                .collect();
+                            let cur_identity = self.current_identity_key();
+                            let show_loading_placeholder =
+                                state.should_show_loading_placeholder(cur_identity);
+                            let filtered_items = if show_loading_placeholder {
+                                Vec::new()
+                            } else {
+                                state.visible_items_for_identity(
+                                    cur_identity,
+                                    self.unread_notifications_count,
+                                )
+                            };
                             div()
                                 .id("notifications-list-scroll")
                                 .flex_1()
@@ -265,14 +291,18 @@ impl WorkspaceView {
                                 .w_full()
                                 .overflow_y_scroll()
                                 .p_3()
-                                .child(if state.loading {
+                                .child(if show_loading_placeholder {
                                     v_flex()
                                         .py_10()
                                         .items_center()
                                         .gap_2()
                                         .text_size(px(13.5))
                                         .text_color(palette.text_muted)
-                                        .child(Icon::new(IconName::LoaderCircle))
+                                        .child(crate::views::components::render_loading_spinner(
+                                            "notif-loading-spinner",
+                                            px(16.),
+                                            Some(palette.text_muted),
+                                        ))
                                         .child("正在拉取通知记录...")
                                         .into_any_element()
                                 } else if filtered_items.is_empty() {
@@ -291,12 +321,42 @@ impl WorkspaceView {
                                         .into_any_element()
                                 } else {
                                     let weak_view = cx.weak_entity();
+                                    let total_rows_hint = (state.total_rows > state.items.len())
+                                        .then(|| {
+                                            format!(
+                                                "当前展示最近 {} 条，共 {} 条历史记录",
+                                                state.items.len(),
+                                                state.total_rows
+                                            )
+                                        });
                                     v_flex()
                                         .w_full()
                                         .gap_1p5()
                                         .children(filtered_items.into_iter().map(|item| {
                                             Self::render_notif_row(item, palette, weak_view.clone())
                                         }))
+                                        .when_some(total_rows_hint, |col, hint| {
+                                            col.child(
+                                                h_flex()
+                                                    .pt_2()
+                                                    .px_2()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .text_size(px(11.5))
+                                                    .text_color(palette.text_muted)
+                                                    .child(hint)
+                                                    .child(
+                                                        Button::new("notif-footer-history-browser-btn")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .icon(IconName::ExternalLink)
+                                                            .label("查看全部历史")
+                                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                                view.open_notifications_history_in_browser(cx);
+                                                            })),
+                                                    ),
+                                            )
+                                        })
                                         .into_any_element()
                                 })
                         }),

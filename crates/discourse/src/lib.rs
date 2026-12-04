@@ -18,7 +18,8 @@ pub use api_models::{
     GroupItem, HashtagCandidate, MESSAGE_BUS_CURSOR_ESTABLISHED_CHANNEL, MentionGroupCandidate,
     MentionUserCandidate, MessageBusCursorEstablishedPayload, MessageBusEvent, MyChatChannels, NotificationAlertPayload, NotificationItem, NotificationListData, PostBoost,
     PostPoll, PostPollOption, PostReaction, PostRevisionDetail, PreloadedHomeSnapshot,
-    PreloadedSiteConfig, ReactionToggleResult, ReadonlyPostSnapshot, ReadonlyTopicStreamSnapshot,
+    PreloadedLoginState, PreloadedSiteConfig, ReactionToggleResult, ReadonlyPostSnapshot,
+    ReadonlyTopicStreamSnapshot,
     ReplyToUser, SearchPostHit, SearchUserHit, SiteCategory, SiteInfo, SitePostLimits, TopPeriod,
     TopicDetailData, TopicFeedFilter, TopicListItem, TopicListPage, TopicParticipant, TopicPost,
     TrustLevelMetric, TrustLevelProgress, TrustLevelQuota, TrustLevelVeto, UploadResult,
@@ -28,8 +29,9 @@ pub use api_models::{
     parse_following_feed_json, parse_groups_json, parse_hashtags_search_json,
     parse_mention_search_json, parse_message_bus_cursor_established_payload,
     parse_notification_alert_payload, parse_notification_channel_last_notification,
-    parse_poll_only_response_json,
-    parse_poll_vote_response_json, parse_post_boost_json, parse_post_replies_json,
+    parse_notification_channel_recent_read_states, parse_poll_only_response_json,
+    parse_poll_vote_response_json, parse_post_boost_json, parse_post_boost_value,
+    parse_post_replies_json,
     parse_post_revision_json, parse_preloaded_home_html, parse_preloaded_site_config_html,
     parse_readonly_post_json, parse_readonly_topic_stream_json, parse_upload_result_json,
     parse_user_actions_json, parse_user_badges_json, parse_user_card_json, resolve_avatar_url,
@@ -37,23 +39,36 @@ pub use api_models::{
 };
 pub use cf::is_cf_challenge;
 pub use client::{
-    DiscourseClient, normalize_route_template, parse_retry_after_secs, sanitize_url_for_log,
+    AnonymousMediaFetchOutcome, DiscourseClient, EcoBrowserIdentityOverride, EcoCommitResult,
+    EcoIsolatedClient, EcoSingleShotResponse, MediaAuthSnapshot, MediaEntryContext,
+    MediaRouteSnapshot, RecoveryPersistSettlement, SessionHandoffBundle, VerifiedCsrfCommit,
+    is_strict_main_origin_for_auth, normalize_route_template, parse_retry_after_secs,
+    sanitize_url_for_log,
 };
 pub use cookie_store::{
-    SharedCookieStore, core_auth_cookies_differ, is_core_auth_cookie_name,
+    CookieEvidenceEntry, CookieSetEvidence, ReadOnlyCookieStore, RecordedCookieMutation,
+    SharedCookieStore, apply_recorded_cookie_mutations, cookie_matches_https_host,
+    cookie_matches_uri, core_auth_cookies_differ, empty_readonly_cookie_store,
+    is_core_auth_cookie_name, parse_set_cookie_header_for_uri,
 };
 pub use error::{DiscourseError, TransportStage};
 pub use message_bus::{
-    MessageBusCommand, MessageBusContextSnapshot, MessageBusHandle, spawn_message_bus,
+    ConfigureAckOutcome, ConfigureAckResponder, MessageBusAuthoritySnapshot, MessageBusCommand,
+    MessageBusContextSnapshot, MessageBusDualBaselineSnapshot, MessageBusHandle,
+    spawn_message_bus, spawn_message_bus_with_handle,
 };
 pub use mock::{filter_topics, generate_mock_dataset};
 pub use models::{CategoryDef, PostReply, TopicSummary};
-pub use scheduler::{RateLimitConfig, RateLimitScope, RequestPriority, RequestScheduler};
+pub use scheduler::{
+    PhysicalHostSlotGuard, RateLimitConfig, RateLimitScope, RequestPriority, RequestScheduler,
+    canonical_host_for_deny_and_scope,
+};
 pub use tier3_services::{
     AiChatMessage, AiCompletionRequest, CdkAccountInfo, CdkProjectDetail, CdkReceivedItem,
-    EcoOAuthPrepared, EcoServiceKind, LdStoreCategory, LdStoreProduct, LdStoreProductPage,
-    LdcAccountInfo, parse_ai_completion_response, parse_cdk_account_json, parse_cdk_project_json,
+    DownloadCancelSignal, EcoOAuthPrepared, EcoOwnershipVerdict, EcoReadonlyFetchResult,
+    EcoServiceKind, LdStoreCategory, LdStoreProduct, LdStoreProductPage, LdcAccountInfo,
+    parse_ai_completion_response, parse_cdk_account_json, parse_cdk_project_json,
     parse_cdk_received_json, parse_connect_oauth_approve_href, parse_eco_oauth_login_url,
     parse_ld_store_categories_json, parse_ld_store_products_json, parse_ldc_account_json,
-    parse_ldc_balance_f64, parse_oauth_callback_params,
+    parse_ldc_balance_f64, parse_oauth_callback_params, verify_eco_account_ownership,
 };

@@ -560,6 +560,8 @@ impl WorkspaceView {
                                                     .small()
                                                     .disabled(st.loading_header && st.loading_list)
                                                     .icon(IconName::RefreshCw)
+                                                    .loading(st.loading_header && st.loading_list)
+                                                    .loading_icon(IconName::RefreshCw)
                                                     .label("刷新")
                                                     .tooltip("刷新个人资料、积分及当前页签数据")
                                                     .on_click(cx.listener(|view, _, _, cx| {
@@ -866,6 +868,8 @@ impl WorkspaceView {
                                                                 .small()
                                                                 .disabled(is_refreshing)
                                                                 .icon(IconName::RefreshCw)
+                                                                .loading(is_refreshing)
+                                                                .loading_icon(IconName::RefreshCw)
                                                                 .tooltip("刷新当前页签数据")
                                                                 .on_click(cx.listener(
                                                                     |view, _, _, cx| {
@@ -1042,6 +1046,8 @@ impl WorkspaceView {
                                     .small()
                                     .disabled(eco.ldc_loading)
                                     .icon(IconName::RefreshCw)
+                                    .loading(eco.ldc_loading)
+                                    .loading_icon(IconName::RefreshCw)
                                     .tooltip("刷新 LDC 余额")
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         view.refresh_ldc_account(cx);
@@ -1190,6 +1196,8 @@ impl WorkspaceView {
                                     .small()
                                     .disabled(eco.cdk_loading)
                                     .icon(IconName::RefreshCw)
+                                    .loading(eco.cdk_loading)
+                                    .loading_icon(IconName::RefreshCw)
                                     .tooltip("刷新 CDK 分数与领取记录")
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         view.refresh_cdk_data(cx);
@@ -1800,6 +1808,7 @@ impl WorkspaceView {
         palette: &ClaudePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let read_only = self.storage_write_mode.is_read_only_degraded();
         h_flex()
             .w_full()
             .gap_2()
@@ -1872,8 +1881,13 @@ impl WorkspaceView {
                         Button::new(("prof-acc-del", idx))
                             .ghost()
                             .small()
+                            .disabled(read_only)
                             .icon(IconName::Close)
-                            .tooltip("移除该账号")
+                            .tooltip(if read_only {
+                                "只读降级模式已禁用移除共享账号"
+                            } else {
+                                "移除该账号"
+                            })
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.remove_saved_account(uname_remove.clone(), cx);
                             })),
@@ -1895,7 +1909,11 @@ impl WorkspaceView {
                 .gap_2()
                 .text_size(px(13.5))
                 .text_color(palette.text_muted)
-                .child(Icon::new(IconName::LoaderCircle))
+                .child(crate::views::components::render_loading_spinner(
+                    "profile-tab-loading",
+                    px(16.),
+                    Some(palette.text_muted),
+                ))
                 .child("正在加载对应板块记录...")
                 .into_any_element();
         }

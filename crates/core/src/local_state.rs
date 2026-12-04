@@ -3,8 +3,7 @@
 use std::{
     collections::BTreeMap,
     fs,
-    path::Path,
-    sync::atomic::{AtomicU64, Ordering},
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -13,7 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     paths::{local_state_file_path, local_state_file_path_for_site},
+    shell::atomic_write_file_same_dir,
     site::ForumSite,
+    storage_lease::WritePermit,
 };
 
 /// 本地浏览历史和稍后阅读默认最大保留条目数。
@@ -385,8 +386,6 @@ impl LocalAppState {
     }
 }
 
-static LOCAL_STATE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
 /// 从指定路径读取本地状态。
 pub fn load_local_state_from(path: &Path) -> Result<LocalAppState> {
     if !path.exists() {
@@ -397,30 +396,36 @@ pub fn load_local_state_from(path: &Path) -> Result<LocalAppState> {
     serde_json::from_str(&raw).with_context(|| format!("解析本地状态文件失败: {}", path.display()))
 }
 
-/// 原子保存本地状态至指定路径。
+/// 原子保存本地状态至指定路径（供不持共享用户存储租约的隔离单元测试使用）。
 pub fn save_local_state_to(path: &Path, state: &LocalAppState) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("创建状态目录失败: {}", parent.display()))?;
-    }
     let json = serde_json::to_string_pretty(state).context("序列化本地状态失败")?;
-    let seq = LOCAL_STATE_TMP_SEQ
-        .fetch_add(1, Ordering::Relaxed)
-        .wrapping_add(1);
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("local_state.json");
-    let tmp = path.with_file_name(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
-    if let Err(err) = fs::write(&tmp, json.as_bytes()) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err).with_context(|| format!("写入临时状态文件失败: {}", tmp.display()));
+    atomic_write_file_same_dir(path, json.as_bytes())
+}
+
+/// 返回指定用户存储根目录下的站点本地状态文件路径。
+pub fn local_state_file_path_in_root(root: &Path, site: ForumSite) -> PathBuf {
+    match site {
+        ForumSite::LinuxDo => root.join("local_state.json"),
+        ForumSite::IdcFlare => root.join("local_state_idcflare.json"),
     }
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err).with_context(|| format!("替换本地状态文件失败: {}", path.display()));
-    }
-    Ok(())
+}
+
+/// 在已持有效写许可与短事务锁前提下，原子写入指定本地状态文件路径。
+pub fn save_local_state_to_with_permit(
+    path: &Path,
+    state: &LocalAppState,
+    permit: &WritePermit<'_>,
+) -> Result<()> {
+    permit.with_tx_lock(|| save_local_state_to(path, state))
+}
+
+/// 在已处于 `WritePermit::with_tx_lock` 事务临界区内调用的无二次加锁写入变体。
+pub fn save_local_state_to_in_tx(
+    path: &Path,
+    state: &LocalAppState,
+    _permit: &WritePermit<'_>,
+) -> Result<()> {
+    save_local_state_to(path, state)
 }
 
 /// 按指定站点读取本地状态。
@@ -428,7 +433,27 @@ pub fn load_local_state_for_site(site: ForumSite) -> Result<LocalAppState> {
     load_local_state_from(&local_state_file_path_for_site(site))
 }
 
-/// 按指定站点原子保存本地状态。
+/// 在已持有效写许可与短事务锁前提下，将站点本地状态保存到租约所属稳定根目录。
+pub fn save_local_state_for_site_with_permit(
+    site: ForumSite,
+    state: &LocalAppState,
+    permit: &WritePermit<'_>,
+) -> Result<()> {
+    let path = local_state_file_path_in_root(permit.root(), site);
+    save_local_state_to_with_permit(&path, state, permit)
+}
+
+/// 在已处于 `WritePermit::with_tx_lock` 事务临界区内调用的站点本地状态保存变体。
+pub fn save_local_state_for_site_in_tx(
+    site: ForumSite,
+    state: &LocalAppState,
+    permit: &WritePermit<'_>,
+) -> Result<()> {
+    let path = local_state_file_path_in_root(permit.root(), site);
+    save_local_state_to_in_tx(&path, state, permit)
+}
+
+/// 兼容旧接口：按指定站点原子保存本地状态（Batch 2 迁至 `save_local_state_for_site_with_permit`）。
 pub fn save_local_state_for_site(site: ForumSite, state: &LocalAppState) -> Result<()> {
     save_local_state_to(&local_state_file_path_for_site(site), state)
 }
@@ -438,7 +463,7 @@ pub fn load_local_state() -> Result<LocalAppState> {
     load_local_state_from(&local_state_file_path())
 }
 
-/// 原子保存默认路径的本地状态。
+/// 兼容旧接口：原子保存默认路径的本地状态。
 pub fn save_local_state(state: &LocalAppState) -> Result<()> {
     save_local_state_to(&local_state_file_path(), state)
 }

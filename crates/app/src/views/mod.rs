@@ -33,8 +33,7 @@ use crate::{
     theme::ClaudePalette,
     workspace::{
         CfVerifyPhase, DailyScoreDeltaKind, WorkspaceView, format_signed_delta,
-        format_signed_delta_compact, format_signed_f64_delta, format_signed_score_compact,
-        format_signed_score_full,
+        format_signed_delta_compact, format_signed_f64_precise, format_signed_score_full,
     },
 };
 
@@ -65,8 +64,11 @@ impl WorkspaceView {
             && self.last_viewport_width >= 760.0;
         let score_summary = show_score_pill
             .then(|| self.current_user_score_summary())
-            .flatten();
-        let show_delta_badge = self.last_viewport_width >= 900.0;
+            .flatten()
+            .and_then(|summary| {
+                let est = summary.ldc_estimated_growth?;
+                Some((summary, est))
+            });
 
         TitleBar::new().child(
             h_flex()
@@ -77,6 +79,7 @@ impl WorkspaceView {
                 .gap_2()
                 .child(
                     h_flex()
+                        .min_w_0()
                         .items_center()
                         .gap_2()
                         .child(
@@ -95,6 +98,8 @@ impl WorkspaceView {
                         )
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(px(13.5))
                                 .font_semibold()
                                 .text_color(palette.text_primary)
@@ -102,6 +107,7 @@ impl WorkspaceView {
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation();
                                 })
@@ -143,6 +149,8 @@ impl WorkspaceView {
                         .when_some(state_badge, |row, (label, is_alert)| {
                             row.child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .px_2()
                                     .py(px(1.))
                                     .rounded(px(4.))
@@ -163,40 +171,49 @@ impl WorkspaceView {
                 )
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .items_center()
                         .gap_1()
                         // 阻止标题栏右侧与导航按钮点击向上冒泡到 TitleBar Drag 区域（防止 Win32 HTCAPTION 吞松开事件）
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })
-                        .when_some(score_summary, |row, summary| {
-                            let score_text = format_signed_score_compact(summary.score);
-                            let delta_badge = show_delta_badge
-                                .then_some(summary.daily_delta.as_ref())
-                                .flatten()
-                                .map(|d| {
-                                    let color = if d.delta > 0 {
-                                        palette.success
-                                    } else if d.delta < 0 {
-                                        palette.error
-                                    } else {
-                                        palette.text_muted
-                                    };
-                                    (format_signed_delta_compact(d.delta), color)
-                                });
-                            let mut tooltip_lines = vec![format!(
-                                "当前社区积分：{}",
-                                format_signed_score_full(summary.score)
-                            )];
+                        .when_some(score_summary, |row, (summary, est)| {
+                            let delta_text = format_signed_delta_compact(est);
+                            let delta_color = if est > 0 {
+                                palette.success
+                            } else if est < 0 {
+                                palette.error
+                            } else {
+                                palette.text_muted
+                            };
+                            let mut tooltip_lines = vec![
+                                if let (Some(cb), Some(gain)) = (
+                                    summary.ldc_community_balance,
+                                    summary.ldc_unsettled_gain,
+                                ) {
+                                    format!(
+                                        "预计获取积分（取整）：{}（未结算参考 {}，已结算余额 {cb:.2}）",
+                                        format_signed_delta(est),
+                                        format_signed_f64_precise(gain)
+                                    )
+                                } else {
+                                    format!("预计获取积分（取整）：{}", format_signed_delta(est))
+                                },
+                                format!(
+                                    "当前社区积分：{}",
+                                    format_signed_score_full(summary.score)
+                                ),
+                            ];
                             if let Some(delta) = summary.daily_delta.as_ref() {
                                 let d_line = match delta.kind {
                                     DailyScoreDeltaKind::SincePreviousRecordedDay { days_gap } => {
                                         let prefix = if days_gap == 1 {
-                                            "较昨日变化".to_string()
+                                            "较昨日".to_string()
                                         } else if let Some(ref ref_date) = delta.reference_date {
-                                            format!("自上次观测（{ref_date}，间隔 {days_gap} 天）")
+                                            format!("自上次观测 {ref_date}，间隔 {days_gap} 天")
                                         } else {
-                                            format!("自上次观测（间隔 {days_gap} 天）")
+                                            format!("自上次观测，间隔 {days_gap} 天")
                                         };
                                         format!("{prefix}：{}", format_signed_delta(delta.delta))
                                     }
@@ -207,19 +224,11 @@ impl WorkspaceView {
                                         )
                                     }
                                 };
-                                tooltip_lines.push(d_line);
+                                tooltip_lines.push(format!("本地观测变化（{d_line}）"));
                             } else {
-                                tooltip_lines
-                                    .push("今日首次本地观测，尚无前期对比基准".to_string());
-                            }
-                            if let (Some(cb), Some(gain)) = (
-                                summary.ldc_community_balance,
-                                summary.ldc_unsettled_gain,
-                            ) {
-                                tooltip_lines.push(format!(
-                                    "LDC 社区已结算余额：{cb:.2} · 未结算参考收益：{}",
-                                    format_signed_f64_delta(gain)
-                                ));
+                                tooltip_lines.push(
+                                    "本地观测变化：今日首次本地观测，尚无前期对比基准".to_string(),
+                                );
                             }
                             tooltip_lines.push("点击查看个人主页与近 7 日积分变化".to_string());
                             let tooltip_text = tooltip_lines.join("\n");
@@ -254,18 +263,9 @@ impl WorkspaceView {
                                         div()
                                             .text_size(px(11.5))
                                             .font_semibold()
-                                            .text_color(palette.text_primary)
-                                            .child(score_text),
-                                    )
-                                    .when_some(delta_badge, |pill, (badge_text, badge_color)| {
-                                        pill.child(
-                                            div()
-                                                .text_size(px(10.5))
-                                                .font_semibold()
-                                                .text_color(badge_color)
-                                                .child(badge_text),
-                                        )
-                                    }),
+                                            .text_color(delta_color)
+                                            .child(delta_text),
+                                    ),
                             )
                         })
                         .child(
@@ -307,6 +307,8 @@ impl WorkspaceView {
                                 .small()
                                 .disabled(self.is_active_tab_loading())
                                 .icon(IconName::RefreshCw)
+                                .loading(self.is_active_tab_loading())
+                                .loading_icon(IconName::RefreshCw)
                                 .tooltip("刷新当前激活标签页")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.refresh_active_tab(cx);

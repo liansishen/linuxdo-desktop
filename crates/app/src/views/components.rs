@@ -1,17 +1,21 @@
 //! 公共桌面 UI 原语：真圆形头像、站点 Favicon、板块图标映射与紧凑数字缩写。
 
-use std::sync::{Arc, OnceLock};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use gpui_kit::{
-    AnyElement, AnyView, App, FontWeight, Hsla, Image, ImageFormat, IntoElement, ObjectFit,
-    ParentElement as _, Pixels, SharedString, StyleRefinement, Styled, StyledImage as _, Window,
+    Animation, AnimationExt as _, AnyElement, AnyView, App, ElementId, FontWeight, Hsla, Image,
+    ImageFormat, IntoElement, ObjectFit, ParentElement as _, Pixels, SharedString, StyleRefinement,
+    Styled, StyledImage as _, Window,
     assets::IconName as LucideIcon,
     component::{
-        Icon, StyledExt as _,
+        Icon, IconName, StyledExt as _,
         text::{TextView, TextViewStyle},
         tooltip::Tooltip,
     },
-    div, img, px, rgb,
+    div, img, percentage, px, rgb,
 };
 use linuxdo_core::ForumSite;
 use linuxdo_discourse::SiteCategory;
@@ -427,6 +431,29 @@ fn trim_decimal_zero(s: String) -> String {
     } else {
         s
     }
+}
+
+/// 渲染带连续旋转动画的加载指示图标。
+///
+/// GPUI 对同一 `ElementId` 复用全局动画状态，列表或循环场景请传入唯一 ID
+/// （例如通过 `SharedString` 拼接行主键）。
+pub(crate) fn render_loading_spinner(
+    id: impl Into<ElementId>,
+    size: Pixels,
+    color: Option<Hsla>,
+) -> AnyElement {
+    let icon = Icon::new(IconName::LoaderCircle).size(size);
+    let icon = if let Some(color) = color {
+        icon.text_color(color)
+    } else {
+        icon
+    };
+    icon.with_animation(
+        id,
+        Animation::new(Duration::from_millis(850)).repeat(),
+        |icon, delta| icon.rotate(percentage(delta)),
+    )
+    .into_any_element()
 }
 
 #[cfg(test)]

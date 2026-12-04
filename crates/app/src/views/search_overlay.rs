@@ -466,7 +466,11 @@ impl WorkspaceView {
                                     .gap_2()
                                     .text_size(px(13.5))
                                     .text_color(palette.text_muted)
-                                    .child(Icon::new(IconName::LoaderCircle))
+                                    .child(crate::views::components::render_loading_spinner(
+                                        "global-search-loading",
+                                        px(16.),
+                                        Some(palette.text_muted),
+                                    ))
                                     .child("正在检索 Linux.do 全站索引...")
                                     .into_any_element()
                             } else if state.posts.is_empty() && state.users.is_empty() {

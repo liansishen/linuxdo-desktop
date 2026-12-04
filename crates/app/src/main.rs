@@ -4,8 +4,10 @@
 
 mod composer_autocomplete;
 mod crypto_toolbox;
+mod eco_authority;
 mod http_adapter;
 mod image_cache;
+mod lightbox_gate;
 mod theme;
 mod views;
 mod workspace;
@@ -24,13 +26,16 @@ use linuxdo_core::{
     },
     local_state::{WindowLayoutState, WindowStateMode, load_local_state_for_site},
     notifications::init_process_app_user_model_id,
-    paths::media_cache_dir,
+    paths::{media_cache_dir, stable_user_storage_root},
     settings::{ThemeModePreference, load_settings},
+    storage_lease::{StorageWriteMode, WriterCapability},
 };
+use linuxdo_auth_webview::WebviewStaRegistry;
 use linuxdo_discourse::DiscourseClient;
 use linuxdo_media::DiskMediaCache;
 
 use crate::{
+    eco_authority::EcoAuthorityHub,
     http_adapter::DiscourseGpuiHttpClient,
     theme::{apply_appearance_settings, init_ui_fonts, is_window_appearance_dark},
     workspace::{DeeplinkInbox, WorkspaceView},
@@ -220,19 +225,36 @@ fn main() {
         Arc::new(std::sync::Mutex::new(primary_guard));
     let run_guard_holder = Arc::clone(&primary_guard_holder);
 
+    let storage_write_mode = match stable_user_storage_root() {
+        Ok(root) => match WriterCapability::try_acquire(&root, Duration::from_millis(1200)) {
+            Ok(Some(cap)) => StorageWriteMode::ExclusiveWriter(cap),
+            Ok(None) => StorageWriteMode::ReadOnlyDegraded {
+                reason: "检测到同用户另一实例或登录会话正在持有用户存储写者租约，当前以只读降级模式运行"
+                    .to_string(),
+            },
+            Err(err) => StorageWriteMode::ReadOnlyDegraded {
+                reason: format!("获取用户存储写者租约失败，进入只读降级模式: {err}"),
+            },
+        },
+        Err(err) => StorageWriteMode::ReadOnlyDegraded {
+            reason: format!("无法解析稳定用户存储根目录，进入只读降级模式: {err}"),
+        },
+    };
+    if let StorageWriteMode::ReadOnlyDegraded { reason } = &storage_write_mode {
+        tracing::warn!(reason = %reason, "共享存储写者租约未就绪，已物理禁用共享写操作");
+    }
+
     let initial_settings = load_settings().unwrap_or_default().normalized();
     let initial_site = initial_settings.active_site;
     let initial_local_state = load_local_state_for_site(initial_site).unwrap_or_default();
 
-    let tokio_rt = Arc::new(
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("linuxdo-net")
-            .enable_all()
-            .build()
-            .expect("初始化 Tokio 后台网络运行时失败"),
-    );
-    let outer_tokio_rt = Arc::clone(&tokio_rt);
+    let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("linuxdo-net")
+        .enable_all()
+        .build()
+        .expect("初始化 Tokio 后台网络运行时失败");
+    let tokio_handle = tokio_rt.handle().clone();
     // 安装协调锁可能在等待，不占用主窗口和 IPC 的就绪预算。
     if let Ok(exe_path) = std::env::current_exe()
         && let Err(err) = std::thread::Builder::new()
@@ -252,13 +274,26 @@ fn main() {
 
     let discourse =
         DiscourseClient::new(initial_site.base_url()).expect("初始化 Discourse 客户端失败");
-    let media_cache = Arc::new(DiskMediaCache::default_limits(media_cache_dir()));
-    media_cache.set_max_disk_bytes(u64::from(initial_settings.media_cache_max_mb.clamp(50, 2048)) * 1024 * 1024);
+    let initial_media_max_disk_bytes =
+        u64::from(initial_settings.media_cache_max_mb.clamp(50, 2048)) * 1024 * 1024;
+    let media_cache = Arc::new(DiskMediaCache::from_write_mode(
+        media_cache_dir(),
+        linuxdo_media::DEFAULT_MEM_CACHE_BYTES,
+        initial_media_max_disk_bytes,
+        &storage_write_mode,
+    ));
     let http_adapter = Arc::new(DiscourseGpuiHttpClient::new(
         discourse.clone(),
-        tokio_rt.clone(),
+        tokio_handle.clone(),
         media_cache.clone(),
     ));
+    let webview_registry = WebviewStaRegistry::new();
+    let eco_authority = EcoAuthorityHub::new(initial_site);
+    let write_mode_for_view = storage_write_mode.clone();
+    let registry_for_view = Arc::clone(&webview_registry);
+    let eco_authority_for_view = Arc::clone(&eco_authority);
+    let webview_registry_shutdown = Arc::clone(&webview_registry);
+    let eco_authority_shutdown = Arc::clone(&eco_authority);
     let rx_slot = RefCell::new(Some(deeplink_wake_rx));
     let shutdown_handoff: crate::workspace::ShutdownHandoffHandle =
         Arc::new(std::sync::Mutex::new(None));
@@ -307,7 +342,7 @@ fn main() {
             match gpui_kit::open_window(options, cx, move |window, cx| {
                 cx.new(|cx| {
                     WorkspaceView::new(
-                        tokio_rt.clone(),
+                        tokio_handle.clone(),
                         discourse.clone(),
                         cache_for_view,
                         settings_for_view,
@@ -316,6 +351,9 @@ fn main() {
                         initial_rx,
                         guard_for_view,
                         shutdown_handoff_for_view,
+                        write_mode_for_view,
+                        registry_for_view,
+                        eco_authority_for_view,
                         window,
                         cx,
                     )
@@ -347,11 +385,20 @@ fn main() {
             false
         }
     };
-    crate::workspace::execute_shutdown_handoff(&outer_tokio_rt, &shutdown_handoff, || {
-        if handoff_saved && let Ok(mut slot) = primary_guard_holder.lock() {
-            *slot = None;
-        }
-    });
+    crate::workspace::execute_shutdown_handoff(
+        tokio_rt.handle(),
+        &shutdown_handoff,
+        &storage_write_mode,
+        &webview_registry_shutdown,
+        &eco_authority_shutdown,
+        || {
+            if handoff_saved && let Ok(mut slot) = primary_guard_holder.lock() {
+                *slot = None;
+            }
+        },
+    );
+    drop(storage_write_mode);
+    tokio_rt.shutdown_timeout(Duration::from_millis(800));
 }
 
 #[cfg(test)]
@@ -500,5 +547,69 @@ mod tests {
         );
         assert_eq!(rejected_retries, 0);
         assert!(matches!(decision4, InstanceStartupDecision::ExitForwarded));
+    }
+
+    #[test]
+    fn owned_runtime_shutdown_timeout_is_bounded_with_live_handle_and_blocked_task() {
+        use std::{
+            sync::{Arc, Condvar, Mutex},
+            time::{Duration, Instant},
+        };
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let live_handle = rt.handle().clone();
+
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered_bg = Arc::clone(&entered);
+        let release_bg = Arc::clone(&release);
+
+        // 在后台 blocking 池中故意挂起一个非 WebView 阻塞任务
+        live_handle.spawn_blocking(move || {
+            {
+                let mut g = entered_bg.0.lock().unwrap();
+                *g = true;
+                entered_bg.1.notify_all();
+            }
+            let mut g = release_bg.0.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !*g {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let (next, _) = release_bg.1.wait_timeout(g, rem).unwrap();
+                g = next;
+            }
+        });
+
+        {
+            let mut g = entered.0.lock().unwrap();
+            while !*g {
+                g = entered.1.wait(g).unwrap();
+            }
+        }
+
+        // 即便存在活跃 Handle 与长耗时非 WebView 阻塞任务，main 独占 Runtime 的 shutdown_timeout 也必须在预算附近有界返回
+        let started = Instant::now();
+        rt.shutdown_timeout(Duration::from_millis(200));
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "shutdown_timeout 必须有界返回，实际耗时={elapsed:?}"
+        );
+
+        // 释放后台阻塞线程以便测试进程整洁清理
+        {
+            let mut g = release.0.lock().unwrap();
+            *g = true;
+            release.1.notify_all();
+        }
+        let _ = live_handle;
     }
 }

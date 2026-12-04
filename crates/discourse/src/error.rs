@@ -57,6 +57,10 @@ pub enum DiscourseError {
     /// JSON 反序列化或响应格式错误。
     #[error("数据解析失败: {0}")]
     Parse(String),
+
+    /// 本地 MessageBus 通道绑定已与当前有效会话状态失配（非远端 HTTP 401，绝不据此清空账号或盲退订认证频道）。
+    #[error("MessageBus 会话绑定已过时: {reason}")]
+    MessageBusBindingStale { reason: String },
 }
 
 impl DiscourseError {
@@ -99,6 +103,11 @@ mod tests {
         };
         assert!(!pre_send_err.is_timeout());
         assert!(!pre_send_err.is_write_outcome_uncertain());
+        let stale = DiscourseError::MessageBusBindingStale {
+            reason: "session_gen drifted".into(),
+        };
+        assert!(!stale.is_timeout());
+        assert!(!stale.is_write_outcome_uncertain());
 
         let pre_send_timeout = DiscourseError::Transport {
             stage: TransportStage::PreSend,

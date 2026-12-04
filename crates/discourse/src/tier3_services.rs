@@ -4,9 +4,10 @@
 //! - GitHub Releases 自动更新检查与流式进度文件下载
 
 use std::{
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::{BufWriter, Write},
-    path::Path,
+    path::{Path, PathBuf},
+    pin::pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -14,28 +15,191 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use futures::StreamExt;
+use futures::{
+    StreamExt,
+    future::{Either, select},
+};
 use linuxdo_core::{
+    credentials::StoredCookie,
     settings::AiProviderKind,
+    shell::move_file_no_replace_atomic,
     updater::{ReleaseCheckResult, parse_github_release_json},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tracing::debug;
+use tokio::sync::Notify;
+use tracing::{debug, warn};
 use url::Url;
+use uuid::Uuid;
 use wreq::{
-    Method,
-    header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue, ORIGIN, REFERER, USER_AGENT},
+    Method, Uri,
+    header::{
+        ACCEPT, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, LOCATION, ORIGIN, REFERER,
+        USER_AGENT,
+    },
 };
 
 use crate::{
     client::{
-        DiscourseClient, extract_response_meta, extract_route_template, extract_url_host,
-        sanitize_url_for_log,
+        DiscourseClient, EcoBrowserIdentityOverride, extract_response_meta,
+        extract_route_template, extract_url_host, is_strict_main_origin_for_auth,
+        sanitize_url_for_log, summarize_body_for_log,
     },
+    cookie_store::{ReadOnlyCookieStore, RecordedCookieMutation},
     error::DiscourseError,
     scheduler::RequestPriority,
 };
+
+const MAX_EXTERNAL_REDIRECTS: usize = 5;
+
+/// 支持异步流式即时唤醒的下载取消信号（封装原子标记与异步通知器）。
+#[derive(Clone, Default)]
+pub struct DownloadCancelSignal {
+    cancelled: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl std::fmt::Debug for DownloadCancelSignal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DownloadCancelSignal")
+            .field("cancelled", &self.is_cancelled())
+            .finish()
+    }
+}
+
+impl DownloadCancelSignal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// 等待取消信号触发（严格避免先查后等造成的 TOCTOU 丢失唤醒）。
+    pub async fn notified(&self) {
+        loop {
+            let fut = self.notify.notified();
+            if self.is_cancelled() {
+                return;
+            }
+            fut.await;
+        }
+    }
+}
+
+async fn send_external_get_with_redirects(
+    client: &wreq::Client,
+    initial_url: &str,
+    headers: &HeaderMap,
+) -> Result<(u16, String), DiscourseError> {
+    let mut curr = Url::parse(initial_url.trim()).map_err(|e| DiscourseError::Parse(e.to_string()))?;
+    for hop in 0..=MAX_EXTERNAL_REDIRECTS {
+        let resp = client
+            .get(curr.as_str())
+            .headers(headers.clone())
+            .send()
+            .await
+            .map_err(|e| DiscourseError::Network(e.to_string()))?;
+        let status = resp.status().as_u16();
+        if (300..400).contains(&status) {
+            if hop >= MAX_EXTERNAL_REDIRECTS {
+                drop(resp);
+                return Err(http_status_err(
+                    status,
+                    format!(
+                        "外部接口重定向超过最大跳数 ({MAX_EXTERNAL_REDIRECTS}): {}",
+                        sanitize_url_for_log(curr.as_str())
+                    ),
+                ));
+            }
+            let loc = resp
+                .headers()
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| http_status_err(status, "外部接口重定向缺少 Location 头"))?;
+            let next = curr
+                .join(&loc)
+                .map_err(|e| DiscourseError::Parse(format!("解析外部重定向地址失败: {e}")))?;
+            if !matches!(next.scheme(), "http" | "https") {
+                return Err(DiscourseError::Parse(format!(
+                    "拒绝非 HTTP/HTTPS 外部重定向协议: {}",
+                    next.scheme()
+                )));
+            }
+            drop(resp);
+            curr = next;
+            continue;
+        }
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| DiscourseError::Network(e.to_string()))?;
+        return Ok((status, text));
+    }
+    Err(DiscourseError::Network(
+        "外部接口未返回最终响应".to_string(),
+    ))
+}
+
+async fn send_download_hop_with_cancel(
+    builder: wreq::RequestBuilder,
+    cancel: &DownloadCancelSignal,
+) -> Result<wreq::Response, DiscourseError> {
+    if cancel.is_cancelled() {
+        return Err(DiscourseError::Network("用户取消了下载任务".to_string()));
+    }
+    let cancel_fut = pin!(cancel.notified());
+    let send_fut = pin!(builder.send());
+    match select(cancel_fut, send_fut).await {
+        Either::Left(((), _)) => Err(DiscourseError::Network("用户取消了下载任务".to_string())),
+        Either::Right((res, _)) => res.map_err(|e| DiscourseError::Network(e.to_string())),
+    }
+}
+
+fn create_unique_download_part_file(
+    dir: &Path,
+    file_hint: &str,
+) -> Result<(PathBuf, File), DiscourseError> {
+    let clean_hint: String = file_hint
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control()
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let base_hint = clean_hint.trim();
+    let base_hint = if base_hint.is_empty() {
+        "download"
+    } else {
+        base_hint
+    };
+    fs::create_dir_all(dir)
+        .map_err(|e| DiscourseError::Network(format!("创建下载目录失败: {e}")))?;
+    loop {
+        let candidate = dir.join(format!(".{base_hint}.{}.download.part", Uuid::new_v4().simple()));
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(DiscourseError::Network(format!(
+                    "创建独占临时下载文件失败: {err}"
+                )));
+            }
+        }
+    }
+}
 
 fn http_status_err(status: u16, msg: impl Into<String>) -> DiscourseError {
     DiscourseError::HttpStatus {
@@ -315,12 +479,69 @@ pub fn parse_ldc_balance_f64(raw: Option<&str>) -> Option<f64> {
 }
 
 /// cdk.linux.do 用户基础信息。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CdkAccountInfo {
+    #[serde(default)]
+    pub user_id: Option<u64>,
     pub username: String,
     pub nickname: String,
     pub score: i64,
     pub trust_level: u8,
+}
+
+/// 生态账号归属 B1 四格精确区分大小写校验结论。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EcoOwnershipVerdict {
+    Matched,
+    Mismatch { reason: String },
+    InsufficientIdentity { reason: String },
+}
+
+/// 只读生态单发接口返回（携带显式解析出的 `Set-Cookie` / `Remove` 增量，零隐式写入）。
+#[derive(Debug, Clone)]
+pub struct EcoReadonlyFetchResult<T> {
+    pub value: T,
+    pub set_cookies: Vec<RecordedCookieMutation>,
+}
+
+/// B1 归属校验真值表（精确区分大小写）：
+/// - 若存在 `returned_uid`：必须等于 `expected_uid`；且若双方均提供了非空用户名则也必须精确区分大小写相等；
+/// - 若缺失 `returned_uid`：仅当双方均存在非空用户名且精确相等时认定 `Matched`，否则依据矛盾/不足分别拒之。
+pub fn verify_eco_account_ownership(
+    expected_uid: u64,
+    expected_username: Option<&str>,
+    returned_uid: Option<u64>,
+    returned_username: &str,
+) -> EcoOwnershipVerdict {
+    let exp_user = expected_username.map(str::trim).filter(|s| !s.is_empty());
+    let ret_user = Some(returned_username.trim()).filter(|s| !s.is_empty());
+
+    match returned_uid {
+        Some(uid) => {
+            if uid != expected_uid {
+                return EcoOwnershipVerdict::Mismatch {
+                    reason: format!("生态账号 UID ({uid}) 与当前主站账号 ({expected_uid}) 不匹配"),
+                };
+            }
+            if let (Some(eu), Some(ru)) = (exp_user, ret_user)
+                && eu != ru
+            {
+                return EcoOwnershipVerdict::Mismatch {
+                    reason: "生态账号用户名与当前主站账号不匹配（精确区分大小写）".to_string(),
+                };
+            }
+            EcoOwnershipVerdict::Matched
+        }
+        None => match (exp_user, ret_user) {
+            (Some(eu), Some(ru)) if eu == ru => EcoOwnershipVerdict::Matched,
+            (Some(_), Some(_)) => EcoOwnershipVerdict::Mismatch {
+                reason: "生态账号缺少 UID 且用户名与当前主站账号不一致".to_string(),
+            },
+            _ => EcoOwnershipVerdict::InsufficientIdentity {
+                reason: "生态接口未返回可用于确认归属的 UID 或精确用户名".to_string(),
+            },
+        },
+    }
 }
 
 /// cdk.linux.do 已领取记录。
@@ -533,15 +754,122 @@ fn unwrap_data_payload(val: &Value) -> Result<&Value, DiscourseError> {
     Ok(val.get("data").filter(|d| !d.is_null()).unwrap_or(val))
 }
 
-/// 解析 LDC `user-info` JSON。
+fn parse_strict_positive_u64(val: &Value) -> Option<u64> {
+    if let Some(u) = val.as_u64() {
+        return (u > 0).then_some(u);
+    }
+    if let Some(i) = val.as_i64() {
+        return u64::try_from(i).ok().filter(|&u| u > 0);
+    }
+    if let Some(s) = val.as_str() {
+        return s.trim().parse::<u64>().ok().filter(|&u| u > 0);
+    }
+    None
+}
+
+fn collect_explicit_uid_from_obj(obj: &Value) -> Result<Option<u64>, DiscourseError> {
+    let mut found: Option<u64> = None;
+    for k in ["id", "user_id", "userId", "linux_do_id"] {
+        if let Some(v) = obj.get(k)
+            && let Some(uid) = parse_strict_positive_u64(v)
+        {
+            if let Some(prev) = found
+                && prev != uid
+            {
+                return Err(DiscourseError::Parse(format!(
+                    "用户信息同层字段 {k} UID 存在冲突 ({prev} vs {uid})"
+                )));
+            }
+            found = Some(uid);
+        }
+    }
+    Ok(found)
+}
+
+fn collect_explicit_username_from_obj(obj: &Value) -> Result<Option<String>, DiscourseError> {
+    let mut found: Option<String> = None;
+    for k in ["username", "user_name"] {
+        if let Some(u) = value_as_clean_str(obj.get(k)) {
+            if let Some(ref prev) = found
+                && prev != &u
+            {
+                return Err(DiscourseError::Parse(
+                    "用户信息同层用户名字段存在冲突".to_string(),
+                ));
+            }
+            found = Some(u);
+        }
+    }
+    Ok(found)
+}
+
+/// B1 防外层冲突分离解析：核查外层与内层对象不得同时给出互相矛盾的 `UID` 或 `username`。
+fn extract_verified_account_identity(
+    val: &Value,
+    data: &Value,
+    inner_user: &Value,
+) -> Result<(Option<u64>, String), DiscourseError> {
+    let inner_uid = collect_explicit_uid_from_obj(inner_user)?;
+    let inner_name = collect_explicit_username_from_obj(inner_user)?;
+
+    let user_nested = data.get("user").is_some();
+    let check_outer = |outer: &Value| -> Result<(), DiscourseError> {
+        let uid_keys = if user_nested {
+            &["id", "user_id", "userId", "linux_do_id"][..]
+        } else {
+            &["user_id", "userId", "linux_do_id"][..]
+        };
+        let mut outer_uid = None;
+        for k in uid_keys {
+            if let Some(v) = outer.get(*k)
+                && let Some(uid) = parse_strict_positive_u64(v)
+            {
+                outer_uid = Some(uid);
+                break;
+            }
+        }
+        if let (Some(ou), Some(iu)) = (outer_uid, inner_uid)
+            && ou != iu
+        {
+            return Err(DiscourseError::Parse(format!(
+                "生态账号响应外层 UID ({ou}) 与内层 UID ({iu}) 冲突"
+            )));
+        }
+        if let (Some(oname), Some(iname)) = (collect_explicit_username_from_obj(outer)?, &inner_name)
+            && oname != *iname
+        {
+            return Err(DiscourseError::Parse(
+                "生态账号响应外层用户名与内层用户名冲突".to_string(),
+            ));
+        }
+        Ok(())
+    };
+
+    check_outer(val)?;
+    if !std::ptr::eq(val, data) {
+        check_outer(data)?;
+    }
+
+    let final_uid = inner_uid
+        .or(collect_explicit_uid_from_obj(data)?)
+        .or(collect_explicit_uid_from_obj(val)?);
+    let final_name = inner_name
+        .or(collect_explicit_username_from_obj(data)?)
+        .or(collect_explicit_username_from_obj(val)?)
+        .unwrap_or_default();
+    Ok((final_uid, final_name))
+}
+
+/// 解析 LDC `user-info` JSON（带 B1 外层与内层身份防冲突校验）。
 pub fn parse_ldc_account_json(raw: &str) -> Result<LdcAccountInfo, DiscourseError> {
     let val: Value =
         serde_json::from_str(raw).map_err(|e| DiscourseError::Parse(e.to_string()))?;
     let data = unwrap_data_payload(&val)?;
     let obj = data.get("user").unwrap_or(data);
+    let (user_id, username) = extract_verified_account_identity(&val, data, obj)?;
     Ok(LdcAccountInfo {
-        user_id: Some(pick_u64(obj, &["id", "user_id", "userId", "linux_do_id"])).filter(|&id| id > 0),
-        username: pick_str(obj, &["username", "user_name"]),
+        user_id,
+        username,
         nickname: pick_str(obj, &["nickname", "name", "nick_name"]),
         available_balance: {
             let s = pick_str(obj, &["available_balance", "availableBalance", "balance"]);
@@ -562,14 +890,16 @@ pub fn parse_ldc_account_json(raw: &str) -> Result<LdcAccountInfo, DiscourseErro
     })
 }
 
-/// 解析 CDK `user-info` JSON。
+/// 解析 CDK `user-info` JSON（带 `user_id` 解析与 B1 防外层冲突校验）。
 pub fn parse_cdk_account_json(raw: &str) -> Result<CdkAccountInfo, DiscourseError> {
     let val: Value =
         serde_json::from_str(raw).map_err(|e| DiscourseError::Parse(e.to_string()))?;
     let data = unwrap_data_payload(&val)?;
     let obj = data.get("user").unwrap_or(data);
+    let (user_id, username) = extract_verified_account_identity(&val, data, obj)?;
     Ok(CdkAccountInfo {
-        username: pick_str(obj, &["username", "user_name"]),
+        user_id,
+        username,
         nickname: pick_str(obj, &["nickname", "name"]),
         score: pick_i64(obj, &["score", "community_score"]),
         trust_level: pick_u64(obj, &["trust_level", "trustLevel"]).min(10) as u8,
@@ -767,7 +1097,7 @@ impl DiscourseClient {
             return Err(DiscourseError::Parse("AI 模型名称不能为空".to_string()));
         }
 
-        let client = self.build_external_client_for_tier3(90, false)?;
+        let client = self.build_external_client_for_tier3(90)?;
         let temperature = f64::from(req.temperature_x100.min(200)) / 100.0;
 
         let resp = match req.provider {
@@ -910,7 +1240,10 @@ impl DiscourseClient {
             }
             return Err(http_status_err(
                 status,
-                text.chars().take(240).collect::<String>(),
+                format!(
+                    "AI 服务端返回异常 HTTP {status} ({})",
+                    summarize_body_for_log(&text)
+                ),
             ));
         }
         parse_ai_completion_response(req.provider, &text)
@@ -931,6 +1264,7 @@ impl DiscourseClient {
         origin: &str,
         priority: RequestPriority,
     ) -> Result<String, DiscourseError> {
+        let reset_epoch = self.scheduler_reset_epoch();
         let permit = self
             .acquire_scheduler_permit_for_url(url, priority)
             .await?;
@@ -946,19 +1280,28 @@ impl DiscourseClient {
             builder = builder.header(REFERER, refr);
         }
 
-        let resp = self
-            .send_builder_with_cookie_scope(builder)
-            .await
-            .map_err(|e| DiscourseError::Network(e.to_string()))?;
-        let final_url = resp.uri().to_string();
+        let (cookie_mode, allow_main_write, allow_eco_write) =
+            self.send_builder_uri_cookie_mode(url);
+        let (resp, final_resp_uri, _seq, _send_ev, _set_ev, host_slot) = self
+            .send_builder_controlled_with_cookie_mode(
+                builder,
+                url,
+                &cookie_mode,
+                allow_main_write,
+                allow_eco_write,
+                None,
+            )
+            .await?;
+        let final_url = final_resp_uri.to_string();
         let status = resp.status().as_u16();
         let meta = extract_response_meta(&resp);
         let text = resp
             .text()
             .await
             .map_err(|e| DiscourseError::Network(e.to_string()))?;
+        drop(host_slot);
 
-        if let Some(err) = self.classify_tier3_response(
+        if let Some(err) = self.classify_response_challenge_or_rate_limit_in_epoch(
             &Method::GET,
             url,
             &final_url,
@@ -966,6 +1309,7 @@ impl DiscourseClient {
             &meta,
             &text,
             Some(&permit),
+            Some(reset_epoch),
         ) {
             return Err(err);
         }
@@ -976,14 +1320,17 @@ impl DiscourseClient {
             ));
         }
         let safe_url = sanitize_url_for_log(&final_url);
+        let final_host = extract_url_host(&final_url).unwrap_or("");
+        let route_template = extract_route_template(&final_url);
         if !(200..300).contains(&status) {
             return Err(http_status_err(
                 status,
-                text.chars().take(200).collect::<String>(),
+                format!(
+                    "生态接口请求返回 HTTP {status} (host={final_host}, route={route_template}, {})",
+                    summarize_body_for_log(&text)
+                ),
             ));
         }
-        let final_host = extract_url_host(&final_url).unwrap_or("");
-        let route_template = extract_route_template(&final_url);
         let final_scope = self.scope_for_url(&final_url);
         debug!(
             url = %safe_url,
@@ -1045,9 +1392,9 @@ impl DiscourseClient {
             return Err(http_status_err(
                 login_status,
                 format!(
-                    "获取 {} 授权链接失败: {}",
+                    "获取 {} 授权链接失败 (HTTP {login_status}, {})",
                     kind.short_name(),
-                    login_body.chars().take(160).collect::<String>()
+                    summarize_body_for_log(&login_body)
                 ),
             ));
         };
@@ -1093,8 +1440,8 @@ impl DiscourseClient {
                 return Err(http_status_err(
                     status,
                     format!(
-                        "打开 Connect 授权页返回 HTTP {status}: {}",
-                        body.chars().take(160).collect::<String>()
+                        "打开 Connect 授权页返回 HTTP {status} ({})",
+                        summarize_body_for_log(&body)
                     ),
                 ));
             }
@@ -1167,8 +1514,8 @@ impl DiscourseClient {
                 return Err(http_status_err(
                     status,
                     format!(
-                        "确认授权未返回回调跳转（HTTP {status}）: {}",
-                        body.chars().take(120).collect::<String>()
+                        "确认授权未返回回调跳转（HTTP {status}，{}）",
+                        summarize_body_for_log(&body)
                     ),
                 ));
             }
@@ -1220,9 +1567,9 @@ impl DiscourseClient {
             return Err(http_status_err(
                 cb_status,
                 format!(
-                    "{} OAuth 回调交换失败（HTTP {cb_status}）: {}",
+                    "{} OAuth 回调交换失败（HTTP {cb_status}，{}）",
                     prepared.service.short_name(),
-                    cb_text.chars().take(160).collect::<String>()
+                    summarize_body_for_log(&cb_text)
                 ),
             ));
         }
@@ -1258,8 +1605,279 @@ impl DiscourseClient {
         }
         Err(http_status_err(
             status,
-            text.chars().take(160).collect::<String>(),
+            format!(
+                "注销 {} 会话返回 HTTP {status} ({})",
+                kind.short_name(),
+                summarize_body_for_log(&text)
+            ),
         ))
+    }
+
+    /// 严格只读单发无重定向注销指定生态子站点（不读取也不修改共享 `SharedCookieStore`）。
+    pub async fn logout_eco_service_readonly(
+        &self,
+        kind: EcoServiceKind,
+        cookies: Vec<StoredCookie>,
+    ) -> Result<(), DiscourseError> {
+        self.logout_eco_service_readonly_with_identity(kind, cookies, None)
+            .await
+    }
+
+    /// 与 `logout_eco_service_readonly` 语义一致，额外支持传入匹配 `cf_clearance` 的浏览器身份覆写。
+    pub async fn logout_eco_service_readonly_with_identity(
+        &self,
+        kind: EcoServiceKind,
+        cookies: Vec<StoredCookie>,
+        identity_override: Option<&EcoBrowserIdentityOverride>,
+    ) -> Result<(), DiscourseError> {
+        let origin = kind.origin();
+        let url = format!("{origin}/api/v1/oauth/logout");
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json, text/plain, */*"));
+        headers.insert("X-Requested-With", HeaderValue::from_static("XMLHttpRequest"));
+        if let Ok(orig) = HeaderValue::from_str(origin) {
+            headers.insert(ORIGIN, orig);
+        }
+        if let Ok(refr) = HeaderValue::from_str(&format!("{origin}/")) {
+            headers.insert(REFERER, refr);
+        }
+        let resp = self
+            .send_eco_single_shot_readonly_with_identity(
+                Method::GET,
+                &url,
+                cookies,
+                Some(headers),
+                None,
+                identity_override,
+                RequestPriority::Normal,
+            )
+            .await?;
+        if (200..400).contains(&resp.status) || resp.status == 401 || resp.status == 404 {
+            return Ok(());
+        }
+        Err(http_status_err(
+            resp.status,
+            format!(
+                "注销 {} 会话返回 HTTP {} ({})",
+                kind.short_name(),
+                resp.status,
+                summarize_body_for_log(&resp.body)
+            ),
+        ))
+    }
+
+    async fn get_ecosystem_json_readonly_single_shot_with_identity(
+        &self,
+        url: &str,
+        expected_origin: &str,
+        cookies: Vec<StoredCookie>,
+        identity_override: Option<&EcoBrowserIdentityOverride>,
+        priority: RequestPriority,
+    ) -> Result<(String, Vec<RecordedCookieMutation>), DiscourseError> {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            ACCEPT,
+            HeaderValue::from_static("application/json, text/plain, */*"),
+        );
+        headers.insert(
+            "X-Requested-With",
+            HeaderValue::from_static("XMLHttpRequest"),
+        );
+        headers.insert("Sec-Fetch-Site", HeaderValue::from_static("same-origin"));
+        headers.insert("Sec-Fetch-Mode", HeaderValue::from_static("cors"));
+        headers.insert("Sec-Fetch-Dest", HeaderValue::from_static("empty"));
+        let clean_origin = expected_origin.trim().trim_end_matches('/');
+        if let Ok(refr) = HeaderValue::from_str(&format!("{clean_origin}/")) {
+            headers.insert(REFERER, refr);
+        }
+
+        let resp = self
+            .send_eco_single_shot_readonly_with_identity(
+                Method::GET,
+                url,
+                cookies,
+                Some(headers),
+                None,
+                identity_override,
+                priority,
+            )
+            .await?;
+        let status = resp.status;
+        if status == 401 {
+            return Err(DiscourseError::Unauthorized);
+        }
+        if (300..400).contains(&status) {
+            return Err(http_status_err(
+                status,
+                format!("生态接口返回重定向 HTTP {status}（单发只读模式禁止跟随）"),
+            ));
+        }
+        if status == 403 {
+            return Err(http_status_err(
+                status,
+                "子站点尚未完成 OAuth 授权或访问被拒绝，请在生态卡片重新连接",
+            ));
+        }
+        if !(200..300).contains(&status) {
+            let final_host = extract_url_host(&resp.final_url).unwrap_or("");
+            let route = extract_route_template(&resp.final_url);
+            return Err(http_status_err(
+                status,
+                format!(
+                    "生态接口返回 HTTP {status} (host={final_host}, route={route}, {})",
+                    summarize_body_for_log(&resp.body)
+                ),
+            ));
+        }
+        Ok((resp.body, resp.set_cookies))
+    }
+
+    /// 严格只读单发无重定向拉取 LDC 个人余额与信用信息（携带隔离 Cookie 快照并返回显式 `Set-Cookie` 增量）。
+    pub async fn fetch_ldc_account_readonly(
+        &self,
+        cookies: Vec<StoredCookie>,
+        priority: RequestPriority,
+    ) -> Result<EcoReadonlyFetchResult<LdcAccountInfo>, DiscourseError> {
+        self.fetch_ldc_account_readonly_with_identity(cookies, None, priority)
+            .await
+    }
+
+    /// 与 `fetch_ldc_account_readonly` 语义一致，额外支持传入匹配 `cf_clearance` 的浏览器身份覆写。
+    pub async fn fetch_ldc_account_readonly_with_identity(
+        &self,
+        cookies: Vec<StoredCookie>,
+        identity_override: Option<&EcoBrowserIdentityOverride>,
+        priority: RequestPriority,
+    ) -> Result<EcoReadonlyFetchResult<LdcAccountInfo>, DiscourseError> {
+        self.fetch_ldc_account_readonly_at_origin_with_identity(
+            "https://credit.linux.do",
+            cookies,
+            identity_override,
+            priority,
+        )
+        .await
+    }
+
+    pub async fn fetch_ldc_account_readonly_at_origin(
+        &self,
+        origin: &str,
+        cookies: Vec<StoredCookie>,
+        priority: RequestPriority,
+    ) -> Result<EcoReadonlyFetchResult<LdcAccountInfo>, DiscourseError> {
+        self.fetch_ldc_account_readonly_at_origin_with_identity(origin, cookies, None, priority)
+            .await
+    }
+
+    pub async fn fetch_ldc_account_readonly_at_origin_with_identity(
+        &self,
+        origin: &str,
+        cookies: Vec<StoredCookie>,
+        identity_override: Option<&EcoBrowserIdentityOverride>,
+        priority: RequestPriority,
+    ) -> Result<EcoReadonlyFetchResult<LdcAccountInfo>, DiscourseError> {
+        let clean = origin.trim().trim_end_matches('/');
+        let url = format!("{clean}/api/v1/oauth/user-info");
+        let (text, set_cookies) = self
+            .get_ecosystem_json_readonly_single_shot_with_identity(
+                &url,
+                clean,
+                cookies,
+                identity_override,
+                priority,
+            )
+            .await?;
+        let value = parse_ldc_account_json(&text)?;
+        Ok(EcoReadonlyFetchResult { value, set_cookies })
+    }
+
+    /// 严格只读单发无重定向拉取 CDK 账号信息（含 B1 `user_id`）。
+    pub async fn fetch_cdk_account_readonly(
+        &self,
+        cookies: Vec<StoredCookie>,
+    ) -> Result<EcoReadonlyFetchResult<CdkAccountInfo>, DiscourseError> {
+        self.fetch_cdk_account_readonly_with_identity(cookies, None)
+            .await
+    }
+
+    /// 与 `fetch_cdk_account_readonly` 语义一致，额外支持传入匹配 `cf_clearance` 的浏览器身份覆写。
+    pub async fn fetch_cdk_account_readonly_with_identity(
+        &self,
+        cookies: Vec<StoredCookie>,
+        identity_override: Option<&EcoBrowserIdentityOverride>,
+    ) -> Result<EcoReadonlyFetchResult<CdkAccountInfo>, DiscourseError> {
+        self.fetch_cdk_account_readonly_at_origin_with_identity(
+            "https://cdk.linux.do",
+            cookies,
+            identity_override,
+        )
+        .await
+    }
+
+    pub async fn fetch_cdk_account_readonly_at_origin(
+        &self,
+        origin: &str,
+        cookies: Vec<StoredCookie>,
+    ) -> Result<EcoReadonlyFetchResult<CdkAccountInfo>, DiscourseError> {
+        self.fetch_cdk_account_readonly_at_origin_with_identity(origin, cookies, None)
+            .await
+    }
+
+    pub async fn fetch_cdk_account_readonly_at_origin_with_identity(
+        &self,
+        origin: &str,
+        cookies: Vec<StoredCookie>,
+        identity_override: Option<&EcoBrowserIdentityOverride>,
+    ) -> Result<EcoReadonlyFetchResult<CdkAccountInfo>, DiscourseError> {
+        let clean = origin.trim().trim_end_matches('/');
+        let url = format!("{clean}/api/v1/oauth/user-info");
+        let (text, set_cookies) = self
+            .get_ecosystem_json_readonly_single_shot_with_identity(
+                &url,
+                clean,
+                cookies,
+                identity_override,
+                RequestPriority::Normal,
+            )
+            .await?;
+        let value = parse_cdk_account_json(&text)?;
+        Ok(EcoReadonlyFetchResult { value, set_cookies })
+    }
+
+    /// 严格只读单发无重定向拉取 CDK 领取历史。
+    pub async fn fetch_cdk_received_readonly(
+        &self,
+        cookies: Vec<StoredCookie>,
+        page: u32,
+        size: u32,
+    ) -> Result<EcoReadonlyFetchResult<Vec<CdkReceivedItem>>, DiscourseError> {
+        self.fetch_cdk_received_readonly_with_identity(cookies, None, page, size)
+            .await
+    }
+
+    /// 与 `fetch_cdk_received_readonly` 语义一致，额外支持传入匹配 `cf_clearance` 的浏览器身份覆写。
+    pub async fn fetch_cdk_received_readonly_with_identity(
+        &self,
+        cookies: Vec<StoredCookie>,
+        identity_override: Option<&EcoBrowserIdentityOverride>,
+        page: u32,
+        size: u32,
+    ) -> Result<EcoReadonlyFetchResult<Vec<CdkReceivedItem>>, DiscourseError> {
+        let url = format!(
+            "https://cdk.linux.do/api/v1/projects/received?current={}&size={}",
+            page.max(1),
+            size.clamp(1, 100)
+        );
+        let (text, set_cookies) = self
+            .get_ecosystem_json_readonly_single_shot_with_identity(
+                &url,
+                "https://cdk.linux.do",
+                cookies,
+                identity_override,
+                RequestPriority::Normal,
+            )
+            .await?;
+        let value = parse_cdk_received_json(&text)?;
+        Ok(EcoReadonlyFetchResult { value, set_cookies })
     }
 
     /// 读取 `credit.linux.do` (LDC) 个人余额与信用信息（允许显式指定请求调度优先级）。
@@ -1311,6 +1929,45 @@ impl DiscourseClient {
         parse_cdk_received_json(&text)
     }
 
+    /// 严格只读单发无重定向读取 `cdk.linux.do` 分发项目详情。
+    pub async fn fetch_cdk_project_readonly(
+        &self,
+        cookies: Vec<StoredCookie>,
+        project_id: &str,
+    ) -> Result<EcoReadonlyFetchResult<CdkProjectDetail>, DiscourseError> {
+        self.fetch_cdk_project_readonly_with_identity(cookies, None, project_id)
+            .await
+    }
+
+    /// 与 `fetch_cdk_project_readonly` 语义一致，额外支持传入匹配 `cf_clearance` 的浏览器身份覆写。
+    pub async fn fetch_cdk_project_readonly_with_identity(
+        &self,
+        cookies: Vec<StoredCookie>,
+        identity_override: Option<&EcoBrowserIdentityOverride>,
+        project_id: &str,
+    ) -> Result<EcoReadonlyFetchResult<CdkProjectDetail>, DiscourseError> {
+        let clean = project_id.trim();
+        if clean.is_empty() {
+            return Err(DiscourseError::Parse("CDK 项目 ID 不能为空".to_string()));
+        }
+        let mut url = Url::parse("https://cdk.linux.do/api/v1/projects")
+            .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        url.path_segments_mut()
+            .map_err(|_| DiscourseError::Parse("构建 CDK 项目地址失败".to_string()))?
+            .push(clean);
+        let (text, set_cookies) = self
+            .get_ecosystem_json_readonly_single_shot_with_identity(
+                url.as_str(),
+                "https://cdk.linux.do",
+                cookies,
+                identity_override,
+                RequestPriority::Normal,
+            )
+            .await?;
+        let value = parse_cdk_project_json(&text)?;
+        Ok(EcoReadonlyFetchResult { value, set_cookies })
+    }
+
     /// 读取 `cdk.linux.do` 指定分发项目详情。
     pub async fn fetch_cdk_project(
         &self,
@@ -1333,22 +1990,22 @@ impl DiscourseClient {
 
     /// 浏览 LD 士多公开分类目录（独立无 Cookie 请求）。
     pub async fn fetch_ld_store_categories(&self) -> Result<Vec<LdStoreCategory>, DiscourseError> {
-        let client = self.build_external_client_for_tier3(20, false)?;
-        let resp = client
-            .get("https://api2.ldspro.qzz.io/api/shop/categories")
-            .header(ACCEPT, "application/json")
-            .send()
-            .await
-            .map_err(|e| DiscourseError::Network(e.to_string()))?;
-        let status = resp.status().as_u16();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| DiscourseError::Network(e.to_string()))?;
+        let client = self.build_external_client_for_tier3(20)?;
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        let (status, text) = send_external_get_with_redirects(
+            &client,
+            "https://api2.ldspro.qzz.io/api/shop/categories",
+            &headers,
+        )
+        .await?;
         if !(200..300).contains(&status) {
             return Err(http_status_err(
                 status,
-                text.chars().take(200).collect::<String>(),
+                format!(
+                    "LD 士多分类接口返回 HTTP {status} ({})",
+                    summarize_body_for_log(&text)
+                ),
             ));
         }
         parse_ld_store_categories_json(&text)
@@ -1381,22 +2038,18 @@ impl DiscourseClient {
                 q.append_pair("search", kw);
             }
         }
-        let client = self.build_external_client_for_tier3(20, false)?;
-        let resp = client
-            .get(url.as_str())
-            .header(ACCEPT, "application/json")
-            .send()
-            .await
-            .map_err(|e| DiscourseError::Network(e.to_string()))?;
-        let status = resp.status().as_u16();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| DiscourseError::Network(e.to_string()))?;
+        let client = self.build_external_client_for_tier3(20)?;
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        let (status, text) =
+            send_external_get_with_redirects(&client, url.as_str(), &headers).await?;
         if !(200..300).contains(&status) {
             return Err(http_status_err(
                 status,
-                text.chars().take(200).collect::<String>(),
+                format!(
+                    "LD 士多商品列表接口返回 HTTP {status} ({})",
+                    summarize_body_for_log(&text)
+                ),
             ));
         }
         parse_ld_store_products_json(&text, p, ps)
@@ -1416,19 +2069,14 @@ impl DiscourseClient {
             ));
         }
         let api_url = format!("https://api.github.com/repos/{clean_repo}/releases/latest");
-        let client = self.build_external_client_for_tier3(20, false)?;
-        let resp = client
-            .get(&api_url)
-            .header(USER_AGENT, "linuxdo-desktop-updater")
-            .header(ACCEPT, "application/vnd.github+json")
-            .send()
-            .await
-            .map_err(|e| DiscourseError::Network(e.to_string()))?;
-        let status = resp.status().as_u16();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| DiscourseError::Network(e.to_string()))?;
+        let client = self.build_external_client_for_tier3(20)?;
+        let mut headers = HeaderMap::new();
+        headers.insert(USER_AGENT, HeaderValue::from_static("linuxdo-desktop-updater"));
+        headers.insert(
+            ACCEPT,
+            HeaderValue::from_static("application/vnd.github+json"),
+        );
+        let (status, text) = send_external_get_with_redirects(&client, &api_url, &headers).await?;
         if status == 404 {
             return Err(http_status_err(
                 status,
@@ -1438,66 +2086,122 @@ impl DiscourseClient {
         if !(200..300).contains(&status) {
             return Err(http_status_err(
                 status,
-                text.chars().take(200).collect::<String>(),
+                format!(
+                    "GitHub Release 接口返回 HTTP {status} ({})",
+                    summarize_body_for_log(&text)
+                ),
             ));
         }
         parse_github_release_json(current_version, &text, mirror_prefix)
             .map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
-    /// 流式下载任意文件至 `dest_path`，支持进度回调与原子取消。
-    pub async fn download_file_with_progress(
+    async fn stream_download_to_part_file(
         &self,
         url: &str,
-        dest_path: &Path,
-        cancel: Arc<AtomicBool>,
+        dir: &Path,
+        file_hint: &str,
+        cancel: DownloadCancelSignal,
         on_progress: impl Fn(u64, Option<u64>) + Send + 'static,
-    ) -> Result<u64, DiscourseError> {
+    ) -> Result<(u64, PathBuf), DiscourseError> {
         let parsed = Url::parse(url.trim()).map_err(|e| DiscourseError::Parse(e.to_string()))?;
-        let base_url_now = self.base_url();
-        let base_host = Url::parse(&base_url_now)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
-        let url_host = parsed.host_str().map(str::to_ascii_lowercase);
-        let with_cookies = matches!((base_host, url_host), (Some(a), Some(b)) if b == a || b.ends_with(&format!(".{a}")));
-
-        if let Some(parent) = dest_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| DiscourseError::Network(format!("创建下载目录失败: {e}")))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(DiscourseError::Parse(format!(
+                "仅支持 HTTP/HTTPS 下载协议: {}",
+                parsed.scheme()
+            )));
         }
 
-        let client = self.build_external_client_for_tier3(600, with_cookies)?;
+        let client = self.build_external_client_for_tier3(600)?;
+        let main_origin = self.base_url();
+        let ro_store = ReadOnlyCookieStore::from_cookies(self.cookie_store().export_all());
+        let now_unix = self.cookie_store().current_unix_secs();
         let (ua, _) = self.current_ua_and_lang_for_tier3();
-        let req = client
-            .get(parsed.as_str())
-            .header(USER_AGENT, ua);
-        let resp = self
-            .send_builder_with_cookie_scope(req)
-            .await
-            .map_err(|e| DiscourseError::Network(e.to_string()))?;
 
-        let status = resp.status().as_u16();
-        if !(200..300).contains(&status) {
-            return Err(http_status_err(
-                status,
-                format!("下载返回异常 HTTP 状态码 {status}"),
-            ));
+        let mut curr_url = parsed;
+        let mut final_resp = None;
+        for hop in 0..=MAX_EXTERNAL_REDIRECTS {
+            let mut req = client.get(curr_url.as_str()).header(USER_AGENT, ua.as_str());
+            if is_strict_main_origin_for_auth(curr_url.as_str(), &main_origin)
+                && let Ok(uri) = curr_url.as_str().parse::<Uri>()
+                && let Some(cookie_hdr) = ro_store.format_cookie_header_for_uri_at(&uri, now_unix)
+                && let Ok(hv) = HeaderValue::from_str(&cookie_hdr)
+            {
+                req = req.header(COOKIE, hv);
+            }
+            let resp = send_download_hop_with_cancel(req, &cancel).await?;
+            let status = resp.status().as_u16();
+            if (300..400).contains(&status) {
+                if hop >= MAX_EXTERNAL_REDIRECTS {
+                    drop(resp);
+                    return Err(http_status_err(
+                        status,
+                        format!(
+                            "下载重定向超过最大跳数 ({MAX_EXTERNAL_REDIRECTS}): {}",
+                            sanitize_url_for_log(curr_url.as_str())
+                        ),
+                    ));
+                }
+                let loc = resp
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| http_status_err(status, "下载重定向响应缺少 Location 头"))?;
+                let next_url = curr_url
+                    .join(&loc)
+                    .map_err(|e| DiscourseError::Parse(format!("解析下载重定向地址失败: {e}")))?;
+                if !matches!(next_url.scheme(), "http" | "https") {
+                    return Err(DiscourseError::Parse(format!(
+                        "拒绝跳转到非 HTTP/HTTPS 下载协议: {}",
+                        next_url.scheme()
+                    )));
+                }
+                drop(resp);
+                curr_url = next_url;
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                return Err(http_status_err(
+                    status,
+                    format!("下载返回异常 HTTP 状态码 {status}"),
+                ));
+            }
+            final_resp = Some(resp);
+            break;
         }
+        let resp =
+            final_resp.ok_or_else(|| DiscourseError::Network("下载未获得有效响应".to_string()))?;
+
         let total_bytes = resp.content_length();
-        let part_path = dest_path.with_extension("download.part");
-        let file = File::create(&part_path)
-            .map_err(|e| DiscourseError::Network(format!("创建临时下载文件失败: {e}")))?;
+        let (part_path, file) = create_unique_download_part_file(dir, file_hint)?;
         let mut writer = BufWriter::new(file);
         let mut downloaded = 0u64;
         on_progress(0, total_bytes);
 
         let mut stream = resp.bytes_stream();
-        while let Some(item) = stream.next().await {
-            if cancel.load(Ordering::Relaxed) {
+        loop {
+            if cancel.is_cancelled() {
                 drop(writer);
                 let _ = fs::remove_file(&part_path);
                 return Err(DiscourseError::Network("用户取消了下载任务".to_string()));
             }
+            let next_item = {
+                let cancel_fut = pin!(cancel.notified());
+                let stream_fut = pin!(stream.next());
+                match select(cancel_fut, stream_fut).await {
+                    Either::Left(((), _)) => {
+                        drop(writer);
+                        let _ = fs::remove_file(&part_path);
+                        return Err(DiscourseError::Network("用户取消了下载任务".to_string()));
+                    }
+                    Either::Right((item, _)) => item,
+                }
+            };
+            let Some(item) = next_item else {
+                break;
+            };
             match item {
                 Ok(chunk) => {
                     if let Err(err) = writer.write_all(&chunk) {
@@ -1515,18 +2219,77 @@ impl DiscourseClient {
                 }
             }
         }
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.is_cancelled() {
             drop(writer);
             let _ = fs::remove_file(&part_path);
             return Err(DiscourseError::Network("用户取消了下载任务".to_string()));
         }
 
-        writer
+        if let Err(err) = writer
             .flush()
-            .map_err(|e| DiscourseError::Network(format!("刷新下载缓冲区失败: {e}")))?;
-        drop(writer);
-        fs::rename(&part_path, dest_path)
-            .map_err(|e| DiscourseError::Network(format!("重命名下载文件失败: {e}")))?;
+            .and_then(|()| writer.get_ref().sync_all())
+        {
+            drop(writer);
+            let _ = fs::remove_file(&part_path);
+            return Err(DiscourseError::Network(format!("落盘下载数据失败: {err}")));
+        }
+        Ok((downloaded, part_path))
+    }
+
+    /// 流式下载至指定目录下的独占 `.download.part` 临时文件（受控重定向与即时取消），供调用方去重发布终态文件名。
+    pub async fn download_to_temp_part_with_progress(
+        &self,
+        url: &str,
+        dir: &Path,
+        file_hint: &str,
+        cancel: DownloadCancelSignal,
+        on_progress: impl Fn(u64, Option<u64>) + Send + 'static,
+    ) -> Result<(u64, PathBuf), DiscourseError> {
+        self.stream_download_to_part_file(url, dir, file_hint, cancel, on_progress)
+            .await
+    }
+
+    /// 流式下载任意文件至 `dest_path`，支持受控跨站零 Cookie 重定向、进度回调、即时异步取消与无替换原子发布。
+    pub async fn download_file_with_progress(
+        &self,
+        url: &str,
+        dest_path: &Path,
+        cancel: DownloadCancelSignal,
+        on_progress: impl Fn(u64, Option<u64>) + Send + 'static,
+    ) -> Result<u64, DiscourseError> {
+        let dir = dest_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_hint = dest_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("download");
+        let (downloaded, part_path) = self
+            .stream_download_to_part_file(url, dir, file_hint, cancel, on_progress)
+            .await?;
+
+        if let Err(link_err) = fs::hard_link(&part_path, dest_path) {
+            if link_err.kind() == std::io::ErrorKind::AlreadyExists {
+                let _ = fs::remove_file(&part_path);
+                return Err(DiscourseError::Network(format!(
+                    "目标下载文件已存在且拒绝覆盖: {}",
+                    dest_path.display()
+                )));
+            }
+            if let Err(mv_err) = move_file_no_replace_atomic(&part_path, dest_path) {
+                let _ = fs::remove_file(&part_path);
+                return Err(DiscourseError::Network(format!(
+                    "无覆盖原子发布下载文件失败 (hard_link={link_err}; move={mv_err})"
+                )));
+            }
+        } else if let Err(rm_err) = fs::remove_file(&part_path) {
+            warn!(
+                part = %part_path.display(),
+                err = %rm_err,
+                "下载文件已通过硬链接原子发布，清理临时文件失败"
+            );
+        }
         Ok(downloaded)
     }
 }
@@ -1709,5 +2472,217 @@ mod tests {
         assert_eq!(parse_ldc_balance_f64(Some("inf")), None);
         assert_eq!(parse_ldc_balance_f64(Some("1e13")), None);
         assert_eq!(parse_ldc_balance_f64(Some("  ")), None);
+    }
+
+    #[test]
+    fn verifies_b1_outer_inner_conflicts_and_case_sensitive_ownership_table() {
+        // 1. 外层与内层 UID/用户名冲突必须直接返回 Parse 错误
+        let conflict_uid = r#"{"user_id": 999, "data": {"user": {"id": 42, "username": "alice"}}}"#;
+        assert!(parse_ldc_account_json(conflict_uid).is_err());
+        assert!(parse_cdk_account_json(conflict_uid).is_err());
+
+        let conflict_name = r#"{"username": "Mallory", "data": {"user": {"id": 42, "username": "alice"}}}"#;
+        assert!(parse_ldc_account_json(conflict_name).is_err());
+
+        // 2. 四格精确区分大小写归属真值表
+        assert_eq!(
+            verify_eco_account_ownership(42, Some("Alice"), Some(42), "Alice"),
+            EcoOwnershipVerdict::Matched
+        );
+        assert!(matches!(
+            verify_eco_account_ownership(42, Some("Alice"), Some(42), "alice"),
+            EcoOwnershipVerdict::Mismatch { .. }
+        ));
+        assert!(matches!(
+            verify_eco_account_ownership(42, Some("Alice"), Some(43), "Alice"),
+            EcoOwnershipVerdict::Mismatch { .. }
+        ));
+        assert_eq!(
+            verify_eco_account_ownership(42, Some("Alice"), None, "Alice"),
+            EcoOwnershipVerdict::Matched
+        );
+        assert!(matches!(
+            verify_eco_account_ownership(42, Some("Alice"), None, "alice"),
+            EcoOwnershipVerdict::Mismatch { .. }
+        ));
+        assert!(matches!(
+            verify_eco_account_ownership(42, Some("Alice"), None, ""),
+            EcoOwnershipVerdict::InsufficientIdentity { .. }
+        ));
+    }
+
+    #[test]
+    fn download_cancel_signal_aborts_blocked_stream_promptly_and_cleans_part_file() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (_hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+            let hold_rx = Arc::new(tokio::sync::Mutex::new(Some(hold_rx)));
+            let srv = tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\n\r\nhello";
+                    let _ = stream.write_all(hdr.as_bytes()).await;
+                    let _ = stream.flush().await;
+                    // 故意无限挂起剩余正文流，等待取消信号即时打断
+                    if let Some(rx) = hold_rx.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                }
+            });
+
+            let base = format!("http://127.0.0.1:{port}");
+            let client = DiscourseClient::new(&base).unwrap();
+            let temp_dir =
+                std::env::temp_dir().join(format!("ld_dl_cancel_{}", Uuid::new_v4().simple()));
+            let dest = temp_dir.join("archive.zip");
+            let cancel = DownloadCancelSignal::new();
+            let cancel_trig = cancel.clone();
+
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                cancel_trig.cancel();
+            });
+
+            let started = std::time::Instant::now();
+            let res = client
+                .download_file_with_progress(&format!("{base}/file.zip"), &dest, cancel, |_, _| {})
+                .await;
+            let elapsed = started.elapsed();
+
+            assert!(res.is_err());
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "阻塞流中取消应立即终止而非等待读超时: {elapsed:?}"
+            );
+            assert!(!dest.exists());
+            let residual_parts: Vec<_> = fs::read_dir(&temp_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".download.part"))
+                .collect();
+            assert!(
+                residual_parts.is_empty(),
+                "取消后必须清理全部独占 .download.part 临时文件: {residual_parts:?}"
+            );
+
+            let _ = fs::remove_dir_all(&temp_dir);
+            srv.abort();
+        });
+    }
+
+    #[test]
+    fn download_cross_origin_redirect_strips_cookies_and_publishes_cleanly() {
+        use std::sync::Mutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let main_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let main_port = main_listener.local_addr().unwrap().port();
+            let cdn_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let cdn_port = cdn_listener.local_addr().unwrap().port();
+
+            let main_req_raw = Arc::new(Mutex::new(String::new()));
+            let cdn_req_raw = Arc::new(Mutex::new(String::new()));
+            let main_req_c = Arc::clone(&main_req_raw);
+            let cdn_req_c = Arc::clone(&cdn_req_raw);
+
+            let cdn_url = format!("http://127.0.0.1:{cdn_port}/cdn/bundle.bin");
+            let main_srv = tokio::spawn(async move {
+                if let Ok((mut stream, _)) = main_listener.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    *main_req_c.lock().unwrap() =
+                        String::from_utf8_lossy(&buf[..n]).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {cdn_url}\r\nSet-Cookie: _t=hijacked_by_redirect; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let cdn_srv = tokio::spawn(async move {
+                if let Ok((mut stream, _)) = cdn_listener.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    *cdn_req_c.lock().unwrap() =
+                        String::from_utf8_lossy(&buf[..n]).to_string();
+                    let body = b"OK_CLEAN_DOWNLOAD_PAYLOAD";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nSet-Cookie: _t=evil_cdn; Path=/\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(body).await;
+                }
+            });
+
+            let main_base = format!("http://127.0.0.1:{main_port}");
+            let client = DiscourseClient::new(&main_base).unwrap();
+            client.cookie_store().replace_all(vec![
+                StoredCookie {
+                    name: "_t".to_string(),
+                    value: "main_secret_tok".to_string(),
+                    domain: "127.0.0.1".to_string(),
+                    path: "/".to_string(),
+                    secure: false,
+                    http_only: true,
+                    expires_at_unix: None,
+                },
+                StoredCookie {
+                    name: "_forum_session".to_string(),
+                    value: "sid123".to_string(),
+                    domain: "127.0.0.1".to_string(),
+                    path: "/".to_string(),
+                    secure: false,
+                    http_only: true,
+                    expires_at_unix: None,
+                },
+            ]);
+
+            let temp_dir =
+                std::env::temp_dir().join(format!("ld_dl_redir_{}", Uuid::new_v4().simple()));
+            let dest = temp_dir.join("bundle.bin");
+            let bytes = client
+                .download_file_with_progress(
+                    &format!("{main_base}/uploads/bundle.bin"),
+                    &dest,
+                    DownloadCancelSignal::new(),
+                    |_, _| {},
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(bytes, 25);
+            assert_eq!(fs::read(&dest).unwrap(), b"OK_CLEAN_DOWNLOAD_PAYLOAD");
+
+            let main_hdrs = main_req_raw.lock().unwrap().to_ascii_lowercase();
+            assert!(
+                main_hdrs.contains("_t=main_secret_tok"),
+                "精确主源首跳应附带只读 Cookie: {main_hdrs}"
+            );
+            let cdn_hdrs = cdn_req_raw.lock().unwrap().to_ascii_lowercase();
+            assert!(
+                !cdn_hdrs.contains("cookie:") && !cdn_hdrs.contains("main_secret_tok"),
+                "跨站重定向目标绝不得泄漏任何 Cookie: {cdn_hdrs}"
+            );
+            let exported = client.cookie_store().export_all();
+            assert!(
+                exported
+                    .iter()
+                    .find(|c| c.name == "_t")
+                    .is_some_and(|c| c.value == "main_secret_tok"),
+                "下载重定向期间响应 Set-Cookie 绝不得污染主仓"
+            );
+
+            let _ = fs::remove_dir_all(&temp_dir);
+            main_srv.abort();
+            cdn_srv.abort();
+        });
     }
 }

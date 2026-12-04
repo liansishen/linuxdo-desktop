@@ -1,8 +1,8 @@
 //! Windows 原生系统托盘（`Shell_NotifyIconW`）、托盘右键菜单与主窗口显隐控制。
 
 use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicIsize, Ordering},
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
 };
 
 use anyhow::Result;
@@ -32,7 +32,7 @@ pub fn command_from_menu_id(id: u32) -> Option<TrayCommand> {
 /// 托盘后台线程生命周期守卫；`Drop` 时清理托盘图标并安全结束消息循环线程。
 pub struct TrayHandle {
     #[cfg(target_os = "windows")]
-    hwnd: Arc<AtomicIsize>,
+    lifecycle: Arc<Mutex<win_impl::TrayLifecycleState>>,
     stopped: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -42,7 +42,12 @@ impl Drop for TrayHandle {
         self.stopped.store(true, Ordering::SeqCst);
         #[cfg(target_os = "windows")]
         {
-            let raw = self.hwnd.swap(0, Ordering::SeqCst);
+            let raw = if let Ok(mut guard) = self.lifecycle.lock() {
+                guard.stopped = true;
+                std::mem::replace(&mut guard.hwnd, 0)
+            } else {
+                0
+            };
             if raw != 0 {
                 win_impl::post_close_tray_window(raw);
             }
@@ -107,13 +112,12 @@ mod win_impl {
         ffi::c_void,
         mem,
         sync::{
-            Arc, Once,
-            atomic::{AtomicBool, AtomicIsize, Ordering},
-            mpsc,
+            Arc, Mutex, Once,
+            atomic::{AtomicBool, Ordering},
         },
     };
 
-    use anyhow::{Result, bail};
+    use anyhow::Result;
     use tracing::warn;
     use windows::{
         Win32::{
@@ -157,6 +161,12 @@ mod win_impl {
     const TRAY_ICON_ID: u32 = 1;
 
     static REGISTER_TRAY_CLASS: Once = Once::new();
+
+    #[derive(Default)]
+    pub(super) struct TrayLifecycleState {
+        pub hwnd: isize,
+        pub stopped: bool,
+    }
 
     struct TrayThreadState {
         callback: Box<dyn Fn(TrayCommand) + Send>,
@@ -313,15 +323,20 @@ mod win_impl {
         tooltip: String,
         on_command: Box<dyn Fn(TrayCommand) + Send + 'static>,
     ) -> Result<TrayHandle> {
-        let hwnd_slot = Arc::new(AtomicIsize::new(0));
+        let lifecycle = Arc::new(Mutex::new(TrayLifecycleState::default()));
         let stopped = Arc::new(AtomicBool::new(false));
-        let (init_tx, init_rx) = mpsc::sync_channel::<Result<()>>(1);
 
-        let hwnd_for_thread = hwnd_slot.clone();
-        let stopped_for_thread = stopped.clone();
+        let lifecycle_for_thread = Arc::clone(&lifecycle);
+        let stopped_for_thread = Arc::clone(&stopped);
         let thread = std::thread::Builder::new()
             .name("linuxdo-tray".to_string())
             .spawn(move || unsafe {
+                if lifecycle_for_thread.lock().is_ok_and(|g| g.stopped)
+                    || stopped_for_thread.load(Ordering::Acquire)
+                {
+                    return;
+                }
+
                 let hmod = GetModuleHandleW(None).unwrap_or_default();
                 let hinstance = HINSTANCE(hmod.0);
                 ensure_tray_window_class(hinstance);
@@ -342,11 +357,11 @@ mod win_impl {
                 ) {
                     Ok(h) if !h.is_invalid() => h,
                     Ok(_) => {
-                        let _ = init_tx.send(Err(anyhow::anyhow!("创建托盘消息窗口返回无效句柄")));
+                        warn!("创建托盘消息窗口返回无效句柄");
                         return;
                     }
                     Err(err) => {
-                        let _ = init_tx.send(Err(anyhow::anyhow!("创建托盘消息窗口失败: {err}")));
+                        warn!("创建托盘消息窗口失败: {err}");
                         return;
                     }
                 };
@@ -369,8 +384,25 @@ mod win_impl {
                 if !added {
                     warn!("Shell_NotifyIconW(NIM_ADD) 返回 false，将在消息循环继续");
                 }
-                hwnd_for_thread.store(hwnd.0 as isize, Ordering::SeqCst);
-                let _ = init_tx.send(Ok(()));
+
+                let should_abort = {
+                    match lifecycle_for_thread.lock() {
+                        Ok(mut guard) => {
+                            if guard.stopped || stopped_for_thread.load(Ordering::Acquire) {
+                                true
+                            } else {
+                                guard.hwnd = hwnd.0 as isize;
+                                false
+                            }
+                        }
+                        Err(_) => true,
+                    }
+                };
+                if should_abort {
+                    let _ = Shell_NotifyIconW(NIM_DELETE, &(*state_ptr).nid);
+                    let _ = DestroyWindow(hwnd);
+                    return;
+                }
 
                 let mut msg = MSG::default();
                 while !stopped_for_thread.load(Ordering::Relaxed)
@@ -381,21 +413,11 @@ mod win_impl {
                 }
             })?;
 
-        match init_rx.recv() {
-            Ok(Ok(())) => Ok(TrayHandle {
-                hwnd: hwnd_slot,
-                stopped,
-                thread: Some(thread),
-            }),
-            Ok(Err(err)) => {
-                let _ = thread.join();
-                Err(err)
-            }
-            Err(_) => {
-                let _ = thread.join();
-                bail!("托盘后台线程初始化异常中断")
-            }
-        }
+        Ok(TrayHandle {
+            lifecycle,
+            stopped,
+            thread: Some(thread),
+        })
     }
 
     pub(super) fn post_close_tray_window(raw_hwnd: isize) {
@@ -503,5 +525,18 @@ mod tests {
         assert_eq!(command_from_menu_id(CMD_QUIT), Some(TrayCommand::Quit));
         assert_eq!(command_from_menu_id(0), None);
         assert_eq!(command_from_menu_id(9999), None);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn start_and_immediate_drop_tray_never_blocks_or_deadlocks() {
+        let start = std::time::Instant::now();
+        let handle = start_system_tray("Linux.do Desktop Test Tray", |_| {}).unwrap();
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(500),
+            "start_system_tray 不应阻塞调用线程，实际耗时 {:?}",
+            start.elapsed()
+        );
+        drop(handle);
     }
 }

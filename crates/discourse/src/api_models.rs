@@ -385,8 +385,17 @@ pub enum ComposerLengthKind {
     PrivateMessage { non_human_user: bool },
 }
 
-/// 从首页 HTML `data-preloaded` 提取的站点设置与推送通道配置。
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// 预加载首页文档解析出的登录身份状态（精确区分已登录 UID、明确访客登出与解析失败未知态）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PreloadedLoginState {
+    Authenticated { user_id: u64 },
+    ExplicitlyLoggedOut,
+    #[default]
+    Unknown,
+}
+
+/// 从首页 HTML `data-preloaded` 提取的站点设置与推送通道配置（手写脱敏 `Debug` 不输出 `csrf_token` 明文）。
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PreloadedSiteConfig {
     pub limits: SitePostLimits,
     pub long_polling_base_url: Option<String>,
@@ -402,12 +411,39 @@ pub struct PreloadedSiteConfig {
     pub s3_base_url: Option<String>,
     #[serde(default)]
     pub csrf_token: Option<String>,
+    /// 本次预加载是否源自包含 `<meta id="data-discourse-setup">` 的权威整页文档（仅权威页允许清空 CDN 配置）。
+    #[serde(default)]
+    pub has_setup_meta: bool,
 }
 
-/// 首页 HTML `data-preloaded` 解析出的完整首屏快照（配置 + 用户 + 板块 + 首页话题）。
+impl std::fmt::Debug for PreloadedSiteConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreloadedSiteConfig")
+            .field("limits", &self.limits)
+            .field("long_polling_base_url", &self.long_polling_base_url)
+            .field(
+                "shared_session_key",
+                &self.shared_session_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("user_premium_min_post_length", &self.user_premium_min_post_length)
+            .field(
+                "current_user_gamification_score",
+                &self.current_user_gamification_score,
+            )
+            .field("cdn_url", &self.cdn_url)
+            .field("s3_cdn_url", &self.s3_cdn_url)
+            .field("s3_base_url", &self.s3_base_url)
+            .field("csrf_token", &self.csrf_token.as_ref().map(|_| "<redacted>"))
+            .field("has_setup_meta", &self.has_setup_meta)
+            .finish()
+    }
+}
+
+/// 首页 HTML `data-preloaded` 解析出的完整首屏快照（配置 + 登录态 + 用户 + 板块 + 首页话题）。
 #[derive(Debug, Clone)]
 pub struct PreloadedHomeSnapshot {
     pub config: PreloadedSiteConfig,
+    pub login_state: PreloadedLoginState,
     pub current_user: Option<CurrentUser>,
     pub site_info: Option<SiteInfo>,
     pub topic_list: Option<TopicListPage>,
@@ -615,7 +651,15 @@ pub struct TopicPost {
     #[serde(default)]
     pub boosts: Vec<PostBoost>,
     #[serde(default)]
+    pub boosts_loaded: bool,
+    #[serde(default)]
     pub can_boost: bool,
+    #[serde(default)]
+    pub can_boost_loaded: bool,
+    #[serde(default)]
+    pub deleted_at: Option<String>,
+    #[serde(default)]
+    pub hidden: bool,
     #[serde(default)]
     pub polls: Vec<PostPoll>,
     #[serde(default)]
@@ -771,6 +815,7 @@ pub struct NotificationItem {
 pub struct NotificationListData {
     pub notifications: Vec<NotificationItem>,
     pub total_rows: usize,
+    pub total_rows_explicit: bool,
 }
 
 /// 用户详细档案卡片（来自 `/u/{username}.json`）。
@@ -949,6 +994,10 @@ pub struct MessageBusCursorEstablishedPayload {
     pub session_epoch: u64,
     #[serde(default)]
     pub credential_epoch: u64,
+    #[serde(default)]
+    pub transport_gen: u64,
+    #[serde(default)]
+    pub via_inherited_poll_confirm: bool,
     /// 本次从 `< 0` 推进到 `>= 0` 的个人频道及其已确立基线游标映射。
     #[serde(default)]
     pub cursors: BTreeMap<String, i64>,
@@ -1289,10 +1338,14 @@ struct RawPostItem {
     current_user_reaction: Option<RawPostReaction>,
     #[serde(default)]
     raw: Option<String>,
+    #[serde(default)]
+    boosts: Option<Vec<RawPostBoost>>,
+    #[serde(default)]
+    can_boost: Option<bool>,
+    #[serde(default)]
+    deleted_at: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
-    boosts: Vec<RawPostBoost>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    can_boost: bool,
+    hidden: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     polls: Vec<PostPoll>,
     #[serde(default, deserialize_with = "deserialize_null_polls_votes")]
@@ -2321,6 +2374,7 @@ pub fn parse_notifications_json(
     }
 
     let raw: RawNotificationEnvelope = serde_json::from_str(json)?;
+    let total_rows_explicit = raw.total_rows_notifications.is_some();
     let total = raw.total_rows_notifications.unwrap_or(raw.notifications.len());
     let notifications = raw
         .notifications
@@ -2348,6 +2402,7 @@ pub fn parse_notifications_json(
     Ok(NotificationListData {
         notifications,
         total_rows: total,
+        total_rows_explicit,
     })
 }
 
@@ -2521,6 +2576,50 @@ pub fn parse_notification_channel_last_notification(
     }
 
     None
+}
+
+/// 从 MessageBus `/notification/{uid}` 事件中解析 `recent: [[id, read], ...]` 状态数组。
+pub fn parse_notification_channel_recent_read_states(val: &serde_json::Value) -> Vec<(u64, bool)> {
+    let mut outer_scratch = None;
+    let Some(obj) = resolve_object_value(val, &mut outer_scratch).and_then(|v| v.as_object())
+    else {
+        return Vec::new();
+    };
+    let Some(recent_val) = obj.get("recent") else {
+        return Vec::new();
+    };
+    let mut recent_scratch = None;
+    let arr = if let Some(a) = recent_val.as_array() {
+        a
+    } else if let Some(s) = recent_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(s) else {
+            return Vec::new();
+        };
+        let Some(a) = recent_scratch.insert(parsed).as_array() else {
+            return Vec::new();
+        };
+        a
+    } else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let Some(pair) = entry.as_array() else {
+            continue;
+        };
+        if pair.len() < 2 {
+            continue;
+        }
+        let Some(id) = parse_value_u64(&pair[0]).filter(|&n| n > 0) else {
+            continue;
+        };
+        let read = pair[1]
+            .as_bool()
+            .or_else(|| pair[1].as_u64().map(|n| n != 0))
+            .unwrap_or(false);
+        out.push((id, read));
+    }
+    out
 }
 
 /// 解析 `/u/{username}.json` 用户资料响应体。
@@ -3158,11 +3257,15 @@ fn convert_raw_post(raw: RawPostItem, base_url: &str) -> TopicPost {
             name: clean_optional_str(u.name),
             avatar_url: resolve_avatar_url(&u.avatar_template, base_url, 96),
         });
+    let boosts_loaded = raw.boosts.is_some();
     let boosts = raw
         .boosts
+        .unwrap_or_default()
         .into_iter()
         .map(|b| convert_raw_boost(b, base_url))
         .collect();
+    let can_boost_loaded = raw.can_boost.is_some();
+    let can_boost = raw.can_boost.unwrap_or(false);
 
     TopicPost {
         id: raw.id,
@@ -3192,7 +3295,11 @@ fn convert_raw_post(raw: RawPostItem, base_url: &str) -> TopicPost {
         read: raw.read,
         ios_device_name: clean_optional_str(raw.ios_device_name),
         boosts,
-        can_boost: raw.can_boost,
+        boosts_loaded,
+        can_boost,
+        can_boost_loaded,
+        deleted_at: clean_optional_str(raw.deleted_at),
+        hidden: raw.hidden,
         polls: raw.polls,
         polls_votes: raw.polls_votes,
         version: raw.version.unwrap_or(1).max(1),
@@ -3443,8 +3550,10 @@ fn normalize_setup_url_attr(raw: Option<String>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// 从首页 HTML 的 `data-discourse-setup` 节点提取 `data-cdn`、`data-s3-cdn`、`data-s3-base-url`。
-fn extract_discourse_setup_attrs(html: &str) -> (Option<String>, Option<String>, Option<String>) {
+/// 从首页 HTML 的 `data-discourse-setup` 节点提取是否存在权威节点及 `data-cdn`、`data-s3-cdn`、`data-s3-base-url`。
+fn extract_discourse_setup_attrs(
+    html: &str,
+) -> (bool, Option<String>, Option<String>, Option<String>) {
     let lower = html.to_ascii_lowercase();
     let needle = "data-discourse-setup";
     let mut scan = 0usize;
@@ -3459,11 +3568,11 @@ fn extract_discourse_setup_attrs(html: &str) -> (Option<String>, Option<String>,
             let cdn_url = normalize_setup_url_attr(extract_html_attr_ci(tag, "data-cdn"));
             let s3_cdn_url = normalize_setup_url_attr(extract_html_attr_ci(tag, "data-s3-cdn"));
             let s3_base_url = normalize_setup_url_attr(extract_html_attr_ci(tag, "data-s3-base-url"));
-            return (cdn_url, s3_cdn_url, s3_base_url);
+            return (true, cdn_url, s3_cdn_url, s3_base_url);
         }
         scan = idx + needle.len();
     }
-    (None, None, None)
+    (false, None, None, None)
 }
 
 fn decode_embedded_json_value(val: Option<&serde_json::Value>) -> Option<serde_json::Value> {
@@ -3488,7 +3597,7 @@ fn parse_preloaded_config_from_root(
 ) -> PreloadedSiteConfig {
     let shared_session_key_meta = extract_meta_content(html, "shared_session_key");
     let csrf_token = extract_meta_content(html, "csrf-token");
-    let (cdn_url, s3_cdn_url, s3_base_url) = extract_discourse_setup_attrs(html);
+    let (has_setup_meta, cdn_url, s3_cdn_url, s3_base_url) = extract_discourse_setup_attrs(html);
 
     let site_settings = decode_embedded_json_value(root.get("siteSettings"));
     let current_user = decode_embedded_json_value(root.get("currentUser"));
@@ -3602,6 +3711,7 @@ fn parse_preloaded_config_from_root(
         s3_cdn_url,
         s3_base_url,
         csrf_token,
+        has_setup_meta,
     }
 }
 
@@ -3622,8 +3732,37 @@ pub fn parse_preloaded_home_html(html: &str, base_url: &str) -> Result<Preloaded
         .map_err(|e| format!("解析 data-preloaded 顶层 JSON 失败: {e}"))?;
 
     let config = parse_preloaded_config_from_root(html, &root);
-    let current_user = decode_embedded_json_value(root.get("currentUser"))
-        .and_then(|v| serde_json::from_value::<CurrentUser>(v).ok());
+    let raw_current_user = root.get("currentUser");
+    let (current_user, login_state) = match raw_current_user {
+        None | Some(serde_json::Value::Null) => {
+            let is_discourse_doc = root.as_object().is_some_and(|obj| {
+                obj.contains_key("siteSettings")
+                    || obj.contains_key("site")
+                    || obj.contains_key("currentUser")
+            });
+            let state = if is_discourse_doc {
+                PreloadedLoginState::ExplicitlyLoggedOut
+            } else {
+                PreloadedLoginState::Unknown
+            };
+            (None, state)
+        }
+        Some(serde_json::Value::String(raw_str))
+            if raw_str.trim().is_empty() || raw_str.trim().eq_ignore_ascii_case("null") =>
+        {
+            (None, PreloadedLoginState::ExplicitlyLoggedOut)
+        }
+        Some(_) => match decode_embedded_json_value(raw_current_user)
+            .and_then(|v| serde_json::from_value::<CurrentUser>(v).ok())
+        {
+            Some(user) if user.id > 0 => {
+                let st = PreloadedLoginState::Authenticated { user_id: user.id };
+                (Some(user), st)
+            }
+            Some(user) => (Some(user), PreloadedLoginState::Unknown),
+            None => (None, PreloadedLoginState::Unknown),
+        },
+    };
     let site_info = decode_embedded_json_value(root.get("site"))
         .and_then(|v| serde_json::to_string(&v).ok())
         .and_then(|s| parse_site_info_json(&s, base_url).ok());
@@ -3654,6 +3793,7 @@ pub fn parse_preloaded_home_html(html: &str, base_url: &str) -> Result<Preloaded
 
     Ok(PreloadedHomeSnapshot {
         config,
+        login_state,
         current_user,
         site_info,
         topic_list,
@@ -3666,6 +3806,24 @@ pub fn parse_post_boost_json(json: &str, base_url: &str) -> Result<PostBoost, se
     let target = val.get("boost").cloned().unwrap_or(val);
     let raw: RawPostBoost = serde_json::from_value(target)?;
     Ok(convert_raw_boost(raw, base_url))
+}
+
+/// 从单个 JSON Value（外层 `{ "boost": ... }` 或直接 boost 对象）解析 `PostBoost`。
+pub fn parse_post_boost_value(val: &serde_json::Value, base_url: &str) -> Option<PostBoost> {
+    let target = val.get("boost").unwrap_or(val);
+    let obj = target.as_object()?;
+    let id = obj.get("id").and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+    })?;
+    if id == 0 {
+        return None;
+    }
+    let mut raw: RawPostBoost = serde_json::from_value(target.clone()).ok()?;
+    if raw.id == 0 {
+        raw.id = id;
+    }
+    Some(convert_raw_boost(raw, base_url))
 }
 
 /// 解析 `/polls/vote`（PUT）投票响应：提取更新后的 `PostPoll` 与当前用户已投选项 ID 列表。
@@ -4030,6 +4188,8 @@ pub struct UserCardInfo {
     pub can_send_pm: bool,
     pub location: Option<String>,
     pub website_name: Option<String>,
+    #[serde(default)]
+    pub gamification_score: Option<i64>,
 }
 
 /// 用户徽章条目（合并 `/user-badges/{username}.json` 中的 `user_badges`/`badges`/`topics`）。
@@ -4327,6 +4487,7 @@ pub fn parse_user_card_json(json: &str, base_url: &str) -> Result<UserCardInfo, 
         .get("website_name")
         .and_then(|v| v.as_str())
         .and_then(|s| clean_optional_str(Some(s.to_string())));
+    let gamification_score = user.get("gamification_score").and_then(|v| v.as_i64());
 
     Ok(UserCardInfo {
         id,
@@ -4347,6 +4508,7 @@ pub fn parse_user_card_json(json: &str, base_url: &str) -> Result<UserCardInfo, 
         can_send_pm,
         location,
         website_name,
+        gamification_score,
     })
 }
 
@@ -6199,6 +6361,20 @@ mod tests {
         assert_eq!(card.bio_excerpt.as_deref(), Some("Rust GPUI 爱好者"));
         assert_eq!(card.topic_post_count, Some(9));
         assert!(card.is_followed);
+        assert_eq!(card.gamification_score, None);
+
+        let card_with_score = parse_user_card_json(
+            r#"{
+                "user": {
+                    "id": 78,
+                    "username": "neo2",
+                    "gamification_score": 2560
+                }
+            }"#,
+            "https://linux.do",
+        )
+        .unwrap();
+        assert_eq!(card_with_score.gamification_score, Some(2560));
 
         let badges = parse_user_badges_json(
             r#"{
@@ -6823,5 +6999,107 @@ mod tests {
         let normal_ro = parse_readonly_topic_stream_json(normal_json).unwrap();
         assert!(!normal_ro.is_mega_topic);
         assert_eq!(normal_ro.stream_last_id, Some(103));
+    }
+
+    #[test]
+    fn parses_post_boosts_presence_flags_deleted_hidden_and_value() {
+        let missing_json = r#"{
+            "id": 11,
+            "post_number": 2,
+            "username": "alice",
+            "cooked": "<p>hi</p>",
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+        }"#;
+        let missing_post = parse_single_post_json(missing_json, "https://linux.do").unwrap();
+        assert!(!missing_post.boosts_loaded);
+        assert!(!missing_post.can_boost_loaded);
+        assert!(missing_post.boosts.is_empty());
+        assert!(!missing_post.can_boost);
+        assert_eq!(missing_post.deleted_at, None);
+        assert!(!missing_post.hidden);
+
+        let null_json = r#"{
+            "id": 12,
+            "post_number": 3,
+            "username": "bob",
+            "cooked": "<p>hi</p>",
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+            "boosts": null,
+            "can_boost": null,
+            "deleted_at": "   "
+        }"#;
+        let null_post = parse_single_post_json(null_json, "https://linux.do").unwrap();
+        assert!(!null_post.boosts_loaded);
+        assert!(!null_post.can_boost_loaded);
+        assert_eq!(null_post.deleted_at, None);
+
+        let explicit_empty_json = r#"{
+            "id": 13,
+            "post_number": 4,
+            "username": "carol",
+            "cooked": "<p>deleted</p>",
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+            "boosts": [],
+            "can_boost": false,
+            "deleted_at": "2026-01-02T00:00:00Z",
+            "hidden": true
+        }"#;
+        let explicit_post = parse_single_post_json(explicit_empty_json, "https://linux.do").unwrap();
+        assert!(explicit_post.boosts_loaded);
+        assert!(explicit_post.boosts.is_empty());
+        assert!(explicit_post.can_boost_loaded);
+        assert!(!explicit_post.can_boost);
+        assert_eq!(
+            explicit_post.deleted_at.as_deref(),
+            Some("2026-01-02T00:00:00Z")
+        );
+        assert!(explicit_post.hidden);
+
+        let boost_val = serde_json::json!({
+            "boost": {
+                "id": 99,
+                "user": {
+                    "id": 7,
+                    "username": "dave",
+                    "name": "Dave",
+                    "avatar_template": "/user_avatar/linux.do/dave/{size}/1.png"
+                },
+                "cooked": "<p>nice</p>",
+                "raw": "nice",
+                "created_at": "2026-01-03T00:00:00Z",
+                "can_delete": true
+            }
+        });
+        let boost = parse_post_boost_value(&boost_val, "https://linux.do").unwrap();
+        assert_eq!(boost.id, 99);
+        assert_eq!(boost.user_id, 7);
+        assert_eq!(boost.username, "dave");
+        assert!(boost.can_delete);
+        assert!(parse_post_boost_value(&serde_json::json!({}), "https://linux.do").is_none());
+    }
+
+    #[test]
+    fn parses_notification_total_rows_explicit_and_recent_read_states() {
+        let with_explicit = r#"{"notifications":[],"total_rows_notifications":0}"#;
+        let d1 = parse_notifications_json(with_explicit, "https://linux.do").unwrap();
+        assert!(d1.total_rows_explicit);
+        assert_eq!(d1.total_rows, 0);
+
+        let without_explicit = r#"{"notifications":[]}"#;
+        let d2 = parse_notifications_json(without_explicit, "https://linux.do").unwrap();
+        assert!(!d2.total_rows_explicit);
+        assert_eq!(d2.total_rows, 0);
+
+        let bus_val = serde_json::json!({
+            "unread_notifications": 2,
+            "recent": [[101, true], ["102", false], [0, true], [103, 1]]
+        });
+        assert_eq!(
+            parse_notification_channel_recent_read_states(&bus_val),
+            vec![(101, true), (102, false), (103, true)]
+        );
     }
 }

@@ -4263,6 +4263,7 @@ dependencies = [
  "linuxdo-core",
  "serde",
  "serde_json",
+ "tokio",
  "tracing",
  "url",
  "uuid",
@@ -4276,6 +4277,7 @@ name = "linuxdo-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "chrono",
  "dirs 6.0.0",
  "keyring",
@@ -4334,6 +4336,7 @@ name = "linuxdo-media"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "linuxdo-core",
  "serde",
  "tracing",
 ]

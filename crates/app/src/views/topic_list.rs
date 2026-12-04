@@ -21,12 +21,12 @@ use linuxdo_core::{
 use linuxdo_discourse::{SiteCategory, TopPeriod, TopicFeedFilter, TopicListItem};
 use linuxdo_richtext::apply_pangu_spacing;
 
-use super::components::{format_compact_count, render_round_avatar};
+use super::components::{build_text_tooltip, format_compact_count, render_round_avatar};
 use crate::{
     theme::{ClaudePalette, resolve_category_color},
     workspace::{
         CfVerifyPhase, SettingsCategory, TopicInaccessibleKind, TopicTabLoadState,
-        WorkspaceTabKind, WorkspaceView,
+        WorkspaceTabKind, WorkspaceView, format_topic_list_update_badge,
     },
 };
 
@@ -100,6 +100,8 @@ impl WorkspaceView {
         let filtered_len = self.filtered_indices.len();
         let show_search_bar = self.search_expanded || !self.search_query.trim().is_empty();
 
+        let update_badge = format_topic_list_update_badge(self.pending_topic_list_update_count());
+
         v_flex()
             .size_full()
             .min_w_0()
@@ -108,7 +110,7 @@ impl WorkspaceView {
             .bg(palette.background)
             .border_r_1()
             .border_color(palette.border)
-            // 1. 常驻 46px 顶部工具栏（☰ + 聚合频道下拉 | 搜索切换 + 刷新）
+            // 1. 常驻 46px 顶部工具栏（☰ + 聚合频道下拉 | 搜索切换 + 刷新/更新胶囊）
             .child(
                 h_flex()
                     .h(px(46.))
@@ -124,6 +126,7 @@ impl WorkspaceView {
                         h_flex()
                             .items_center()
                             .gap_1p5()
+                            .flex_1()
                             .min_w_0()
                             .child(
                                 Button::new("list-drawer-btn")
@@ -138,6 +141,7 @@ impl WorkspaceView {
                             .child(
                                 div()
                                     .id("feed-filter-trigger")
+                                    .min_w_0()
                                     .px_2p5()
                                     .py_1()
                                     .rounded(px(8.))
@@ -159,6 +163,8 @@ impl WorkspaceView {
                                     }))
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .truncate()
                                             .text_size(px(15.))
                                             .font_semibold()
                                             .text_color(palette.text_primary)
@@ -167,12 +173,14 @@ impl WorkspaceView {
                                     .child(
                                         Icon::new(IconName::ChevronDown)
                                             .size(px(15.))
+                                            .flex_shrink_0()
                                             .text_color(palette.text_secondary),
                                     ),
                             ),
                     )
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .items_center()
                             .gap_1()
                             .child(
@@ -185,17 +193,68 @@ impl WorkspaceView {
                                         view.toggle_search(window, cx);
                                     })),
                             )
-                            .child(
+                            .child(if let Some(badge_text) = update_badge {
+                                h_flex()
+                                    .id("list-refresh-btn")
+                                    .flex_shrink_0()
+                                    .h(px(24.))
+                                    .px_2()
+                                    .gap_1()
+                                    .items_center()
+                                    .rounded_full()
+                                    .bg(palette.accent_soft)
+                                    .border_1()
+                                    .border_color(palette.accent.opacity(0.45))
+                                    .cursor_pointer()
+                                    .when(self.topics_loading, |el| el.opacity(0.55))
+                                    .when(!self.topics_loading, |el| {
+                                        el.hover(|s| {
+                                            s.bg(palette.accent.opacity(0.18))
+                                                .border_color(palette.accent.opacity(0.75))
+                                        })
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.reload_topics(cx);
+                                        }))
+                                    })
+                                    .tooltip(build_text_tooltip(format!(
+                                        "{badge_text}，点击刷新列表"
+                                    )))
+                                    .child(if self.topics_loading {
+                                        crate::views::components::render_loading_spinner(
+                                            "topic-list-new-badge-loading",
+                                            px(12.5),
+                                            Some(palette.accent),
+                                        )
+                                    } else {
+                                        Icon::new(IconName::RefreshCw)
+                                            .size(px(12.5))
+                                            .flex_shrink_0()
+                                            .text_color(palette.accent)
+                                            .into_any_element()
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_semibold()
+                                            .text_color(palette.accent)
+                                            .whitespace_nowrap()
+                                            .child(badge_text),
+                                    )
+                                    .into_any_element()
+                            } else {
                                 Button::new("list-refresh-btn")
                                     .ghost()
                                     .small()
                                     .disabled(self.topics_loading)
                                     .icon(IconName::RefreshCw)
+                                    .loading(self.topics_loading)
+                                    .loading_icon(IconName::RefreshCw)
                                     .tooltip("刷新帖子列表")
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         view.reload_topics(cx);
-                                    })),
-                            ),
+                                    }))
+                                    .into_any_element()
+                            }),
                     ),
             )
             // 2. 按需展开的二合一搜索栏（输入实时过滤本地，回车或点右侧按钮全站搜索）
@@ -359,19 +418,18 @@ impl WorkspaceView {
                                     .items_center()
                                     .gap_2()
                                     .min_w_0()
-                                    .child(
-                                        Icon::new(if auto_running {
-                                            IconName::LoaderCircle
-                                        } else {
-                                            IconName::TriangleAlert
-                                        })
-                                        .small()
-                                        .text_color(if auto_running {
-                                            palette.accent
-                                        } else {
-                                            palette.warning
-                                        }),
-                                    )
+                                    .child(if auto_running {
+                                        crate::views::components::render_loading_spinner(
+                                            "cf-banner-auto-verifying",
+                                            px(14.),
+                                            Some(palette.accent),
+                                        )
+                                    } else {
+                                        Icon::new(IconName::TriangleAlert)
+                                            .small()
+                                            .text_color(palette.warning)
+                                            .into_any_element()
+                                    })
                                     .child(
                                         div()
                                             .text_size(px(13.5))
@@ -409,7 +467,11 @@ impl WorkspaceView {
                     .gap_2()
                     .text_size(px(14.5))
                     .text_color(palette.text_muted)
-                    .child(Icon::new(IconName::LoaderCircle))
+                    .child(crate::views::components::render_loading_spinner(
+                        "topic-list-loading",
+                        px(18.),
+                        Some(palette.text_muted),
+                    ))
                     .child(format!(
                         "正在从 {} 拉取真实话题列表...",
                         self.active_site.host()
@@ -474,7 +536,11 @@ impl WorkspaceView {
                         .bg(palette.surface1)
                         .text_size(px(13.))
                         .text_color(palette.text_muted)
-                        .child(Icon::new(IconName::LoaderCircle).size(px(14.)))
+                        .child(crate::views::components::render_loading_spinner(
+                            "topic-list-loading-more",
+                            px(14.),
+                            Some(palette.text_muted),
+                        ))
                         .child("正在自动加载更多话题..."),
                 )
             })

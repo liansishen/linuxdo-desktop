@@ -5,7 +5,12 @@ use std::{collections::BTreeMap, fs, path::Path};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::{paths::settings_file_path, site::ForumSite};
+use crate::{
+    paths::settings_file_path,
+    shell::atomic_write_file_same_dir,
+    site::ForumSite,
+    storage_lease::WritePermit,
+};
 
 /// 界面字体预设选项。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -589,20 +594,20 @@ pub fn load_settings_from(path: &Path) -> Result<AppSettings> {
     Ok(parsed.normalized())
 }
 
-/// 将设置原子写入指定路径。
+/// 将设置原子写入指定路径（供不持共享用户存储租约的隔离单元测试使用）。
 pub fn save_settings_to(path: &Path, settings: &AppSettings) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("创建配置目录失败: {}", parent.display()))?;
-    }
     let normalized = settings.normalized();
     let json = serde_json::to_string_pretty(&normalized).context("序列化桌面偏好设置失败")?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, json.as_bytes())
-        .with_context(|| format!("写入临时配置失败: {}", tmp.display()))?;
-    fs::rename(&tmp, path)
-        .with_context(|| format!("替换配置文件失败: {}", path.display()))?;
-    Ok(())
+    atomic_write_file_same_dir(path, json.as_bytes())
+}
+
+/// 在已持有效共享写许可与用户级短事务锁的前提下，原子写入指定配置路径。
+pub fn save_settings_to_with_permit(
+    path: &Path,
+    settings: &AppSettings,
+    permit: &WritePermit<'_>,
+) -> Result<()> {
+    permit.with_tx_lock(|| save_settings_to(path, settings))
 }
 
 /// 从默认路径读取偏好设置。
@@ -610,7 +615,16 @@ pub fn load_settings() -> Result<AppSettings> {
     load_settings_from(&settings_file_path())
 }
 
-/// 保存偏好设置到默认路径。
+/// 在已持有效写许可与短事务锁前提下，将设置原子保存到租约所属稳定根目录。
+pub fn save_settings_with_permit(
+    settings: &AppSettings,
+    permit: &WritePermit<'_>,
+) -> Result<()> {
+    let path = permit.root().join("settings.json");
+    save_settings_to_with_permit(&path, settings, permit)
+}
+
+/// 兼容旧接口：保存偏好设置到默认路径（Batch 2 迁至 `save_settings_with_permit`）。
 pub fn save_settings(settings: &AppSettings) -> Result<()> {
     save_settings_to(&settings_file_path(), settings)
 }
