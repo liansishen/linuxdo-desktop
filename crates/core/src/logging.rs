@@ -5,7 +5,10 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read as _, Seek as _, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Once},
+    sync::{
+        Arc, Mutex, Once, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use chrono::{Duration, Local, NaiveDate};
@@ -14,10 +17,11 @@ use tracing_subscriber::{
     EnvFilter, Layer,
     fmt::MakeWriter,
     layer::{Context, SubscriberExt as _},
+    reload,
     util::SubscriberInitExt as _,
 };
 
-use crate::paths::logs_dir;
+use crate::{paths::logs_dir, settings::LogLevelPreference};
 
 const LOG_FILE_PREFIX: &str = "linuxdo-desktop-";
 const LOG_FILE_EXT: &str = ".log";
@@ -25,7 +29,11 @@ const DEFAULT_RETENTION_DAYS: i64 = 7;
 const MAX_LOG_TAIL_BYTES: u64 = 256 * 1024;
 const DIRECT_WRITE_NOISE_PREFIX: &str = "No localised string for ";
 
+type FilterReloader = Box<dyn Fn(EnvFilter) -> Result<(), reload::Error> + Send + Sync>;
+
 static INIT_LOGGER: Once = Once::new();
+static LOG_FILTER_RELOADER: OnceLock<FilterReloader> = OnceLock::new();
+static ENV_LOG_OVERRIDE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// 清洗字节流中的 NUL（`0x00`）字节：无 NUL 时直接借用原切片零分配；含 NUL 时剔除。
 /// UTF-8 多字节字符（含全部 CJK 字符）不可能包含 `0x00` 字节，因此可安全保持多字节字符完整。
@@ -345,18 +353,37 @@ pub fn read_recent_log_lines(max_lines: usize) -> String {
     read_recent_log_lines_from(&logs_dir(), max_lines)
 }
 
-fn default_env_filter() -> EnvFilter {
-    EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        EnvFilter::new(
-            "info,linuxdo_desktop=debug,linuxdo_discourse=debug,linuxdo_auth_webview=debug,gpui=warn,gpui_platform=warn",
-        )
-    })
+/// 根据日志等级偏好返回对应的 `EnvFilter` 指令串。
+pub fn filter_directive_for_level(level: LogLevelPreference) -> &'static str {
+    match level {
+        LogLevelPreference::Error => "error",
+        LogLevelPreference::Warn => "warn",
+        LogLevelPreference::Info => {
+            "info,linuxdo_desktop=info,linuxdo_discourse=info,linuxdo_auth_webview=info,linuxdo_core=info,linuxdo_media=info,linuxdo_richtext=info,gpui=warn,gpui_platform=warn"
+        }
+        LogLevelPreference::Debug => {
+            "info,linuxdo_desktop=debug,linuxdo_discourse=debug,linuxdo_auth_webview=debug,linuxdo_core=debug,linuxdo_media=debug,linuxdo_richtext=debug,gpui=warn,gpui_platform=warn"
+        }
+    }
 }
 
-fn build_subscriber<W>(
+fn resolve_env_override_from_str(raw: Option<&str>) -> Option<EnvFilter> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    EnvFilter::try_new(trimmed).ok()
+}
+
+fn try_env_override_filter() -> Option<EnvFilter> {
+    let raw = std::env::var(EnvFilter::DEFAULT_ENV).ok();
+    resolve_env_override_from_str(raw.as_deref())
+}
+
+fn build_reloadable_subscriber<W>(
     writer: W,
     env_filter: EnvFilter,
-) -> impl Subscriber + Send + Sync
+) -> (impl Subscriber + Send + Sync, FilterReloader)
 where
     W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
 {
@@ -365,21 +392,72 @@ where
         .with_target(true)
         .log_internal_errors(true)
         .with_writer(writer);
-    tracing_subscriber::registry()
+    let (reload_layer, reload_handle) = reload::Layer::new(env_filter);
+    let subscriber = tracing_subscriber::registry()
         .with(fmt_layer)
         .with(DirectWriteNoiseFilterLayer)
-        .with(env_filter)
+        .with(reload_layer);
+    let reloader: FilterReloader = Box::new(move |next_filter| reload_handle.reload(next_filter));
+    (subscriber, reloader)
 }
 
-/// 初始化全局结构化日志，重复调用安全且幂等。
-pub fn init() {
+#[cfg(test)]
+fn build_subscriber<W>(writer: W, env_filter: EnvFilter) -> impl Subscriber + Send + Sync
+where
+    W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
+{
+    build_reloadable_subscriber(writer, env_filter).0
+}
+
+/// 返回当前日志过滤是否由环境变量 `RUST_LOG` 接管。
+pub fn is_env_log_override_active() -> bool {
+    ENV_LOG_OVERRIDE_ACTIVE.load(Ordering::Acquire)
+}
+
+/// 按给定初始日志等级初始化全局结构化日志，重复调用安全且幂等（若设置有效 `RUST_LOG` 则优先使用环境变量）。
+pub fn init_with_level(level: LogLevelPreference) {
     INIT_LOGGER.call_once(|| {
-        let filter = default_env_filter();
+        let filter = if let Some(env_filter) = try_env_override_filter() {
+            ENV_LOG_OVERRIDE_ACTIVE.store(true, Ordering::Release);
+            env_filter
+        } else {
+            ENV_LOG_OVERRIDE_ACTIVE.store(false, Ordering::Release);
+            EnvFilter::new(filter_directive_for_level(level))
+        };
         let writer = TeeLogMakeWriter {
             file_writer: RollingDailyFileWriter::new(logs_dir()),
         };
-        let _ = build_subscriber(writer, filter).try_init();
+        let (subscriber, reloader) = build_reloadable_subscriber(writer, filter);
+        if subscriber.try_init().is_ok() {
+            let _ = LOG_FILTER_RELOADER.set(reloader);
+        }
     });
+}
+
+/// 使用默认等级（`Info`）初始化全局结构化日志，重复调用安全且幂等。
+pub fn init() {
+    init_with_level(LogLevelPreference::default());
+}
+
+/// 在运行期热切换全局日志输出等级；成功切换返回 `true`，被 `RUST_LOG` 接管或未初始化返回 `false`。
+pub fn apply_log_level(level: LogLevelPreference) -> bool {
+    if is_env_log_override_active() {
+        return false;
+    }
+    let Some(reloader) = LOG_FILTER_RELOADER.get() else {
+        return false;
+    };
+    let directive = filter_directive_for_level(level);
+    if reloader(EnvFilter::new(directive)).is_ok() {
+        tracing::info!(
+            level = ?level,
+            directive,
+            "已更新本地运行日志输出等级"
+        );
+        true
+    } else {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -615,5 +693,126 @@ mod tests {
         assert!(lines[4].contains(&last_expected), "line4={}", lines[4]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filter_directives_default_to_info_and_cover_all_levels() {
+        assert_eq!(LogLevelPreference::default(), LogLevelPreference::Info);
+        for level in LogLevelPreference::ALL {
+            let directive = filter_directive_for_level(level);
+            EnvFilter::try_new(directive)
+                .unwrap_or_else(|err| panic!("解析日志等级 {level:?} 指令失败: {err}"));
+        }
+
+        let info_dir = filter_directive_for_level(LogLevelPreference::Info);
+        assert!(!info_dir.contains("=debug"));
+        assert!(info_dir.contains("gpui=warn,gpui_platform=warn"));
+
+        let debug_dir = filter_directive_for_level(LogLevelPreference::Debug);
+        for target in [
+            "linuxdo_desktop=debug",
+            "linuxdo_discourse=debug",
+            "linuxdo_auth_webview=debug",
+            "linuxdo_core=debug",
+            "linuxdo_media=debug",
+            "linuxdo_richtext=debug",
+        ] {
+            assert!(
+                debug_dir.contains(target),
+                "debug 指令缺少目标过滤项: {target}"
+            );
+        }
+        assert!(debug_dir.contains("gpui=warn,gpui_platform=warn"));
+    }
+
+    #[test]
+    fn reloadable_subscriber_switches_log_levels_dynamically_at_runtime() {
+        fn emit_probe_logs(phase: &str) {
+            tracing::debug!(target: "linuxdo_desktop", "{phase}:debug_desktop");
+            tracing::debug!(target: "linuxdo_discourse", "{phase}:debug_discourse");
+            tracing::info!(target: "linuxdo_desktop", "{phase}:info_desktop");
+            tracing::warn!(target: "linuxdo_desktop", "{phase}:warn_desktop");
+            tracing::error!(target: "linuxdo_desktop", "{phase}:error_desktop");
+            tracing::error!(
+                target: "log",
+                { log.file = r"C:\Users\dev\.cargo\registry\src\mirror\gpui-pre-windows-0.3.15\src\direct_write.rs" },
+                "No localised string for ja-JP\0\0\0"
+            );
+        }
+
+        let sink = SharedBufferWriter::default();
+        let initial_filter =
+            EnvFilter::new(filter_directive_for_level(LogLevelPreference::Info));
+        let (subscriber, reloader) = build_reloadable_subscriber(sink.clone(), initial_filter);
+
+        let take_chunk = |prev_len: &mut usize| -> String {
+            let all = sink.as_string();
+            let chunk = all[*prev_len..].to_string();
+            *prev_len = all.len();
+            chunk
+        };
+
+        tracing::subscriber::with_default(subscriber, || {
+            let mut offset = 0usize;
+
+            // 1. 初始 Info：拦截 debug，放行 info/warn/error
+            emit_probe_logs("p1_info");
+            let c1 = take_chunk(&mut offset);
+            assert!(!c1.contains("p1_info:debug_desktop"), "chunk={c1}");
+            assert!(!c1.contains("p1_info:debug_discourse"), "chunk={c1}");
+            assert!(c1.contains("p1_info:info_desktop"), "chunk={c1}");
+            assert!(c1.contains("p1_info:warn_desktop"), "chunk={c1}");
+            assert!(c1.contains("p1_info:error_desktop"), "chunk={c1}");
+            assert!(!c1.contains("ja-JP"), "chunk={c1}");
+
+            // 2. 运行期热切换到 Debug：同一 callsite 必须立即放行 debug
+            reloader(EnvFilter::new(filter_directive_for_level(
+                LogLevelPreference::Debug,
+            )))
+            .expect("热重载为 Debug");
+            emit_probe_logs("p2_debug");
+            let c2 = take_chunk(&mut offset);
+            assert!(c2.contains("p2_debug:debug_desktop"), "chunk={c2}");
+            assert!(c2.contains("p2_debug:debug_discourse"), "chunk={c2}");
+            assert!(c2.contains("p2_debug:info_desktop"), "chunk={c2}");
+            assert!(c2.contains("p2_debug:warn_desktop"), "chunk={c2}");
+            assert!(c2.contains("p2_debug:error_desktop"), "chunk={c2}");
+            assert!(!c2.contains("ja-JP"), "chunk={c2}");
+
+            // 3. 运行期热切换到 Warn：拦截 debug/info，放行 warn/error
+            reloader(EnvFilter::new(filter_directive_for_level(
+                LogLevelPreference::Warn,
+            )))
+            .expect("热重载为 Warn");
+            emit_probe_logs("p3_warn");
+            let c3 = take_chunk(&mut offset);
+            assert!(!c3.contains("p3_warn:debug_desktop"), "chunk={c3}");
+            assert!(!c3.contains("p3_warn:info_desktop"), "chunk={c3}");
+            assert!(c3.contains("p3_warn:warn_desktop"), "chunk={c3}");
+            assert!(c3.contains("p3_warn:error_desktop"), "chunk={c3}");
+            assert!(!c3.contains("ja-JP"), "chunk={c3}");
+
+            // 4. 运行期热切换到 Error：仅放行 error，且 DirectWrite 噪音依旧被屏蔽
+            reloader(EnvFilter::new(filter_directive_for_level(
+                LogLevelPreference::Error,
+            )))
+            .expect("热重载为 Error");
+            emit_probe_logs("p4_error");
+            let c4 = take_chunk(&mut offset);
+            assert!(!c4.contains("p4_error:debug_desktop"), "chunk={c4}");
+            assert!(!c4.contains("p4_error:info_desktop"), "chunk={c4}");
+            assert!(!c4.contains("p4_error:warn_desktop"), "chunk={c4}");
+            assert!(c4.contains("p4_error:error_desktop"), "chunk={c4}");
+            assert!(!c4.contains("ja-JP"), "chunk={c4}");
+        });
+    }
+
+    #[test]
+    fn env_override_parser_ignores_empty_and_invalid_values() {
+        assert!(resolve_env_override_from_str(None).is_none());
+        assert!(resolve_env_override_from_str(Some("")).is_none());
+        assert!(resolve_env_override_from_str(Some("   \t ")).is_none());
+        assert!(resolve_env_override_from_str(Some("[invalid")).is_none());
+        assert!(resolve_env_override_from_str(Some("info,linuxdo_desktop=trace")).is_some());
     }
 }

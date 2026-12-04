@@ -15,7 +15,11 @@ use gpui_kit::{
 };
 use linuxdo_core::{
     ForumSite,
-    settings::{AiProviderKind, FontPreset, MojianAccent, ThemeModePreference, ThemeSkin},
+    logging::is_env_log_override_active,
+    settings::{
+        AiProviderKind, FontPreset, LogLevelPreference, MojianAccent, ThemeModePreference,
+        ThemeSkin,
+    },
 };
 use linuxdo_discourse::{SiteCategory, TopicListItem};
 use linuxdo_richtext::apply_pangu_spacing;
@@ -145,7 +149,7 @@ impl WorkspaceView {
                 label: "网络、过盾与日志",
                 desc: "限流 / 自动过盾 / 代理与日志",
                 icon: Icon::new(LucideIcon::Globe),
-                keywords: "代理 网络 http https socks5 端口 热更新 过盾 cloudflare cf 自动 静默 日志 诊断 文件夹 限流 并发 频率 滑动窗口 省心 均衡 极速",
+                keywords: "代理 网络 http https socks5 端口 热更新 过盾 cloudflare cf 自动 静默 日志 等级 级别 debug info warn error 调试 诊断 文件夹 限流 并发 频率 滑动窗口 省心 均衡 极速",
             },
             CategoryNavMeta {
                 category: SettingsCategory::Shortcuts,
@@ -1725,6 +1729,8 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let s = &self.app_settings;
+        let current_log_level = s.log_level;
+        let env_log_override = is_env_log_override_active();
         let cf_label = match self.cf_verify_phase {
             CfVerifyPhase::AutoVerifying => "后台自动过盾中...",
             CfVerifyPhase::ManualRequired => "等待手动过盾",
@@ -1903,6 +1909,63 @@ impl WorkspaceView {
                                             })),
                                     ),
                             ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1p5()
+                            .p_2p5()
+                            .rounded(px(8.))
+                            .bg(palette.background)
+                            .border_1()
+                            .border_color(palette.border)
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .flex_wrap()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_medium()
+                                            .text_color(palette.text_primary)
+                                            .child("日志输出等级"),
+                                    )
+                                    .child(
+                                        h_flex().gap_1p5().flex_wrap().children(
+                                            LogLevelPreference::ALL.iter().copied().enumerate().map(
+                                                |(idx, level)| {
+                                                    Self::render_chip_btn(
+                                                        ("set-log-level", idx),
+                                                        level.short_label(),
+                                                        current_log_level == level,
+                                                        palette,
+                                                        cx.listener(move |view, _, _, cx| {
+                                                            view.set_log_level(level, cx);
+                                                        }),
+                                                    )
+                                                },
+                                            ),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(palette.text_muted)
+                                    .child(format!(
+                                        "{}（切换后即时生效，无需重启）",
+                                        current_log_level.description()
+                                    )),
+                            )
+                            .when(env_log_override, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(palette.warning)
+                                        .child("检测到环境变量 RUST_LOG 已启用，当前过滤规则由环境变量接管；此处选择已保存，移除 RUST_LOG 后生效"),
+                                )
+                            }),
                     )
                     .child(
                         div()

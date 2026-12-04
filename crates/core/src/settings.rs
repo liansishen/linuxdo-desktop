@@ -1,4 +1,4 @@
-//! 桌面偏好设置持久化（主题、字体预设、字号缩放、阅读轨与托盘偏好）。
+//! 桌面偏好设置持久化（主题、字体预设、字号缩放、阅读轨、日志等级与托盘偏好）。
 
 use std::{collections::BTreeMap, fs, path::Path};
 
@@ -92,6 +92,52 @@ impl MojianAccent {
             Self::Indigo => "黛青蓝",
             Self::Pine => "松烟绿",
             Self::Ochre => "赭石棕",
+        }
+    }
+}
+
+/// 本地结构化运行日志输出等级偏好（支持运行期热切换，受 `RUST_LOG` 环境变量覆盖）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LogLevelPreference {
+    Error,
+    Warn,
+    #[default]
+    Info,
+    Debug,
+}
+
+impl LogLevelPreference {
+    /// 按严格到详细的顺序列出全部可选日志等级。
+    pub const ALL: [Self; 4] = [Self::Error, Self::Warn, Self::Info, Self::Debug];
+
+    /// 返回面向用户提示与设置页的完整中文名称。
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Error => "错误 (Error)",
+            Self::Warn => "警告 (Warn)",
+            Self::Info => "常规 (Info)",
+            Self::Debug => "调试 (Debug)",
+        }
+    }
+
+    /// 返回设置页分段按钮使用的简短标签。
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Error => "错误",
+            Self::Warn => "警告",
+            Self::Info => "常规（默认）",
+            Self::Debug => "调试",
+        }
+    }
+
+    /// 返回该等级的适用场景说明。
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Error => "仅记录严重错误，日志文件体积最小",
+            Self::Warn => "记录警告与错误，适合关注异常重试与降级",
+            Self::Info => "日常推荐：记录关键状态流转、警告与错误，过滤高频调试日志",
+            Self::Debug => "排查问题时开启：额外记录应用与网络/过盾详细调试日志",
         }
     }
 }
@@ -227,6 +273,7 @@ pub struct AppSettings {
     pub network_max_concurrent: u32,
     pub network_max_per_window: u32,
     pub network_window_seconds: u32,
+    pub log_level: LogLevelPreference,
     pub pinned_quick_category_ids: Option<Vec<u32>>,
     pub active_site: ForumSite,
     pub site_pinned_quick_category_ids: BTreeMap<String, Vec<u32>>,
@@ -303,6 +350,7 @@ impl Default for AppSettings {
             network_max_concurrent: 3,
             network_max_per_window: 6,
             network_window_seconds: 3,
+            log_level: LogLevelPreference::Info,
             pinned_quick_category_ids: None,
             active_site: ForumSite::LinuxDo,
             site_pinned_quick_category_ids: BTreeMap::new(),
@@ -501,7 +549,8 @@ pub fn import_settings_backup_json(raw: &str) -> Result<AppSettings> {
 #[cfg(test)]
 mod extended_settings_tests {
     use super::{
-        AppSettings, ThemeModePreference, export_settings_backup_json, import_settings_backup_json,
+        AppSettings, LogLevelPreference, ThemeModePreference, export_settings_backup_json,
+        import_settings_backup_json,
     };
 
     #[test]
@@ -520,6 +569,7 @@ mod extended_settings_tests {
         assert_eq!(norm.network_max_concurrent, 3);
         assert_eq!(norm.network_max_per_window, 6);
         assert_eq!(norm.network_window_seconds, 3);
+        assert_eq!(norm.log_level, LogLevelPreference::Info);
         assert!(norm.windows_toast_enabled);
         assert!(!norm.auto_load_on_startup);
         assert!(!norm.ai_drawer_auto_hide_reading_rail);
@@ -544,6 +594,7 @@ mod extended_settings_tests {
             blocked_usernames: vec!["@spammer".to_string()],
             proxy_enabled: true,
             proxy_url: " socks5://127.0.0.1:1080 ".to_string(),
+            log_level: LogLevelPreference::Debug,
             ..Default::default()
         };
         let exported = export_settings_backup_json(&original).expect("导出配置");
@@ -554,6 +605,12 @@ mod extended_settings_tests {
         assert_eq!(imported.custom_font_family, "JetBrains Mono");
         assert_eq!(imported.body_font_scale_percent, 80);
         assert_eq!(imported.blocked_keywords, vec!["广告"]);
+        assert_eq!(imported.log_level, LogLevelPreference::Debug);
+
+        let warn_parsed = serde_json::from_str::<AppSettings>(r#"{"log_level":"warn"}"#)
+            .expect("反序列化 snake_case 日志等级")
+            .normalized();
+        assert_eq!(warn_parsed.log_level, LogLevelPreference::Warn);
 
         let legacy_migrated = serde_json::from_str::<AppSettings>(
             r#"{"smooth_scroll_enabled":true,"smooth_scroll_damping_percent":99,"shortcut_search":"Ctrl+K"}"#,

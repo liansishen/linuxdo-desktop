@@ -58,14 +58,15 @@ use linuxdo_core::{
         load_local_state_for_site, load_local_state_from, local_state_file_path_in_root,
         save_local_state_to,
     },
-    logging::read_recent_log_lines,
+    logging::{apply_log_level, is_env_log_override_active, read_recent_log_lines},
     notifications::send_windows_toast_with_launch,
     paths::{
         app_data_dir, logs_dir, stable_user_storage_root, user_storage_tx_lock_path_in,
     },
     settings::{
-        AiProviderKind, AppSettings, FontPreset, MojianAccent, ThemeModePreference, ThemeSkin,
-        export_settings_backup_json, import_settings_backup_json, save_settings_with_permit,
+        AiProviderKind, AppSettings, FontPreset, LogLevelPreference, MojianAccent,
+        ThemeModePreference, ThemeSkin, export_settings_backup_json, import_settings_backup_json,
+        save_settings_with_permit,
     },
     shell::{
         atomic_create_new_file_same_dir, atomic_write_file_same_dir,
@@ -14442,6 +14443,34 @@ impl WorkspaceView {
         self.spawn_open_local_directory(logs_dir(), "打开日志目录失败", cx);
     }
 
+    pub(crate) fn set_log_level(&mut self, level: LogLevelPreference, cx: &mut Context<Self>) {
+        if self.app_settings.log_level == level {
+            return;
+        }
+        self.app_settings.log_level = level;
+        let applied = apply_log_level(level);
+        self.persist_settings_async();
+        if applied {
+            self.show_notice(
+                format!("日志输出等级已切换为「{}」（即时生效）", level.display_name()),
+                cx,
+            );
+        } else if is_env_log_override_active() {
+            self.show_notice(
+                format!(
+                    "已保存日志等级「{}」，当前由环境变量 RUST_LOG 接管（移除后生效）",
+                    level.display_name()
+                ),
+                cx,
+            );
+        } else {
+            self.show_notice(
+                format!("已保存日志等级「{}」", level.display_name()),
+                cx,
+            );
+        }
+    }
+
     pub(crate) fn open_data_folder(&mut self, cx: &mut Context<Self>) {
         self.spawn_open_local_directory(app_data_dir(), "打开本地数据目录失败", cx);
     }
@@ -14960,6 +14989,7 @@ impl WorkspaceView {
         match import_settings_backup_json(raw) {
             Ok(imported) => {
                 let _ = self.client.set_proxy(imported.active_proxy_url());
+                let _ = apply_log_level(imported.log_level);
                 self.dark_mode = Self::resolve_effective_dark(&imported, window.appearance());
                 self.reading_rail_visible = imported.show_reading_rail;
                 self.app_settings = imported;

@@ -188,7 +188,8 @@ where
 }
 
 fn main() {
-    linuxdo_core::logging::init();
+    let boot_log_level = load_settings().map(|s| s.log_level).unwrap_or_default();
+    linuxdo_core::logging::init_with_level(boot_log_level);
     if let Err(err) = init_process_app_user_model_id() {
         tracing::warn!("初始化进程 AppUserModelID 失败: {err:#}");
     }
@@ -245,6 +246,9 @@ fn main() {
     }
 
     let initial_settings = load_settings().unwrap_or_default().normalized();
+    if initial_settings.log_level != boot_log_level {
+        let _ = linuxdo_core::logging::apply_log_level(initial_settings.log_level);
+    }
     let initial_site = initial_settings.active_site;
     let initial_local_state = load_local_state_for_site(initial_site).unwrap_or_default();
 
