@@ -5551,6 +5551,14 @@ impl DiscourseClient {
                     Some(reset_epoch),
                 );
             }
+            debug!(
+                method = "GET",
+                url = %sanitize_url_for_log(&final_url),
+                scope = %req_scope.label(),
+                status,
+                bytes = bytes.len(),
+                "主站只读媒体拉取完成"
+            );
             return Ok((status, headers, bytes));
         }
         Err(DiscourseError::Parse("只读媒体重定向超限".to_string()))

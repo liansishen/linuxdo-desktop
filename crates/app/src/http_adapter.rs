@@ -24,7 +24,6 @@ use gpui_kit::http_client::{
 use linuxdo_discourse::{
     AnonymousMediaFetchOutcome, DiscourseClient, DiscourseError, MediaEntryContext,
     canonical_host_for_deny_and_scope, parse_retry_after_secs, sanitize_url_for_log,
-    scheduler::SchedulerPermit,
 };
 use linuxdo_media::{DiskMediaCache, MAX_CACHEABLE_MEDIA_BYTES};
 use tokio::{
@@ -265,7 +264,7 @@ async fn fetch_main_origin_fallback_for_adapter(
     host_cooldown: &Mutex<HashMap<String, Instant>>,
     entry_ctx: &MediaEntryContext,
     fallback_url: &str,
-    (sched_permit, origin_permit): (&mut Option<SchedulerPermit>, &mut Option<SameOriginPermit>),
+    origin_permit: &mut Option<SameOriginPermit>,
 ) -> Result<RawFetchPayload, DiscourseError> {
     if is_host_in_cooldown(host_cooldown, fallback_url)
         || discourse.is_cf_verifying()
@@ -275,8 +274,8 @@ async fn fetch_main_origin_fallback_for_adapter(
             retry_after_secs: Some(30),
         });
     }
-    if sched_permit.is_none() {
-        let sched_p = discourse.acquire_main_media_permit().await?;
+    if origin_permit.is_none() {
+        // 外层仅持同源图片并发闸门（1..=2），全局 SchedulerPermit 统一交由内层按实际每跳 scope 单层获取，杜绝嵌套死锁
         let cap = image_concurrency_cap(discourse.rate_limit_config().max_concurrent);
         let origin_p = limiter.acquire(cap).await;
         if is_host_in_cooldown(host_cooldown, fallback_url)
@@ -287,7 +286,6 @@ async fn fetch_main_origin_fallback_for_adapter(
                 retry_after_secs: Some(30),
             });
         }
-        *sched_permit = Some(sched_p);
         *origin_permit = Some(origin_p);
     }
     let snap = discourse.materialize_main_origin_fallback_auth_snapshot(entry_ctx, fallback_url)?;
@@ -556,25 +554,9 @@ impl HttpClient for DiscourseGpuiHttpClient {
                     armed: true,
                 };
 
-                // 4. 仅当会直连主站时才进入共享调度器 + 主站并发限流；并在拿锁前后双重检查 429/CF 退避期
-                let (mut sched_permit, mut same_origin_permit) = if hits_main_origin {
-                    let sp = match discourse.acquire_main_media_permit().await {
-                        Ok(p) => p,
-                        Err(err) => {
-                            guard.armed = false;
-                            let sender = take_in_flight_sender_if_token(
-                                &in_flight,
-                                &in_flight_key,
-                                entry_token,
-                            );
-                            let msg = err.to_string();
-                            if let Some(btx) = sender {
-                                let _ = btx.send(Err(msg.clone()));
-                            }
-                            let _ = tx.send(Err(msg));
-                            return;
-                        }
-                    };
+                // 4. 外层仅管控直连主站图片的同源并发闸门（1..=2），全局 RequestScheduler 许可统一交由内层 client 按每跳目标
+                // scope 单层获取并在跳转前释放，消除外层/内层双重 SchedulerPermit 自死锁及与 SameOriginLimiter 的 AB-BA 死锁。
+                let mut same_origin_permit = if hits_main_origin {
                     let cap = image_concurrency_cap(discourse.rate_limit_config().max_concurrent);
                     let origin_permit = limiter.acquire(cap).await;
                     if discourse.is_cf_verifying() || discourse.is_cf_or_rate_limited() {
@@ -592,9 +574,9 @@ impl HttpClient for DiscourseGpuiHttpClient {
                         let _ = tx.send(Err(msg));
                         return;
                     }
-                    (Some(sp), Some(origin_permit))
+                    Some(origin_permit)
                 } else {
-                    (None, None)
+                    None
                 };
 
                 let mut allow_public_disk_cache = is_public_anon;
@@ -637,7 +619,7 @@ impl HttpClient for DiscourseGpuiHttpClient {
                                         &host_cooldown,
                                         &entry_ctx,
                                         &uri_str,
-                                        (&mut sched_permit, &mut same_origin_permit),
+                                        &mut same_origin_permit,
                                     )
                                     .await
                                 } else {
@@ -665,7 +647,7 @@ impl HttpClient for DiscourseGpuiHttpClient {
                                 &host_cooldown,
                                 &entry_ctx,
                                 &target_url,
-                                (&mut sched_permit, &mut same_origin_permit),
+                                &mut same_origin_permit,
                             )
                             .await
                         }
@@ -696,7 +678,7 @@ impl HttpClient for DiscourseGpuiHttpClient {
                                     &host_cooldown,
                                     &entry_ctx,
                                     &uri_str,
-                                    (&mut sched_permit, &mut same_origin_permit),
+                                    &mut same_origin_permit,
                                 )
                                 .await
                             } else {
@@ -1018,5 +1000,137 @@ mod tests {
             &host_map,
             "https://cdn.ldstatic.com/user_avatar/linux.do/b/96/2.png"
         ));
+    }
+
+    #[test]
+    fn main_origin_media_and_api_requests_never_deadlock_under_tight_concurrency() {
+        use std::sync::Arc;
+
+        use futures::future::join_all;
+        use gpui_kit::http_client::{AsyncBody, HttpClient, Method, Request, StatusCode};
+        use linuxdo_discourse::{DiscourseClient, RateLimitConfig};
+        use linuxdo_media::DiskMediaCache;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        use super::DiscourseGpuiHttpClient;
+
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let base = format!("http://127.0.0.1:{port}");
+
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        if path.starts_with("/session/current.json") {
+                            let body = b"{}";
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes()).await;
+                            let _ = stream.write_all(body).await;
+                        } else {
+                            let body = b"PNG!";
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nCache-Control: private\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes()).await;
+                            let _ = stream.write_all(body).await;
+                        }
+                    });
+                }
+            });
+
+            for max_concurrent in [1_u32, 3_u32] {
+                let temp_path = std::env::temp_dir().join(format!(
+                    "linuxdo_http_adapter_deadlock_c{max_concurrent}_{}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos()
+                ));
+                let _guard = TempDirGuard(temp_path.clone());
+                let cache = Arc::new(DiskMediaCache::new(temp_path, 1024 * 1024, 1024 * 1024));
+
+                let client = DiscourseClient::new(&base).unwrap();
+                client.set_rate_limit(RateLimitConfig {
+                    max_concurrent,
+                    max_per_window: 30,
+                    window_seconds: 1,
+                });
+                let adapter = DiscourseGpuiHttpClient::new(
+                    client.clone(),
+                    tokio::runtime::Handle::current(),
+                    cache,
+                );
+
+                let media_futs = (0..6).map(|i| {
+                    let req = Request::builder()
+                        .method(Method::GET)
+                        .uri(format!("{base}/secure-uploads/pic_{i}.png"))
+                        .body(AsyncBody::empty())
+                        .unwrap();
+                    adapter.send(req)
+                });
+                let avatar_futs = (0..2).map(|i| {
+                    let req = Request::builder()
+                        .method(Method::GET)
+                        .uri(format!("{base}/user_avatar/127.0.0.1/u_{i}/96/{i}.png"))
+                        .body(AsyncBody::empty())
+                        .unwrap();
+                    adapter.send(req)
+                });
+                let api_futs = (0..2).map(|_| client.fetch_current_user());
+
+                let work = async {
+                    let (media_res, avatar_res, api_res) =
+                        futures::join!(join_all(media_futs), join_all(avatar_futs), join_all(api_futs));
+                    (media_res, avatar_res, api_res)
+                };
+
+                let (media_res, avatar_res, api_res) =
+                    tokio::time::timeout(Duration::from_secs(5), work)
+                        .await
+                        .expect("无 CDN 直连主站并发媒体与 API 不应发生调度许可死锁");
+
+                assert_eq!(media_res.len(), 6);
+                for res in media_res {
+                    let resp = res.unwrap();
+                    assert_eq!(resp.status(), StatusCode::OK);
+                }
+                assert_eq!(avatar_res.len(), 2);
+                for res in avatar_res {
+                    let resp = res.unwrap();
+                    assert_eq!(resp.status(), StatusCode::OK);
+                }
+                assert_eq!(api_res.len(), 2);
+                for res in api_res {
+                    assert!(res.unwrap().is_none());
+                }
+            }
+
+            srv.abort();
+        });
     }
 }
