@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  check-and-build-windows:
+    name: Windows x64 (Clippy / Test / Release Build)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Windows Rust environment
+        uses: ./.github/actions/setup-windows-rust
+
+      - name: Run workspace clippy checks
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace --no-fail-fast
+
+      - name: Build release binary
+        run: cargo build --release -p linuxdo-desktop
+
+      - name: Upload Windows release binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linuxdo-desktop-ci-windows-x64
+          path: target/release/linuxdo-desktop.exe
+          if-no-files-found: error
+          retention-days: 7

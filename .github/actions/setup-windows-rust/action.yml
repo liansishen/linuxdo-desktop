@@ -1,0 +1,76 @@
+name: "Setup Windows Rust Environment"
+description: "Configure MSVC, Rust toolchain, CMake/NASM/Ninja native build deps, and Cargo cache for Windows builds."
+
+runs:
+  using: "composite"
+  steps:
+    - name: Setup MSVC x64 developer environment
+      uses: ilammy/msvc-dev-cmd@v1
+      with:
+        arch: x64
+
+    - name: Setup Rust toolchain (from rust-toolchain.toml)
+      uses: dtolnay/rust-toolchain@master
+
+    - name: Ensure native build dependencies (CMake / NASM / Ninja / libclang)
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = "Stop"
+
+        function Add-PathEntry {
+          param([string]$Dir)
+          if (-not [string]::IsNullOrWhiteSpace($Dir) -and (Test-Path $Dir)) {
+            $env:PATH = "$Dir;$env:PATH"
+            [System.IO.File]::AppendAllText($env:GITHUB_PATH, "$Dir`n", [System.Text.UTF8Encoding]::new($false))
+          }
+        }
+
+        $vsPaths = @(
+          "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin",
+          "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja",
+          "C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin",
+          "C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja",
+          "C:\Program Files\CMake\bin",
+          "C:\Program Files\NASM"
+        )
+        foreach ($p in $vsPaths) {
+          Add-PathEntry $p
+        }
+
+        if (-not (Get-Command "nasm" -ErrorAction SilentlyContinue)) {
+          Write-Host "==> 未检测到 nasm，通过 Chocolatey 安装..."
+          choco install nasm -y --no-progress
+          if ($LASTEXITCODE -ne 0) {
+            throw "安装 nasm 失败（退出码 $LASTEXITCODE）"
+          }
+          Add-PathEntry "C:\Program Files\NASM"
+          Add-PathEntry "C:\ProgramData\chocolatey\bin"
+        }
+
+        if (-not (Get-Command "ninja" -ErrorAction SilentlyContinue)) {
+          Write-Host "==> 未检测到 ninja，通过 Chocolatey 安装..."
+          choco install ninja -y --no-progress
+          if ($LASTEXITCODE -ne 0) {
+            throw "安装 ninja 失败（退出码 $LASTEXITCODE）"
+          }
+          Add-PathEntry "C:\ProgramData\chocolatey\bin"
+        }
+
+        $llvmBin = "C:\Program Files\LLVM\bin"
+        if ([string]::IsNullOrWhiteSpace($env:LIBCLANG_PATH) -and (Test-Path (Join-Path $llvmBin "libclang.dll"))) {
+          $env:LIBCLANG_PATH = $llvmBin
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "LIBCLANG_PATH=$llvmBin`n", [System.Text.UTF8Encoding]::new($false))
+        }
+
+        Write-Host "==> 工具链版本自检:"
+        rustc --version
+        cargo --version
+        if (Get-Command "cmake" -ErrorAction SilentlyContinue) { cmake --version }
+        if (Get-Command "nasm" -ErrorAction SilentlyContinue) { nasm -v }
+        if (Get-Command "ninja" -ErrorAction SilentlyContinue) { Write-Host "ninja $(ninja --version)" }
+        Write-Host "LIBCLANG_PATH=$env:LIBCLANG_PATH"
+
+    - name: Cache Cargo dependencies and build artifacts
+      uses: Swatinem/rust-cache@v2
+      with:
+        cache-on-failure: true

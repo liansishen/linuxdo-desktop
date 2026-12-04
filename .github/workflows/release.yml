@@ -11,74 +11,111 @@ on:
         required: false
         default: ""
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: write
 
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
 jobs:
   build-windows:
+    name: Build & Package Windows Release
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: stable
-          components: clippy
+      - name: Setup Windows Rust environment
+        uses: ./.github/actions/setup-windows-rust
 
-      - name: Cache Cargo artifacts
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
+      - name: Ensure Inno Setup 6 is installed
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $candidates = @(
+            (Get-Command "ISCC.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) }
+          if (-not ($candidates | Select-Object -First 1)) {
+            Write-Host "==> 未检测到 ISCC.exe，通过 Chocolatey 安装 Inno Setup 6..."
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "安装 Inno Setup 失败（退出码 $LASTEXITCODE）"
+            }
+          } else {
+            Write-Host "==> 检测到 Inno Setup: $($candidates | Select-Object -First 1)"
+          }
 
       - name: Run workspace clippy checks
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run workspace tests
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
 
       - name: Resolve release version
         id: ver
         shell: pwsh
         run: |
-          $v = "${{ inputs.version }}"
+          $ErrorActionPreference = "Stop"
+          $v = "${{ inputs.version }}".Trim()
           if ([string]::IsNullOrWhiteSpace($v) -and "${{ github.ref_type }}" -eq "tag") {
             $v = "${{ github.ref_name }}".TrimStart('v', 'V')
           }
-          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          if ([string]::IsNullOrWhiteSpace($v)) {
+            $toml = [System.IO.File]::ReadAllText("Cargo.toml", [System.Text.UTF8Encoding]::new($false))
+            if ($toml -match '(?m)^version\s*=\s*"([^"]+)"') {
+              $v = $Matches[1]
+            } else {
+              throw "无法解析发布版本号"
+            }
+          }
+          $v = $v.TrimStart('v', 'V')
+          $isPre = if ($v -match '-') { "true" } else { "false" }
+          $utf8 = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "version=$v`n", $utf8)
+          [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "is_prerelease=$isPre`n", $utf8)
+          Write-Host "==> 解析发布版本: v$v (prerelease=$isPre)"
 
       - name: Package Windows portable zip and Inno Setup installer
         shell: pwsh
         run: |
-          $argsList = @()
-          if (-not [string]::IsNullOrWhiteSpace("${{ steps.ver.outputs.version }}")) {
-            $argsList += "-Version"
-            $argsList += "${{ steps.ver.outputs.version }}"
-          }
-          & .\scripts\package-windows.ps1 @argsList
+          & .\scripts\package-windows.ps1 -Version "${{ steps.ver.outputs.version }}"
+
+      - name: Generate Release Notes from CHANGELOG.md
+        shell: pwsh
+        run: |
+          & .\scripts\extract-release-notes.ps1 `
+            -Version "${{ steps.ver.outputs.version }}" `
+            -ChangelogPath CHANGELOG.md `
+            -ChecksumsPath dist\SHA256SUMS.txt `
+            -OutputPath dist\RELEASE_NOTES.md
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: linuxdo-desktop-windows-x64
+          name: linuxdo-desktop-v${{ steps.ver.outputs.version }}-windows-x64
           path: |
             dist/*.zip
             dist/*.exe
             dist/SHA256SUMS.txt
+            dist/RELEASE_NOTES.md
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          name: "Linux.do Desktop v${{ steps.ver.outputs.version }}"
+          body_path: dist/RELEASE_NOTES.md
+          prerelease: ${{ steps.ver.outputs.is_prerelease == 'true' }}
           files: |
             dist/*.zip
             dist/*.exe
             dist/SHA256SUMS.txt
-          generate_release_notes: true
