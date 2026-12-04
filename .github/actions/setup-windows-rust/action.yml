@@ -9,8 +9,26 @@ runs:
       with:
         arch: x64
 
+    - name: Read toolchain version from rust-toolchain.toml
+      id: rust-cfg
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = "Stop"
+        $channel = "1.100.1"
+        if (Test-Path "rust-toolchain.toml") {
+          $toml = [System.IO.File]::ReadAllText("rust-toolchain.toml", [System.Text.UTF8Encoding]::new($false))
+          if ($toml -match '(?m)^channel\s*=\s*"([^"]+)"') {
+            $channel = $Matches[1].Trim()
+          }
+        }
+        [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "channel=$channel`n", [System.Text.UTF8Encoding]::new($false))
+        Write-Host "==> 目标 Rust 工具链版本: $channel"
+
     - name: Setup Rust toolchain (from rust-toolchain.toml)
       uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: ${{ steps.rust-cfg.outputs.channel }}
+        components: clippy, rustfmt
 
     - name: Ensure native build dependencies (CMake / NASM / Ninja / libclang)
       shell: pwsh
@@ -26,6 +44,8 @@ runs:
         }
 
         $vsPaths = @(
+          "C:\Program Files\Microsoft Visual Studio\18\Enterprise\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin",
+          "C:\Program Files\Microsoft Visual Studio\18\Enterprise\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja",
           "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin",
           "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja",
           "C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin",
@@ -33,6 +53,12 @@ runs:
           "C:\Program Files\CMake\bin",
           "C:\Program Files\NASM"
         )
+        if (-not [string]::IsNullOrWhiteSpace($env:DevEnvDir)) {
+          $vsPaths = @(
+            (Join-Path $env:DevEnvDir "CommonExtensions\Microsoft\CMake\CMake\bin"),
+            (Join-Path $env:DevEnvDir "CommonExtensions\Microsoft\CMake\Ninja")
+          ) + $vsPaths
+        }
         foreach ($p in $vsPaths) {
           Add-PathEntry $p
         }
