@@ -88,24 +88,24 @@ const
   REGISTRY_COORD_WAIT_TIMEOUT_MS = 15000;
   REGISTRY_COORD_POLL_STEP_MS = 15;
   REGISTRY_COORD_MUTEX_NAME = 'Local\LinuxDo.Desktop.RegistryCoord.v1';
-  WAIT_OBJECT_0 = $00000000;
-  WAIT_ABANDONED = $00000080;
+  LD_WIN32_WAIT_OBJECT_0 = $00000000;
+  LD_WIN32_WAIT_ABANDONED = $00000080;
 
-  GENERIC_READ = $80000000;
-  GENERIC_WRITE = $40000000;
-  FILE_SHARE_READ = $00000001;
-  FILE_SHARE_WRITE = $00000002;
-  FILE_SHARE_DELETE = $00000004;
-  OPEN_ALWAYS = 4;
-  FILE_ATTRIBUTE_NORMAL = $00000080;
-  INVALID_HANDLE_VALUE = $FFFFFFFF;
+  LD_WIN32_GENERIC_READ = $80000000;
+  LD_WIN32_GENERIC_WRITE = $40000000;
+  LD_WIN32_FILE_SHARE_READ = $00000001;
+  LD_WIN32_FILE_SHARE_WRITE = $00000002;
+  LD_WIN32_FILE_SHARE_DELETE = $00000004;
+  LD_WIN32_OPEN_ALWAYS = 4;
+  LD_WIN32_FILE_ATTRIBUTE_NORMAL = $00000080;
+  LD_WIN32_INVALID_HANDLE_VALUE = $FFFFFFFF;
 
-  LOCKFILE_FAIL_IMMEDIATELY = $00000001;
-  LOCKFILE_EXCLUSIVE_LOCK = $00000002;
-  ERROR_LOCK_VIOLATION = 33;
+  LD_WIN32_LOCKFILE_FAIL_IMMEDIATELY = $00000001;
+  LD_WIN32_LOCKFILE_EXCLUSIVE_LOCK = $00000002;
+  LD_WIN32_ERROR_LOCK_VIOLATION = 33;
 
 type
-  TOverlapped = record
+  TLdWin32Overlapped = record
     Internal: THandle;
     InternalHigh: THandle;
     Offset: Cardinal;
@@ -113,7 +113,7 @@ type
     hEvent: THandle;
   end;
 
-function CreateFileW(
+function LdWin32CreateFileW(
   lpFileName: String;
   dwDesiredAccess: Cardinal;
   dwShareMode: Cardinal;
@@ -122,30 +122,30 @@ function CreateFileW(
   dwFlagsAndAttributes: Cardinal;
   hTemplateFile: THandle): THandle;
   external 'CreateFileW@kernel32.dll stdcall';
-function LockFileEx(
+function LdWin32LockFileEx(
   hFile: THandle;
   dwFlags: Cardinal;
   dwReserved: Cardinal;
   nNumberOfBytesToLockLow: Cardinal;
   nNumberOfBytesToLockHigh: Cardinal;
-  var lpOverlapped: TOverlapped): BOOL;
+  var lpOverlapped: TLdWin32Overlapped): BOOL;
   external 'LockFileEx@kernel32.dll stdcall';
-function UnlockFileEx(
+function LdWin32UnlockFileEx(
   hFile: THandle;
   dwReserved: Cardinal;
   nNumberOfBytesToUnlockLow: Cardinal;
   nNumberOfBytesToUnlockHigh: Cardinal;
-  var lpOverlapped: TOverlapped): BOOL;
+  var lpOverlapped: TLdWin32Overlapped): BOOL;
   external 'UnlockFileEx@kernel32.dll stdcall';
-function CloseHandle(hObject: THandle): BOOL;
+function LdWin32CloseHandle(hObject: THandle): BOOL;
   external 'CloseHandle@kernel32.dll stdcall';
-function GetTickCount(): Cardinal;
+function LdWin32GetTickCount(): Cardinal;
   external 'GetTickCount@kernel32.dll stdcall';
-function CreateMutexW(lpMutexAttributes: THandle; bInitialOwner: BOOL; lpName: String): THandle;
+function LdWin32CreateMutexW(lpMutexAttributes: THandle; bInitialOwner: BOOL; lpName: String): THandle;
   external 'CreateMutexW@kernel32.dll stdcall';
-function WaitForSingleObject(hHandle: THandle; dwMilliseconds: Cardinal): Cardinal;
+function LdWin32WaitForSingleObject(hHandle: THandle; dwMilliseconds: Cardinal): Cardinal;
   external 'WaitForSingleObject@kernel32.dll stdcall';
-function ReleaseMutex(hMutex: THandle): BOOL;
+function LdWin32ReleaseMutex(hMutex: THandle): BOOL;
   external 'ReleaseMutex@kernel32.dll stdcall';
 
 type
@@ -169,7 +169,7 @@ var
   RegistryCoordLockHeld: Boolean;
   RegistryCoordMutexHandle: THandle;
 
-procedure InitZeroOverlapped(var Ov: TOverlapped);
+procedure InitZeroOverlapped(var Ov: TLdWin32Overlapped);
 begin
   Ov.Internal := 0;
   Ov.InternalHigh := 0;
@@ -197,7 +197,7 @@ var
   NowTick: Cardinal;
   ElapsedMs: Cardinal;
   LastErr: Longint;
-  Overlapped: TOverlapped;
+  Overlapped: TLdWin32Overlapped;
 begin
   Result := False;
   OutHandle := 0;
@@ -209,28 +209,28 @@ begin
   if (Length(LockDir) = 0) or (not ForceDirectories(LockDir)) then
     Exit;
 
-  OutHandle := CreateFileW(
+  OutHandle := LdWin32CreateFileW(
     LockPath,
-    GENERIC_READ or GENERIC_WRITE,
-    FILE_SHARE_READ or FILE_SHARE_WRITE or FILE_SHARE_DELETE,
+    LD_WIN32_GENERIC_READ or LD_WIN32_GENERIC_WRITE,
+    LD_WIN32_FILE_SHARE_READ or LD_WIN32_FILE_SHARE_WRITE or LD_WIN32_FILE_SHARE_DELETE,
     0,
-    OPEN_ALWAYS,
-    FILE_ATTRIBUTE_NORMAL,
+    LD_WIN32_OPEN_ALWAYS,
+    LD_WIN32_FILE_ATTRIBUTE_NORMAL,
     0
   );
-  if (OutHandle = 0) or (OutHandle = INVALID_HANDLE_VALUE) then
+  if (OutHandle = 0) or (OutHandle = LD_WIN32_INVALID_HANDLE_VALUE) then
   begin
     OutHandle := 0;
     Exit;
   end;
 
-  StartTick := GetTickCount();
+  StartTick := LdWin32GetTickCount();
   while True do
   begin
     InitZeroOverlapped(Overlapped);
-    if LockFileEx(
+    if LdWin32LockFileEx(
       OutHandle,
-      LOCKFILE_EXCLUSIVE_LOCK or LOCKFILE_FAIL_IMMEDIATELY,
+      LD_WIN32_LOCKFILE_EXCLUSIVE_LOCK or LD_WIN32_LOCKFILE_FAIL_IMMEDIATELY,
       0,
       1,
       0,
@@ -242,14 +242,14 @@ begin
     end;
 
     LastErr := DLLGetLastError();
-    if LastErr <> ERROR_LOCK_VIOLATION then
+    if LastErr <> LD_WIN32_ERROR_LOCK_VIOLATION then
     begin
-      CloseHandle(OutHandle);
+      LdWin32CloseHandle(OutHandle);
       OutHandle := 0;
       Exit;
     end;
 
-    NowTick := GetTickCount();
+    NowTick := LdWin32GetTickCount();
     if NowTick >= StartTick then
       ElapsedMs := NowTick - StartTick
     else
@@ -257,7 +257,7 @@ begin
 
     if ElapsedMs >= REGISTRY_COORD_WAIT_TIMEOUT_MS then
     begin
-      CloseHandle(OutHandle);
+      LdWin32CloseHandle(OutHandle);
       OutHandle := 0;
       Exit;
     end;
@@ -268,16 +268,16 @@ end;
 
 procedure ReleaseRegistryCoordLock(const LockHandle: THandle; const Held: Boolean);
 var
-  Overlapped: TOverlapped;
+  Overlapped: TLdWin32Overlapped;
 begin
-  if (LockHandle <> 0) and (LockHandle <> INVALID_HANDLE_VALUE) then
+  if (LockHandle <> 0) and (LockHandle <> LD_WIN32_INVALID_HANDLE_VALUE) then
   begin
     if Held then
     begin
       InitZeroOverlapped(Overlapped);
-      UnlockFileEx(LockHandle, 0, 1, 0, Overlapped);
+      LdWin32UnlockFileEx(LockHandle, 0, 1, 0, Overlapped);
     end;
-    CloseHandle(LockHandle);
+    LdWin32CloseHandle(LockHandle);
   end;
 end;
 
@@ -292,23 +292,23 @@ begin
     Exit;
   end;
   Result := False;
-  StartTick := GetTickCount();
+  StartTick := LdWin32GetTickCount();
   if not AcquireRegistryCoordLock(RegistryCoordLockHandle) then
     Exit;
-  RegistryCoordMutexHandle := CreateMutexW(0, False, REGISTRY_COORD_MUTEX_NAME);
+  RegistryCoordMutexHandle := LdWin32CreateMutexW(0, False, REGISTRY_COORD_MUTEX_NAME);
   if RegistryCoordMutexHandle <> 0 then
   begin
-    Elapsed := GetTickCount() - StartTick;
+    Elapsed := LdWin32GetTickCount() - StartTick;
     if Elapsed >= REGISTRY_COORD_WAIT_TIMEOUT_MS then
       Elapsed := REGISTRY_COORD_WAIT_TIMEOUT_MS;
-    WaitResult := WaitForSingleObject(RegistryCoordMutexHandle, REGISTRY_COORD_WAIT_TIMEOUT_MS - Elapsed);
-    if (WaitResult = WAIT_OBJECT_0) or (WaitResult = WAIT_ABANDONED) then
+    WaitResult := LdWin32WaitForSingleObject(RegistryCoordMutexHandle, REGISTRY_COORD_WAIT_TIMEOUT_MS - Elapsed);
+    if (WaitResult = LD_WIN32_WAIT_OBJECT_0) or (WaitResult = LD_WIN32_WAIT_ABANDONED) then
     begin
       RegistryCoordLockHeld := True;
       Result := True;
       Exit;
     end;
-    CloseHandle(RegistryCoordMutexHandle);
+    LdWin32CloseHandle(RegistryCoordMutexHandle);
     RegistryCoordMutexHandle := 0;
   end;
   ReleaseRegistryCoordLock(RegistryCoordLockHandle, True);
@@ -319,8 +319,8 @@ procedure ReleaseGlobalRegistryCoordLock();
 begin
   if RegistryCoordMutexHandle <> 0 then
   begin
-    ReleaseMutex(RegistryCoordMutexHandle);
-    CloseHandle(RegistryCoordMutexHandle);
+    LdWin32ReleaseMutex(RegistryCoordMutexHandle);
+    LdWin32CloseHandle(RegistryCoordMutexHandle);
     RegistryCoordMutexHandle := 0;
   end;
   if RegistryCoordLockHeld then
