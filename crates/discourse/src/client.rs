@@ -36,10 +36,9 @@ use crate::{
         CurrentUser, FollowingFeedPage, GlobalSearchResult, GroupDirectoryPage, HashtagCandidate,
         MentionGroupCandidate, MentionUserCandidate, MessageBusEvent, MyChatChannels,
         NotificationListData, PostBoost, PostPoll, PostRevisionDetail, PreloadedHomeSnapshot,
-        PreloadedLoginState, PreloadedSiteConfig, ReactionToggleResult, SiteInfo, TopPeriod,
-        TopicDetailData,
-        TopicFeedFilter, TopicListPage, TopicPost, TrustLevelProgress, UploadResult,
-        UserActionItem, UserBadgeItem, UserCardInfo, UserProfile, UserSummaryStats,
+        PreloadedLoginState, PreloadedSiteConfig, ReactionToggleResult, SiteInfo, TagSearchResult,
+        TopPeriod, TopicDetailData, TopicFeedFilter, TopicListPage, TopicPost, TrustLevelProgress,
+        UploadResult, UserActionItem, UserBadgeItem, UserCardInfo, UserProfile, UserSummaryStats,
         parse_browse_chat_channels_json, parse_chat_messages_json, parse_chat_search_json,
         parse_connect_trust_level_html, parse_create_chat_thread_json, parse_create_post_response,
         parse_current_session_json, parse_following_feed_json, parse_global_search_json,
@@ -49,10 +48,10 @@ use crate::{
         parse_post_replies_json, parse_post_revision_json, parse_post_stream_json,
         parse_preloaded_home_html, parse_preloaded_site_config_html, parse_reaction_toggle_json,
         parse_readonly_post_json, parse_readonly_topic_stream_json, parse_single_post_json,
-        parse_site_info_json, parse_topic_detail_json, parse_topic_list_json,
-        parse_upload_result_json, parse_user_actions_json, parse_user_badges_json,
-        parse_user_bookmarks_json, parse_user_card_json, parse_user_profile_json,
-        parse_user_summary_json,
+        parse_site_info_json, parse_tag_search_json, parse_topic_detail_json,
+        parse_topic_list_json, parse_upload_result_json, parse_user_actions_json,
+        parse_user_badges_json, parse_user_bookmarks_json, parse_user_card_json,
+        parse_user_profile_json, parse_user_summary_json,
     },
     cf::is_cf_challenge,
     cookie_store::{
@@ -5019,6 +5018,40 @@ impl DiscourseClient {
             .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
             .await?;
         parse_hashtags_search_json(&text).map_err(|e| DiscourseError::Parse(e.to_string()))
+    }
+
+    /// 发帖/筛选标签检索（`GET /tags/filter/search.json`），支持按分类、已选标签与输入模式过滤。
+    pub async fn search_tags(
+        &self,
+        query: &str,
+        category_id: Option<u32>,
+        selected_tags: &[String],
+        limit: u32,
+        filter_for_input: bool,
+    ) -> Result<TagSearchResult, DiscourseError> {
+        let mut url = Url::parse(&format!("{}/tags/filter/search.json", self.base_url()))
+            .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("q", query.trim());
+            pairs.append_pair("limit", &limit.clamp(1, 30).to_string());
+            if filter_for_input {
+                pairs.append_pair("filterForInput", "true");
+            }
+            if let Some(cid) = category_id.filter(|&id| id > 0) {
+                pairs.append_pair("categoryId", &cid.to_string());
+            }
+            for tag in selected_tags {
+                let clean = tag.trim();
+                if !clean.is_empty() {
+                    pairs.append_pair("selected_tags[]", clean);
+                }
+            }
+        }
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
+            .await?;
+        parse_tag_search_json(&text).map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
     /// 上传编辑器图片或附件字节流：优先走 `/uploads.json?client_id=...`，必要时自动回退 S3 直传。

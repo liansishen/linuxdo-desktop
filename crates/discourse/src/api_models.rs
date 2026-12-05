@@ -42,6 +42,22 @@ where
     Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_else(default_cat_color))
 }
 
+fn deserialize_null_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(true))
+}
+
+fn deserialize_null_required_tag_min<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<u32>::deserialize(deserializer)?
+        .unwrap_or_else(default_required_tag_group_min_count)
+        .max(1))
+}
+
 fn deserialize_null_polls_votes<'de, D>(
     deserializer: D,
 ) -> Result<HashMap<String, Vec<String>>, D::Error>
@@ -183,6 +199,36 @@ pub struct CurrentUser {
     pub gamification_score: Option<i64>,
 }
 
+/// 必选标签组要求（来自 `/site.json` 分类定义或 `/tags/filter/search.json` 上下文）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequiredTagGroup {
+    pub name: String,
+    #[serde(default = "default_required_tag_group_min_count")]
+    pub min_count: u32,
+}
+
+fn default_required_tag_group_min_count() -> u32 {
+    1
+}
+
+/// 标签筛选候选条目（来自 `/tags/filter/search.json`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagSearchItem {
+    pub name: String,
+    pub text: String,
+    #[serde(default)]
+    pub count: u32,
+}
+
+/// 标签筛选接口返回结果（包含候选列表与必选标签组上下文）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TagSearchResult {
+    #[serde(default)]
+    pub results: Vec<TagSearchItem>,
+    #[serde(default)]
+    pub required_tag_group: Option<RequiredTagGroup>,
+}
+
 /// 站点分类信息（来自 `/site.json`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SiteCategory {
@@ -210,7 +256,19 @@ pub struct SiteCategory {
     #[serde(default)]
     pub icon: Option<String>,
     #[serde(default)]
+    pub topic_template: Option<String>,
+    #[serde(default)]
     pub minimum_required_tags: u32,
+    #[serde(default)]
+    pub required_tag_groups: Vec<RequiredTagGroup>,
+    #[serde(default)]
+    pub allowed_tags: Vec<String>,
+    #[serde(default)]
+    pub allowed_tag_groups: Vec<String>,
+    #[serde(default = "default_allow_global_tags")]
+    pub allow_global_tags: bool,
+    #[serde(default)]
+    pub permission: Option<u32>,
     #[serde(default)]
     pub min_post_length: Option<u32>,
     #[serde(default)]
@@ -219,8 +277,23 @@ pub struct SiteCategory {
     pub custom_fields: serde_json::Value,
 }
 
+impl SiteCategory {
+    /// 判断当前用户在发帖时是否可选中此板块；若全站分类均未下发 `permission`，兼容放行。
+    pub fn can_create_topic(&self, any_category_has_permission: bool) -> bool {
+        if any_category_has_permission {
+            self.permission.is_some_and(|p| p <= 1)
+        } else {
+            true
+        }
+    }
+}
+
 fn default_cat_color() -> String {
     "8C827A".to_string()
+}
+
+fn default_allow_global_tags() -> bool {
+    true
 }
 
 /// 站点基础元数据。
@@ -346,6 +419,10 @@ pub struct PostBoost {
     pub can_delete: bool,
 }
 
+fn default_max_tags_per_topic() -> u32 {
+    5
+}
+
 /// 站点字数与附件上传限制（解析自页面预加载 `siteSettings`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SitePostLimits {
@@ -356,6 +433,8 @@ pub struct SitePostLimits {
     pub max_topic_title_length: u32,
     pub min_personal_message_title_length: u32,
     pub max_post_length: u32,
+    #[serde(default = "default_max_tags_per_topic")]
+    pub max_tags_per_topic: u32,
     pub max_attachment_size_kb: u32,
     pub max_image_size_kb: u32,
     #[serde(default)]
@@ -374,6 +453,7 @@ impl Default for SitePostLimits {
             max_topic_title_length: 255,
             min_personal_message_title_length: 2,
             max_post_length: 32000,
+            max_tags_per_topic: default_max_tags_per_topic(),
             max_attachment_size_kb: 4096,
             max_image_size_kb: 4096,
             authorized_extensions: Vec::new(),
@@ -1108,6 +1188,17 @@ struct RawUploadedLogo {
 }
 
 #[derive(Debug, Deserialize)]
+struct RawRequiredTagGroup {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    name: String,
+    #[serde(
+        default = "default_required_tag_group_min_count",
+        deserialize_with = "deserialize_null_required_tag_min"
+    )]
+    min_count: u32,
+}
+
+#[derive(Debug, Deserialize)]
 struct RawSiteCategory {
     id: u32,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -1134,8 +1225,20 @@ struct RawSiteCategory {
     uploaded_logo: Option<RawUploadedLogo>,
     #[serde(default)]
     icon: Option<String>,
+    #[serde(default)]
+    topic_template: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     minimum_required_tags: u32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    required_tag_groups: Vec<RawRequiredTagGroup>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    allowed_tags: Vec<RawTag>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    allowed_tag_groups: Vec<String>,
+    #[serde(default = "default_allow_global_tags", deserialize_with = "deserialize_null_true")]
+    allow_global_tags: bool,
+    #[serde(default)]
+    permission: Option<u32>,
     #[serde(default)]
     min_post_length: Option<serde_json::Value>,
     #[serde(default)]
@@ -1585,6 +1688,31 @@ pub fn parse_site_info_json(json: &str, base_url: &str) -> Result<SiteInfo, serd
                 &c.custom_fields,
                 &["warden_min_first_post_length", "min_first_post_length"],
             );
+            let topic_template = c.topic_template.filter(|s| !s.trim().is_empty());
+            let required_tag_groups = c
+                .required_tag_groups
+                .into_iter()
+                .filter_map(|g| {
+                    let name = g.name.trim().to_string();
+                    (!name.is_empty()).then_some(RequiredTagGroup {
+                        name,
+                        min_count: g.min_count.max(1),
+                    })
+                })
+                .collect();
+            let allowed_tags = c
+                .allowed_tags
+                .into_iter()
+                .map(RawTag::into_name)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let allowed_tag_groups = c
+                .allowed_tag_groups
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
             SiteCategory {
                 id: c.id,
                 name: c.name,
@@ -1599,7 +1727,13 @@ pub fn parse_site_info_json(json: &str, base_url: &str) -> Result<SiteInfo, serd
                 read_restricted: c.read_restricted,
                 uploaded_logo_url,
                 icon: clean_optional_str(c.icon),
+                topic_template,
                 minimum_required_tags: c.minimum_required_tags,
+                required_tag_groups,
+                allowed_tags,
+                allowed_tag_groups,
+                allow_global_tags: c.allow_global_tags,
+                permission: c.permission,
                 min_post_length,
                 min_first_post_length,
                 custom_fields: c.custom_fields,
@@ -3677,6 +3811,12 @@ fn parse_preloaded_config_from_root(
             limits.max_post_length = v;
         }
         if let Some(v) = settings
+            .get("max_tags_per_topic")
+            .and_then(parse_positive_u32)
+        {
+            limits.max_tags_per_topic = v;
+        }
+        if let Some(v) = settings
             .get("max_attachment_size_kb")
             .and_then(parse_positive_u32)
         {
@@ -4058,6 +4198,64 @@ pub fn parse_hashtags_search_json(json: &str) -> Result<Vec<HashtagCandidate>, s
             }
         })
         .collect())
+}
+
+/// 解析 `/tags/filter/search.json` 发帖/筛选标签搜索响应。
+pub fn parse_tag_search_json(json: &str) -> Result<TagSearchResult, serde_json::Error> {
+    #[derive(Debug, Deserialize)]
+    struct RawTagItem {
+        #[serde(default)]
+        id: Option<serde_json::Value>,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        name: String,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        count: u32,
+    }
+    #[derive(Debug, Deserialize)]
+    struct RawTagSearchEnvelope {
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        results: Vec<RawTagItem>,
+        #[serde(default)]
+        required_tag_group: Option<RawRequiredTagGroup>,
+    }
+
+    let env: RawTagSearchEnvelope = serde_json::from_str(json)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut results = Vec::with_capacity(env.results.len());
+    for item in env.results {
+        let mut name = item.name.trim().to_string();
+        if name.is_empty()
+            && let Some(serde_json::Value::String(id_str)) = item.id
+        {
+            name = id_str.trim().to_string();
+        }
+        if name.is_empty() || !seen.insert(name.to_ascii_lowercase()) {
+            continue;
+        }
+        let text = item
+            .text
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| name.clone());
+        results.push(TagSearchItem {
+            name,
+            text,
+            count: item.count,
+        });
+    }
+    let required_tag_group = env.required_tag_group.and_then(|g| {
+        let name = g.name.trim().to_string();
+        (!name.is_empty()).then_some(RequiredTagGroup {
+            name,
+            min_count: g.min_count.max(1),
+        })
+    });
+    Ok(TagSearchResult {
+        results,
+        required_tag_group,
+    })
 }
 
 /// 解析 `/follow/posts/{username}.json` 关注动态信息流响应。
@@ -5532,7 +5730,7 @@ mod tests {
 
     #[test]
     fn parses_site_json_with_mixed_top_tags_icons_and_logos() {
-        let json = r#"{
+        let json = r####"{
             "can_tag_topics": true,
             "categories": [
                 {
@@ -5543,6 +5741,13 @@ mod tests {
                     "topic_count": 500,
                     "position": 1,
                     "icon": "fa-solid fa-code",
+                    "topic_template": "### 问题描述\n请填写详细内容",
+                    "minimum_required_tags": 1,
+                    "required_tag_groups": [{"name": "优先级", "min_count": 1}],
+                    "allowed_tags": ["rust", {"id": 2, "name": "bug"}],
+                    "allowed_tag_groups": ["技术标签"],
+                    "allow_global_tags": false,
+                    "permission": 1,
                     "uploaded_logo": {"url": "/uploads/default/original/1X/dev.png"}
                 },
                 {
@@ -5553,17 +5758,36 @@ mod tests {
                     "topic_count": 800,
                     "position": 3,
                     "icon": "   ",
+                    "permission": 2,
                     "uploaded_logo": {"url": "https://cdn.ldstatic.com/logo.png"}
                 }
             ],
             "top_tags": ["rust", {"id": 2, "name": "gpui"}]
-        }"#;
+        }"####;
 
         let site = parse_site_info_json(json, "https://linux.do").unwrap();
         assert!(site.can_tag_topics);
         assert_eq!(site.categories.len(), 2);
         assert_eq!(site.categories[0].name, "开发调优");
         assert_eq!(site.categories[0].icon.as_deref(), Some("fa-solid fa-code"));
+        assert_eq!(
+            site.categories[0].topic_template.as_deref(),
+            Some("### 问题描述\n请填写详细内容")
+        );
+        assert_eq!(site.categories[0].minimum_required_tags, 1);
+        assert_eq!(
+            site.categories[0].required_tag_groups,
+            vec![RequiredTagGroup {
+                name: "优先级".into(),
+                min_count: 1
+            }]
+        );
+        assert_eq!(site.categories[0].allowed_tags, vec!["rust", "bug"]);
+        assert_eq!(site.categories[0].allowed_tag_groups, vec!["技术标签"]);
+        assert!(!site.categories[0].allow_global_tags);
+        assert!(site.categories[0].can_create_topic(true));
+        assert!(!site.categories[1].can_create_topic(true));
+        assert!(site.categories[1].can_create_topic(false));
         assert_eq!(
             site.categories[0].uploaded_logo_url.as_deref(),
             Some("https://linux.do/uploads/default/original/1X/dev.png")
@@ -6114,7 +6338,13 @@ mod tests {
             read_restricted: false,
             uploaded_logo_url: None,
             icon: None,
+            topic_template: None,
             minimum_required_tags: 0,
+            required_tag_groups: Vec::new(),
+            allowed_tags: Vec::new(),
+            allowed_tag_groups: Vec::new(),
+            allow_global_tags: true,
+            permission: None,
             min_post_length: Some(50),
             min_first_post_length: Some(80),
             custom_fields: serde_json::json!({
@@ -6401,6 +6631,36 @@ mod tests {
         assert_eq!(hashtags.len(), 2);
         assert_eq!(hashtags[0].color.as_deref(), Some("#0088CC"));
         assert_eq!(hashtags[1].kind, "tag");
+
+        let tag_search = parse_tag_search_json(
+            r#"{
+                "results": [
+                    {"id": "rust", "name": "rust", "text": "", "count": 42},
+                    {"id": "RUST", "name": "RUST", "text": "RUST", "count": 99},
+                    {"id": "gpui", "count": 8},
+                    {"id": "  ", "name": " "}
+                ],
+                "required_tag_group": {"name": "交流分类", "min_count": 2}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(tag_search.results.len(), 2);
+        assert_eq!(tag_search.results[0].name, "rust");
+        assert_eq!(tag_search.results[0].text, "rust");
+        assert_eq!(tag_search.results[0].count, 42);
+        assert_eq!(tag_search.results[1].name, "gpui");
+        assert_eq!(tag_search.results[1].count, 8);
+        assert_eq!(
+            tag_search.required_tag_group,
+            Some(RequiredTagGroup {
+                name: "交流分类".into(),
+                min_count: 2
+            })
+        );
+
+        let tag_search_empty = parse_tag_search_json(r#"{"results": []}"#).unwrap();
+        assert!(tag_search_empty.results.is_empty());
+        assert_eq!(tag_search_empty.required_tag_group, None);
 
         let follow = parse_following_feed_json(
             r#"{
@@ -6703,8 +6963,9 @@ mod tests {
             Some("https://linux.do/u/96.png")
         );
 
-        let preloaded_html = r#"<html><head><meta name="csrf-token" content="csrf-abc"><meta name="shared_session_key" content="mb-key"><meta id="data-discourse-setup" data-cdn="https://cdn.ldstatic.com/" data-s3-cdn="https://cdn3.ldstatic.com/" data-s3-base-url="//linuxdo-uploads.s3.linux.do"></head><body><script id="data-preloaded" type="application/json">{"siteSettings":"{\"min_post_length\":5,\"long_polling_base_url\":\"https://ping.ldstatic.com/\"}","currentUser":"{\"id\":1,\"username\":\"alice\",\"avatar_template\":\"/user_avatar/linux.do/alice/{size}/1.png\",\"trust_level\":3,\"gamification_score\":987,\"premium_min_post_length\":3}","site":"{\"categories\":[{\"id\":4,\"name\":\"开发调优\",\"slug\":\"develop\",\"color\":\"0088CC\",\"topic_count\":10,\"position\":1}],\"top_tags\":[\"rust\"],\"can_tag_topics\":true}","topic_list":"{\"topics\":[{\"id\":101,\"title\":\"测试预载话题\",\"slug\":\"test-topic\",\"category_id\":4,\"posts_count\":2,\"posters\":[{\"user_id\":1}]}],\"more_topics_url\":\"/latest?page=1\"}","users":[{"id":1,"username":"alice","name":"Alice","avatar_template":"/user_avatar/linux.do/alice/{size}/1.png"}]}</script></body></html>"#;
+        let preloaded_html = r#"<html><head><meta name="csrf-token" content="csrf-abc"><meta name="shared_session_key" content="mb-key"><meta id="data-discourse-setup" data-cdn="https://cdn.ldstatic.com/" data-s3-cdn="https://cdn3.ldstatic.com/" data-s3-base-url="//linuxdo-uploads.s3.linux.do"></head><body><script id="data-preloaded" type="application/json">{"siteSettings":"{\"min_post_length\":5,\"max_tags_per_topic\":7,\"long_polling_base_url\":\"https://ping.ldstatic.com/\"}","currentUser":"{\"id\":1,\"username\":\"alice\",\"avatar_template\":\"/user_avatar/linux.do/alice/{size}/1.png\",\"trust_level\":3,\"gamification_score\":987,\"premium_min_post_length\":3}","site":"{\"categories\":[{\"id\":4,\"name\":\"开发调优\",\"slug\":\"develop\",\"color\":\"0088CC\",\"topic_count\":10,\"position\":1}],\"top_tags\":[\"rust\"],\"can_tag_topics\":true}","topic_list":"{\"topics\":[{\"id\":101,\"title\":\"测试预载话题\",\"slug\":\"test-topic\",\"category_id\":4,\"posts_count\":2,\"posters\":[{\"user_id\":1}]}],\"more_topics_url\":\"/latest?page=1\"}","users":[{"id":1,"username":"alice","name":"Alice","avatar_template":"/user_avatar/linux.do/alice/{size}/1.png"}]}</script></body></html>"#;
         let cfg = parse_preloaded_site_config_html(preloaded_html).unwrap();
+        assert_eq!(cfg.limits.max_tags_per_topic, 7);
         assert_eq!(cfg.current_user_gamification_score, Some(987));
         assert_eq!(cfg.user_premium_min_post_length, Some(3));
         assert_eq!(cfg.cdn_url.as_deref(), Some("https://cdn.ldstatic.com"));

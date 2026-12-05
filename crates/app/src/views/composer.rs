@@ -9,17 +9,22 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         h_flex,
         input::{Input, Textarea},
+        scroll::ScrollableElement as _,
         text::TextView,
         v_flex,
     },
     div, prelude::FluentBuilder as _, px, rgba,
 };
+use linuxdo_discourse::SiteCategory;
 
-use super::components::{render_round_avatar, style_rich_text_view};
+use super::components::{render_category_icon, render_round_avatar, style_rich_text_view};
 use crate::{
     composer_autocomplete::AutocompleteKind,
     theme::{ClaudePalette, resolve_category_color},
-    workspace::{ComposerMode, WorkspaceView},
+    workspace::{
+        ComposerMode, ComposerState, WorkspaceView, filter_creatable_composer_categories,
+        validate_new_topic_tags,
+    },
 };
 
 impl WorkspaceView {
@@ -454,7 +459,6 @@ impl WorkspaceView {
         let has_in_flight_submit = self.has_in_flight_submit_for_composer();
         let account_switching = self.account_switch_in_flight;
         let emoji_picker_open = state.emoji_picker_open;
-        let selected_cat = state.selected_category_id;
         let auto_draft_enabled = self.app_settings.composer_auto_save_draft;
         let weak_view = cx.weak_entity();
         let weak_paste = cx.weak_entity();
@@ -578,75 +582,9 @@ impl WorkspaceView {
                             ),
                     ),
             )
-            // 2. NewTopic 专属：标题、板块挑选、标签输入
+            // 2. NewTopic 专属：标题、可搜索父子板块选择器、内联关键字标签选择器
             .when(is_new_topic, |col| {
-                let quick_cats: Vec<_> = self
-                    .ordered_categories
-                    .iter()
-                    .filter(|oc| !oc.is_child)
-                    .take(10)
-                    .map(|oc| oc.category.clone())
-                    .collect();
-                col.child(
-                    v_flex()
-                        .flex_shrink_0()
-                        .px_4()
-                        .py_2()
-                        .gap_1p5()
-                        .border_b_1()
-                        .border_color(palette.border.opacity(0.6))
-                        .child(Input::new(&self.composer_title_input))
-                        .child(
-                            h_flex()
-                                .gap_1()
-                                .flex_wrap()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(palette.text_muted)
-                                        .child("板块："),
-                                )
-                                .children(quick_cats.into_iter().map(|cat| {
-                                    let cid = cat.id;
-                                    let active = selected_cat == Some(cid);
-                                    let dot_col = resolve_category_color(&cat.color, palette.dark);
-                                    h_flex()
-                                        .id(("composer-cat", cid as usize))
-                                        .px_2()
-                                        .py(px(2.))
-                                        .rounded(px(6.))
-                                        .cursor_pointer()
-                                        .items_center()
-                                        .gap_1()
-                                        .bg(if active {
-                                            palette.accent_soft
-                                        } else {
-                                            palette.background
-                                        })
-                                        .border_1()
-                                        .border_color(if active {
-                                            palette.accent
-                                        } else {
-                                            palette.border
-                                        })
-                                        .text_size(px(12.))
-                                        .text_color(if active {
-                                            palette.accent
-                                        } else {
-                                            palette.text_secondary
-                                        })
-                                        .on_click(cx.listener(move |view, _, _, cx| {
-                                            view.select_composer_category(cid, cx);
-                                        }))
-                                        .child(
-                                            div().w(px(7.)).h(px(7.)).rounded_full().bg(dot_col),
-                                        )
-                                        .child(cat.name)
-                                })),
-                        )
-                        .child(Input::new(&self.composer_tags_input).small()),
-                )
+                col.child(self.render_new_topic_metadata_section(state, palette, cx))
             })
             // 3. Markdown 快捷工具栏（对齐 CFluxDo 工具布局）
             .when(!state.preview_mode, |col| {
@@ -1240,6 +1178,701 @@ impl WorkspaceView {
                             ),
                     ),
             )
+            .into_any_element()
+    }
+
+    fn render_new_topic_metadata_section(
+        &self,
+        state: &ComposerState,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selected_cat_ref = state
+            .selected_category_id
+            .and_then(|cid| self.category_map.get(&cid));
+        let parent_cat_ref = selected_cat_ref
+            .and_then(|cat| cat.parent_category_id)
+            .and_then(|pid| self.category_map.get(&pid));
+
+        v_flex()
+            .flex_shrink_0()
+            .px_4()
+            .py_2()
+            .gap_1p5()
+            .border_b_1()
+            .border_color(palette.border.opacity(0.6))
+            .child(Input::new(&self.composer_title_input))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(12.))
+                            .text_color(palette.text_muted)
+                            .child("板块："),
+                    )
+                    .child(
+                        h_flex()
+                            .id("composer-cat-picker-trigger")
+                            .h(px(30.))
+                            .px_2p5()
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .flex_1()
+                            .min_w(px(220.))
+                            .max_w(px(460.))
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .bg(palette.background)
+                            .border_1()
+                            .border_color(if state.category_picker_open {
+                                palette.accent
+                            } else {
+                                palette.border
+                            })
+                            .hover(|s| s.border_color(palette.accent.opacity(0.75)))
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.toggle_composer_category_picker(window, cx);
+                            }))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .when_some(selected_cat_ref, |row, cat| {
+                                        let cat_col =
+                                            resolve_category_color(&cat.color, palette.dark);
+                                        row.child(render_category_icon(cat, cat_col, px(13.)))
+                                            .when_some(parent_cat_ref, |r, parent| {
+                                                r.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_size(px(12.))
+                                                        .text_color(palette.text_muted)
+                                                        .child(format!("{} /", parent.name)),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(12.5))
+                                                    .font_medium()
+                                                    .text_color(palette.text_primary)
+                                                    .child(cat.name.clone()),
+                                            )
+                                    })
+                                    .when(selected_cat_ref.is_none(), |row| {
+                                        row.child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .text_color(palette.text_muted)
+                                                .child("请选择发布板块"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                Icon::new(if state.category_picker_open {
+                                    IconName::ChevronUp
+                                } else {
+                                    IconName::ChevronDown
+                                })
+                                .size(px(13.))
+                                .text_color(palette.text_muted),
+                            ),
+                    )
+                    .when(state.applied_topic_template.is_some(), |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .px_2()
+                                .py(px(3.))
+                                .rounded(px(6.))
+                                .bg(palette.accent_soft)
+                                .border_1()
+                                .border_color(palette.accent.opacity(0.35))
+                                .text_size(px(11.))
+                                .text_color(palette.accent)
+                                .child("已套用板块模板"),
+                        )
+                    }),
+            )
+            .when(state.category_picker_open, |col| {
+                col.child(self.render_composer_category_picker_panel(state, palette, cx))
+            })
+            .child(self.render_composer_tag_section(state, selected_cat_ref, palette, cx))
+            .when(self.can_tag_topics && state.tag_picker_open, |col| {
+                col.child(self.render_composer_tag_picker_panel(state, palette, cx))
+            })
+            .into_any_element()
+    }
+
+    fn render_composer_category_picker_panel(
+        &self,
+        state: &ComposerState,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let cat_query = self.composer_category_search_input.read(cx).value().to_string();
+        let searching = !cat_query.trim().is_empty();
+        let filtered_cats = filter_creatable_composer_categories(
+            &self.ordered_categories,
+            &self.category_map,
+            &cat_query,
+        );
+
+        v_flex()
+            .w_full()
+            .rounded(px(8.))
+            .bg(palette.surface1)
+            .border_1()
+            .border_color(palette.border)
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1p5()
+                    .border_b_1()
+                    .border_color(palette.border.opacity(0.6))
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.composer_category_search_input)
+                                .small()
+                                .prefix(Icon::new(IconName::Search).small())
+                                .cleanable(true),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.))
+                            .text_color(palette.text_muted)
+                            .child("↑↓ 选择 · Enter 确认"),
+                    )
+                    .child(
+                        Button::new("composer-cat-picker-close-btn")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .tooltip("收起板块列表（Esc）")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.close_composer_pickers(cx);
+                            })),
+                    ),
+            )
+            .child(if filtered_cats.is_empty() {
+                div()
+                    .px_3()
+                    .py_3()
+                    .text_size(px(12.))
+                    .text_color(palette.text_muted)
+                    .child("未找到匹配的可用发帖板块")
+                    .into_any_element()
+            } else {
+                div()
+                    .relative()
+                    .h(px(192.))
+                    .w_full()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("composer-cat-picker-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.composer_category_scroll_handle)
+                            .child(
+                                v_flex()
+                                    .p_1()
+                                    .gap_0p5()
+                                    .children(filtered_cats.into_iter().enumerate().map(
+                                        |(idx, oc)| {
+                                            let cid = oc.category.id;
+                                            let active = state.selected_category_id == Some(cid);
+                                            let highlighted =
+                                                idx == state.category_picker_selected_index;
+                                            let cat_col = resolve_category_color(
+                                                &oc.category.color,
+                                                palette.dark,
+                                            );
+                                            let parent_name = if searching && oc.is_child {
+                                                oc.category
+                                                    .parent_category_id
+                                                    .and_then(|pid| self.category_map.get(&pid))
+                                                    .map(|p| p.name.clone())
+                                            } else {
+                                                None
+                                            };
+                                            let has_template = oc
+                                                .category
+                                                .topic_template
+                                                .as_deref()
+                                                .is_some_and(|t| !t.trim().is_empty());
+                                            let needs_tag =
+                                                !oc.category.required_tag_groups.is_empty()
+                                                    || oc.category.minimum_required_tags > 0;
+
+                                            h_flex()
+                                                .id(("composer-cat-opt", cid as usize))
+                                                .w_full()
+                                                .py_1()
+                                                .pr_2p5()
+                                                .when(oc.is_child, |row| row.pl_6())
+                                                .when(!oc.is_child, |row| row.pl_2p5())
+                                                .rounded(px(6.))
+                                                .cursor_pointer()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .when(highlighted, |row| row.bg(palette.surface2))
+                                                .when(!highlighted && active, |row| {
+                                                    row.bg(palette.accent_soft.opacity(0.65))
+                                                })
+                                                .hover(|s| s.bg(palette.surface2))
+                                                .on_click(cx.listener(move |view, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    view.select_composer_category(cid, window, cx);
+                                                }))
+                                                .child(
+                                                    h_flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .min_w_0()
+                                                        .flex_1()
+                                                        .child(render_category_icon(
+                                                            &oc.category,
+                                                            cat_col,
+                                                            px(13.),
+                                                        ))
+                                                        .when_some(parent_name, |row, pname| {
+                                                            row.child(
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .text_size(px(11.5))
+                                                                    .text_color(palette.text_muted)
+                                                                    .child(format!("{pname} /")),
+                                                            )
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .truncate()
+                                                                .text_size(px(12.5))
+                                                                .when(active || highlighted, |d| {
+                                                                    d.font_medium()
+                                                                })
+                                                                .text_color(if active {
+                                                                    palette.accent
+                                                                } else {
+                                                                    palette.text_primary
+                                                                })
+                                                                .child(oc.category.name.clone()),
+                                                        ),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .flex_shrink_0()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .when(has_template, |row| {
+                                                            row.child(
+                                                                div()
+                                                                    .px_1p5()
+                                                                    .py(px(1.))
+                                                                    .rounded(px(4.))
+                                                                    .bg(palette.background)
+                                                                    .text_size(px(10.5))
+                                                                    .text_color(palette.text_muted)
+                                                                    .child("模板"),
+                                                            )
+                                                        })
+                                                        .when(needs_tag, |row| {
+                                                            row.child(
+                                                                div()
+                                                                    .px_1p5()
+                                                                    .py(px(1.))
+                                                                    .rounded(px(4.))
+                                                                    .bg(palette.background)
+                                                                    .text_size(px(10.5))
+                                                                    .text_color(palette.warning)
+                                                                    .child("需标签"),
+                                                            )
+                                                        })
+                                                        .when(active, |row| {
+                                                            row.child(
+                                                                Icon::new(IconName::Check)
+                                                                    .size(px(13.))
+                                                                    .text_color(palette.accent),
+                                                            )
+                                                        }),
+                                                )
+                                        },
+                                    )),
+                            ),
+                    )
+                    .vertical_scrollbar(&self.composer_category_scroll_handle)
+                    .into_any_element()
+            })
+            .into_any_element()
+    }
+
+    fn render_composer_tag_section(
+        &self,
+        state: &ComposerState,
+        selected_cat_ref: Option<&SiteCategory>,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if !self.can_tag_topics {
+            return h_flex()
+                .w_full()
+                .items_center()
+                .gap_1p5()
+                .px_2p5()
+                .py_1()
+                .rounded(px(8.))
+                .bg(palette.surface1)
+                .border_1()
+                .border_color(palette.border.opacity(0.7))
+                .child(
+                    Icon::new(LucideIcon::Tag)
+                        .size(px(12.5))
+                        .text_color(palette.text_muted),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(palette.text_muted)
+                        .child("标签：当前站点或账号权限不支持添加话题标签"),
+                )
+                .into_any_element();
+        }
+
+        let max_tags = self.site_post_limits.max_tags_per_topic.max(1) as usize;
+        let selected_count = state.selected_tags.len();
+        let reached_limit = selected_count >= max_tags;
+        let picker_open = state.tag_picker_open;
+        let tag_validation_err = validate_new_topic_tags(
+            self.can_tag_topics,
+            selected_cat_ref,
+            &state.selected_tags,
+            state.required_tag_group.as_ref(),
+        )
+        .err();
+
+        v_flex()
+            .w_full()
+            .gap_1()
+            .child(
+                h_flex()
+                    .id("composer-tag-input-box")
+                    .w_full()
+                    .min_h(px(32.))
+                    .px_2()
+                    .py_1()
+                    .gap_1p5()
+                    .items_center()
+                    .rounded(px(8.))
+                    .bg(palette.background)
+                    .border_1()
+                    .border_color(if picker_open {
+                        palette.accent
+                    } else {
+                        palette.border
+                    })
+                    .cursor_text()
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.open_composer_tag_picker(window, cx);
+                    }))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Icon::new(LucideIcon::Tag)
+                                    .size(px(13.))
+                                    .text_color(palette.text_muted),
+                            )
+                            .children(state.selected_tags.iter().enumerate().map(|(idx, tag)| {
+                                let tag_for_remove = tag.clone();
+                                h_flex()
+                                    .id(("composer-selected-tag", idx))
+                                    .items_center()
+                                    .gap_1()
+                                    .px_2()
+                                    .py(px(2.))
+                                    .rounded(px(6.))
+                                    .bg(palette.accent_soft)
+                                    .border_1()
+                                    .border_color(palette.accent.opacity(0.45))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_medium()
+                                            .text_color(palette.accent)
+                                            .child(tag.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("composer-remove-tag", idx))
+                                            .cursor_pointer()
+                                            .rounded(px(4.))
+                                            .p(px(2.))
+                                            .hover(|s| s.bg(palette.accent.opacity(0.18)))
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                cx.stop_propagation();
+                                                view.remove_composer_tag(&tag_for_remove, cx);
+                                            }))
+                                            .child(
+                                                Icon::new(IconName::Close)
+                                                    .size(px(10.))
+                                                    .text_color(palette.accent),
+                                            ),
+                                    )
+                            }))
+                            .when(!reached_limit, |row| {
+                                row.child(
+                                    div().flex_1().min_w(px(130.)).child(
+                                        Input::new(&self.composer_tags_input)
+                                            .appearance(false)
+                                            .bordered(false)
+                                            .focus_bordered(false)
+                                            .small(),
+                                    ),
+                                )
+                            })
+                            .when(reached_limit, |row| {
+                                row.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(palette.text_muted)
+                                        .child(format!("已达最多 {max_tags} 个标签上限")),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(palette.text_muted)
+                                    .child(format!("{selected_count}/{max_tags}")),
+                            )
+                            .child(
+                                div()
+                                    .id("composer-tag-picker-toggle-btn")
+                                    .p(px(3.))
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(palette.surface2))
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        cx.stop_propagation();
+                                        if picker_open {
+                                            view.close_composer_pickers(cx);
+                                        } else {
+                                            view.open_composer_tag_picker(window, cx);
+                                        }
+                                    }))
+                                    .child(
+                                        Icon::new(if picker_open {
+                                            IconName::ChevronUp
+                                        } else {
+                                            IconName::ChevronDown
+                                        })
+                                        .size(px(13.))
+                                        .text_color(palette.text_muted),
+                                    ),
+                            ),
+                    ),
+            )
+            .when_some(tag_validation_err, |col, err_msg| {
+                col.child(
+                    div()
+                        .px_1()
+                        .text_size(px(11.5))
+                        .text_color(palette.warning)
+                        .child(err_msg),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_composer_tag_picker_panel(
+        &self,
+        state: &ComposerState,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let header_hint = if state.tag_picker_loading {
+            "正在检索可选标签...".to_string()
+        } else if let Some(ref req) = state.required_tag_group {
+            format!(
+                "需从必选标签组「{}」至少选择 {} 个标签",
+                req.name, req.min_count
+            )
+        } else {
+            format!(
+                "匹配标签（{}）· 点击或 ↑↓ Enter 选择",
+                state.tag_picker_results.len()
+            )
+        };
+
+        v_flex()
+            .w_full()
+            .rounded(px(8.))
+            .bg(palette.surface1)
+            .border_1()
+            .border_color(palette.border)
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2p5()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(palette.border.opacity(0.6))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(if state.required_tag_group.is_some() {
+                                palette.warning
+                            } else {
+                                palette.text_muted
+                            })
+                            .child(header_hint),
+                    )
+                    .child(
+                        Button::new("composer-tag-picker-close-btn")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .tooltip("收起标签列表（Esc）")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.close_composer_pickers(cx);
+                            })),
+                    ),
+            )
+            .child(if state.tag_picker_results.is_empty() {
+                div()
+                    .px_3()
+                    .py_3()
+                    .text_size(px(12.))
+                    .text_color(palette.text_muted)
+                    .child(if state.tag_picker_loading {
+                        "正在加载可选标签..."
+                    } else {
+                        "未找到匹配的可用标签（可修改关键字或切换板块）"
+                    })
+                    .into_any_element()
+            } else {
+                div()
+                    .relative()
+                    .h(px(168.))
+                    .w_full()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("composer-tag-picker-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.composer_tag_scroll_handle)
+                            .child(
+                                v_flex()
+                                    .p_1()
+                                    .gap_0p5()
+                                    .children(state.tag_picker_results.iter().enumerate().map(
+                                        |(idx, item)| {
+                                            let tag_name = item.name.clone();
+                                            let highlighted =
+                                                idx == state.tag_picker_selected_index;
+                                            let show_sub_text = !item.text.trim().is_empty()
+                                                && item.text != item.name;
+
+                                            h_flex()
+                                                .id(("composer-tag-opt", idx))
+                                                .w_full()
+                                                .px_2p5()
+                                                .py_1()
+                                                .rounded(px(6.))
+                                                .cursor_pointer()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .when(highlighted, |row| row.bg(palette.surface2))
+                                                .hover(|s| s.bg(palette.surface2))
+                                                .on_click(cx.listener(move |view, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    view.add_composer_tag(
+                                                        tag_name.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(
+                                                    h_flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .min_w_0()
+                                                        .flex_1()
+                                                        .child(
+                                                            Icon::new(LucideIcon::Tag)
+                                                                .size(px(12.))
+                                                                .text_color(if highlighted {
+                                                                    palette.accent
+                                                                } else {
+                                                                    palette.text_muted
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .truncate()
+                                                                .text_size(px(12.5))
+                                                                .when(highlighted, |d| {
+                                                                    d.font_medium()
+                                                                })
+                                                                .text_color(palette.text_primary)
+                                                                .child(item.name.clone()),
+                                                        )
+                                                        .when(show_sub_text, |row| {
+                                                            row.child(
+                                                                div()
+                                                                    .truncate()
+                                                                    .text_size(px(11.5))
+                                                                    .text_color(palette.text_muted)
+                                                                    .child(item.text.clone()),
+                                                            )
+                                                        }),
+                                                )
+                                                .when(item.count > 0, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_size(px(11.))
+                                                            .text_color(palette.text_muted)
+                                                            .child(format!("{} 篇", item.count)),
+                                                    )
+                                                })
+                                        },
+                                    )),
+                            ),
+                    )
+                    .vertical_scrollbar(&self.composer_tag_scroll_handle)
+                    .into_any_element()
+            })
             .into_any_element()
     }
 }

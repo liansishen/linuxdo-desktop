@@ -96,14 +96,15 @@ use linuxdo_discourse::{
     PostPoll, PostReaction, PostRevisionDetail, PreloadedHomeSnapshot, PreloadedLoginState,
     PreloadedSiteConfig, PreloadedTopicTrackingState, RateLimitConfig, ReadonlyPostSnapshot,
     ReadonlyTopicStreamSnapshot,
-    RecoveryPersistSettlement, RequestPriority, SearchPostHit, SearchUserHit, SessionHandoffBundle,
-    SiteCategory, SiteInfo, SitePostLimits, TopPeriod, TopicDetailData, TopicFeedFilter,
-    TopicListItem, TopicListPage, TopicPost, TrustLevelProgress, UserActionItem, UserBadgeItem,
-    UserCardInfo, UserProfile, UserSummaryStats, build_fallback_trust_level_progress,
-    parse_ldc_balance_f64, parse_message_bus_cursor_established_payload,
-    parse_notification_alert_payload, parse_notification_channel_last_notification,
-    parse_notification_channel_recent_read_states, parse_post_boost_value, resolve_avatar_url,
-    resolve_composer_min_length, resolve_topic_title_limits, spawn_message_bus_with_handle,
+    RecoveryPersistSettlement, RequestPriority, RequiredTagGroup, SearchPostHit, SearchUserHit,
+    SessionHandoffBundle, SiteCategory, SiteInfo, SitePostLimits, TagSearchItem, TopPeriod,
+    TopicDetailData, TopicFeedFilter, TopicListItem, TopicListPage, TopicPost, TrustLevelProgress,
+    UserActionItem, UserBadgeItem, UserCardInfo, UserProfile, UserSummaryStats,
+    build_fallback_trust_level_progress, parse_ldc_balance_f64,
+    parse_message_bus_cursor_established_payload, parse_notification_alert_payload,
+    parse_notification_channel_last_notification, parse_notification_channel_recent_read_states,
+    parse_post_boost_value, resolve_avatar_url, resolve_composer_min_length,
+    resolve_topic_title_limits, spawn_message_bus_with_handle,
     NetworkTransportConfig,
 };
 use linuxdo_doh_gateway::{
@@ -631,6 +632,16 @@ pub(crate) struct ComposerState {
     pub draft_conflict: bool,
     pub draft_status: Option<String>,
     pub selected_category_id: Option<u32>,
+    pub selected_tags: Vec<String>,
+    pub applied_topic_template: Option<String>,
+    pub category_picker_open: bool,
+    pub category_picker_selected_index: usize,
+    pub tag_picker_open: bool,
+    pub tag_picker_loading: bool,
+    pub tag_picker_results: Vec<TagSearchItem>,
+    pub tag_picker_selected_index: usize,
+    pub tag_picker_req_gen: u64,
+    pub required_tag_group: Option<RequiredTagGroup>,
     pub uploading_count: usize,
     pub emoji_picker_open: bool,
     pub autocomplete: Option<ComposerAutocompleteState>,
@@ -10553,6 +10564,140 @@ pub(crate) struct OrderedCategory {
     pub is_child: bool,
 }
 
+/// 过滤并搜索用户在发帖时有权选择的所有板块（含父子级板块）。
+pub(crate) fn filter_creatable_composer_categories<'a>(
+    ordered: &'a [OrderedCategory],
+    category_map: &HashMap<u32, SiteCategory>,
+    query: &str,
+) -> Vec<&'a OrderedCategory> {
+    let any_has_perm = ordered.iter().any(|oc| oc.category.permission.is_some());
+    let q = query.trim().to_ascii_lowercase();
+    ordered
+        .iter()
+        .filter(|oc| oc.category.can_create_topic(any_has_perm))
+        .filter(|oc| {
+            if q.is_empty() {
+                return true;
+            }
+            if oc.category.name.to_ascii_lowercase().contains(&q)
+                || oc.category.slug.to_ascii_lowercase().contains(&q)
+                || oc
+                    .category
+                    .description_text
+                    .as_deref()
+                    .is_some_and(|d| d.to_ascii_lowercase().contains(&q))
+            {
+                return true;
+            }
+            oc.category
+                .parent_category_id
+                .and_then(|pid| category_map.get(&pid))
+                .is_some_and(|p| p.name.to_ascii_lowercase().contains(&q))
+        })
+        .collect()
+}
+
+/// 仅当正文仍为空或仍等于上一个自动套用的板块模板（未被用户修改）时允许替换为新模板。
+pub(crate) fn should_replace_body_with_template(
+    current_body: &str,
+    applied_template: Option<&str>,
+) -> bool {
+    let cur_trimmed = current_body.trim();
+    if cur_trimmed.is_empty() {
+        return true;
+    }
+    applied_template
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .is_some_and(|prev| cur_trimmed == prev)
+}
+
+/// 当在线 `/tags/filter/search.json` 请求失败或受限流保护时，回退本地分类白名单与全局热门标签筛选。
+pub(crate) fn filter_local_fallback_tags(
+    category: Option<&SiteCategory>,
+    top_tags: &[String],
+    selected_tags: &[String],
+    query: &str,
+    limit: usize,
+) -> Vec<TagSearchItem> {
+    let q = query.trim().to_ascii_lowercase();
+    let selected_lower: HashSet<String> = selected_tags
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+    let mut seen = HashSet::new();
+    let mut candidates = Vec::new();
+    if let Some(cat) = category {
+        for tag in &cat.allowed_tags {
+            let clean = tag.trim();
+            if !clean.is_empty() && seen.insert(clean.to_ascii_lowercase()) {
+                candidates.push(clean.to_string());
+            }
+        }
+    }
+    let include_global = category.is_none_or(|cat| {
+        (cat.allowed_tags.is_empty() && cat.allowed_tag_groups.is_empty()) || cat.allow_global_tags
+    });
+    if include_global {
+        for tag in top_tags {
+            let clean = tag.trim();
+            if !clean.is_empty() && seen.insert(clean.to_ascii_lowercase()) {
+                candidates.push(clean.to_string());
+            }
+        }
+    }
+    candidates
+        .into_iter()
+        .filter(|name| {
+            let lower = name.to_ascii_lowercase();
+            !selected_lower.contains(&lower) && (q.is_empty() || lower.contains(&q))
+        })
+        .take(limit)
+        .map(|name| TagSearchItem {
+            text: name.clone(),
+            name,
+            count: 0,
+        })
+        .collect()
+}
+
+/// 校验新建话题在当前站点及所选板块下的必选标签组与最少标签数量要求。
+pub(crate) fn validate_new_topic_tags(
+    can_tag_topics: bool,
+    category: Option<&SiteCategory>,
+    selected_tags: &[String],
+    required_tag_group: Option<&RequiredTagGroup>,
+) -> Result<(), String> {
+    if !can_tag_topics {
+        return Ok(());
+    }
+    if let Some(req) = required_tag_group {
+        return Err(format!(
+            "请从必选标签组「{}」中至少选择 {} 个标签",
+            req.name, req.min_count
+        ));
+    }
+    if let Some(cat) = category {
+        if !cat.required_tag_groups.is_empty() && selected_tags.is_empty() {
+            let first = &cat.required_tag_groups[0];
+            return Err(format!(
+                "请从必选标签组「{}」中至少选择 {} 个标签",
+                first.name, first.min_count
+            ));
+        }
+        let min_req = cat.minimum_required_tags as usize;
+        if min_req > 0 && selected_tags.len() < min_req {
+            return Err(format!(
+                "板块「{}」至少需要 {} 个标签（已选 {} 个）",
+                cat.name,
+                min_req,
+                selected_tags.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// 将异步网络任务投递到共享 Tokio 运行时，并通过 runtime 无关的 oneshot 回传 GPUI。
 pub(crate) fn spawn_tokio<T, F>(
     tokio_rt: &TokioHandle,
@@ -11095,6 +11240,7 @@ pub struct WorkspaceView {
     pub(crate) category_map: HashMap<u32, SiteCategory>,
     pub(crate) top_level_quick_categories: Vec<SiteCategory>,
     pub(crate) top_tags: Vec<String>,
+    pub(crate) can_tag_topics: bool,
     pub(crate) selected_category_id: Option<u32>,
     pub(crate) selected_tag: Option<String>,
     pub(crate) search_input: Entity<InputState>,
@@ -11143,7 +11289,10 @@ pub struct WorkspaceView {
     pub(crate) search_author_input: Entity<InputState>,
     pub(crate) search_tag_input: Entity<InputState>,
     pub(crate) composer_title_input: Entity<InputState>,
+    pub(crate) composer_category_search_input: Entity<InputState>,
+    pub(crate) composer_category_scroll_handle: ScrollHandle,
     pub(crate) composer_tags_input: Entity<InputState>,
+    pub(crate) composer_tag_scroll_handle: ScrollHandle,
     pub(crate) composer_body_input: Entity<TextareaState>,
     pub(crate) composer_body_slot_height: Rc<Cell<Option<f32>>>,
     composer_draft_gen: u64,
@@ -11360,8 +11509,11 @@ impl WorkspaceView {
         let composer_title_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("请输入话题标题（不少于 4 个字）...")
         });
+        let composer_category_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("搜索板块或子板块名称...")
+        });
         let composer_tags_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("可选标签（多个请用英文逗号分隔，如: rust, gpui）")
+            InputState::new(window, cx).placeholder("输入关键词筛选或选择标签...")
         });
         let composer_body_input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -11552,7 +11704,16 @@ impl WorkspaceView {
                 Self::on_global_search_input_event,
             ),
             cx.subscribe_in(&composer_title_input, window, Self::on_composer_input_event),
-            cx.subscribe_in(&composer_tags_input, window, Self::on_composer_input_event),
+            cx.subscribe_in(
+                &composer_category_search_input,
+                window,
+                Self::on_composer_category_search_input_event,
+            ),
+            cx.subscribe_in(
+                &composer_tags_input,
+                window,
+                Self::on_composer_tag_search_input_event,
+            ),
             cx.subscribe_in(
                 &composer_body_input,
                 window,
@@ -11819,6 +11980,7 @@ impl WorkspaceView {
             category_map: HashMap::new(),
             top_level_quick_categories: Vec::new(),
             top_tags: Vec::new(),
+            can_tag_topics: true,
             selected_category_id: None,
             selected_tag: None,
             search_input,
@@ -11865,7 +12027,10 @@ impl WorkspaceView {
             search_author_input,
             search_tag_input,
             composer_title_input,
+            composer_category_search_input,
+            composer_category_scroll_handle: ScrollHandle::new(),
             composer_tags_input,
+            composer_tag_scroll_handle: ScrollHandle::new(),
             composer_body_input,
             composer_body_slot_height: Rc::new(Cell::new(None)),
             composer_draft_gen: 0,
@@ -14382,6 +14547,131 @@ impl WorkspaceView {
             }
         }
 
+        if self.active_tab == Some(WorkspaceTabKind::NewTopic)
+            && !self.composer_minimized
+            && self
+                .composer
+                .as_ref()
+                .is_some_and(|c| matches!(c.mode, ComposerMode::NewTopic) && !c.preview_mode)
+        {
+            let no_mods = !event.keystroke.modifiers.control
+                && !event.keystroke.modifiers.platform
+                && !event.keystroke.modifiers.alt;
+            let is_cat_open = self
+                .composer
+                .as_ref()
+                .is_some_and(|c| c.category_picker_open);
+            if is_cat_open {
+                let query = self
+                    .composer_category_search_input
+                    .read(cx)
+                    .value()
+                    .to_string();
+                let filtered_ids: Vec<u32> = filter_creatable_composer_categories(
+                    &self.ordered_categories,
+                    &self.category_map,
+                    &query,
+                )
+                .into_iter()
+                .map(|oc| oc.category.id)
+                .collect();
+                if !filtered_ids.is_empty() {
+                    match key.as_str() {
+                        "down" | "arrowdown" => {
+                            if let Some(comp) = self.composer.as_mut() {
+                                comp.category_picker_selected_index =
+                                    (comp.category_picker_selected_index + 1) % filtered_ids.len();
+                            }
+                            cx.notify();
+                            return true;
+                        }
+                        "up" | "arrowup" => {
+                            if let Some(comp) = self.composer.as_mut() {
+                                comp.category_picker_selected_index =
+                                    (comp.category_picker_selected_index + filtered_ids.len() - 1)
+                                        % filtered_ids.len();
+                            }
+                            cx.notify();
+                            return true;
+                        }
+                        "enter" | "return" if no_mods => {
+                            let idx = self
+                                .composer
+                                .as_ref()
+                                .map(|c| c.category_picker_selected_index)
+                                .unwrap_or(0);
+                            if let Some(&cid) = filtered_ids.get(idx).or_else(|| filtered_ids.first())
+                            {
+                                self.select_composer_category(cid, window, cx);
+                                return true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            let is_tag_open = self.composer.as_ref().is_some_and(|c| c.tag_picker_open);
+            if is_tag_open {
+                let tag_len = self
+                    .composer
+                    .as_ref()
+                    .map(|c| c.tag_picker_results.len())
+                    .unwrap_or(0);
+                if tag_len > 0 {
+                    match key.as_str() {
+                        "down" | "arrowdown" => {
+                            if let Some(comp) = self.composer.as_mut() {
+                                comp.tag_picker_selected_index =
+                                    (comp.tag_picker_selected_index + 1) % tag_len;
+                            }
+                            cx.notify();
+                            return true;
+                        }
+                        "up" | "arrowup" => {
+                            if let Some(comp) = self.composer.as_mut() {
+                                comp.tag_picker_selected_index =
+                                    (comp.tag_picker_selected_index + tag_len - 1) % tag_len;
+                            }
+                            cx.notify();
+                            return true;
+                        }
+                        "enter" | "return" | "tab" if no_mods => {
+                            let picked = self.composer.as_ref().and_then(|c| {
+                                c.tag_picker_results
+                                    .get(c.tag_picker_selected_index)
+                                    .or_else(|| c.tag_picker_results.first())
+                                    .map(|t| t.name.clone())
+                            });
+                            if let Some(tag_name) = picked {
+                                self.add_composer_tag(tag_name, window, cx);
+                                return true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            if key == "backspace"
+                && no_mods
+                && !event.keystroke.modifiers.shift
+                && self
+                    .composer_tags_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                && self.composer_tags_input.read(cx).value().is_empty()
+                && let Some(last_tag) = self
+                    .composer
+                    .as_ref()
+                    .and_then(|c| c.selected_tags.last().cloned())
+            {
+                self.remove_composer_tag(&last_tag, cx);
+                return true;
+            }
+        }
+
         if event.keystroke.modifiers.alt
             && (key == "left" || key == "arrowleft")
             && self.navigate_back(cx)
@@ -14580,7 +14870,10 @@ impl WorkspaceView {
         if active_composer_focused
             && let Some(comp) = self.composer.as_mut()
             && !self.composer_minimized
-            && (comp.autocomplete.take().is_some() || std::mem::take(&mut comp.emoji_picker_open))
+            && (comp.autocomplete.take().is_some()
+                || std::mem::take(&mut comp.category_picker_open)
+                || std::mem::take(&mut comp.tag_picker_open)
+                || std::mem::take(&mut comp.emoji_picker_open))
         {
             cx.notify();
             return true;
@@ -22719,19 +23012,40 @@ impl WorkspaceView {
         if !self.switch_workspace_tab_inner(WorkspaceTabKind::NewTopic, None, cx) {
             return;
         }
+        let any_cat_has_perm = self
+            .ordered_categories
+            .iter()
+            .any(|oc| oc.category.permission.is_some());
         let default_cat = self
             .selected_category_id
-            .or_else(|| self.ordered_categories.first().map(|c| c.category.id));
+            .filter(|cid| {
+                self.category_map
+                    .get(cid)
+                    .is_some_and(|c| c.can_create_topic(any_cat_has_perm))
+            })
+            .or_else(|| {
+                self.ordered_categories
+                    .iter()
+                    .find(|oc| oc.category.can_create_topic(any_cat_has_perm))
+                    .map(|oc| oc.category.id)
+            });
+        let initial_template = default_cat
+            .and_then(|cid| self.category_map.get(&cid))
+            .and_then(|c| c.topic_template.clone())
+            .filter(|s| !s.trim().is_empty());
+        let initial_body = initial_template.clone().unwrap_or_default();
         self.composer_minimized = false;
         self.composer_body_slot_height.set(None);
         self.reset_composer_draft_tracking();
         let instance_id = self.next_composer_instance_id();
         self.composer_title_input
             .update(cx, |s, cx| s.set_value("", window, cx));
+        self.composer_category_search_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
         self.composer_tags_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.composer_body_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
+            .update(cx, |s, cx| s.set_value(initial_body, window, cx));
         let active_uid = self.current_user.as_ref().map(|u| u.id);
         let dkey_tuple = (self.active_site, active_uid, "new_topic".to_string());
         let ledger_entry = self.latest_cloud_draft_by_key.get(&dkey_tuple);
@@ -22765,11 +23079,24 @@ impl WorkspaceView {
                     .to_string()
             }),
             selected_category_id: default_cat,
+            selected_tags: Vec::new(),
+            applied_topic_template: initial_template,
+            category_picker_open: false,
+            category_picker_selected_index: 0,
+            tag_picker_open: false,
+            tag_picker_loading: false,
+            tag_picker_results: Vec::new(),
+            tag_picker_selected_index: 0,
+            tag_picker_req_gen: 0,
+            required_tag_group: None,
             uploading_count: 0,
             emoji_picker_open: false,
             autocomplete: None,
             autocomplete_req_gen: 0,
         });
+        if self.can_tag_topics {
+            self.fetch_composer_tag_candidates(false, cx);
+        }
         let handle = self.composer_title_input.read(cx).focus_handle(cx);
         handle.focus(window, cx);
         cx.notify();
@@ -22839,6 +23166,16 @@ impl WorkspaceView {
                     .to_string()
             }),
             selected_category_id: None,
+            selected_tags: Vec::new(),
+            applied_topic_template: None,
+            category_picker_open: false,
+            category_picker_selected_index: 0,
+            tag_picker_open: false,
+            tag_picker_loading: false,
+            tag_picker_results: Vec::new(),
+            tag_picker_selected_index: 0,
+            tag_picker_req_gen: 0,
+            required_tag_group: None,
             uploading_count: 0,
             emoji_picker_open: false,
             autocomplete: None,
@@ -22924,6 +23261,16 @@ impl WorkspaceView {
                 "正在拉取该楼层 Markdown 源码...".to_string()
             }),
             selected_category_id: None,
+            selected_tags: Vec::new(),
+            applied_topic_template: None,
+            category_picker_open: false,
+            category_picker_selected_index: 0,
+            tag_picker_open: false,
+            tag_picker_loading: false,
+            tag_picker_results: Vec::new(),
+            tag_picker_selected_index: 0,
+            tag_picker_req_gen: 0,
+            required_tag_group: None,
             uploading_count: 0,
             emoji_picker_open: false,
             autocomplete: None,
@@ -23155,14 +23502,352 @@ impl WorkspaceView {
         }
     }
 
-    pub(crate) fn select_composer_category(&mut self, category_id: u32, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_composer_category_picker(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(comp) = self.composer.as_mut() else {
+            return;
+        };
+        if !matches!(comp.mode, ComposerMode::NewTopic) {
+            return;
+        }
+        let next_open = !comp.category_picker_open;
+        comp.category_picker_open = next_open;
+        comp.category_picker_selected_index = 0;
+        if next_open {
+            comp.tag_picker_open = false;
+            comp.emoji_picker_open = false;
+            self.composer_category_search_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            let handle = self
+                .composer_category_search_input
+                .read(cx)
+                .focus_handle(cx);
+            handle.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_composer_pickers(&mut self, cx: &mut Context<Self>) {
         if let Some(comp) = self.composer.as_mut()
-            && comp.selected_category_id != Some(category_id)
+            && (comp.category_picker_open || comp.tag_picker_open)
         {
-            comp.selected_category_id = Some(category_id);
-            comp.content_version = comp.content_version.wrapping_add(1).max(1);
+            comp.category_picker_open = false;
+            comp.tag_picker_open = false;
             cx.notify();
         }
+    }
+
+    pub(crate) fn select_composer_category(
+        &mut self,
+        category_id: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(prev_cat) = self.composer.as_ref().map(|c| c.selected_category_id) else {
+            return;
+        };
+        let already_selected = prev_cat == Some(category_id);
+        let current_body = self.composer_body_input.read(cx).value().to_string();
+        let new_cat_info = self.category_map.get(&category_id).cloned();
+
+        let (removed_tags_count, template_action): (usize, Option<Option<String>>) = {
+            let Some(comp) = self.composer.as_mut() else {
+                return;
+            };
+            comp.selected_category_id = Some(category_id);
+            comp.category_picker_open = false;
+            comp.category_picker_selected_index = 0;
+            if already_selected {
+                self.composer_category_search_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                cx.notify();
+                return;
+            }
+            comp.required_tag_group = None;
+
+            let tpl_action = if should_replace_body_with_template(
+                &current_body,
+                comp.applied_topic_template.as_deref(),
+            ) {
+                let next_tpl = new_cat_info
+                    .as_ref()
+                    .and_then(|c| c.topic_template.clone())
+                    .filter(|s| !s.trim().is_empty());
+                comp.applied_topic_template = next_tpl.clone();
+                Some(next_tpl)
+            } else {
+                None
+            };
+
+            let removed = if let Some(ref cat) = new_cat_info
+                && !cat.allow_global_tags
+                && cat.allowed_tag_groups.is_empty()
+                && !cat.allowed_tags.is_empty()
+                && !comp.selected_tags.is_empty()
+            {
+                let before = comp.selected_tags.len();
+                let allowed_lower: HashSet<String> = cat
+                    .allowed_tags
+                    .iter()
+                    .map(|t| t.trim().to_ascii_lowercase())
+                    .collect();
+                comp.selected_tags
+                    .retain(|t| allowed_lower.contains(&t.trim().to_ascii_lowercase()));
+                before.saturating_sub(comp.selected_tags.len())
+            } else {
+                0
+            };
+
+            (removed, tpl_action)
+        };
+
+        self.composer_category_search_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        if let Some(next_tpl_opt) = template_action {
+            let body_val = next_tpl_opt.unwrap_or_default();
+            self.composer_body_input
+                .update(cx, |s, cx| s.set_value(body_val, window, cx));
+        }
+        if removed_tags_count > 0 {
+            self.show_notice(
+                format!("切换板块后已自动移除 {removed_tags_count} 个不适用于新板块的标签"),
+                cx,
+            );
+        }
+        self.bump_composer_content_version();
+        self.handle_composer_text_changed(cx);
+        if self.can_tag_topics {
+            self.fetch_composer_tag_candidates(false, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_composer_tag_picker(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_tag_topics {
+            return;
+        }
+        let Some(comp) = self.composer.as_mut() else {
+            return;
+        };
+        if !matches!(comp.mode, ComposerMode::NewTopic) {
+            return;
+        }
+        comp.tag_picker_open = true;
+        comp.tag_picker_selected_index = 0;
+        comp.category_picker_open = false;
+        comp.emoji_picker_open = false;
+        let handle = self.composer_tags_input.read(cx).focus_handle(cx);
+        handle.focus(window, cx);
+        self.fetch_composer_tag_candidates(false, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn add_composer_tag(
+        &mut self,
+        tag_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clean = tag_name.trim().to_string();
+        if clean.is_empty() || !self.can_tag_topics {
+            return;
+        }
+        let max_tags = self.site_post_limits.max_tags_per_topic.max(1) as usize;
+        let Some(comp) = self.composer.as_mut() else {
+            return;
+        };
+        if !matches!(comp.mode, ComposerMode::NewTopic) {
+            return;
+        }
+        if comp
+            .selected_tags
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(&clean))
+        {
+            self.composer_tags_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            cx.notify();
+            return;
+        }
+        if comp.selected_tags.len() >= max_tags {
+            comp.tag_picker_open = false;
+            self.show_notice(format!("每篇话题最多只能选择 {max_tags} 个标签"), cx);
+            return;
+        }
+        comp.selected_tags.push(clean);
+        comp.tag_picker_selected_index = 0;
+        let reached_limit = comp.selected_tags.len() >= max_tags;
+        comp.tag_picker_open = !reached_limit;
+        self.composer_tags_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.bump_composer_content_version();
+        self.handle_composer_text_changed(cx);
+        if !reached_limit {
+            let handle = self.composer_tags_input.read(cx).focus_handle(cx);
+            handle.focus(window, cx);
+        }
+        self.fetch_composer_tag_candidates(false, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn remove_composer_tag(&mut self, tag_name: &str, cx: &mut Context<Self>) {
+        let Some(comp) = self.composer.as_mut() else {
+            return;
+        };
+        if !matches!(comp.mode, ComposerMode::NewTopic) {
+            return;
+        }
+        let before = comp.selected_tags.len();
+        comp.selected_tags
+            .retain(|t| !t.eq_ignore_ascii_case(tag_name));
+        if comp.selected_tags.len() == before {
+            return;
+        }
+        comp.tag_picker_selected_index = 0;
+        self.bump_composer_content_version();
+        self.handle_composer_text_changed(cx);
+        if self.can_tag_topics {
+            self.fetch_composer_tag_candidates(false, cx);
+        }
+        cx.notify();
+    }
+
+    fn fetch_composer_tag_candidates(&mut self, debounce: bool, cx: &mut Context<Self>) {
+        if !self.can_tag_topics {
+            return;
+        }
+        let query = self.composer_tags_input.read(cx).value().trim().to_string();
+        let (req_gen, category_id, selected_tags) = {
+            let Some(comp) = self.composer.as_mut() else {
+                return;
+            };
+            if !matches!(comp.mode, ComposerMode::NewTopic) {
+                return;
+            }
+            comp.tag_picker_req_gen = comp.tag_picker_req_gen.wrapping_add(1).max(1);
+            let req_gen = comp.tag_picker_req_gen;
+            if self.client.is_cf_or_rate_limited() {
+                comp.tag_picker_loading = false;
+                let cat = comp
+                    .selected_category_id
+                    .and_then(|cid| self.category_map.get(&cid));
+                comp.tag_picker_results = filter_local_fallback_tags(
+                    cat,
+                    &self.top_tags,
+                    &comp.selected_tags,
+                    &query,
+                    15,
+                );
+                if comp.tag_picker_selected_index >= comp.tag_picker_results.len() {
+                    comp.tag_picker_selected_index = 0;
+                }
+                cx.notify();
+                return;
+            }
+            comp.tag_picker_loading = true;
+            (req_gen, comp.selected_category_id, comp.selected_tags.clone())
+        };
+        cx.notify();
+
+        let expected_site = self.active_site;
+        let expected_switch_gen = self.site_switch_gen;
+        let expected_identity = self.current_identity_key();
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+
+        cx.spawn(async move |this, cx| {
+            if debounce {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let still_valid = this
+                    .update(cx, |view, _| {
+                        view.active_site == expected_site
+                            && view.site_switch_gen == expected_switch_gen
+                            && !view.account_switch_in_flight
+                            && view.current_identity_key() == expected_identity
+                            && view.composer.as_ref().is_some_and(|c| {
+                                matches!(c.mode, ComposerMode::NewTopic)
+                                    && c.tag_picker_req_gen == req_gen
+                            })
+                    })
+                    .unwrap_or(false);
+                if !still_valid {
+                    return;
+                }
+            }
+
+            let res = spawn_tokio(&tokio_rt, async move {
+                client
+                    .search_tags(&query, category_id, &selected_tags, 15, true)
+                    .await
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| {
+                if view.active_site != expected_site
+                    || view.site_switch_gen != expected_switch_gen
+                    || view.account_switch_in_flight
+                    || view.current_identity_key() != expected_identity
+                {
+                    return;
+                }
+                let live_query = view.composer_tags_input.read(cx).value().trim().to_string();
+                let category_opt = view
+                    .composer
+                    .as_ref()
+                    .and_then(|c| c.selected_category_id)
+                    .and_then(|cid| view.category_map.get(&cid))
+                    .cloned();
+                let Some(comp) = view.composer.as_mut() else {
+                    return;
+                };
+                if !matches!(comp.mode, ComposerMode::NewTopic) || comp.tag_picker_req_gen != req_gen
+                {
+                    return;
+                }
+                comp.tag_picker_loading = false;
+                match res {
+                    Ok(result) => {
+                        let selected_lower: HashSet<String> = comp
+                            .selected_tags
+                            .iter()
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .collect();
+                        comp.tag_picker_results = result
+                            .results
+                            .into_iter()
+                            .filter(|item| {
+                                !selected_lower.contains(&item.name.trim().to_ascii_lowercase())
+                            })
+                            .collect();
+                        comp.required_tag_group = result.required_tag_group;
+                    }
+                    Err(_) => {
+                        comp.tag_picker_results = filter_local_fallback_tags(
+                            category_opt.as_ref(),
+                            &view.top_tags,
+                            &comp.selected_tags,
+                            &live_query,
+                            15,
+                        );
+                    }
+                }
+                if comp.tag_picker_selected_index >= comp.tag_picker_results.len() {
+                    comp.tag_picker_selected_index = 0;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn insert_markdown_snippet(
@@ -23868,9 +24553,84 @@ impl WorkspaceView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(event, InputEvent::Change) {
-            self.bump_composer_content_version();
-            self.handle_composer_text_changed(cx);
+        match event {
+            InputEvent::Focus => self.close_composer_pickers(cx),
+            InputEvent::Change => {
+                self.bump_composer_content_version();
+                self.handle_composer_text_changed(cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn on_composer_category_search_input_event(
+        &mut self,
+        _state: &Entity<InputState>,
+        event: &InputEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, InputEvent::Change)
+            && let Some(comp) = self.composer.as_mut()
+        {
+            comp.category_picker_selected_index = 0;
+            cx.notify();
+        }
+    }
+
+    fn on_composer_tag_search_input_event(
+        &mut self,
+        _state: &Entity<InputState>,
+        event: &InputEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_tag_topics {
+            return;
+        }
+        let max_tags = self.site_post_limits.max_tags_per_topic.max(1) as usize;
+        match event {
+            InputEvent::Focus => {
+                let should_fetch = if let Some(comp) = self.composer.as_mut()
+                    && matches!(comp.mode, ComposerMode::NewTopic)
+                {
+                    comp.category_picker_open = false;
+                    comp.emoji_picker_open = false;
+                    if comp.selected_tags.len() < max_tags {
+                        comp.tag_picker_open = true;
+                        comp.tag_picker_selected_index = 0;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if should_fetch {
+                    self.fetch_composer_tag_candidates(false, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            InputEvent::Change => {
+                let query_non_empty = !self.composer_tags_input.read(cx).value().trim().is_empty();
+                let should_fetch = if let Some(comp) = self.composer.as_mut()
+                    && matches!(comp.mode, ComposerMode::NewTopic)
+                    && (comp.selected_tags.len() < max_tags || query_non_empty)
+                {
+                    comp.category_picker_open = false;
+                    comp.emoji_picker_open = false;
+                    comp.tag_picker_open = true;
+                    comp.tag_picker_selected_index = 0;
+                    true
+                } else {
+                    false
+                };
+                if should_fetch {
+                    self.fetch_composer_tag_candidates(true, cx);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -23881,10 +24641,14 @@ impl WorkspaceView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(event, InputEvent::Change) {
-            self.bump_composer_content_version();
-            self.handle_composer_text_changed(cx);
-            self.refresh_composer_autocomplete(cx);
+        match event {
+            InputEvent::Focus => self.close_composer_pickers(cx),
+            InputEvent::Change => {
+                self.bump_composer_content_version();
+                self.handle_composer_text_changed(cx);
+                self.refresh_composer_autocomplete(cx);
+            }
+            _ => {}
         }
     }
 
@@ -24553,6 +25317,7 @@ impl WorkspaceView {
                 "action": "createTopic",
                 "title": title,
                 "categoryId": comp.selected_category_id,
+                "tags": comp.selected_tags,
                 "metaData": serde_json::Value::Null,
             }),
             ComposerMode::Reply {
@@ -24954,7 +25719,7 @@ impl WorkspaceView {
 
     pub(crate) fn submit_composer(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !self.require_login("提交内容", cx) {
@@ -25020,6 +25785,8 @@ impl WorkspaceView {
         let draft_key = comp.draft_key.clone();
         let draft_seq = comp.draft_sequence;
         let selected_cat = comp.selected_category_id;
+        let selected_tags = comp.selected_tags.clone();
+        let req_tag_group = comp.required_tag_group.clone();
         let composer_instance_id = comp.instance_id;
         let content_version = comp.content_version;
 
@@ -25047,18 +25814,30 @@ impl WorkspaceView {
                 self.show_notice("请选择话题所属板块", cx);
                 return;
             }
+            let cat_ref = selected_cat.and_then(|cid| self.category_map.get(&cid));
+            if let Err(err_msg) = validate_new_topic_tags(
+                self.can_tag_topics,
+                cat_ref,
+                &selected_tags,
+                req_tag_group.as_ref(),
+            ) {
+                if let Some(comp) = self.composer.as_mut() {
+                    comp.tag_picker_open = true;
+                    comp.category_picker_open = false;
+                }
+                let handle = self.composer_tags_input.read(cx).focus_handle(cx);
+                handle.focus(window, cx);
+                self.show_error(err_msg, false, cx);
+                return;
+            }
         }
 
         let title = self.composer_title_input.read(cx).value().trim().to_string();
-        let tags: Vec<String> = self
-            .composer_tags_input
-            .read(cx)
-            .value()
-            .split([',', '，'])
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
+        let tags = if matches!(mode, ComposerMode::NewTopic) {
+            selected_tags
+        } else {
+            Vec::new()
+        };
 
         let (topic_id, reply_to_post_number) = match &mode {
             ComposerMode::NewTopic => (None, None),
@@ -31342,6 +32121,7 @@ impl WorkspaceView {
         self.category_map.clear();
         self.top_level_quick_categories.clear();
         self.top_tags.clear();
+        self.can_tag_topics = true;
         self.selected_category_id = None;
         self.selected_tag = None;
         self.feed_filter = TopicFeedFilter::Latest;
@@ -32135,6 +32915,7 @@ impl WorkspaceView {
             .collect();
         self.ordered_categories = build_ordered_categories(&site.categories);
         self.recompute_quick_categories();
+        self.can_tag_topics = site.can_tag_topics;
         self.top_tags = site
             .top_tags
             .into_iter()
@@ -39086,7 +39867,13 @@ mod tests {
             read_restricted: false,
             uploaded_logo_url: None,
             icon: None,
+            topic_template: None,
             minimum_required_tags: 0,
+            required_tag_groups: Vec::new(),
+            allowed_tags: Vec::new(),
+            allowed_tag_groups: Vec::new(),
+            allow_global_tags: true,
+            permission: None,
             min_post_length: None,
             min_first_post_length: None,
             custom_fields: serde_json::Value::Null,
@@ -42129,6 +42916,16 @@ mod tests {
             draft_conflict: true,
             draft_status: None,
             selected_category_id: None,
+            selected_tags: Vec::new(),
+            applied_topic_template: None,
+            category_picker_open: false,
+            category_picker_selected_index: 0,
+            tag_picker_open: false,
+            tag_picker_loading: false,
+            tag_picker_results: Vec::new(),
+            tag_picker_selected_index: 0,
+            tag_picker_req_gen: 0,
+            required_tag_group: None,
             uploading_count: 0,
             emoji_picker_open: false,
             autocomplete: None,
@@ -42463,6 +43260,16 @@ mod tests {
             draft_conflict: true,
             draft_status: Some("old".into()),
             selected_category_id: None,
+            selected_tags: Vec::new(),
+            applied_topic_template: None,
+            category_picker_open: false,
+            category_picker_selected_index: 0,
+            tag_picker_open: false,
+            tag_picker_loading: false,
+            tag_picker_results: Vec::new(),
+            tag_picker_selected_index: 0,
+            tag_picker_req_gen: 0,
+            required_tag_group: None,
             uploading_count: 0,
             emoji_picker_open: false,
             autocomplete: None,
@@ -42914,6 +43721,16 @@ mod tests {
             draft_conflict: false,
             draft_status: None,
             selected_category_id: None,
+            selected_tags: Vec::new(),
+            applied_topic_template: None,
+            category_picker_open: false,
+            category_picker_selected_index: 0,
+            tag_picker_open: false,
+            tag_picker_loading: false,
+            tag_picker_results: Vec::new(),
+            tag_picker_selected_index: 0,
+            tag_picker_req_gen: 0,
+            required_tag_group: None,
             uploading_count: 0,
             emoji_picker_open: false,
             autocomplete: None,
@@ -45096,7 +45913,13 @@ mod tests {
                 read_restricted: false,
                 uploaded_logo_url: None,
                 icon: None,
+                topic_template: None,
                 minimum_required_tags: 0,
+                required_tag_groups: Vec::new(),
+                allowed_tags: Vec::new(),
+                allowed_tag_groups: Vec::new(),
+                allow_global_tags: true,
+                permission: None,
                 min_post_length: None,
                 min_first_post_length: None,
                 custom_fields: serde_json::Value::Null,
@@ -45118,7 +45941,13 @@ mod tests {
                 read_restricted: false,
                 uploaded_logo_url: None,
                 icon: None,
+                topic_template: None,
                 minimum_required_tags: 0,
+                required_tag_groups: Vec::new(),
+                allowed_tags: Vec::new(),
+                allowed_tag_groups: Vec::new(),
+                allow_global_tags: true,
+                permission: None,
                 min_post_length: None,
                 min_first_post_length: None,
                 custom_fields: serde_json::Value::Null,
@@ -46583,5 +47412,133 @@ mod tests {
             Some("inst-new-2")
         );
     }
+    }
+
+    #[test]
+    fn new_topic_category_search_template_fallback_tags_and_validation_rules() {
+        use std::collections::HashMap;
+        use linuxdo_discourse::RequiredTagGroup;
+
+        let mut dev = sample_category(4, "开发调优", None, 1, 200);
+        dev.permission = Some(1);
+        dev.topic_template = Some("### 环境\n请补充复现步骤".into());
+        dev.minimum_required_tags = 2;
+        dev.allowed_tags = vec!["rust".into(), "gpui".into(), "bug".into()];
+        dev.allow_global_tags = false;
+
+        let mut child_rust = sample_category(41, "Rust 实战", Some(4), 2, 80);
+        child_rust.permission = Some(1);
+
+        let mut announce = sample_category(9, "站务公告", None, 0, 50);
+        announce.permission = Some(2); // 仅允许回复，不可创建新话题
+
+        let ordered = vec![
+            super::OrderedCategory {
+                category: announce.clone(),
+                is_child: false,
+            },
+            super::OrderedCategory {
+                category: dev.clone(),
+                is_child: false,
+            },
+            super::OrderedCategory {
+                category: child_rust.clone(),
+                is_child: true,
+            },
+        ];
+        let mut cat_map = HashMap::new();
+        cat_map.insert(9, announce);
+        cat_map.insert(4, dev.clone());
+        cat_map.insert(41, child_rust);
+
+        // 1. 有权限过滤 + 搜索父分类命中子分类
+        let all_creatable = super::filter_creatable_composer_categories(&ordered, &cat_map, "");
+        assert_eq!(all_creatable.len(), 2);
+        assert_eq!(all_creatable[0].category.id, 4);
+        assert_eq!(all_creatable[1].category.id, 41);
+
+        let parent_matched =
+            super::filter_creatable_composer_categories(&ordered, &cat_map, "调优");
+        assert_eq!(parent_matched.len(), 2);
+        assert_eq!(parent_matched[1].category.id, 41);
+
+        // 无任何 permission 字段时兼容全部放行
+        let legacy_ordered = vec![super::OrderedCategory {
+            category: sample_category(7, "旧版兼容", None, 0, 10),
+            is_child: false,
+        }];
+        let mut legacy_map = HashMap::new();
+        legacy_map.insert(7, legacy_ordered[0].category.clone());
+        assert_eq!(
+            super::filter_creatable_composer_categories(&legacy_ordered, &legacy_map, "").len(),
+            1
+        );
+
+        // 2. 分类模板自动填充：空正文或未改旧模板时替换，用户已手写时绝不覆盖
+        assert!(super::should_replace_body_with_template("", None));
+        assert!(super::should_replace_body_with_template(
+            "  ### 旧模板  ",
+            Some("### 旧模板")
+        ));
+        assert!(!super::should_replace_body_with_template(
+            "用户已经写了正文内容",
+            Some("### 旧模板")
+        ));
+
+        // 3. 本地回退标签过滤：分类白名单、排除已选、allow_global_tags 开关
+        let top_tags = vec!["linux".into(), "docker".into(), "rust".into()];
+        let fallback_dev = super::filter_local_fallback_tags(
+            Some(&dev),
+            &top_tags,
+            &["rust".into()],
+            "",
+            15,
+        );
+        let fallback_names: Vec<_> = fallback_dev.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(fallback_names, vec!["gpui", "bug"]);
+
+        let mut open_cat = sample_category(8, "综合", None, 3, 100);
+        open_cat.allowed_tags = vec!["qa".into()];
+        open_cat.allow_global_tags = true;
+        let fallback_open = super::filter_local_fallback_tags(
+            Some(&open_cat),
+            &top_tags,
+            &[],
+            "ru",
+            15,
+        );
+        assert_eq!(fallback_open.len(), 1);
+        assert_eq!(fallback_open[0].name, "rust");
+
+        // 4. 新话题标签提交前校验
+        assert!(
+            super::validate_new_topic_tags(false, Some(&dev), &[], None).is_ok(),
+            "关闭站点标签功能时直接放行"
+        );
+        let req_group = RequiredTagGroup {
+            name: "优先级".into(),
+            min_count: 1,
+        };
+        let err_group =
+            super::validate_new_topic_tags(true, Some(&dev), &[], Some(&req_group)).unwrap_err();
+        assert!(err_group.contains("优先级"));
+
+        let err_min = super::validate_new_topic_tags(
+            true,
+            Some(&dev),
+            &["rust".into()],
+            None,
+        )
+        .unwrap_err();
+        assert!(err_min.contains("至少需要 2 个标签"));
+        assert!(
+            super::validate_new_topic_tags(
+                true,
+                Some(&dev),
+                &["rust".into(), "gpui".into()],
+                None,
+            )
+            .is_ok()
+        );
     }
 }
