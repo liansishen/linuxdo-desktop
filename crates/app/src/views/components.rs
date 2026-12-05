@@ -7,8 +7,8 @@ use std::{
 
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, AnyView, App, ElementId, FontWeight, Hsla, Image,
-    ImageFormat, IntoElement, ObjectFit, ParentElement as _, Pixels, SharedString, StyleRefinement,
-    Styled, StyledImage as _, Window,
+    ImageFormat, IntoElement, ObjectFit, Overflow, ParentElement as _, Pixels, SharedString,
+    StyleRefinement, Styled, StyledImage as _, Window,
     assets::IconName as LucideIcon,
     component::{
         Icon, IconName, StyledExt as _,
@@ -90,11 +90,55 @@ pub(crate) fn quote_shell_style(palette: &ClaudePalette, compact: bool) -> Style
     style
 }
 
-/// 为 `TextView::html` / `TextView::markdown` 统一注入 Claude 明暗主题下清晰的引用块、代码块、行内代码与表格样式。
-pub(crate) fn style_rich_text_view(
+/// 默认代码块可视区域高度上限（与 CFluxDo 对齐：超过该高度触发内部垂直滚动）。
+pub(crate) const CODE_BLOCK_MAX_HEIGHT_PX: f32 = 400.0;
+/// 估算默认 `400px` 代码块视口可容纳的视觉行数阈值（超出后显示「展开全文」切换入口）。
+const CODE_BLOCK_OVERFLOW_VISUAL_LINES: usize = 15;
+/// 估算单行代码折行宽度阈值（字符数）。
+const CODE_BLOCK_WRAP_CHARS_ESTIMATE: usize = 72;
+
+/// 计算代码块去掉末尾单个换行符后的物理行数。
+pub(crate) fn code_block_line_count(code: &str) -> usize {
+    let trimmed = code
+        .strip_suffix("\r\n")
+        .or_else(|| code.strip_suffix('\n'))
+        .unwrap_or(code);
+    if trimmed.is_empty() {
+        0
+    } else {
+        trimmed.split('\n').count()
+    }
+}
+
+/// 估算代码块按折行计算后的视觉行数是否可能超出默认高度上限。
+pub(crate) fn code_block_may_overflow_max_height(code: &str) -> bool {
+    let trimmed = code
+        .strip_suffix("\r\n")
+        .or_else(|| code.strip_suffix('\n'))
+        .unwrap_or(code);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let visual_lines: usize = trimmed
+        .split('\n')
+        .map(|line| {
+            let clean = line.strip_suffix('\r').unwrap_or(line);
+            clean
+                .chars()
+                .count()
+                .max(1)
+                .div_ceil(CODE_BLOCK_WRAP_CHARS_ESTIMATE)
+        })
+        .sum();
+    visual_lines > CODE_BLOCK_OVERFLOW_VISUAL_LINES
+}
+
+/// 为 `TextView::html` / `TextView::markdown` 统一注入 Claude 明暗主题下清晰的引用块、代码块、行内代码与表格样式（可按需覆写代码块最大高度）。
+pub(crate) fn style_rich_text_view_with_code_max_height(
     view: TextView,
     palette: &ClaudePalette,
     compact: bool,
+    code_max_height: Option<Pixels>,
 ) -> TextView {
     let bq_style = quote_shell_style(palette, compact);
     let ic_style = StyleRefinement::default()
@@ -104,12 +148,16 @@ pub(crate) fn style_rich_text_view(
         .rounded(px(4.))
         .px(px(4.))
         .text_color(palette.text_primary);
-    let code_block_style = StyleRefinement::default()
+    let mut code_block_style = StyleRefinement::default()
         .bg(palette.surface1)
         .border_1()
         .border_color(palette.border)
         .rounded(px(8.))
         .p(px(12.));
+    if let Some(max_h) = code_max_height {
+        code_block_style = code_block_style.max_h(max_h);
+        code_block_style.overflow.y = Some(Overflow::Scroll);
+    }
     let table_style = StyleRefinement::default()
         .border_1()
         .border_color(palette.border)
@@ -128,6 +176,20 @@ pub(crate) fn style_rich_text_view(
     view.style(tv_style)
         .blockquote_style(bq_style)
         .inline_code_style(ic_style)
+}
+
+/// 为 `TextView::html` / `TextView::markdown` 统一注入 Claude 明暗主题下清晰的引用块、代码块（默认限高 `400px` 内部滚动）、行内代码与表格样式。
+pub(crate) fn style_rich_text_view(
+    view: TextView,
+    palette: &ClaudePalette,
+    compact: bool,
+) -> TextView {
+    style_rich_text_view_with_code_max_height(
+        view,
+        palette,
+        compact,
+        Some(px(CODE_BLOCK_MAX_HEIGHT_PX)),
+    )
 }
 
 /// 渲染真圆形头像：在 `img()` 本身叠加 `.rounded_full().object_fit(ObjectFit::Cover)` 确保 GPU 圆角裁切。
@@ -479,5 +541,33 @@ mod tests {
         assert_eq!(resolve_fa_icon(Some("fa-lock")), Some(LucideIcon::Lock));
         assert_eq!(resolve_fa_icon(Some("")), None);
         assert_eq!(resolve_fa_icon(Some("unknown-icon-xyz")), None);
+    }
+
+    #[test]
+    fn code_block_metrics_count_lines_and_detect_overflow_accurately() {
+        assert_eq!(code_block_line_count(""), 0);
+        assert_eq!(code_block_line_count("\n"), 0);
+        assert_eq!(code_block_line_count("fn main() {}"), 1);
+        assert_eq!(code_block_line_count("fn main() {}\n"), 1);
+        assert_eq!(code_block_line_count("a\r\nb\r\n"), 2);
+        assert_eq!(code_block_line_count("1\n2\n3\n"), 3);
+
+        assert!(!code_block_may_overflow_max_height(""));
+        let short_15_lines = (1..=15)
+            .map(|i| format!("let x_{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!code_block_may_overflow_max_height(&short_15_lines));
+
+        let long_16_lines = (1..=16)
+            .map(|i| format!("let x_{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(code_block_may_overflow_max_height(&long_16_lines));
+
+        // 少数超长单行折行超过 15 个视觉行时也应识别为可能溢出
+        let wrapped_two_lines = format!("{}\n{}", "x".repeat(600), "y".repeat(600));
+        assert_eq!(code_block_line_count(&wrapped_two_lines), 2);
+        assert!(code_block_may_overflow_max_height(&wrapped_two_lines));
     }
 }

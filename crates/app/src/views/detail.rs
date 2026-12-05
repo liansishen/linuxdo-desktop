@@ -34,8 +34,10 @@ use linuxdo_richtext::{
 
 use super::{
     components::{
-        build_text_tooltip, format_compact_count, quote_shell_style, render_category_icon,
-        render_round_avatar, style_rich_text_view,
+        CODE_BLOCK_MAX_HEIGHT_PX, build_text_tooltip, code_block_line_count,
+        code_block_may_overflow_max_height, format_compact_count, quote_shell_style,
+        render_category_icon, render_round_avatar, style_rich_text_view,
+        style_rich_text_view_with_code_max_height,
     },
     tier3_tools::{
         build_latex_viewer_html, build_media_player_html, build_mermaid_viewer_html,
@@ -3616,9 +3618,9 @@ impl WorkspaceView {
                 PostContentBlock::Poll(poll_block) => {
                     self.render_poll_block(scope_prefix, post, block_idx, poll_block, palette, weak_view)
                 }
-                PostContentBlock::Code(code_blk) => Self::render_code_block(
+                PostContentBlock::Code(code_blk) => self.render_code_block(
                     scope_prefix,
-                    post_id_usize,
+                    post.id,
                     block_idx,
                     code_blk,
                     palette,
@@ -3661,8 +3663,9 @@ impl WorkspaceView {
     }
 
     fn render_code_block(
+        &self,
         scope_prefix: &'static str,
-        post_id_usize: usize,
+        post_id: u64,
         block_idx: usize,
         code_blk: &CodeBlock,
         palette: &ClaudePalette,
@@ -3680,6 +3683,12 @@ impl WorkspaceView {
             "```"
         };
         let fenced_md = format!("{fence}{lang_label}\n{}\n{fence}", code_blk.code);
+        let post_id_usize = post_id as usize;
+        let is_quoted_scope = scope_prefix.starts_with("quoted") || scope_prefix.starts_with('q');
+        let is_expanded = self.is_code_block_expanded(is_quoted_scope, post_id, block_idx);
+        let line_count = code_block_line_count(&code_blk.code);
+        let may_overflow = code_block_may_overflow_max_height(&code_blk.code);
+        let show_expand_toggle = is_expanded || may_overflow;
         let uid = Self::content_scope_offset(scope_prefix) + post_id_usize * 200 + block_idx;
 
         let code_copy = code_blk.code.clone();
@@ -3706,43 +3715,126 @@ impl WorkspaceView {
                         h_flex()
                             .items_center()
                             .gap_1p5()
-                            .child(Icon::new(LucideIcon::Code).size(px(13.)).text_color(palette.accent))
+                            .child(
+                                Icon::new(LucideIcon::Code)
+                                    .size(px(13.))
+                                    .text_color(palette.accent),
+                            )
                             .child(
                                 div()
                                     .text_size(px(12.))
                                     .font_semibold()
                                     .text_color(palette.text_secondary)
                                     .child(lang_label.to_string()),
-                            ),
+                            )
+                            .when(show_expand_toggle && line_count > 0, |row| {
+                                row.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(palette.text_muted)
+                                        .child(format!("· {line_count} 行")),
+                                )
+                            }),
                     )
                     .child(
-                        Button::new(("post-code-copy", uid))
-                            .ghost()
-                            .small()
-                            .icon(LucideIcon::Copy)
-                            .label("复制代码")
-                            .tooltip("复制完整代码片段到剪贴板")
-                            .on_click(move |_, _, cx| {
-                                let c = code_copy.clone();
-                                let l = lang_copy.clone();
-                                let _ = weak_copy.update(cx, |view, cx| {
-                                    view.copy_code_block(c, l, block_idx, cx);
-                                });
-                            }),
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .when(show_expand_toggle, |actions| {
+                                let weak_toggle = weak_view.clone();
+                                actions.child(
+                                    Button::new(("post-code-expand", uid))
+                                        .ghost()
+                                        .small()
+                                        .icon(if is_expanded {
+                                            IconName::ChevronUp
+                                        } else {
+                                            IconName::ChevronDown
+                                        })
+                                        .label(if is_expanded { "收起" } else { "展开全文" })
+                                        .tooltip(if is_expanded {
+                                            "恢复 400px 默认高度上限并启用内部滚动"
+                                        } else {
+                                            "取消 400px 高度上限，完整展开代码"
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            let _ = weak_toggle.update(cx, |view, cx| {
+                                                view.toggle_code_block_expanded(
+                                                    is_quoted_scope,
+                                                    post_id,
+                                                    block_idx,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                )
+                            })
+                            .child(
+                                Button::new(("post-code-copy", uid))
+                                    .ghost()
+                                    .small()
+                                    .icon(LucideIcon::Copy)
+                                    .label("复制代码")
+                                    .tooltip("复制完整代码片段到剪贴板")
+                                    .on_click(move |_, _, cx| {
+                                        let c = code_copy.clone();
+                                        let l = lang_copy.clone();
+                                        let _ = weak_copy.update(cx, |view, cx| {
+                                            view.copy_code_block(c, l, block_idx, cx);
+                                        });
+                                    }),
+                            ),
                     ),
             )
             .child(
                 div().p_2().child(
-                    style_rich_text_view(
+                    style_rich_text_view_with_code_max_height(
                         TextView::markdown(("post-code-tv", uid), fenced_md),
                         palette,
                         true,
+                        (!is_expanded).then_some(px(CODE_BLOCK_MAX_HEIGHT_PX)),
                     )
                     .w_full()
                     .text_size(px(13.5))
                     .selectable(true),
                 ),
             )
+            .when(is_expanded, |col| {
+                let weak_collapse_bottom = weak_view.clone();
+                let bottom_label = if line_count > 0 {
+                    format!("收起代码（{line_count} 行）")
+                } else {
+                    "收起代码".to_string()
+                };
+                col.child(
+                    h_flex()
+                        .w_full()
+                        .px_3()
+                        .py_1()
+                        .justify_center()
+                        .border_t_1()
+                        .border_color(palette.border.opacity(0.65))
+                        .bg(palette.surface2.opacity(0.35))
+                        .child(
+                            Button::new(("post-code-collapse-bottom", uid))
+                                .ghost()
+                                .small()
+                                .icon(IconName::ChevronUp)
+                                .label(bottom_label)
+                                .tooltip("恢复 400px 默认高度上限并启用内部滚动")
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak_collapse_bottom.update(cx, |view, cx| {
+                                        view.toggle_code_block_expanded(
+                                            is_quoted_scope,
+                                            post_id,
+                                            block_idx,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        ),
+                )
+            })
             .into_any_element()
     }
 

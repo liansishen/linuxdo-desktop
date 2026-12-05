@@ -10943,6 +10943,7 @@ pub struct WorkspaceView {
     pub(crate) loading_post_replies: HashSet<u64>,
     pub(crate) toggled_details_blocks: HashSet<(u64, usize)>,
     pub(crate) revealed_spoiler_blocks: HashSet<(u64, usize)>,
+    pub(crate) expanded_code_blocks: HashSet<(bool, u64, usize)>,
     pub(crate) poll_pending_selections: HashMap<(u64, String), Vec<String>>,
     pub(crate) poll_voting_keys: HashSet<(u64, String)>,
     pub(crate) post_context_menu: Option<PostContextMenuState>,
@@ -11655,6 +11656,7 @@ impl WorkspaceView {
             loading_post_replies: HashSet::new(),
             toggled_details_blocks: HashSet::new(),
             revealed_spoiler_blocks: HashSet::new(),
+            expanded_code_blocks: HashSet::new(),
             poll_pending_selections: HashMap::new(),
             poll_voting_keys: HashSet::new(),
             post_context_menu: None,
@@ -18973,6 +18975,7 @@ impl WorkspaceView {
         self.collapsed_nested_posts.clear();
         self.toggled_details_blocks.clear();
         self.revealed_spoiler_blocks.clear();
+        self.expanded_code_blocks.clear();
         self.poll_pending_selections.clear();
         self.poll_voting_keys.clear();
         self.live_topic_refresh_queue = None;
@@ -19234,6 +19237,7 @@ impl WorkspaceView {
         self.collapsed_nested_posts.clear();
         self.toggled_details_blocks.clear();
         self.revealed_spoiler_blocks.clear();
+        self.expanded_code_blocks.clear();
         self.poll_pending_selections.clear();
         self.reaction_btn_bounds.borrow_mut().clear();
         self.boost_chip_bounds.borrow_mut().clear();
@@ -26930,6 +26934,30 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    pub(crate) fn is_code_block_expanded(
+        &self,
+        is_quoted_scope: bool,
+        post_id: u64,
+        block_idx: usize,
+    ) -> bool {
+        self.expanded_code_blocks
+            .contains(&(is_quoted_scope, post_id, block_idx))
+    }
+
+    pub(crate) fn toggle_code_block_expanded(
+        &mut self,
+        is_quoted_scope: bool,
+        post_id: u64,
+        block_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (is_quoted_scope, post_id, block_idx);
+        if !self.expanded_code_blocks.remove(&key) {
+            self.expanded_code_blocks.insert(key);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn toggle_poll_option_selection(
         &mut self,
         post_id: u64,
@@ -33926,6 +33954,7 @@ impl WorkspaceView {
             self.collapsed_nested_posts.clear();
             self.toggled_details_blocks.clear();
             self.revealed_spoiler_blocks.clear();
+            self.expanded_code_blocks.clear();
             self.poll_pending_selections.clear();
             self.reaction_btn_bounds.borrow_mut().clear();
             self.boost_chip_bounds.borrow_mut().clear();
@@ -34584,6 +34613,7 @@ impl WorkspaceView {
             self.collapsed_nested_posts.clear();
             self.toggled_details_blocks.clear();
             self.revealed_spoiler_blocks.clear();
+            self.expanded_code_blocks.clear();
             self.poll_pending_selections.clear();
         }
         self.reaction_btn_bounds.borrow_mut().clear();
