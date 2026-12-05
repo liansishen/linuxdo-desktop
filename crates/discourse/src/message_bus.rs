@@ -170,7 +170,7 @@ pub enum MessageBusCommand {
     SetChatChannel(Option<u64>),
     /// 切号过渡期间暂停/恢复个人通知频道（`/notification/` 与 `/notification-alert/`）拉取与游标推进。
     SetPausedForAccountSwitch(bool),
-    /// 切换或通知窗口是否处于后台模式（隐藏到托盘或失活时暂停列表追踪与当前帖订阅、放宽轮询周期）。
+    /// 切换或通知窗口是否处于后台模式（隐藏到托盘或失活时暂停当前帖频道并放宽轮询周期，保留列表与通知频道游标累计）。
     SetBackgroundMode(bool),
     /// 过盾或刷新会话后恢复被 CF 挑战暂停的轮询。
     ResumeAfterCf,
@@ -295,7 +295,7 @@ impl MessageBusHandle {
             .send(MessageBusCommand::SetPausedForAccountSwitch(paused));
     }
 
-    /// 设置窗口是否处于后台静默模式（后台仅保留通知与聊天频道，暂停 `/latest` 等列表噪音追踪）。
+    /// 设置窗口是否处于后台静默模式（后台仅保留通知、聊天与列表追踪频道，暂停当前阅读话题频道并放宽轮询周期）。
     pub fn set_background_mode(&self, background: bool) {
         let _ = self.cmd_tx.send(MessageBusCommand::SetBackgroundMode(background));
     }
@@ -1064,21 +1064,27 @@ fn parse_status_message_id(val: &serde_json::Value) -> Option<i64> {
         .or_else(|| val.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct StatusAdvanceFlags {
+    any_advanced: bool,
+    urgent_advanced: bool,
+}
+
 /// 处理一批 MessageBus 轮询事件：更新已订阅频道游标，返回待转发的业务事件与 `/__status` 基线游标推进标记。
 pub fn apply_message_bus_events(
     channels: &mut HashMap<String, i64>,
     events: Vec<MessageBusEvent>,
 ) -> (Vec<MessageBusEvent>, bool) {
-    let (forwarded, status_advanced, _) =
+    let (forwarded, status_flags, _) =
         apply_message_bus_events_filtered_with_established(channels, events, false);
-    (forwarded, status_advanced)
+    (forwarded, status_flags.any_advanced)
 }
 
 fn apply_message_bus_events_filtered_with_established(
     channels: &mut HashMap<String, i64>,
     events: Vec<MessageBusEvent>,
     skip_account_notifications: bool,
-) -> (Vec<MessageBusEvent>, bool, BTreeMap<String, i64>) {
+) -> (Vec<MessageBusEvent>, StatusAdvanceFlags, BTreeMap<String, i64>) {
     apply_message_bus_events_filtered_with_established_and_gens(
         channels,
         events,
@@ -1094,9 +1100,9 @@ fn apply_message_bus_events_filtered_with_established_and_gens(
     events: Vec<MessageBusEvent>,
     skip_account_notifications: bool,
     channel_fence: Option<ChannelFencePair<'_>>,
-) -> (Vec<MessageBusEvent>, bool, BTreeMap<String, i64>) {
+) -> (Vec<MessageBusEvent>, StatusAdvanceFlags, BTreeMap<String, i64>) {
     let mut forwarded = Vec::with_capacity(events.len());
-    let mut status_advanced = false;
+    let mut status_flags = StatusAdvanceFlags::default();
     let mut established_account_cursors = BTreeMap::new();
     let is_channel_gen_valid = |ch: &str| -> bool {
         match channel_fence {
@@ -1122,11 +1128,16 @@ fn apply_message_bus_events_filtered_with_established_and_gens(
                         && let Some(cursor) = channels.get_mut(ch)
                         && (*cursor < 0 || id > *cursor)
                     {
-                        if *cursor < 0 && is_handoff_notification_channel(ch) {
+                        let was_uninitialized = *cursor < 0;
+                        if was_uninitialized && is_handoff_notification_channel(ch) {
                             established_account_cursors.insert(ch.clone(), id);
                         }
                         *cursor = id;
-                        status_advanced = true;
+                        status_flags.any_advanced = true;
+                        // 列表频道仅首次从 -1 建基线时快速续轮；已初始化后被服务端权限过滤推高的尾包不触发短轮询
+                        if was_uninitialized || !is_topic_list_tracking_channel(ch) {
+                            status_flags.urgent_advanced = true;
+                        }
                     }
                 }
             }
@@ -1157,7 +1168,7 @@ fn apply_message_bus_events_filtered_with_established_and_gens(
         forwarded.push(ev);
     }
 
-    (forwarded, status_advanced, established_account_cursors)
+    (forwarded, status_flags, established_account_cursors)
 }
 
 /// 在核验轮询发起快照与当前上下文完全一致后，合并频道游标并为待转发事件写入不可变来源快照；
@@ -1187,14 +1198,15 @@ fn apply_message_bus_events_with_context_filtered(
     current_ctx: &MessageBusContextSnapshot,
     skip_account_notifications: bool,
 ) -> (Vec<MessageBusEvent>, bool) {
-    apply_message_bus_events_with_context_and_gens(
+    let (forwarded, status_flags) = apply_message_bus_events_with_context_and_gens(
         channels,
         events,
         poll_ctx,
         current_ctx,
         skip_account_notifications,
         None,
-    )
+    );
+    (forwarded, status_flags.any_advanced)
 }
 
 fn apply_message_bus_events_with_context_and_gens(
@@ -1204,11 +1216,11 @@ fn apply_message_bus_events_with_context_and_gens(
     current_ctx: &MessageBusContextSnapshot,
     skip_account_notifications: bool,
     channel_fence: Option<ChannelFencePair<'_>>,
-) -> (Vec<MessageBusEvent>, bool) {
+) -> (Vec<MessageBusEvent>, StatusAdvanceFlags) {
     if !poll_ctx.matches_current(current_ctx) {
-        return (Vec::new(), false);
+        return (Vec::new(), StatusAdvanceFlags::default());
     }
-    let (mut forwarded, status_advanced, mut established_cursors) =
+    let (mut forwarded, status_flags, mut established_cursors) =
         apply_message_bus_events_filtered_with_established_and_gens(
             channels,
             events,
@@ -1258,7 +1270,7 @@ fn apply_message_bus_events_with_context_and_gens(
         ev.user_id = poll_ctx.user_id;
         ev.session_epoch = poll_ctx.session_epoch;
     }
-    (forwarded, status_advanced)
+    (forwarded, status_flags)
 }
 
 struct MessageBusLoopState {
@@ -1474,8 +1486,7 @@ impl MessageBusLoopState {
             .iter()
             .filter(|(ch, _)| {
                 (!suspend_account || !is_authenticated_account_channel(ch))
-                    && (!self.background_mode
-                        || (!is_topic_list_tracking_channel(ch) && !ch.starts_with("/topic/")))
+                    && (!self.background_mode || !ch.starts_with("/topic/"))
             })
             .map(|(k, v)| (k.clone(), *v))
             .collect()
@@ -2026,29 +2037,18 @@ impl MessageBusLoopState {
                     return;
                 }
                 self.background_mode = next_bg;
-                if !next_bg {
-                    let mut list_channels: Vec<String> = Vec::new();
-                    for (ch, cursor) in &mut self.channels {
-                        if is_topic_list_tracking_channel(ch) {
-                            *cursor = -1;
-                            list_channels.push(ch.clone());
-                        }
-                    }
-                    for ch in list_channels {
-                        self.next_channel_gen = self.next_channel_gen.wrapping_add(1).max(1);
-                        self.channel_gens.insert(ch, self.next_channel_gen);
-                    }
-                    if !self.stopped
-                        && !self.paused_by_cf
-                        && self.fail_count == 0
-                        && self.consecutive_404 == 0
-                    {
-                        let candidate = tokio::time::Instant::now() + CHANNEL_CHANGE_DEBOUNCE;
-                        self.wait_until = Some(match self.wait_until {
-                            Some(prev) if prev < candidate => prev,
-                            _ => candidate,
-                        });
-                    }
+                debug!(background = next_bg, "切换 MessageBus 前后台轮询模式");
+                if !next_bg
+                    && !self.stopped
+                    && !self.paused_by_cf
+                    && self.fail_count == 0
+                    && self.consecutive_404 == 0
+                {
+                    let candidate = tokio::time::Instant::now() + CHANNEL_CHANGE_DEBOUNCE;
+                    self.wait_until = Some(match self.wait_until {
+                        Some(prev) if prev < candidate => prev,
+                        _ => candidate,
+                    });
                 }
             }
             cfg_cmd @ (MessageBusCommand::Configure { .. }
@@ -2183,7 +2183,7 @@ impl MessageBusLoopState {
                 } else {
                     false
                 };
-                let (mut forwarded, status_advanced) = apply_message_bus_events_with_context_and_gens(
+                let (mut forwarded, status_flags) = apply_message_bus_events_with_context_and_gens(
                     &mut self.channels,
                     events,
                     &poll_snapshot,
@@ -2225,7 +2225,7 @@ impl MessageBusLoopState {
                     } else {
                         self.confirmed_transport_gen = Some(poll_ctx.transport_gen);
                         self.account_cursors_reported = true;
-                        let via_inherited = had_non_negative_pair_before && !status_advanced;
+                        let via_inherited = had_non_negative_pair_before && !status_flags.any_advanced;
                         let mut updated = false;
                         for ev in &mut forwarded {
                             if ev.channel == MESSAGE_BUS_CURSOR_ESTABLISHED_CHANNEL {
@@ -2278,17 +2278,18 @@ impl MessageBusLoopState {
                         && !is_topic_list_tracking_channel(&ev.channel)
                 });
                 let has_list_only_data = !has_high_priority_data
-                    && forwarded
+                    && (forwarded
                         .iter()
-                        .any(|ev| is_topic_list_tracking_channel(&ev.channel));
+                        .any(|ev| is_topic_list_tracking_channel(&ev.channel))
+                        || (status_flags.any_advanced && !status_flags.urgent_advanced));
                 for ev in forwarded {
                     let _ = event_tx.unbounded_send(ev);
                 }
-                // 收到高优事件或首次 `/__status` 基线推进快速续轮；若仅收到列表追踪噪音则按 LIST_ONLY_NEXT_INTERVAL 降频续轮
+                // 高优事件或需要快速建基线的 `/__status` 推进走快速续轮；已建基线列表频道的常规追踪或权限过滤尾包按降频间隔续轮
                 Some(compute_poll_delay_for_events(
                     has_high_priority_data,
                     has_list_only_data,
-                    status_advanced,
+                    status_flags.urgent_advanced,
                     self.background_mode,
                     0,
                     None,
@@ -5345,7 +5346,7 @@ mod tests {
     }
 
     #[test]
-    fn background_mode_pauses_list_and_topic_channels_but_keeps_notifications_and_resets_list_cursors_on_resume() {
+    fn background_mode_keeps_list_channels_and_preserves_cursors_on_resume() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
@@ -5388,9 +5389,10 @@ mod tests {
             state.channels.insert("/chat/55".to_string(), 88);
 
             let prev_latest_gen = state.channel_gens.get("/latest").copied().unwrap_or(0);
+            let prev_new_gen = state.channel_gens.get("/new").copied().unwrap_or(0);
             let prev_notif_gen = state.channel_gens.get("/notification/77").copied().unwrap_or(0);
 
-            // 进入后台模式：仅保留通知与聊天频道，暂停列表与帖子频道
+            // 进入后台模式：保留通知、聊天与列表追踪频道，仅暂停当前阅读话题频道
             state.dispatch_command(MessageBusCommand::SetBackgroundMode(true), Some("https://linux.do"));
             assert!(state.background_mode);
             let bg_channels: HashMap<String, i64> =
@@ -5398,28 +5400,38 @@ mod tests {
             assert_eq!(bg_channels.get("/notification/77"), Some(&101));
             assert_eq!(bg_channels.get("/notification-alert/77"), Some(&202));
             assert_eq!(bg_channels.get("/chat/55"), Some(&88));
-            assert!(!bg_channels.contains_key("/latest"));
-            assert!(!bg_channels.contains_key("/new"));
-            assert!(!bg_channels.contains_key("/unread"));
-            assert!(!bg_channels.contains_key("/unread/77"));
+            assert_eq!(bg_channels.get("/latest"), Some(&5000));
+            assert_eq!(bg_channels.get("/new"), Some(&600));
+            assert_eq!(bg_channels.get("/unread"), Some(&700));
+            assert_eq!(bg_channels.get("/unread/77"), Some(&800));
             assert!(!bg_channels.contains_key("/topic/9001"));
             assert!(!bg_channels.contains_key("/topic/9001/reactions"));
 
-            // 先模拟后台长轮询有超长 wait_until
+            // 模拟后台 60s 周期内列表游标继续向前累计
+            state.channels.insert("/latest".to_string(), 5018);
+
+            // 模拟后台长轮询存在超长 wait_until
             state.wait_until = Some(tokio::time::Instant::now() + Duration::from_secs(60));
 
-            // 恢复前台模式：仅重置列表追踪频道游标为 -1 并推进其代次，通知游标与聊天游标严禁重置
+            // 恢复前台模式：严格保留全部非负列表游标与 channel_gens，仅缩短超长 wait_until 以便快速补齐
             state.dispatch_command(MessageBusCommand::SetBackgroundMode(false), Some("https://linux.do"));
             assert!(!state.background_mode);
             assert_eq!(state.channels.get("/notification/77"), Some(&101));
             assert_eq!(state.channels.get("/notification-alert/77"), Some(&202));
             assert_eq!(state.channels.get("/chat/55"), Some(&88));
             assert_eq!(state.channels.get("/topic/9001"), Some(&12));
-            assert_eq!(state.channels.get("/latest"), Some(&-1));
-            assert_eq!(state.channels.get("/new"), Some(&-1));
-            assert_eq!(state.channels.get("/unread"), Some(&-1));
-            assert_eq!(state.channels.get("/unread/77"), Some(&-1));
-            assert!(state.channel_gens.get("/latest").copied().unwrap_or(0) > prev_latest_gen);
+            assert_eq!(state.channels.get("/latest"), Some(&5018));
+            assert_eq!(state.channels.get("/new"), Some(&600));
+            assert_eq!(state.channels.get("/unread"), Some(&700));
+            assert_eq!(state.channels.get("/unread/77"), Some(&800));
+            assert_eq!(
+                state.channel_gens.get("/latest").copied().unwrap_or(0),
+                prev_latest_gen
+            );
+            assert_eq!(
+                state.channel_gens.get("/new").copied().unwrap_or(0),
+                prev_new_gen
+            );
             assert_eq!(
                 state.channel_gens.get("/notification/77").copied().unwrap_or(0),
                 prev_notif_gen
@@ -5868,5 +5880,139 @@ mod tests {
             // 补齐有效 _t 与 _forum_session 后本地门禁放行（若无服务端写 404/网络错则不会返回 BindingStale）
             srv.abort();
         });
+    }
+
+    #[test]
+    fn initialized_list_status_tail_uses_downgraded_interval_without_quick_poll_storm() {
+        let mut state =
+            MessageBusLoopState::new("list-status-test".to_string(), "https://linux.do");
+        state.dispatch_command(
+            MessageBusCommand::SetUserSession {
+                user_id: Some(77),
+                site_origin: "https://linux.do".to_string(),
+                session_epoch: 1,
+                credential_epoch: 1,
+            },
+            Some("https://linux.do"),
+        );
+        state.dispatch_command(
+            MessageBusCommand::SetTopicListTrackingEnabled(true),
+            Some("https://linux.do"),
+        );
+        state.channels.insert("/notification/77".to_string(), 10);
+        state.channels.insert("/notification-alert/77".to_string(), 20);
+        state.reconcile_channel_gens_after_diff(&HashSet::new(), false);
+
+        let (tx, _rx) = futures_mpsc::unbounded();
+
+        // 1. 列表频道首次从 -1 建基线 -> 快速续轮 2s
+        let poll_ctx = state.context.clone();
+        let delay_init = state.process_poll_outcome_if_current(
+            Ok(vec![MessageBusEvent {
+                channel: "/__status".to_string(),
+                message_id: -1,
+                data: serde_json::json!({
+                    "/latest": 1000,
+                    "/new": 200,
+                    "/unread": 300,
+                    "/unread/77": 400
+                }),
+                ..Default::default()
+            }]),
+            &poll_ctx,
+            &tx,
+        );
+        assert_eq!(delay_init, Some(QUICK_NEXT_INTERVAL));
+        assert_eq!(state.channels.get("/latest"), Some(&1000));
+
+        // 2. 列表频道已建立非负游标后，仅收到 /__status 对 /latest 的尾包推进 -> 走前台 12s 降频
+        let delay_tail_fg = state.process_poll_outcome_if_current(
+            Ok(vec![MessageBusEvent {
+                channel: "/__status".to_string(),
+                message_id: -1,
+                data: serde_json::json!({ "/latest": 1005 }),
+                ..Default::default()
+            }]),
+            &poll_ctx,
+            &tx,
+        );
+        assert_eq!(delay_tail_fg, Some(LIST_ONLY_NEXT_INTERVAL));
+        assert_eq!(state.channels.get("/latest"), Some(&1005));
+
+        // 3. 伴随可见 /latest 事件与尾包 /__status 推进 -> 仍走前台 12s 降频，绝不触发 2s 短轮询
+        let delay_events_and_tail_fg = state.process_poll_outcome_if_current(
+            Ok(vec![
+                MessageBusEvent {
+                    channel: "/latest".to_string(),
+                    message_id: 1006,
+                    data: serde_json::json!({ "topic_id": 888, "message_type": "latest" }),
+                    ..Default::default()
+                },
+                MessageBusEvent {
+                    channel: "/__status".to_string(),
+                    message_id: -1,
+                    data: serde_json::json!({ "/latest": 1009 }),
+                    ..Default::default()
+                },
+            ]),
+            &poll_ctx,
+            &tx,
+        );
+        assert_eq!(delay_events_and_tail_fg, Some(LIST_ONLY_NEXT_INTERVAL));
+        assert_eq!(state.channels.get("/latest"), Some(&1009));
+
+        // 4. 后台模式下已建立游标的列表事件与尾包 /__status 推进 -> 走 60s 降频，不触发 5s 短轮询
+        state.dispatch_command(
+            MessageBusCommand::SetBackgroundMode(true),
+            Some("https://linux.do"),
+        );
+        let delay_tail_bg = state.process_poll_outcome_if_current(
+            Ok(vec![
+                MessageBusEvent {
+                    channel: "/latest".to_string(),
+                    message_id: 1010,
+                    data: serde_json::json!({ "topic_id": 889, "message_type": "latest" }),
+                    ..Default::default()
+                },
+                MessageBusEvent {
+                    channel: "/__status".to_string(),
+                    message_id: -1,
+                    data: serde_json::json!({ "/latest": 1012 }),
+                    ..Default::default()
+                },
+            ]),
+            &poll_ctx,
+            &tx,
+        );
+        assert_eq!(delay_tail_bg, Some(BACKGROUND_POLL_INTERVAL));
+
+        // 5. 高优频道（个人通知）通过 /__status 推进 -> 恢复走快速续轮（后台 5s / 前台 2s）
+        let delay_notif_bg = state.process_poll_outcome_if_current(
+            Ok(vec![MessageBusEvent {
+                channel: "/__status".to_string(),
+                message_id: -1,
+                data: serde_json::json!({ "/notification/77": 12 }),
+                ..Default::default()
+            }]),
+            &poll_ctx,
+            &tx,
+        );
+        assert_eq!(delay_notif_bg, Some(BACKGROUND_QUICK_NEXT_INTERVAL));
+
+        state.dispatch_command(
+            MessageBusCommand::SetBackgroundMode(false),
+            Some("https://linux.do"),
+        );
+        let delay_notif_fg = state.process_poll_outcome_if_current(
+            Ok(vec![MessageBusEvent {
+                channel: "/__status".to_string(),
+                message_id: -1,
+                data: serde_json::json!({ "/notification/77": 13 }),
+                ..Default::default()
+            }]),
+            &poll_ctx,
+            &tx,
+        );
+        assert_eq!(delay_notif_fg, Some(QUICK_NEXT_INTERVAL));
     }
 }

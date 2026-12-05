@@ -1282,6 +1282,7 @@ mod tests {
             excerpt: None,
             created_at: "2026-01-01T00:00:00Z".to_string(),
             last_posted_at: "2026-01-01T01:00:00Z".to_string(),
+            bumped_at: None,
             author_username: "tester".to_string(),
             author_name: Some("Tester".to_string()),
             author_avatar_url: None,

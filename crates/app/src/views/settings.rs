@@ -76,6 +76,7 @@ fn preview_sample_topic_and_category() -> (TopicListItem, SiteCategory) {
         ),
         created_at: "2026-12-01T10:00:00Z".to_string(),
         last_posted_at: "2026-12-02T03:30:00Z".to_string(),
+        bumped_at: None,
         author_username: "rustacean".to_string(),
         author_name: Some("Claude工程师".to_string()),
         author_avatar_url: None,

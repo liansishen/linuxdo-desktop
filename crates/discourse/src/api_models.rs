@@ -245,6 +245,8 @@ pub struct TopicListItem {
     pub excerpt: Option<String>,
     pub created_at: String,
     pub last_posted_at: String,
+    #[serde(default)]
+    pub bumped_at: Option<String>,
     pub author_username: String,
     /// 后端明确标记为首楼发帖人（`Original Poster` / `原始发帖人`）时的可信题主用户名；关注流或缺少首楼创建者标记时为 `None`。
     #[serde(default)]
@@ -1179,6 +1181,8 @@ struct RawTopicItem {
     #[serde(default)]
     last_posted_at: Option<String>,
     #[serde(default)]
+    bumped_at: Option<String>,
+    #[serde(default)]
     last_poster_username: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pinned: bool,
@@ -1641,6 +1645,13 @@ pub fn parse_topic_list_json(
             let last_posted_at = t
                 .last_posted_at
                 .unwrap_or_else(|| created_at.clone());
+            let bumped_at = t
+                .bumped_at
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    (!last_posted_at.trim().is_empty()).then(|| last_posted_at.clone())
+                });
             let tags = t
                 .tags
                 .into_iter()
@@ -1660,6 +1671,7 @@ pub fn parse_topic_list_json(
                 excerpt: t.excerpt.map(|e| clean_excerpt_text(&e)).filter(|e| !e.is_empty()),
                 created_at,
                 last_posted_at,
+                bumped_at,
                 author_username,
                 op_username,
                 author_name,
@@ -4081,6 +4093,7 @@ pub fn parse_following_feed_json(
                 excerpt,
                 created_at: p.created_at.clone(),
                 last_posted_at: p.created_at,
+                bumped_at: None,
                 author_username,
                 op_username: None,
                 author_name,

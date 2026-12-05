@@ -5735,6 +5735,7 @@ pub(crate) struct TopicListUpdatesTracker {
     pub overflow_rev: Option<u64>,
     pub overflow_count: usize,
     pub in_flight_ack: Option<TopicListRefreshAckSnapshot>,
+    pub refreshed_bumped_watermark: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl TopicListUpdatesTracker {
@@ -5746,6 +5747,7 @@ impl TopicListUpdatesTracker {
             overflow_rev: None,
             overflow_count: 0,
             in_flight_ack: None,
+            refreshed_bumped_watermark: None,
         }
     }
 
@@ -5755,6 +5757,14 @@ impl TopicListUpdatesTracker {
         self.overflow_rev = None;
         self.overflow_count = 0;
         self.in_flight_ack = None;
+        self.refreshed_bumped_watermark = None;
+    }
+
+    pub(crate) fn set_refreshed_watermark(
+        &mut self,
+        watermark: Option<chrono::DateTime<chrono::Utc>>,
+    ) {
+        self.refreshed_bumped_watermark = watermark;
     }
 
     pub(crate) fn pending_count(&self) -> usize {
@@ -5813,6 +5823,7 @@ impl TopicListUpdatesTracker {
         else {
             return;
         };
+        let prev_pending = self.pending_count();
         self.pending_revs.retain(|id, cur_rev| {
             acked_revs
                 .get(id)
@@ -5823,6 +5834,14 @@ impl TopicListUpdatesTracker {
         } else {
             self.overflow_rev = None;
             self.overflow_count = 0;
+        }
+        if prev_pending > 0 {
+            debug!(
+                req_gen,
+                prev_pending,
+                next_pending = self.pending_count(),
+                "列表刷新成功并结算待刷新计数"
+            );
         }
     }
 }
@@ -6029,6 +6048,72 @@ pub(crate) fn classify_topic_list_bus_event(
     }
 
     TopicListBusAction::Add(topic_id)
+}
+
+fn parse_rfc3339_utc(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    chrono::DateTime::parse_from_rfc3339(trimmed)
+        .ok()
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+}
+
+fn topic_item_bumped_utc(topic: &TopicListItem) -> Option<chrono::DateTime<chrono::Utc>> {
+    topic
+        .bumped_at
+        .as_deref()
+        .and_then(parse_rfc3339_utc)
+        .or_else(|| parse_rfc3339_utc(&topic.last_posted_at))
+}
+
+/// 计算已加载列表的服务端活动时间水位线：优先取非置顶话题最大 `bumped_at`（回退 `last_posted_at`），全置顶或无时间戳时兜底全量。
+pub(crate) fn compute_topics_bumped_watermark(
+    topics: &[TopicListItem],
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    topics
+        .iter()
+        .filter(|t| !t.pinned)
+        .filter_map(topic_item_bumped_utc)
+        .max()
+        .or_else(|| topics.iter().filter_map(topic_item_bumped_utc).max())
+}
+
+/// 基于服务端同源 `bumped_at` 判定 `/latest` 实时事件是否已被最近一次成功拉取的列表快照覆盖。
+pub(crate) fn is_stale_latest_bus_event_for_loaded_list(
+    channel: &str,
+    topic_id: u64,
+    data: &serde_json::Value,
+    watermark: Option<chrono::DateTime<chrono::Utc>>,
+    known_topics: &[TopicListItem],
+) -> bool {
+    if channel != "/latest" {
+        return false;
+    }
+    let payload = data.get("payload").filter(|v| !v.is_null());
+    let ev_ts = payload.and_then(|p| {
+        p.get("bumped_at")
+            .and_then(|v| v.as_str())
+            .and_then(parse_rfc3339_utc)
+            .or_else(|| {
+                p.get("created_at")
+                    .and_then(|v| v.as_str())
+                    .and_then(parse_rfc3339_utc)
+            })
+    });
+    let Some(ev_ts) = ev_ts else {
+        return false;
+    };
+    if let Some(known_ts) = known_topics
+        .iter()
+        .find(|t| t.id == topic_id)
+        .and_then(topic_item_bumped_utc)
+        && ev_ts <= known_ts
+    {
+        return true;
+    }
+    watermark.is_some_and(|wm| ev_ts < wm)
 }
 
 /// 帖子编辑历史（Revision Diff）弹窗状态。
@@ -19694,12 +19779,43 @@ impl WorkspaceView {
                 &self.category_map,
                 &self.topics,
             );
+            let mut action_topic_id = None;
+            let mut stale_skipped = false;
             let changed = match action {
-                TopicListBusAction::Add(tid) => self.topic_list_updates.record_update(tid),
-                TopicListBusAction::Remove(tid) => self.topic_list_updates.remove_topic(tid),
+                TopicListBusAction::Add(tid) => {
+                    action_topic_id = Some(tid);
+                    if is_stale_latest_bus_event_for_loaded_list(
+                        &ev.channel,
+                        tid,
+                        &ev.data,
+                        self.topic_list_updates.refreshed_bumped_watermark,
+                        &self.topics,
+                    ) {
+                        stale_skipped = true;
+                        false
+                    } else {
+                        self.topic_list_updates.record_update(tid)
+                    }
+                }
+                TopicListBusAction::Remove(tid) => {
+                    action_topic_id = Some(tid);
+                    self.topic_list_updates.remove_topic(tid)
+                }
                 TopicListBusAction::Ignore => false,
             };
-            if changed {
+            if stale_skipped {
+                debug!(
+                    channel = %ev.channel,
+                    topic_id = action_topic_id.unwrap_or(0),
+                    "跳过已包含于当前已刷新列表快照中的旧列表推送"
+                );
+            } else if changed {
+                debug!(
+                    channel = %ev.channel,
+                    topic_id = action_topic_id.unwrap_or(0),
+                    pending = self.topic_list_updates.pending_count(),
+                    "帖子列表待刷新计数变更"
+                );
                 cx.notify();
             }
             return;
@@ -29967,6 +30083,8 @@ impl WorkspaceView {
                 self.next_topics_page = page.next_page;
                 let boot_scope = self.current_topic_list_query_scope();
                 self.topic_list_updates.reset_scope(boot_scope);
+                self.topic_list_updates
+                    .set_refreshed_watermark(compute_topics_bumped_watermark(&self.topics));
                 self.recompute_filtered_indices();
                 self.topic_list_state
                     .reset_with_uniform_height(self.filtered_indices.len(), TOPIC_ROW_HEIGHT_HINT);
@@ -31617,6 +31735,12 @@ impl WorkspaceView {
                             view.has_more_topics = page.has_more;
                             view.following_before_cursor = page.next_before;
                             view.topic_list_updates.confirm_refresh_success(req_gen);
+                            if view.topic_list_updates.scope == view.current_topic_list_query_scope()
+                            {
+                                view.topic_list_updates.set_refreshed_watermark(
+                                    compute_topics_bumped_watermark(&view.topics),
+                                );
+                            }
                             view.recompute_filtered_indices();
                             view.topic_list_state.reset_with_uniform_height(
                                 view.filtered_indices.len(),
@@ -31670,6 +31794,11 @@ impl WorkspaceView {
                         view.has_more_topics = page.has_more;
                         view.next_topics_page = page.next_page;
                         view.topic_list_updates.confirm_refresh_success(req_gen);
+                        if view.topic_list_updates.scope == view.current_topic_list_query_scope() {
+                            view.topic_list_updates.set_refreshed_watermark(
+                                compute_topics_bumped_watermark(&view.topics),
+                            );
+                        }
                         view.recompute_filtered_indices();
                         view.topic_list_state.reset_with_uniform_height(
                             view.filtered_indices.len(),
@@ -36034,6 +36163,7 @@ mod tests {
             excerpt: Some("摘要信息".to_string()),
             created_at: "2026-12-01T00:00:00Z".to_string(),
             last_posted_at: "2026-12-01T01:00:00Z".to_string(),
+            bumped_at: None,
             author_username: author.to_string(),
             author_name: Some(format!("昵称_{author}")),
             author_avatar_url: None,
@@ -41163,6 +41293,7 @@ mod tests {
             excerpt: None,
             created_at: "2026-01-01T00:00:00Z".into(),
             last_posted_at: "2026-01-01T00:00:00Z".into(),
+            bumped_at: None,
             author_username: "alice".into(),
             op_username: None,
             author_name: None,
@@ -41273,6 +41404,131 @@ mod tests {
         tracker.begin_refresh(21);
         tracker.confirm_refresh_success(21);
         assert_eq!(tracker.pending_count(), 0);
+    }
+
+    #[test]
+    fn topic_list_updates_watermark_filters_stale_latest_events_and_keeps_new_replies() {
+        use super::{
+            compute_topics_bumped_watermark, is_stale_latest_bus_event_for_loaded_list,
+        };
+
+        // 1. 置顶帖时间戳更晚但不应抬高非置顶主列表水位线；全置顶时兜底全量
+        let mut pinned_future = mk_stage4_topic(10, 1, &[]);
+        pinned_future.pinned = true;
+        pinned_future.bumped_at = Some("2026-12-05T12:00:00Z".into());
+        pinned_future.last_posted_at = "2026-12-05T12:00:00Z".into();
+
+        let mut regular_bumped = mk_stage4_topic(11, 1, &[]);
+        regular_bumped.bumped_at = Some("2026-12-05T10:00:05.000Z".into());
+        regular_bumped.last_posted_at = "2026-12-05T10:00:01.000Z".into();
+
+        let mut regular_fallback = mk_stage4_topic(12, 1, &[]);
+        regular_fallback.bumped_at = None;
+        regular_fallback.last_posted_at = "2026-12-05T10:00:02.000Z".into();
+
+        let wm = compute_topics_bumped_watermark(&[
+            pinned_future.clone(),
+            regular_bumped.clone(),
+            regular_fallback.clone(),
+        ])
+        .expect("应计算出非置顶水位线");
+        assert_eq!(wm.to_rfc3339(), "2026-12-05T10:00:05+00:00");
+
+        let pinned_only_wm = compute_topics_bumped_watermark(&[pinned_future.clone()])
+            .expect("全置顶时应兜底返回置顶最大值");
+        assert_eq!(pinned_only_wm.to_rfc3339(), "2026-12-05T12:00:00+00:00");
+        assert_eq!(compute_topics_bumped_watermark(&[]), None);
+
+        let known = vec![pinned_future, regular_bumped, regular_fallback];
+
+        // 2. 刷新前旧游标事件（ev_ts < wm）跳过
+        let stale_old = serde_json::json!({
+            "topic_id": 999,
+            "message_type": "latest",
+            "payload": { "bumped_at": "2026-12-05T10:00:04.999Z" }
+        });
+        assert!(is_stale_latest_bus_event_for_loaded_list(
+            "/latest",
+            999,
+            &stale_old,
+            Some(wm),
+            &known
+        ));
+
+        // 3. 已入列同 ID 且 ev_ts <= known_ts 跳过（回退至 created_at 也生效）
+        let stale_known = serde_json::json!({
+            "topic_id": 11,
+            "message_type": "latest",
+            "payload": { "bumped_at": "2026-12-05T10:00:05.000Z" }
+        });
+        assert!(is_stale_latest_bus_event_for_loaded_list(
+            "/latest",
+            11,
+            &stale_known,
+            Some(wm),
+            &known
+        ));
+
+        // 4. 同 ID 后续产生新回复（ev_ts > known_ts）正常放行
+        let newer_reply = serde_json::json!({
+            "topic_id": 11,
+            "message_type": "latest",
+            "payload": { "bumped_at": "2026-12-05T10:00:06.000Z" }
+        });
+        assert!(!is_stale_latest_bus_event_for_loaded_list(
+            "/latest",
+            11,
+            &newer_reply,
+            Some(wm),
+            &known
+        ));
+
+        // 5. 同毫秒未入列新帖（ev_ts == wm）与更新新帖（ev_ts > wm）正常放行
+        let same_ms_new = serde_json::json!({
+            "topic_id": 888,
+            "message_type": "latest",
+            "payload": { "bumped_at": "2026-12-05T10:00:05.000Z" }
+        });
+        assert!(!is_stale_latest_bus_event_for_loaded_list(
+            "/latest",
+            888,
+            &same_ms_new,
+            Some(wm),
+            &known
+        ));
+
+        let newer_topic = serde_json::json!({
+            "topic_id": 889,
+            "message_type": "new_topic",
+            "payload": { "created_at": "2026-12-05T10:00:08.000Z" }
+        });
+        assert!(!is_stale_latest_bus_event_for_loaded_list(
+            "/latest",
+            889,
+            &newer_topic,
+            Some(wm),
+            &known
+        ));
+
+        // 6. 缺少时间戳的 /latest 保守放行，非 /latest 频道直接返回 false
+        let missing_ts = serde_json::json!({
+            "topic_id": 999,
+            "message_type": "latest"
+        });
+        assert!(!is_stale_latest_bus_event_for_loaded_list(
+            "/latest",
+            999,
+            &missing_ts,
+            Some(wm),
+            &known
+        ));
+        assert!(!is_stale_latest_bus_event_for_loaded_list(
+            "/new",
+            999,
+            &stale_old,
+            Some(wm),
+            &known
+        ));
     }
 
     #[test]
