@@ -213,7 +213,7 @@ impl WorkspaceView {
                                                 .border_color(palette.accent.opacity(0.75))
                                         })
                                         .on_click(cx.listener(|view, _, _, cx| {
-                                            view.reload_topics(cx);
+                                            view.refresh_topics_or_all_if_site_missing(cx);
                                         }))
                                     })
                                     .tooltip(build_text_tooltip(format!(
@@ -251,7 +251,7 @@ impl WorkspaceView {
                                     .loading_icon(IconName::RefreshCw)
                                     .tooltip("刷新帖子列表")
                                     .on_click(cx.listener(|view, _, _, cx| {
-                                        view.reload_topics(cx);
+                                        view.refresh_topics_or_all_if_site_missing(cx);
                                     }))
                                     .into_any_element()
                             }),
@@ -500,7 +500,7 @@ impl WorkspaceView {
                             .icon(IconName::RefreshCw)
                             .label("重新加载")
                             .on_click(cx.listener(|view, _, _, cx| {
-                                view.reload_topics(cx);
+                                view.refresh_topics_or_all_if_site_missing(cx);
                             })),
                     )
                     .into_any_element()

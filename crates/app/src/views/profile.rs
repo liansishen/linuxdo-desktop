@@ -18,7 +18,6 @@ use linuxdo_auth_webview::AuthMode;
 use linuxdo_core::time::format_relative_cn;
 use linuxdo_discourse::{
     EcoServiceKind, GroupItem, TopicListItem, TrustLevelProgress, UserActionItem, UserBadgeItem,
-    resolve_avatar_url,
 };
 
 use super::components::{
@@ -86,7 +85,7 @@ impl WorkspaceView {
                 if is_self {
                     self.current_user
                         .as_ref()
-                        .and_then(|u| resolve_avatar_url(&u.avatar_template, self.site_origin(), 96))
+                        .and_then(|u| self.resolve_current_user_avatar_url(u, 96))
                 } else {
                     None
                 }

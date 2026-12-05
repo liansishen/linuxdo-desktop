@@ -620,11 +620,7 @@ impl WorkspaceView {
             }))
             .child(match &self.current_user {
                 Some(user) => {
-                    let avatar_url = linuxdo_discourse::resolve_avatar_url(
-                        &user.avatar_template,
-                        self.site_origin(),
-                        96,
-                    );
+                    let avatar_url = self.resolve_current_user_avatar_url(user, 96);
                     let display_name = user
                         .name
                         .as_deref()

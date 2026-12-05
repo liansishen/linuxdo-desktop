@@ -91,16 +91,17 @@ use linuxdo_discourse::{
     DiscourseError, EcoOAuthPrepared, EcoServiceKind, GroupItem, LdcAccountInfo,
     MESSAGE_BUS_CURSOR_ESTABLISHED_CHANNEL, MediaEntryContext, MessageBusEvent, MessageBusHandle,
     MyChatChannels, NotificationAlertPayload, NotificationItem, NotificationListData, PostBoost,
-    PostPoll, PostReaction, PostRevisionDetail, PreloadedLoginState, PreloadedSiteConfig,
-    RateLimitConfig, ReadonlyPostSnapshot, ReadonlyTopicStreamSnapshot, RecoveryPersistSettlement,
-    RequestPriority, SearchPostHit, SearchUserHit, SessionHandoffBundle, SiteCategory, SiteInfo,
-    SitePostLimits, TopPeriod, TopicDetailData, TopicFeedFilter, TopicListItem, TopicListPage,
-    TopicPost, TrustLevelProgress, UserActionItem, UserBadgeItem, UserCardInfo, UserProfile,
-    UserSummaryStats, build_fallback_trust_level_progress, parse_ldc_balance_f64,
-    parse_message_bus_cursor_established_payload, parse_notification_alert_payload,
-    parse_notification_channel_last_notification, parse_notification_channel_recent_read_states,
-    parse_post_boost_value, resolve_avatar_url, resolve_composer_min_length,
-    resolve_topic_title_limits, spawn_message_bus_with_handle, NetworkTransportConfig,
+    PostPoll, PostReaction, PostRevisionDetail, PreloadedHomeSnapshot, PreloadedLoginState,
+    PreloadedSiteConfig, RateLimitConfig, ReadonlyPostSnapshot, ReadonlyTopicStreamSnapshot,
+    RecoveryPersistSettlement, RequestPriority, SearchPostHit, SearchUserHit, SessionHandoffBundle,
+    SiteCategory, SiteInfo, SitePostLimits, TopPeriod, TopicDetailData, TopicFeedFilter,
+    TopicListItem, TopicListPage, TopicPost, TrustLevelProgress, UserActionItem, UserBadgeItem,
+    UserCardInfo, UserProfile, UserSummaryStats, build_fallback_trust_level_progress,
+    parse_ldc_balance_f64, parse_message_bus_cursor_established_payload,
+    parse_notification_alert_payload, parse_notification_channel_last_notification,
+    parse_notification_channel_recent_read_states, parse_post_boost_value, resolve_avatar_url,
+    resolve_composer_min_length, resolve_topic_title_limits, spawn_message_bus_with_handle,
+    NetworkTransportConfig,
 };
 use linuxdo_doh_gateway::{
     DnsCacheSnapshot, DohActiveState, DohRuntimeManager, DohRuntimeStatus, SelectPhase,
@@ -318,11 +319,67 @@ pub(crate) fn verify_ldc_account_matches_user(
 }
 
 /// 主工作区冷启动与登录后的次级后台请求错峰延迟（按目标域名作用域分桶，主站 `main` 同域错峰 >= 3 秒以避开 429）。
-pub(crate) const STARTUP_PRELOADED_FALLBACK_DELAY: Duration = Duration::from_millis(2500);
+pub(crate) const STARTUP_AUTO_LOAD_TOPIC_DELAY: Duration = Duration::from_millis(1500);
+pub(crate) const STARTUP_PRELOADED_FALLBACK_DELAY: Duration = Duration::from_secs(2);
 pub(crate) const STARTUP_LDC_SILENT_DELAY: Duration = Duration::from_secs(4);
-pub(crate) const STARTUP_SELF_SCORE_DELAY: Duration = Duration::from_secs(6);
-pub(crate) const STARTUP_CHAT_UNREAD_DELAY: Duration = Duration::from_secs(9);
-pub(crate) const STARTUP_UPDATE_CHECK_DELAY: Duration = Duration::from_secs(10);
+pub(crate) const STARTUP_SELF_SCORE_DELAY: Duration = Duration::from_secs(5);
+pub(crate) const STARTUP_CHAT_UNREAD_DELAY: Duration = Duration::from_secs(8);
+pub(crate) const STARTUP_UPDATE_CHECK_DELAY: Duration = Duration::from_secs(12);
+
+/// 判断 WebView 过盾/登录同步阶段是否应优先通过单次首页 HTML 快照一步恢复状态。
+pub(crate) fn should_prefer_preloaded_home_snapshot_on_webview_sync(
+    is_cf_challenge: bool,
+    ordered_categories_empty: bool,
+    topics_empty: bool,
+    has_known_user: bool,
+) -> bool {
+    is_cf_challenge && (ordered_categories_empty || topics_empty || !has_known_user)
+}
+
+/// 判断是否应暂缓依赖主站域名直连兜底的当前用户头像加载（仅 LINUX DO 在首个 `setup-data` CDN 地址确立前暂缓）。
+pub(crate) fn should_defer_main_origin_avatar_for_cdn(
+    site: ForumSite,
+    preloaded_config_fetched: bool,
+) -> bool {
+    site.is_linux_do() && !preloaded_config_fetched
+}
+
+/// 判断后台 5 分钟积分/LDC 巡检循环本轮是否允许发包（仅限前台活跃且未被 CF 盾挂起）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn should_run_background_score_and_ldc_poll(
+    window_hidden_to_tray: bool,
+    window_active: bool,
+    background_polling_suspended_by_cf: bool,
+    has_user: bool,
+    account_switch_in_flight: bool,
+    auth_in_flight: bool,
+    cf_blocked: bool,
+    client_cf_or_rate_limited: bool,
+) -> bool {
+    !(window_hidden_to_tray
+        || !window_active
+        || background_polling_suspended_by_cf
+        || !has_user
+        || account_switch_in_flight
+        || auth_in_flight
+        || cf_blocked
+        || client_cf_or_rate_limited)
+}
+
+/// 当左侧板块分类尚未建立时，将中栏手动刷新升级为包含 `/site.json` 的全量刷新。
+pub(crate) fn should_upgrade_topic_reload_to_refresh_all(
+    ordered_categories_empty: bool,
+) -> bool {
+    ordered_categories_empty
+}
+
+/// 判断 WebView 验证成功后是否需要触发一次脱节通知回填（冷启动 CF 首屏恢复无历史推送空窗，不抢发 `notifications.json`）。
+pub(crate) fn should_backfill_handoff_notifications_after_webview_auth(
+    is_cf_mode: bool,
+    prev_user_id: Option<u64>,
+) -> bool {
+    !is_cf_mode || prev_user_id.is_some()
+}
 
 pub(crate) const POST_AUTH_REFRESH_TOPIC_DELAY: Duration = Duration::from_millis(1200);
 pub(crate) const POST_AUTH_LDC_SILENT_DELAY: Duration = Duration::from_secs(4);
@@ -9184,6 +9241,7 @@ struct SyncedWebviewSession {
     verified_user: Option<CurrentUser>,
     cf_clearance_refreshed: bool,
     auth_cookie_ver: u64,
+    preloaded_snapshot: Option<PreloadedHomeSnapshot>,
 }
 
 pub(crate) struct CookiePersistenceSnapshot {
@@ -9947,6 +10005,7 @@ pub struct WorkspaceView {
     self_score_fetch_in_flight: bool,
     self_score_silent_backoff_until: Option<Instant>,
     ldc_silent_sync_timer_seq: u64,
+    background_polling_suspended_by_cf: bool,
     window_active: bool,
     window_hidden_to_tray: bool,
 
@@ -10658,6 +10717,7 @@ impl WorkspaceView {
             self_score_fetch_in_flight: false,
             self_score_silent_backoff_until: None,
             ldc_silent_sync_timer_seq: 0,
+            background_polling_suspended_by_cf: false,
             window_active: true,
             window_hidden_to_tray: false,
 
@@ -11443,6 +11503,7 @@ impl WorkspaceView {
         }
         if self.ecosystem_overlay.ldc_loading
             || self.auth_in_flight
+            || self.background_polling_suspended_by_cf
             || self.cf_challenge_url.is_some()
             || matches!(
                 self.cf_verify_phase,
@@ -11484,6 +11545,9 @@ impl WorkspaceView {
                     || view.account_switch_in_flight
                     || view.current_identity_key() != expected_identity
                     || view.credential_epoch != expected_credential_epoch
+                    || view.window_hidden_to_tray
+                    || !view.window_active
+                    || view.background_polling_suspended_by_cf
                 {
                     return;
                 }
@@ -11501,6 +11565,7 @@ impl WorkspaceView {
         if self.account_switch_in_flight
             || self.self_score_fetch_in_flight
             || self.auth_in_flight
+            || (!force && self.background_polling_suspended_by_cf)
             || self.cf_challenge_url.is_some()
             || matches!(
                 self.cf_verify_phase,
@@ -11586,6 +11651,9 @@ impl WorkspaceView {
                         view.self_score_silent_backoff_until = None;
                     }
                     Err(err) => {
+                        if matches!(err, DiscourseError::CfChallenge { .. }) {
+                            view.background_polling_suspended_by_cf = true;
+                        }
                         let backoff_secs = if matches!(
                             err,
                             DiscourseError::CfChallenge { .. } | DiscourseError::RateLimited { .. }
@@ -11614,17 +11682,21 @@ impl WorkspaceView {
                     break;
                 }
                 let updated = this.update(cx, |view, cx| {
-                    if view.window_hidden_to_tray
-                        || view.current_user.is_none()
-                        || view.account_switch_in_flight
-                        || view.auth_in_flight
-                        || view.cf_challenge_url.is_some()
+                    let cf_blocked = view.cf_challenge_url.is_some()
                         || matches!(
                             view.cf_verify_phase,
                             CfVerifyPhase::AutoVerifying | CfVerifyPhase::ManualRequired
-                        )
-                        || view.client.is_cf_or_rate_limited()
-                    {
+                        );
+                    if !should_run_background_score_and_ldc_poll(
+                        view.window_hidden_to_tray,
+                        view.window_active,
+                        view.background_polling_suspended_by_cf,
+                        view.current_user.is_some(),
+                        view.account_switch_in_flight,
+                        view.auth_in_flight,
+                        cf_blocked,
+                        view.client.is_cf_or_rate_limited(),
+                    ) {
                         return;
                     }
                     let now = Instant::now();
@@ -17772,6 +17844,7 @@ impl WorkspaceView {
         self.self_score_fetch_in_flight = false;
         self.self_score_silent_backoff_until = None;
         self.ldc_silent_sync_timer_seq = self.ldc_silent_sync_timer_seq.wrapping_add(1).max(1);
+        self.background_polling_suspended_by_cf = false;
         self.score_obs_identity = None;
         self.score_obs_req_seq = 0;
         self.last_accepted_score_seq = 0;
@@ -18919,12 +18992,15 @@ impl WorkspaceView {
         if let Some(score) = self.current_user.as_ref().and_then(|u| u.gamification_score) {
             let identity = self.current_identity_key();
             let seq = self.next_score_obs_seq();
-            let _ = self.record_authoritative_self_score(
+            if self.record_authoritative_self_score(
                 identity,
                 ScoreObservationSource::SessionCurrentUser,
                 seq,
                 score,
-            );
+            ) {
+                self.self_score_last_fetched_at = Some(Instant::now());
+                self.self_score_silent_backoff_until = None;
+            }
         }
     }
 
@@ -29409,6 +29485,7 @@ impl WorkspaceView {
         self.self_score_fetch_in_flight = false;
         self.self_score_silent_backoff_until = None;
         self.ldc_silent_sync_timer_seq = self.ldc_silent_sync_timer_seq.wrapping_add(1).max(1);
+        self.background_polling_suspended_by_cf = false;
         self.clear_error_toast();
 
         let switch_notice = format!("已切换至 {}（{}），正在加载数据...", target.display_name(), target.host());
@@ -30075,29 +30152,14 @@ impl WorkspaceView {
 
         match topics_res {
             Ok(page) => {
-                self.message_bus.set_topic_list_tracking_enabled(true);
                 self.cf_challenge_url = None;
+                self.background_polling_suspended_by_cf = false;
                 self.clear_error_toast();
-                self.topics = page.topics;
-                self.has_more_topics = page.has_more;
-                self.next_topics_page = page.next_page;
-                let boot_scope = self.current_topic_list_query_scope();
-                self.topic_list_updates.reset_scope(boot_scope);
-                self.topic_list_updates
-                    .set_refreshed_watermark(compute_topics_bumped_watermark(&self.topics));
-                self.recompute_filtered_indices();
-                self.topic_list_state
-                    .reset_with_uniform_height(self.filtered_indices.len(), TOPIC_ROW_HEIGHT_HINT);
+                self.apply_preloaded_topic_list_page(page);
 
                 self.clear_loading_toast();
-                let has_pending_deeplink_for_site = self.pending_deeplink_commands.iter().any(|q| {
-                    matches!(
-                        &q.cmd,
-                        DeepLinkCommand::OpenNotification { site, .. }
-                        | DeepLinkCommand::OpenNotificationsPanel { site, .. }
-                        if *site == boot_site
-                    )
-                });
+                let has_pending_deeplink_for_site =
+                    self.has_pending_notification_deeplink_for_site(boot_site);
                 if let Some(msg) = load_err_msg {
                     self.show_error(msg, false, cx);
                 } else if let Some(reason) = self.storage_write_mode.reason().map(str::to_string)
@@ -30107,14 +30169,8 @@ impl WorkspaceView {
                         format!("共享存储处于只读降级模式，已物理禁用共享写操作：{reason}"),
                         cx,
                     );
-                } else if !has_pending_deeplink_for_site
-                    && self.app_settings.auto_load_on_startup
-                    && self.selected_topic_id.is_none()
-                    && let Some(&first_idx) = self.filtered_indices.first()
-                    && let Some(first_topic) = self.topics.get(first_idx)
-                {
-                    let tid = first_topic.id;
-                    self.select_topic(tid, None, cx);
+                } else if !has_pending_deeplink_for_site {
+                    self.schedule_startup_auto_load_first_topic(cx);
                 }
             }
             Err(err) => {
@@ -30373,6 +30429,7 @@ impl WorkspaceView {
         if self.account_switch_in_flight {
             return;
         }
+        self.background_polling_suspended_by_cf = true;
         if self.topics.is_empty() || self.topics_loading {
             self.pending_cf_retry_topics = true;
         }
@@ -30561,6 +30618,105 @@ impl WorkspaceView {
         self.reload_topics(cx);
     }
 
+    /// 当左侧板块分类尚未就绪时同步补齐 `/site.json`，避免仅刷新列表导致快捷入口持续空白。
+    pub(crate) fn refresh_topics_or_all_if_site_missing(&mut self, cx: &mut Context<Self>) {
+        if should_upgrade_topic_reload_to_refresh_all(self.ordered_categories.is_empty()) {
+            self.refresh_all(cx);
+        } else {
+            self.reload_topics(cx);
+        }
+    }
+
+    /// 供左侧栏与个人页复用：在 LINUX DO 首屏预加载 CDN 地址尚未确立前暂缓主域头像回落请求。
+    pub(crate) fn resolve_current_user_avatar_url(
+        &self,
+        user: &CurrentUser,
+        size: u32,
+    ) -> Option<String> {
+        if should_defer_main_origin_avatar_for_cdn(
+            self.active_site,
+            self.preloaded_config_fetched_at.is_some(),
+        ) {
+            return None;
+        }
+        resolve_avatar_url(&user.avatar_template, self.site_origin(), size)
+    }
+
+    fn has_pending_notification_deeplink_for_site(&self, target_site: ForumSite) -> bool {
+        self.pending_deeplink_commands.iter().any(|q| {
+            matches!(
+                &q.cmd,
+                DeepLinkCommand::OpenNotification { site, .. }
+                | DeepLinkCommand::OpenNotificationsPanel { site, .. }
+                if *site == target_site
+            )
+        })
+    }
+
+    fn apply_preloaded_topic_list_page(&mut self, page: TopicListPage) {
+        self.message_bus.set_topic_list_tracking_enabled(true);
+        self.topics = page.topics;
+        self.has_more_topics = page.has_more;
+        self.next_topics_page = page.next_page;
+        let boot_scope = self.current_topic_list_query_scope();
+        self.topic_list_updates.reset_scope(boot_scope);
+        self.topic_list_updates
+            .set_refreshed_watermark(compute_topics_bumped_watermark(&self.topics));
+        self.recompute_filtered_indices();
+        self.topic_list_state
+            .reset_with_uniform_height(self.filtered_indices.len(), TOPIC_ROW_HEIGHT_HINT);
+    }
+
+    /// 阶段 1 错峰自动打开首篇话题：延后 1.5s 再请求帖子详情，避免与阶段 0 首屏并发争夺主站令牌。
+    fn schedule_startup_auto_load_first_topic(&mut self, cx: &mut Context<Self>) {
+        if !self.app_settings.auto_load_on_startup
+            || self.selected_topic_id.is_some()
+            || self.active_tab.is_some()
+            || self.has_pending_notification_deeplink_for_site(self.active_site)
+        {
+            return;
+        }
+        let Some(&first_idx) = self.filtered_indices.first() else {
+            return;
+        };
+        let Some(first_topic) = self.topics.get(first_idx) else {
+            return;
+        };
+        let expected_tid = first_topic.id;
+        let expected_site = self.active_site;
+        let expected_switch_gen = self.site_switch_gen;
+        let expected_identity = self.current_identity_key();
+        let expected_topics_req_gen = self.topics_req_gen;
+        let expected_nav_gen = self.nav_req_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(STARTUP_AUTO_LOAD_TOPIC_DELAY)
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.active_site != expected_site
+                    || view.site_switch_gen != expected_switch_gen
+                    || view.account_switch_in_flight
+                    || view.auth_in_flight
+                    || view.current_identity_key() != expected_identity
+                    || view.topics_req_gen != expected_topics_req_gen
+                    || view.nav_req_gen != expected_nav_gen
+                    || !view.app_settings.auto_load_on_startup
+                    || view.selected_topic_id.is_some()
+                    || view.active_tab.is_some()
+                    || view.pending_nav_topic_id.is_some()
+                    || view.cf_challenge_url.is_some()
+                    || view.client.is_cf_or_rate_limited()
+                    || view.has_pending_notification_deeplink_for_site(expected_site)
+                    || !view.topics.iter().any(|t| t.id == expected_tid)
+                {
+                    return;
+                }
+                view.select_topic(expected_tid, None, cx);
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn refresh_all(&mut self, cx: &mut Context<Self>) {
         let need_site_refresh = self.ordered_categories.is_empty()
             || self
@@ -30704,13 +30860,16 @@ impl WorkspaceView {
             self.media_cache.advance_committed_epoch();
             self.pending_advance_image_context_epoch = true;
         }
-        if let Some(score) = cfg.current_user_gamification_score {
-            let _ = self.record_authoritative_self_score(
+        if let Some(score) = cfg.current_user_gamification_score
+            && self.record_authoritative_self_score(
                 expected_identity,
                 ScoreObservationSource::PreloadedConfig,
                 score_req_seq,
                 score,
-            );
+            )
+        {
+            self.self_score_last_fetched_at = Some(Instant::now());
+            self.self_score_silent_backoff_until = None;
         }
         let needs_cross_origin_key = cfg
             .long_polling_base_url
@@ -31205,6 +31364,7 @@ impl WorkspaceView {
         let expected_switch_gen = self.site_switch_gen;
         let expected_identity = self.current_identity_key();
         let expected_credential_epoch = self.credential_epoch;
+        let need_site_backfill = self.ordered_categories.is_empty();
         let score_req_seq = self.next_score_obs_seq();
         let tokio_rt = self.tokio_rt.clone();
         let client = self.client.pinned_session_client_for_current_session();
@@ -31251,11 +31411,21 @@ impl WorkspaceView {
                 return;
             }
             let res = spawn_tokio(&tokio_rt, async move {
-                client.fetch_preloaded_site_config().await
+                if need_site_backfill {
+                    client
+                        .fetch_preloaded_home_snapshot()
+                        .await
+                        .map(|snap| (snap.config, snap.site_info, snap.topic_list))
+                } else {
+                    client
+                        .fetch_preloaded_site_config()
+                        .await
+                        .map(|cfg| (cfg, None, None))
+                }
             })
             .await;
             match res {
-                Ok(Ok(cfg)) => {
+                Ok(Ok((cfg, site_info, topic_list))) => {
                     let ack_plan = this
                         .update(cx, |view, cx| {
                             if view.active_site != expected_site
@@ -31265,6 +31435,21 @@ impl WorkspaceView {
                                 || view.credential_epoch != expected_credential_epoch
                             {
                                 return None;
+                            }
+                            if let Some(site) = site_info
+                                && view.ordered_categories.is_empty()
+                            {
+                                view.apply_site_info(site);
+                            }
+                            if let Some(page) = topic_list
+                                && !page.topics.is_empty()
+                                && view.topics.is_empty()
+                                && !view.topics_loading
+                                && view.feed_filter == TopicFeedFilter::Latest
+                                && view.selected_category_id.is_none()
+                                && view.selected_tag.is_none()
+                            {
+                                view.apply_preloaded_topic_list_page(page);
                             }
                             let lp_url = cfg.long_polling_base_url.clone();
                             let shared_key = cfg.shared_session_key.clone();
@@ -31730,6 +31915,7 @@ impl WorkspaceView {
                         Ok(page) => {
                             view.cf_challenge_url = None;
                             view.cf_verify_phase = CfVerifyPhase::Idle;
+                            view.background_polling_suspended_by_cf = false;
                             view.pending_cf_retry_topics = false;
                             view.topics = page.topics;
                             view.has_more_topics = page.has_more;
@@ -31782,6 +31968,7 @@ impl WorkspaceView {
                     Ok(page) => {
                         view.cf_challenge_url = None;
                         view.cf_verify_phase = CfVerifyPhase::Idle;
+                        view.background_polling_suspended_by_cf = false;
                         view.pending_cf_retry_topics = false;
                         if view
                             .cf_auto_last_attempt_at
@@ -34597,6 +34784,12 @@ impl WorkspaceView {
         let prev_user_id = self.current_user.as_ref().map(|u| u.id);
         let had_user = self.current_user.is_some();
         let cached_user = self.current_user.clone();
+        let prefer_home_snapshot = should_prefer_preloaded_home_snapshot_on_webview_sync(
+            mode.is_cf_challenge(),
+            self.ordered_categories.is_empty(),
+            self.topics.is_empty(),
+            cached_user.is_some(),
+        );
         let base_session = self.client.export_session(&None);
         let initial_cookies = self.client.export_cookies_for_webview();
 
@@ -34643,6 +34836,7 @@ impl WorkspaceView {
                         &mode,
                         result,
                         cached_user,
+                        prefer_home_snapshot,
                     )
                     .await;
                     let _ = this.update(cx, |view, cx| {
@@ -34691,6 +34885,7 @@ impl WorkspaceView {
                             applied.same_t_cookie,
                             applied.verified_user,
                             applied.auth_cookie_ver,
+                            applied.preloaded_snapshot,
                             true,
                             cx,
                         );
@@ -34759,6 +34954,7 @@ impl WorkspaceView {
         mode: &AuthMode,
         result: AuthResult,
         known_user: Option<CurrentUser>,
+        prefer_home_snapshot: bool,
     ) -> SyncedWebviewSession {
         let cf_clearance_refreshed = result.cf_clearance_refreshed;
         let prev_t_cookie = base_session
@@ -34834,6 +35030,7 @@ impl WorkspaceView {
                     verified_user: fallback_user,
                     cf_clearance_refreshed,
                     auth_cookie_ver: 0,
+                    preloaded_snapshot: None,
                 };
             }
         };
@@ -34841,29 +35038,73 @@ impl WorkspaceView {
         staging.set_rate_limit(rate_cfg);
         staging.apply_session(&temp_session);
 
-        // 过盾成功后若同一 `_t` Cookie 未变更、已有用户与 CSRF，跳过多余探测避免瞬间再触盾
-        let skip_probe =
-            mode.is_cf_challenge() && same_t_cookie && known_user.is_some() && had_nonempty_csrf;
-        let verified_user = if skip_probe {
-            known_user
+        // 过盾成功后若同一 `_t` Cookie 未变更、已有用户与 CSRF 且首屏完整，跳过多余探测避免瞬间再触盾；
+        // 若仍处于冷启动首屏缺损状态，则优先发 1 次首页预加载快照恢复用户、板块、话题与 CDN/CSRF。
+        let skip_probe = mode.is_cf_challenge()
+            && same_t_cookie
+            && known_user.is_some()
+            && had_nonempty_csrf
+            && !prefer_home_snapshot;
+        let (verified_user, preloaded_snapshot) = if skip_probe {
+            (known_user, None)
         } else {
             let verify_client = staging.clone();
-            let (user_res, csrf_res) = spawn_tokio(tokio_rt, async move {
+            let (user_res, csrf_res, snap_opt) = spawn_tokio(tokio_rt, async move {
+                if prefer_home_snapshot {
+                    match verify_client.fetch_preloaded_home_snapshot().await {
+                        Ok(snap) => {
+                            let snap_has_csrf = snap
+                                .config
+                                .csrf_token
+                                .as_deref()
+                                .is_some_and(|s| !s.trim().is_empty());
+                            let csrf = if verify_client.has_auth_token()
+                                && !snap_has_csrf
+                                && !had_nonempty_csrf
+                            {
+                                Some(verify_client.refresh_csrf_token().await)
+                            } else {
+                                None
+                            };
+                            let user_res = match (&snap.login_state, &snap.current_user) {
+                                (PreloadedLoginState::Authenticated { .. }, Some(u)) => {
+                                    Ok(Some(u.clone()))
+                                }
+                                (PreloadedLoginState::ExplicitlyLoggedOut, _)
+                                    if !verify_client.has_auth_token() =>
+                                {
+                                    Ok(None)
+                                }
+                                _ => verify_client.fetch_current_user().await,
+                            };
+                            return (user_res, csrf, Some(snap));
+                        }
+                        Err(err) if matches!(err, DiscourseError::CfChallenge { .. }) => {
+                            return (Err(err), None, None);
+                        }
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                "WebView2 验证后首页预加载快照拉取失败，回退常规会话核验"
+                            );
+                        }
+                    }
+                }
                 let user = verify_client.fetch_current_user().await;
                 let csrf = if verify_client.has_auth_token() {
                     Some(verify_client.refresh_csrf_token().await)
                 } else {
                     None
                 };
-                (user, csrf)
+                (user, csrf, None)
             })
             .await
-            .unwrap_or_else(|e| (Err(DiscourseError::Network(e.to_string())), None));
+            .unwrap_or_else(|e| (Err(DiscourseError::Network(e.to_string())), None, None));
 
             if let Some(Err(err)) = csrf_res {
                 debug!("刷新 CSRF Token 未成功: {err}");
             }
-            match user_res {
+            let user = match user_res {
                 Ok(u) => u,
                 Err(err) => {
                     warn!("WebView2 采集后校验用户失败: {err}");
@@ -34874,7 +35115,8 @@ impl WorkspaceView {
                         None
                     }
                 }
-            }
+            };
+            (user, snap_opt)
         };
 
         let auth_cookie_ver = staging.auth_cookie_version();
@@ -34886,6 +35128,7 @@ impl WorkspaceView {
             verified_user,
             cf_clearance_refreshed,
             auth_cookie_ver,
+            preloaded_snapshot,
         }
     }
 
@@ -34902,6 +35145,7 @@ impl WorkspaceView {
         same_t_cookie: bool,
         verified_user: Option<CurrentUser>,
         _staged_auth_cookie_ver: u64,
+        preloaded_snapshot: Option<PreloadedHomeSnapshot>,
         is_silent_cf: bool,
         cx: &mut Context<Self>,
     ) {
@@ -34960,6 +35204,7 @@ impl WorkspaceView {
         self.cf_challenge_url = None;
         self.cf_active_silent_target = None;
         self.cf_verify_phase = CfVerifyPhase::Idle;
+        self.background_polling_suspended_by_cf = false;
 
         if verified_user.is_some()
             && staged_handoff
@@ -35017,9 +35262,25 @@ impl WorkspaceView {
         let should_refresh_list =
             !is_cf_mode && (user_changed || had_cf_block || retry_topics || list_was_empty);
 
+        let (preloaded_cfg, preloaded_site, preloaded_topics) = match preloaded_snapshot {
+            Some(snap) => (Some(snap.config), snap.site_info, snap.topic_list),
+            None => (None, None, None),
+        };
+
         if let Some(ref user) = verified_user {
             info!("WebView2 会话生效，当前用户: @{}", user.username);
-            self.commit_session_identity_change(Some(user.clone()), !same_logged_in_user);
+            let preloaded_ack_rx = if let Some(ref cfg) = preloaded_cfg {
+                Some(self.commit_preloaded_atomic_session_identity(
+                    Some(user.clone()),
+                    !same_logged_in_user,
+                    cfg.long_polling_base_url.clone(),
+                    cfg.shared_session_key.clone(),
+                    !same_logged_in_user,
+                ))
+            } else {
+                self.commit_session_identity_change(Some(user.clone()), !same_logged_in_user);
+                None
+            };
             if !same_logged_in_user {
                 self.maybe_restore_parked_identity_work(cx);
             }
@@ -35028,25 +35289,104 @@ impl WorkspaceView {
             self.persist_current_account_slot(cx);
             self.active_oauth = None;
             self.cf_for_candidate_oauth = false;
-            self.handoff_notif_backfill_pending = Some((
-                site,
-                user.id,
-                self.session_gen,
-                self.credential_epoch,
-                self.handoff_notif_backfill_pending
-                    .filter(|(s, u, g, _, _)| *s == site && *u == user.id && *g == self.session_gen)
-                    .map(|(_, _, _, _, since)| since).unwrap_or_else(Instant::now),
-            ));
-            self.maybe_trigger_handoff_backfill_from_dual_baseline(cx);
-            self.fetch_preloaded_config_after(true, Duration::ZERO, cx);
+            if should_backfill_handoff_notifications_after_webview_auth(is_cf_mode, prev_user_id) {
+                self.handoff_notif_backfill_pending = Some((
+                    site,
+                    user.id,
+                    self.session_gen,
+                    self.credential_epoch,
+                    self.handoff_notif_backfill_pending
+                        .filter(|(s, u, g, _, _)| {
+                            *s == site && *u == user.id && *g == self.session_gen
+                        })
+                        .map(|(_, _, _, _, since)| since)
+                        .unwrap_or_else(Instant::now),
+                ));
+                self.maybe_trigger_handoff_backfill_from_dual_baseline(cx);
+            }
+            if let (Some(cfg), Some(ack_rx)) = (preloaded_cfg.as_ref(), preloaded_ack_rx) {
+                let cfg_id = self.current_identity_key();
+                let cfg_cred_epoch = self.credential_epoch;
+                let score_req_seq = self.next_score_obs_seq();
+                let needs_retry = self.apply_preloaded_non_transport_config_to_workspace(
+                    cfg,
+                    cfg_id,
+                    cfg_cred_epoch,
+                    score_req_seq,
+                    cx,
+                );
+                self.spawn_preloaded_ack_observer(
+                    ack_rx,
+                    cfg_id,
+                    cfg_cred_epoch,
+                    needs_retry,
+                    cx,
+                );
+            } else {
+                self.fetch_preloaded_config_after(true, Duration::ZERO, cx);
+            }
         } else if is_cf_mode && !had_user {
-            self.commit_session_identity_change(None, false);
+            if let Some(ref cfg) = preloaded_cfg {
+                let ack_rx = self.commit_preloaded_atomic_session_identity(
+                    None,
+                    false,
+                    cfg.long_polling_base_url.clone(),
+                    cfg.shared_session_key.clone(),
+                    false,
+                );
+                let cfg_id = self.current_identity_key();
+                let cfg_cred_epoch = self.credential_epoch;
+                let score_req_seq = self.next_score_obs_seq();
+                let needs_retry = self.apply_preloaded_non_transport_config_to_workspace(
+                    cfg,
+                    cfg_id,
+                    cfg_cred_epoch,
+                    score_req_seq,
+                    cx,
+                );
+                self.spawn_preloaded_ack_observer(
+                    ack_rx,
+                    cfg_id,
+                    cfg_cred_epoch,
+                    needs_retry,
+                    cx,
+                );
+            } else {
+                self.commit_session_identity_change(None, false);
+            }
             self.sync_self_profile_tab_after_auth(cx);
-        } else if is_cf_mode
-            && self.current_user.is_some()
-            && (self.preloaded_config_fetched_at.is_none() || self.shared_key_retry_state.is_some())
-        {
-            self.fetch_preloaded_config_after(true, Duration::from_secs(2), cx);
+        } else if is_cf_mode && self.current_user.is_some() {
+            if let Some(ref cfg) = preloaded_cfg {
+                let cfg_id = self.current_identity_key();
+                let cfg_cred_epoch = self.credential_epoch;
+                let score_req_seq = self.next_score_obs_seq();
+                let needs_retry = self.apply_preloaded_non_transport_config_to_workspace(
+                    cfg,
+                    cfg_id,
+                    cfg_cred_epoch,
+                    score_req_seq,
+                    cx,
+                );
+                let ack_rx = self.message_bus.configure_with_full_context_ack(
+                    cfg.long_polling_base_url.clone(),
+                    cfg.shared_session_key.clone(),
+                    site.base_url(),
+                    cfg_id.user_id,
+                    cfg_id.session_gen,
+                    cfg_cred_epoch,
+                );
+                self.spawn_preloaded_ack_observer(
+                    ack_rx,
+                    cfg_id,
+                    cfg_cred_epoch,
+                    needs_retry,
+                    cx,
+                );
+            } else if self.preloaded_config_fetched_at.is_none()
+                || self.shared_key_retry_state.is_some()
+            {
+                self.fetch_preloaded_config_after(true, Duration::from_secs(2), cx);
+            }
         }
 
         if had_cf_block || verified_user.is_some() {
@@ -35075,6 +35415,14 @@ impl WorkspaceView {
             }
         }
 
+        let mut recovered_from_snapshot = false;
+        if let Some(site_info) = preloaded_site
+            && (self.ordered_categories.is_empty() || is_cf_mode)
+        {
+            self.apply_site_info(site_info);
+            recovered_from_snapshot = true;
+        }
+
         if should_refresh_list {
             self.refresh_all(cx);
         }
@@ -35094,6 +35442,22 @@ impl WorkspaceView {
                 self.retire_stale_waiting_nav_deeplinks(None);
             }
         }
+        if is_cf_mode
+            && !should_refresh_list
+            && (list_was_empty || retry_topics)
+            && self.feed_filter == TopicFeedFilter::Latest
+            && self.selected_category_id.is_none()
+            && self.selected_tag.is_none()
+            && let Some(page) = preloaded_topics
+            && !page.topics.is_empty()
+        {
+            self.apply_preloaded_topic_list_page(page);
+            self.clear_loading_toast();
+            recovered_from_snapshot = true;
+            if !continued_retry_topic {
+                self.schedule_startup_auto_load_first_topic(cx);
+            }
+        }
         if !is_cf_mode {
             let need_topic_refresh = !continued_retry_topic
                 && !should_refresh_list
@@ -35101,14 +35465,28 @@ impl WorkspaceView {
             if verified_user.is_some() || need_topic_refresh {
                 self.schedule_post_auth_secondary_fetches(need_topic_refresh, cx);
             }
+        } else if verified_user.is_some()
+            && prev_user_id.is_none()
+            && !self.client.is_cf_or_rate_limited()
+        {
+            self.schedule_startup_secondary_fetches(cx);
         }
 
         if is_silent_cf {
-            self.show_notice("已自动通过 Cloudflare 安全校验，可继续操作或手动刷新", cx);
+            self.show_notice(
+                if recovered_from_snapshot {
+                    "已自动通过 Cloudflare 安全校验并恢复首屏内容"
+                } else {
+                    "已自动通过 Cloudflare 安全校验，可继续操作或手动刷新"
+                },
+                cx,
+            );
         } else if is_cf_mode {
             self.show_notice(
                 if continued_retry_topic {
                     "已完成 Cloudflare 安全验证，正在继续先前待处理的话题刷新..."
+                } else if recovered_from_snapshot {
+                    "已完成 Cloudflare 安全验证并恢复首屏内容"
                 } else {
                     "已完成 Cloudflare 安全验证（保持当前列表未自动刷新，避免再次触盾）"
                 },
@@ -35222,6 +35600,12 @@ impl WorkspaceView {
         let webview_registry = Arc::clone(&self.webview_registry);
         let had_user = self.current_user.is_some();
         let cached_user = self.current_user.clone();
+        let prefer_home_snapshot = should_prefer_preloaded_home_snapshot_on_webview_sync(
+            mode.is_cf_challenge(),
+            self.ordered_categories.is_empty(),
+            self.topics.is_empty(),
+            cached_user.is_some(),
+        );
         let cancel = Arc::new(AtomicBool::new(false));
         let (proxy_url, ignore_cert_spki_list) = self.effective_webview_network();
         let transport = self.effective_transport_config();
@@ -35271,6 +35655,7 @@ impl WorkspaceView {
                         &mode,
                         result,
                         cached_user,
+                        prefer_home_snapshot,
                     )
                     .await;
 
@@ -35298,6 +35683,7 @@ impl WorkspaceView {
                             applied.same_t_cookie,
                             applied.verified_user,
                             applied.auth_cookie_ver,
+                            applied.preloaded_snapshot,
                             false,
                             cx,
                         );
@@ -42260,6 +42646,14 @@ mod tests {
                 rate_window
             );
         }
+        assert!(
+            super::STARTUP_SELF_SCORE_DELAY.saturating_sub(super::STARTUP_AUTO_LOAD_TOPIC_DELAY)
+                >= rate_window,
+            "首帖自动打开 {:?} 与积分查询 {:?} 间距不足 {:?}",
+            super::STARTUP_AUTO_LOAD_TOPIC_DELAY,
+            super::STARTUP_SELF_SCORE_DELAY,
+            rate_window
+        );
 
         let mut post_auth_main_delays = [
             super::POST_AUTH_REFRESH_TOPIC_DELAY,
@@ -42278,6 +42672,108 @@ mod tests {
                 rate_window
             );
         }
+    }
+
+    #[test]
+    fn webview_sync_prefers_preloaded_home_snapshot_only_for_incomplete_cf_recovery() {
+        use super::should_prefer_preloaded_home_snapshot_on_webview_sync;
+
+        assert!(should_prefer_preloaded_home_snapshot_on_webview_sync(
+            true, true, true, false
+        ));
+        assert!(should_prefer_preloaded_home_snapshot_on_webview_sync(
+            true, true, false, true
+        ));
+        assert!(should_prefer_preloaded_home_snapshot_on_webview_sync(
+            true, false, true, true
+        ));
+        assert!(should_prefer_preloaded_home_snapshot_on_webview_sync(
+            true, false, false, false
+        ));
+        assert!(!should_prefer_preloaded_home_snapshot_on_webview_sync(
+            true, false, false, true
+        ));
+        assert!(!should_prefer_preloaded_home_snapshot_on_webview_sync(
+            false, true, true, false
+        ));
+    }
+
+    #[test]
+    fn main_origin_avatar_deferred_until_preloaded_cdn_established_on_linux_do() {
+        use super::{ForumSite, should_defer_main_origin_avatar_for_cdn};
+
+        assert!(should_defer_main_origin_avatar_for_cdn(
+            ForumSite::LinuxDo,
+            false
+        ));
+        assert!(!should_defer_main_origin_avatar_for_cdn(
+            ForumSite::LinuxDo,
+            true
+        ));
+        assert!(!should_defer_main_origin_avatar_for_cdn(
+            ForumSite::IdcFlare,
+            false
+        ));
+        assert!(!should_defer_main_origin_avatar_for_cdn(
+            ForumSite::IdcFlare,
+            true
+        ));
+    }
+
+    #[test]
+    fn background_score_and_ldc_poll_requires_foreground_and_not_cf_suspended() {
+        use super::should_run_background_score_and_ldc_poll;
+
+        assert!(should_run_background_score_and_ldc_poll(
+            false, true, false, true, false, false, false, false
+        ));
+        assert!(!should_run_background_score_and_ldc_poll(
+            true, true, false, true, false, false, false, false
+        ));
+        assert!(!should_run_background_score_and_ldc_poll(
+            false, false, false, true, false, false, false, false
+        ));
+        assert!(!should_run_background_score_and_ldc_poll(
+            false, true, true, true, false, false, false, false
+        ));
+        assert!(!should_run_background_score_and_ldc_poll(
+            false, true, false, false, false, false, false, false
+        ));
+        assert!(!should_run_background_score_and_ldc_poll(
+            false, true, false, true, true, false, false, false
+        ));
+        assert!(!should_run_background_score_and_ldc_poll(
+            false, true, false, true, false, true, false, false
+        ));
+        assert!(!should_run_background_score_and_ldc_poll(
+            false, true, false, true, false, false, true, false
+        ));
+        assert!(!should_run_background_score_and_ldc_poll(
+            false, true, false, true, false, false, false, true
+        ));
+    }
+
+    #[test]
+    fn topic_reload_upgrades_to_refresh_all_when_categories_missing_and_handoff_backfill_skips_cold_cf()
+    {
+        use super::{
+            should_backfill_handoff_notifications_after_webview_auth,
+            should_upgrade_topic_reload_to_refresh_all,
+        };
+
+        assert!(should_upgrade_topic_reload_to_refresh_all(true));
+        assert!(!should_upgrade_topic_reload_to_refresh_all(false));
+
+        assert!(!should_backfill_handoff_notifications_after_webview_auth(
+            true, None
+        ));
+        assert!(should_backfill_handoff_notifications_after_webview_auth(
+            true,
+            Some(123)
+        ));
+        assert!(should_backfill_handoff_notifications_after_webview_auth(
+            false, None
+        ));
     }
 
     #[test]
