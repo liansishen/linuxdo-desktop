@@ -2,7 +2,7 @@
 
 use std::{
     cmp::Ordering,
-    collections::{BinaryHeap, HashMap, VecDeque},
+    collections::{BinaryHeap, HashMap, HashSet, VecDeque},
     fmt,
     sync::{
         Arc, Mutex,
@@ -23,6 +23,12 @@ pub const DEFAULT_MAX_CONCURRENT: u32 = 3;
 pub const DEFAULT_MAX_PER_WINDOW: u32 = 6;
 /// 默认滑动窗口时长（秒）。
 pub const DEFAULT_WINDOW_SECONDS: u32 = 3;
+/// 权威独立 CDN 媒体作用域默认并发上限（支持 HTTP/2 多路复用快速加载头像与静态图片）。
+pub const DEFAULT_CDN_MEDIA_MAX_CONCURRENT: u32 = 8;
+/// 权威独立 CDN 媒体作用域默认滑动窗口最大请求数（每 3 秒 24 次）。
+pub const DEFAULT_CDN_MEDIA_MAX_PER_WINDOW: u32 = 24;
+/// 权威独立 CDN 媒体作用域默认滑动窗口时长（秒）。
+pub const DEFAULT_CDN_MEDIA_WINDOW_SECONDS: u32 = 3;
 /// 命中 429 真限流且无 Retry-After 时的默认退避时长（秒）。
 const DEFAULT_RATE_LIMIT_BACKOFF_SECS: u64 = 15;
 /// 服务端显式返回 `Retry-After` 时的最高安全护栏（秒），防止异常头溢出。
@@ -142,6 +148,15 @@ impl Default for RateLimitConfig {
 }
 
 impl RateLimitConfig {
+    /// 权威独立 CDN 媒体作用域的默认高吞吐限流配置。
+    pub const fn cdn_media_default() -> Self {
+        Self {
+            max_concurrent: DEFAULT_CDN_MEDIA_MAX_CONCURRENT,
+            max_per_window: DEFAULT_CDN_MEDIA_MAX_PER_WINDOW,
+            window_seconds: DEFAULT_CDN_MEDIA_WINDOW_SECONDS,
+        }
+    }
+
     /// 按安全上下界规范化参数（1..=10 并发，2..=30 次/窗口，1..=10 秒窗口）。
     pub fn normalized(self) -> Self {
         Self {
@@ -215,6 +230,7 @@ struct ScopeState {
 struct SchedulerInner {
     config: RateLimitConfig,
     scopes: HashMap<RateLimitScope, ScopeState>,
+    cdn_media_hosts: HashSet<String>,
     reset_epoch: u64,
     physical_running_by_host: HashMap<String, usize>,
 }
@@ -305,6 +321,7 @@ impl RequestScheduler {
             inner: Mutex::new(SchedulerInner {
                 config: config.normalized(),
                 scopes,
+                cdn_media_hosts: HashSet::new(),
                 reset_epoch: 1,
                 physical_running_by_host: HashMap::new(),
             }),
@@ -367,6 +384,50 @@ impl RequestScheduler {
         self.inner.lock().expect("调度器锁被污染").config
     }
 
+    fn effective_config_locked(inner: &SchedulerInner, scope: &RateLimitScope) -> RateLimitConfig {
+        match scope {
+            RateLimitScope::Host(host) if inner.cdn_media_hosts.contains(host) => {
+                RateLimitConfig::cdn_media_default()
+            }
+            _ => inner.config,
+        }
+    }
+
+    /// 返回指定作用域当前实际生效的限流配置（权威非主站 CDN 域适用独立媒体档位）。
+    pub fn effective_config_for_scope(&self, scope: &RateLimitScope) -> RateLimitConfig {
+        let guard = self.inner.lock().expect("调度器锁被污染");
+        Self::effective_config_locked(&guard, scope)
+    }
+
+    /// 注册权威非主站静态 CDN 主机集合，并立即唤醒对应已排队作用域按新限流档位调度。
+    pub fn set_cdn_media_hosts<I, S>(self: &Arc<Self>, hosts: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let next_set: HashSet<String> = hosts
+            .into_iter()
+            .map(|h| canonical_host_for_deny_and_scope(h.as_ref()))
+            .filter(|h| !h.is_empty())
+            .collect();
+        let scopes_to_pump: Vec<RateLimitScope> = {
+            let mut guard = self.inner.lock().expect("调度器锁被污染");
+            if guard.cdn_media_hosts == next_set {
+                return;
+            }
+            guard.cdn_media_hosts = next_set;
+            guard
+                .scopes
+                .keys()
+                .filter(|s| matches!(s, RateLimitScope::Host(_)))
+                .cloned()
+                .collect()
+        };
+        for scope in scopes_to_pump {
+            self.pump_scope(&scope);
+        }
+    }
+
     /// 标记是否处于 Cloudflare 验证中（期间暂停主站低优先级后台请求并清退排队中的 `Low`）。
     pub fn set_cf_verifying(&self, verifying: bool) {
         self.cf_verifying.store(verifying, AtomicOrdering::Release);
@@ -412,6 +473,7 @@ impl RequestScheduler {
         self.cf_verifying.store(false, AtomicOrdering::Release);
         let mut guard = self.inner.lock().expect("调度器锁被污染");
         guard.reset_epoch = guard.reset_epoch.saturating_add(1);
+        guard.cdn_media_hosts.clear();
         for state in guard.scopes.values_mut() {
             state.bg_backoff_until = None;
             state.bg_backoff_has_retry_after = false;
@@ -666,7 +728,7 @@ impl RequestScheduler {
     pub fn record_direct_request_for_scope(&self, scope: &RateLimitScope) {
         let now = Instant::now();
         let mut guard = self.inner.lock().expect("调度器锁被污染");
-        let window_seconds = guard.config.window_seconds;
+        let window_seconds = Self::effective_config_locked(&guard, scope).window_seconds;
         let state = guard.scopes.entry(scope.clone()).or_default();
         Self::evict_expired(state, window_seconds, now);
         state.timestamps.push_back(now);
@@ -708,6 +770,16 @@ impl RequestScheduler {
         self: &Arc<Self>,
         scope: RateLimitScope,
     ) -> Result<SchedulerPermit, DiscourseError> {
+        self.acquire_media_permit_for_scope_with_priority(scope, RequestPriority::Low)
+            .await
+    }
+
+    /// 按指定排队优先级申请指定作用域媒体资源调度许可（准入预检仍严格以 `Low` 让路保护过盾与冷却恢复）。
+    pub async fn acquire_media_permit_for_scope_with_priority(
+        self: &Arc<Self>,
+        scope: RateLimitScope,
+        priority: RequestPriority,
+    ) -> Result<SchedulerPermit, DiscourseError> {
         let cf_verifying = self.scope_cf_verifying(&scope);
         {
             let now = Instant::now();
@@ -736,7 +808,7 @@ impl RequestScheduler {
                 });
             }
         }
-        self.acquire_for_scope(scope, RequestPriority::Low).await
+        self.acquire_for_scope(scope, priority).await
     }
 
     /// 请求并等待发放主站作用域调度许可。
@@ -767,7 +839,7 @@ impl RequestScheduler {
             let step = {
                 let now = Instant::now();
                 let mut guard = self.inner.lock().expect("调度器锁被污染");
-                let config = guard.config;
+                let config = Self::effective_config_locked(&guard, &scope);
                 let state = guard.scopes.entry(scope.clone()).or_default();
 
                 match Self::inspect_admission_locked(
@@ -1017,7 +1089,7 @@ impl RequestScheduler {
         {
             let now = Instant::now();
             let mut guard = self.inner.lock().expect("调度器锁被污染");
-            let config = guard.config;
+            let config = Self::effective_config_locked(&guard, scope);
             let Some(state) = guard.scopes.get_mut(scope) else {
                 return;
             };
@@ -1598,5 +1670,111 @@ mod tests {
             assert_eq!(sched.physical_running_count_for_host("cdn.linux.do"), 1);
         }
         assert_eq!(sched.physical_running_count_for_host("cdn.linux.do"), 0);
+    }
+
+    #[test]
+    fn cdn_media_host_uses_dedicated_rate_limit_and_prioritizes_avatars_without_affecting_main_or_eco()
+    {
+        use std::sync::Mutex;
+
+        use super::DEFAULT_CDN_MEDIA_MAX_CONCURRENT;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let generic_cfg = RateLimitConfig {
+                max_concurrent: 2,
+                max_per_window: 2,
+                window_seconds: 3,
+            };
+            let sched = RequestScheduler::new(generic_cfg);
+            let cdn_scope = RateLimitScope::Host("cdn.ldstatic.com".to_string());
+            let eco_scope = RateLimitScope::Host("credit.linux.do".to_string());
+
+            sched.set_cdn_media_hosts(["https-unused", "CDN.LDSTATIC.COM."]);
+            assert_eq!(
+                sched.effective_config_for_scope(&cdn_scope),
+                RateLimitConfig::cdn_media_default()
+            );
+            assert_eq!(sched.effective_config_for_scope(&RateLimitScope::Main), generic_cfg);
+            assert_eq!(sched.effective_config_for_scope(&eco_scope), generic_cfg);
+
+            // 1. CDN 媒体作用域不受通用 (2, 2, 3) 阻塞，可直接占满 DEFAULT_CDN_MEDIA_MAX_CONCURRENT (8)
+            let mut cdn_permits = Vec::new();
+            for _ in 0..DEFAULT_CDN_MEDIA_MAX_CONCURRENT {
+                cdn_permits.push(
+                    sched
+                        .acquire_media_permit_for_scope_with_priority(
+                            cdn_scope.clone(),
+                            RequestPriority::Normal,
+                        )
+                        .await
+                        .expect("CDN 媒体域应放行至独立并发上限"),
+                );
+            }
+            assert_eq!(cdn_permits.len(), DEFAULT_CDN_MEDIA_MAX_CONCURRENT as usize);
+
+            // 2. 主站与生态子站严格维持 (2, 2, 3) 不受 CDN 放宽影响
+            let _m1 = sched.acquire(RequestPriority::Normal).await.unwrap();
+            let _m2 = sched.acquire(RequestPriority::Normal).await.unwrap();
+            let main_blocked = tokio::time::timeout(
+                Duration::from_millis(40),
+                sched.acquire(RequestPriority::High),
+            )
+            .await;
+            assert!(main_blocked.is_err(), "主站第 3 个并发必须受通用上限限制");
+            let _e1 = sched.acquire_for_scope(eco_scope.clone(), RequestPriority::Normal).await.unwrap();
+            let _e2 = sched.acquire_for_scope(eco_scope.clone(), RequestPriority::Normal).await.unwrap();
+            let eco_blocked = tokio::time::timeout(
+                Duration::from_millis(40),
+                sched.acquire_for_scope(eco_scope, RequestPriority::High),
+            )
+            .await;
+            assert!(eco_blocked.is_err(), "生态子站必须维持通用限流");
+
+            // 3. CDN 作用域满载排队时 Normal（头像）先于先入队的 Low（普通图）出队
+            let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+            let sched_low = Arc::clone(&sched);
+            let cdn_low = cdn_scope.clone();
+            let order_low = Arc::clone(&order);
+            let low_task = tokio::spawn(async move {
+                let _p = sched_low
+                    .acquire_media_permit_for_scope_with_priority(cdn_low, RequestPriority::Low)
+                    .await
+                    .unwrap();
+                order_low.lock().unwrap().push("low");
+            });
+            tokio::time::sleep(Duration::from_millis(15)).await;
+
+            let sched_norm = Arc::clone(&sched);
+            let cdn_norm = cdn_scope.clone();
+            let order_norm = Arc::clone(&order);
+            let norm_task = tokio::spawn(async move {
+                let _p = sched_norm
+                    .acquire_media_permit_for_scope_with_priority(cdn_norm, RequestPriority::Normal)
+                    .await
+                    .unwrap();
+                order_norm.lock().unwrap().push("normal");
+            });
+            tokio::time::sleep(Duration::from_millis(15)).await;
+
+            // 先释放 1 个槽位让更高优先级出队，短暂等待其落盘记录后再释放剩余槽位
+            cdn_permits.pop();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            cdn_permits.clear();
+            low_task.await.unwrap();
+            norm_task.await.unwrap();
+            assert_eq!(*order.lock().unwrap(), vec!["normal", "low"]);
+
+            // 4. CDN 域触发 429 冷却仅隔离该域，绝不污染主站
+            drop(_m1);
+            drop(_m2);
+            let _ = sched.report_rate_limited_for_scope(&cdn_scope, Some(30));
+            assert!(sched.is_cf_or_rate_limited_for_scope(&cdn_scope));
+            assert!(!sched.is_cf_or_rate_limited());
+
+            // 5. 切站重置清空 cdn_media_hosts 后 CDN 域立即回落通用配置
+            sched.reset_rate_limit_state();
+            assert_eq!(sched.effective_config_for_scope(&cdn_scope), generic_cfg);
+        });
     }
 }

@@ -1650,6 +1650,7 @@ impl DiscourseClient {
             .filter(|s| !s.is_empty());
 
         let mut changed = false;
+        let mut updated_cfg: Option<MediaCdnConfig> = None;
         if let Ok(mut guard) = self.media_cdn_lock().write() {
             let prev = guard.clone();
             if allow_clear {
@@ -1668,9 +1669,16 @@ impl DiscourseClient {
                 }
             }
             changed = *guard != prev;
+            updated_cfg = Some(guard.clone());
         }
         if changed && self.pinned_site.is_none() {
             self.inner.media_route_epoch.fetch_add(1, Ordering::SeqCst);
+        }
+        if self.pinned_site.is_none()
+            && let Some(cfg) = updated_cfg
+        {
+            let cdn_hosts = collect_non_main_cdn_hosts(&self.base_url(), &cfg);
+            self.inner.scheduler.set_cdn_media_hosts(cdn_hosts);
         }
     }
 
@@ -1793,14 +1801,20 @@ impl DiscourseClient {
         self.inner.scheduler.acquire_media_permit().await
     }
 
-    /// 为指定 URL 所属目标作用域申请媒体调度许可。
+    /// 为指定 URL 所属目标作用域申请媒体调度许可（非主站静态 CDN 头像享较高内部排队优先级）。
     pub async fn acquire_media_permit_for_url(
         &self,
         url: &str,
     ) -> Result<SchedulerPermit, DiscourseError> {
+        let scope = self.scope_for_url(url);
+        let priority = if matches!(scope, RateLimitScope::Host(_)) && is_avatar_media_path(url) {
+            RequestPriority::Normal
+        } else {
+            RequestPriority::Low
+        };
         self.inner
             .scheduler
-            .acquire_media_permit_for_scope(self.scope_for_url(url))
+            .acquire_media_permit_for_scope_with_priority(scope, priority)
             .await
     }
 
@@ -1825,6 +1839,14 @@ impl DiscourseClient {
             .http_long_poll
             .read()
             .expect("HTTP 长轮询客户端锁被污染")
+            .clone()
+    }
+
+    fn http_cdn(&self) -> Client {
+        self.inner
+            .http_cdn
+            .read()
+            .expect("CDN HTTP 客户端锁被污染")
             .clone()
     }
 
@@ -5343,7 +5365,7 @@ impl DiscourseClient {
                 });
             }
             let reset_epoch = self.inner.scheduler.reset_epoch();
-            let client = self.build_readonly_client(20)?;
+            let client = self.http_cdn();
 
             let ua = self.user_agent();
             let accept_lang = self.accept_language();
@@ -7483,6 +7505,36 @@ fn commit_write_scope_mutations_to_main(
     inner
         .cookie_store
         .apply_sequenced_mutations_if_newer(&filtered);
+}
+
+fn is_avatar_media_path(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.contains("/user_avatar/")
+        || lower.contains("/letter_avatar_proxy/")
+        || lower.contains("/letter_avatar/")
+        || lower.contains("/external_avatar/")
+}
+
+fn collect_non_main_cdn_hosts(base_url: &str, cdn_cfg: &MediaCdnConfig) -> Vec<String> {
+    let main_host = Url::parse(base_url.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(canonical_host_for_deny_and_scope))
+        .unwrap_or_default();
+    let mut hosts = Vec::new();
+    for raw in [cdn_cfg.cdn_url.as_deref(), cdn_cfg.s3_cdn_url.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if let Ok(parsed) = Url::parse(raw)
+            && let Some(h) = parsed.host_str()
+        {
+            let canon = canonical_host_for_deny_and_scope(h);
+            if !canon.is_empty() && canon != main_host && !hosts.contains(&canon) {
+                hosts.push(canon);
+            }
+        }
+    }
+    hosts
 }
 
 fn is_write_method(method: &Method) -> bool {
@@ -12437,5 +12489,78 @@ mod tests {
             .build()
             .expect("webpki-root-certs 基础根库必须能通过 CertStore 构建");
         let _ = base_store;
+    }
+
+    #[test]
+    fn authoritative_cdn_registers_non_main_media_hosts_and_never_relaxes_main_origin() {
+        let client = DiscourseClient::new("https://linux.do").unwrap();
+        let generic = RateLimitConfig {
+            max_concurrent: 2,
+            max_per_window: 3,
+            window_seconds: 3,
+        };
+        client.set_rate_limit(generic);
+
+        // 1. 当 cdn_url 指向主站自身或 s3_cdn_url 指向非主站 CDN 时：绝不可放宽 Main，仅对非主站 CDN 生效
+        client.set_media_cdn_authoritative(
+            Some("https://linux.do".to_string()),
+            Some("https://cdn3.ldstatic.com".to_string()),
+            None,
+            true,
+        );
+        assert_eq!(
+            client.inner.scheduler.effective_config_for_scope(&RateLimitScope::Main),
+            generic
+        );
+        assert_eq!(
+            client
+                .inner
+                .scheduler
+                .effective_config_for_scope(&RateLimitScope::Host("cdn3.ldstatic.com".to_string())),
+            RateLimitConfig::cdn_media_default()
+        );
+
+        // 2. 更新正式 cdn_url 为 cdn.ldstatic.com 后生效独立 CDN 档位，生态站仍维持通用配置
+        client.set_media_cdn_authoritative(
+            Some("https://cdn.ldstatic.com".to_string()),
+            Some("https://cdn3.ldstatic.com".to_string()),
+            None,
+            true,
+        );
+        assert_eq!(
+            client
+                .inner
+                .scheduler
+                .effective_config_for_scope(&RateLimitScope::Host("cdn.ldstatic.com".to_string())),
+            RateLimitConfig::cdn_media_default()
+        );
+        assert_eq!(
+            client
+                .inner
+                .scheduler
+                .effective_config_for_scope(&RateLimitScope::Host("credit.linux.do".to_string())),
+            generic
+        );
+
+        // 3. 切站后清空旧站 CDN 登记，旧站 CDN Host 立即回落通用限流
+        client.switch_site_origin("https://idcflare.com");
+        assert_eq!(
+            client
+                .inner
+                .scheduler
+                .effective_config_for_scope(&RateLimitScope::Host("cdn.ldstatic.com".to_string())),
+            generic
+        );
+
+        // 4. 校验头像路径识别规则
+        assert!(is_avatar_media_path(
+            "https://cdn.ldstatic.com/user_avatar/linux.do/neo/96/1.png"
+        ));
+        assert!(is_avatar_media_path(
+            "https://cdn.ldstatic.com/letter_avatar_proxy/v4/letter/a/8c91f0/96.png"
+        ));
+        assert!(!is_avatar_media_path(
+            "https://cdn.ldstatic.com/uploads/default/original/4X/a/b/c.png"
+        ));
     }
 }
