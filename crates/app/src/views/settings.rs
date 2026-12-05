@@ -17,18 +17,24 @@ use linuxdo_core::{
     ForumSite,
     logging::is_env_log_override_active,
     settings::{
-        AiProviderKind, BUILTIN_ECH_DOMAINS, CLOUDFLARE_ECH_QUERY_NAME, DohRunMode, FontPreset,
-        IpFamilyPreference, LogLevelPreference, MAX_CUSTOM_CF_NODES, MojianAccent,
-        ThemeModePreference, ThemeSkin,
+        AiProviderKind, BUILTIN_ECH_DOMAINS, CLOUDFLARE_ECH_QUERY_NAME,
+        DEFAULT_RAIL_MAX_QUICK_CATEGORIES, DEFAULT_RAIL_MAX_QUICK_TAGS, DohRunMode, FontPreset,
+        IpFamilyPreference, LogLevelPreference, MAX_CUSTOM_CF_NODES,
+        MAX_RAIL_QUICK_CATEGORIES_CAP, MAX_RAIL_QUICK_TAGS_CAP, MojianAccent, ThemeModePreference,
+        ThemeSkin,
     },
 };
 use linuxdo_discourse::{SiteCategory, TopicListItem};
 use linuxdo_doh_gateway::{DohActiveState, SelectPhase};
 use linuxdo_richtext::apply_pangu_spacing;
 
-use super::{components::render_site_favicon, topic_list::render_topic_card_visual};
+use super::{
+    components::{render_category_icon, render_site_favicon, render_tag_initial_badge},
+    topic_list::render_topic_card_visual,
+};
 use crate::{
-    theme::ClaudePalette,
+    rail_registry::{RailFeatureAction, resolve_rail_features},
+    theme::{ClaudePalette, resolve_category_color},
     workspace::{CfVerifyPhase, SettingsCategory, ShortcutAction, WorkspaceView},
 };
 
@@ -127,6 +133,13 @@ impl WorkspaceView {
                 desc: "即时预览 / 密度 / 显隐字段",
                 icon: Icon::new(IconName::LayoutDashboard),
                 keywords: "列表 卡片 紧凑 宽松 密度 字号 头像 用户名 作者 时间 板块 分类 标签 回复 点赞 浏览 摘要 预览 重置",
+            },
+            CategoryNavMeta {
+                category: SettingsCategory::NavigationRail,
+                label: "导航与快捷栏",
+                desc: "功能入口排序 / 板块与标签上限",
+                icon: Icon::new(IconName::PanelLeftOpen),
+                keywords: "左侧栏 导航 快捷入口 排序 显示 隐藏 发帖 下载管理 聊天室 书签 稍后阅读 板块 分类 标签 首字 图标 上限 数量 抽屉",
             },
             CategoryNavMeta {
                 category: SettingsCategory::ReadingComposer,
@@ -452,6 +465,7 @@ impl WorkspaceView {
         match category {
             SettingsCategory::Appearance => self.render_appearance_section(palette, cx),
             SettingsCategory::ListCards => self.render_list_cards_section(palette, cx),
+            SettingsCategory::NavigationRail => self.render_navigation_rail_section(palette, cx),
             SettingsCategory::ReadingComposer => self.render_reading_composer_section(palette, cx),
             SettingsCategory::Notifications => self.render_notifications_section(palette, cx),
             SettingsCategory::ContentFilter => self.render_content_filter_section(palette, cx),
@@ -1437,6 +1451,807 @@ impl WorkspaceView {
                 ),
             ],
         )
+    }
+
+    fn render_compact_switch(checked: bool, palette: &ClaudePalette) -> AnyElement {
+        let track = if checked {
+            div()
+                .w(px(36.))
+                .h(px(20.))
+                .rounded_full()
+                .px(px(2.5))
+                .flex()
+                .items_center()
+                .justify_end()
+                .bg(palette.accent)
+                .child(div().w(px(15.)).h(px(15.)).rounded_full().bg(palette.on_accent))
+        } else {
+            div()
+                .w(px(36.))
+                .h(px(20.))
+                .rounded_full()
+                .px(px(2.5))
+                .flex()
+                .items_center()
+                .justify_start()
+                .bg(palette.surface3)
+                .border_1()
+                .border_color(palette.border_strong)
+                .child(div().w(px(15.)).h(px(15.)).rounded_full().bg(palette.background))
+        };
+        h_flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .when(checked, |d| d.font_semibold().text_color(palette.accent))
+                    .when(!checked, |d| d.text_color(palette.text_muted))
+                    .child(if checked { "显示" } else { "隐藏" }),
+            )
+            .child(track)
+            .into_any_element()
+    }
+
+    fn render_navigation_rail_section(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let rail_cfg = &self.app_settings.rail;
+        let site_name = self.active_site.display_name();
+        let resolved_features = resolve_rail_features(&rail_cfg.feature_shortcuts);
+        let feature_total = resolved_features.len();
+
+        let feature_card = Self::render_settings_card(
+            "左侧功能快捷入口",
+            "自定义左侧顶部快捷功能按钮是否显示及展示顺序（修改即时同步生效；微应用入口将在后续版本开放）",
+            palette,
+            vec![
+                v_flex()
+                    .gap_2()
+                    .children(resolved_features.into_iter().enumerate().map(|(idx, entry)| {
+                        let desc = entry.descriptor;
+                        let feat_id_up = desc.id;
+                        let feat_id_down = desc.id;
+                        let feat_id_toggle = desc.id;
+                        let visible = entry.visible;
+                        let can_up = idx > 0;
+                        let can_down = idx + 1 < feature_total;
+                        let icon_el: Icon = match desc.action {
+                            RailFeatureAction::NewTopic => LucideIcon::SquarePen.into(),
+                            RailFeatureAction::Downloads => LucideIcon::Download.into(),
+                            RailFeatureAction::Chat => LucideIcon::MessagesSquare.into(),
+                            RailFeatureAction::Bookmarks => LucideIcon::Bookmark.into(),
+                            RailFeatureAction::ReadLater => LucideIcon::Clock.into(),
+                        };
+
+                        h_flex()
+                            .id(("set-rail-feat-row", idx))
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .gap_3()
+                            .items_center()
+                            .justify_between()
+                            .rounded(px(9.))
+                            .bg(palette.background)
+                            .border_1()
+                            .border_color(if visible {
+                                palette.border.opacity(0.85)
+                            } else {
+                                palette.border.opacity(0.45)
+                            })
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .child(
+                                        div()
+                                            .w(px(30.))
+                                            .h(px(30.))
+                                            .flex_shrink_0()
+                                            .rounded(px(8.))
+                                            .bg(if visible {
+                                                palette.accent_soft
+                                            } else {
+                                                palette.surface2
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(icon_el.size(px(16.)).text_color(if visible {
+                                                palette.accent
+                                            } else {
+                                                palette.text_muted
+                                            })),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(1.))
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(13.))
+                                                    .font_semibold()
+                                                    .text_color(if visible {
+                                                        palette.text_primary
+                                                    } else {
+                                                        palette.text_secondary
+                                                    })
+                                                    .child(desc.label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(11.5))
+                                                    .text_color(palette.text_muted)
+                                                    .child(desc.description),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        Button::new(("set-rail-feat-up", idx))
+                                            .ghost()
+                                            .xsmall()
+                                            .disabled(!can_up)
+                                            .icon(LucideIcon::ArrowUp)
+                                            .tooltip("上移一位")
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                view.move_rail_feature(feat_id_up, -1, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("set-rail-feat-down", idx))
+                                            .ghost()
+                                            .xsmall()
+                                            .disabled(!can_down)
+                                            .icon(LucideIcon::ArrowDown)
+                                            .tooltip("下移一位")
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                view.move_rail_feature(feat_id_down, 1, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("set-rail-feat-toggle", idx))
+                                            .pl_1p5()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                view.toggle_rail_feature_visibility(
+                                                    feat_id_toggle,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(Self::render_compact_switch(visible, palette)),
+                                    ),
+                            )
+                    }))
+                    .child(
+                        h_flex()
+                            .pt_1()
+                            .justify_end()
+                            .child(
+                                Button::new("set-rail-feat-reset-btn")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::RefreshCw)
+                                    .label("恢复功能默认显隐与顺序")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.reset_rail_features_default(cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element(),
+            ],
+        );
+
+        let cat_cap = rail_cfg.max_quick_categories;
+        let cat_cap_label = if cat_cap == 0 {
+            "不限制".to_string()
+        } else {
+            format!("最多 {cat_cap} 个")
+        };
+        let pinned_cats = &self.top_level_quick_categories;
+        let cat_total = pinned_cats.len();
+        let unpinned_cats: Vec<SiteCategory> = self
+            .ordered_categories
+            .iter()
+            .filter(|entry| !self.is_category_pinned_in_rail(entry.category.id))
+            .map(|entry| entry.category.clone())
+            .collect();
+
+        let categories_card = Self::render_settings_card(
+            "快捷板块入口（按站点独立保存）",
+            "控制当前站点在左侧栏展示的快捷板块、显示上限与全部分类抽屉入口；超出上限仅暂隐，不会移除已固定列表",
+            palette,
+            vec![
+                Self::render_toggle_row(
+                    "set-rail-show-cats-btn",
+                    "显示左侧快捷板块",
+                    "关闭后左侧栏不再展示固定板块图标，但仍可通过顶部芯片与搜索筛选板块",
+                    rail_cfg.show_quick_categories,
+                    palette,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_rail_show_quick_categories(cx);
+                    }),
+                ),
+                Self::render_action_row(
+                    "左侧快捷板块显示上限",
+                    "调节左侧栏最多展示多少个快捷板块（可设 1~20 或不限；默认 6 个）",
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            Button::new("set-rail-cat-cap-dec")
+                                .ghost()
+                                .small()
+                                .disabled(cat_cap == 1)
+                                .label("-")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.step_rail_max_quick_categories(-1, cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .min_w(px(74.))
+                                .px_2p5()
+                                .py_1()
+                                .rounded(px(6.))
+                                .bg(palette.background)
+                                .border_1()
+                                .border_color(palette.border)
+                                .text_center()
+                                .text_size(px(12.))
+                                .font_semibold()
+                                .text_color(palette.text_primary)
+                                .child(cat_cap_label),
+                        )
+                        .child(
+                            Button::new("set-rail-cat-cap-inc")
+                                .ghost()
+                                .small()
+                                .disabled(cat_cap == MAX_RAIL_QUICK_CATEGORIES_CAP)
+                                .label("+")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.step_rail_max_quick_categories(1, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("set-rail-cat-cap-unlim")
+                                .ghost()
+                                .small()
+                                .label(if cat_cap == 0 {
+                                    format!("恢复默认 ({DEFAULT_RAIL_MAX_QUICK_CATEGORIES})")
+                                } else {
+                                    "不限".to_string()
+                                })
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    let next = if cat_cap == 0 {
+                                        DEFAULT_RAIL_MAX_QUICK_CATEGORIES
+                                    } else {
+                                        0
+                                    };
+                                    view.set_rail_max_quick_categories(next, cx);
+                                })),
+                        ),
+                    palette,
+                ),
+                Self::render_toggle_row(
+                    "set-rail-show-drawer-btn",
+                    "显示「全部板块与标签 (+)」按钮",
+                    "在左侧板块区底部保留快速展开全部分类与热门标签抽屉的按钮",
+                    rail_cfg.show_all_drawer_button,
+                    palette,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_rail_show_all_drawer_button(cx);
+                    }),
+                ),
+                v_flex()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_semibold()
+                                    .text_color(palette.text_primary)
+                                    .child(format!(
+                                        "{site_name} 已固定快捷板块（{cat_total} 个）"
+                                    )),
+                            )
+                            .child(
+                                Button::new("set-rail-cats-reset-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::RefreshCw)
+                                    .label("恢复站点默认")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.reset_quick_categories(cx);
+                                    })),
+                            ),
+                    )
+                    .when(pinned_cats.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .p_3()
+                                .rounded(px(8.))
+                                .bg(palette.background)
+                                .text_size(px(12.))
+                                .text_color(palette.text_muted)
+                                .child("当前站点暂未固定任何快捷板块，可从下方列表快速添加或恢复站点默认"),
+                        )
+                    })
+                    .when(!pinned_cats.is_empty(), |col| {
+                        col.child(
+                            v_flex()
+                                .gap_1()
+                                .children(pinned_cats.iter().enumerate().map(|(idx, cat)| {
+                                    let cid = cat.id;
+                                    let dot = resolve_category_color(&cat.color, palette.dark);
+                                    let over_cap =
+                                        cat_cap > 0 && idx >= cat_cap as usize;
+                                    h_flex()
+                                        .id(("set-rail-cat-row", cid as usize))
+                                        .w_full()
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .rounded(px(8.))
+                                        .bg(palette.background)
+                                        .border_1()
+                                        .border_color(palette.border.opacity(0.65))
+                                        .child(
+                                            h_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(render_category_icon(cat, dot, px(16.)))
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_size(px(12.5))
+                                                        .font_medium()
+                                                        .text_color(if over_cap {
+                                                            palette.text_muted
+                                                        } else {
+                                                            palette.text_primary
+                                                        })
+                                                        .child(cat.name.clone()),
+                                                )
+                                                .when(over_cap, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .px_1p5()
+                                                            .py(px(1.))
+                                                            .rounded(px(4.))
+                                                            .bg(palette.surface2)
+                                                            .text_size(px(10.5))
+                                                            .text_color(palette.text_muted)
+                                                            .child("超出上限暂隐"),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .flex_shrink_0()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    Button::new(("set-rail-cat-up", cid as usize))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .disabled(idx == 0)
+                                                        .icon(LucideIcon::ArrowUp)
+                                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                                            view.move_quick_category(cid, -1, cx);
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new(("set-rail-cat-down", cid as usize))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .disabled(idx + 1 >= cat_total)
+                                                        .icon(LucideIcon::ArrowDown)
+                                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                                            view.move_quick_category(cid, 1, cx);
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new(("set-rail-cat-rm", cid as usize))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(IconName::Close)
+                                                        .tooltip("从左侧快捷栏移除")
+                                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                                            view.toggle_pin_quick_category(cid, cx);
+                                                        })),
+                                                ),
+                                        )
+                                })),
+                        )
+                    })
+                    .when(!unpinned_cats.is_empty(), |col| {
+                        col.child(
+                            v_flex()
+                                .pt_1()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(palette.text_muted)
+                                        .child("快速添加板块到左侧栏："),
+                                )
+                                .child(
+                                    h_flex().flex_wrap().gap_1p5().children(
+                                        unpinned_cats.into_iter().take(16).map(|cat| {
+                                            let cid = cat.id;
+                                            let dot =
+                                                resolve_category_color(&cat.color, palette.dark);
+                                            h_flex()
+                                                .id(("set-rail-cat-add", cid as usize))
+                                                .px_2p5()
+                                                .py_1()
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .items_center()
+                                                .gap_1()
+                                                .bg(palette.background)
+                                                .border_1()
+                                                .border_color(palette.border.opacity(0.75))
+                                                .hover(|s| {
+                                                    s.border_color(palette.accent)
+                                                        .bg(palette.accent_soft)
+                                                })
+                                                .on_click(cx.listener(move |view, _, _, cx| {
+                                                    view.toggle_pin_quick_category(cid, cx);
+                                                }))
+                                                .child(render_category_icon(&cat, dot, px(13.)))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.))
+                                                        .text_color(palette.text_secondary)
+                                                        .child(format!("+ {}", cat.name)),
+                                                )
+                                        }),
+                                    ),
+                                ),
+                        )
+                    })
+                    .into_any_element(),
+            ],
+        );
+
+        let tag_cap = rail_cfg.max_quick_tags;
+        let tag_cap_label = if tag_cap == 0 {
+            "不限制".to_string()
+        } else {
+            format!("最多 {tag_cap} 个")
+        };
+        let pinned_tags = self.pinned_quick_tags_for_current_site();
+        let tag_total = pinned_tags.len();
+        let unpinned_hot_tags: Vec<String> = self
+            .top_tags
+            .iter()
+            .filter(|t| !self.is_tag_pinned_in_rail(t))
+            .cloned()
+            .collect();
+
+        let tags_card = Self::render_settings_card(
+            "快捷标签入口（首字图标 · 按站点保存）",
+            "固定常用标签到左侧栏，窄栏自动以标签首字生成彩色徽标图标，支持自定义添加、排序与显示上限控制",
+            palette,
+            vec![
+                Self::render_toggle_row(
+                    "set-rail-show-tags-btn",
+                    "显示左侧快捷标签",
+                    "关闭后左侧栏暂不显示固定标签入口，仍可保留列表稍后重新开启",
+                    rail_cfg.show_quick_tags,
+                    palette,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_rail_show_quick_tags(cx);
+                    }),
+                ),
+                Self::render_action_row(
+                    "左侧快捷标签显示上限",
+                    "控制左侧栏最多展示多少个快捷标签（可设 1~12 或不限；默认 5 个）",
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            Button::new("set-rail-tag-cap-dec")
+                                .ghost()
+                                .small()
+                                .disabled(tag_cap == 1)
+                                .label("-")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.step_rail_max_quick_tags(-1, cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .min_w(px(74.))
+                                .px_2p5()
+                                .py_1()
+                                .rounded(px(6.))
+                                .bg(palette.background)
+                                .border_1()
+                                .border_color(palette.border)
+                                .text_center()
+                                .text_size(px(12.))
+                                .font_semibold()
+                                .text_color(palette.text_primary)
+                                .child(tag_cap_label),
+                        )
+                        .child(
+                            Button::new("set-rail-tag-cap-inc")
+                                .ghost()
+                                .small()
+                                .disabled(tag_cap == MAX_RAIL_QUICK_TAGS_CAP)
+                                .label("+")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.step_rail_max_quick_tags(1, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("set-rail-tag-cap-unlim")
+                                .ghost()
+                                .small()
+                                .label(if tag_cap == 0 {
+                                    format!("恢复默认 ({DEFAULT_RAIL_MAX_QUICK_TAGS})")
+                                } else {
+                                    "不限".to_string()
+                                })
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    let next = if tag_cap == 0 {
+                                        DEFAULT_RAIL_MAX_QUICK_TAGS
+                                    } else {
+                                        0
+                                    };
+                                    view.set_rail_max_quick_tags(next, cx);
+                                })),
+                        ),
+                    palette,
+                ),
+                v_flex()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_semibold()
+                                    .text_color(palette.text_primary)
+                                    .child(format!(
+                                        "{site_name} 已固定快捷标签（{tag_total} 个）"
+                                    )),
+                            )
+                            .when(!pinned_tags.is_empty(), |hdr| {
+                                hdr.child(
+                                    Button::new("set-rail-tags-clear-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(LucideIcon::Trash)
+                                        .label("清空标签")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.clear_quick_tags_for_current_site(cx);
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.settings_rail_tag_input).small()),
+                            )
+                            .child(
+                                Button::new("set-rail-tag-add-btn")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::Plus)
+                                    .label("添加快捷标签")
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.add_custom_quick_tag_from_settings_input(window, cx);
+                                    })),
+                            ),
+                    )
+                    .when(pinned_tags.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .p_3()
+                                .rounded(px(8.))
+                                .bg(palette.background)
+                                .text_size(px(12.))
+                                .text_color(palette.text_muted)
+                                .child("暂未固定快捷标签，可在上方输入标签名，或从下方热门标签 / 左侧「+」抽屉中一键固定"),
+                        )
+                    })
+                    .when(!pinned_tags.is_empty(), |col| {
+                        col.child(
+                            v_flex()
+                                .gap_1()
+                                .children(pinned_tags.into_iter().enumerate().map(|(idx, tag)| {
+                                    let tag_up = tag.clone();
+                                    let tag_down = tag.clone();
+                                    let tag_rm = tag.clone();
+                                    let over_cap =
+                                        tag_cap > 0 && idx >= tag_cap as usize;
+                                    h_flex()
+                                        .id(("set-rail-tag-row", idx))
+                                        .w_full()
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .rounded(px(8.))
+                                        .bg(palette.background)
+                                        .border_1()
+                                        .border_color(palette.border.opacity(0.65))
+                                        .child(
+                                            h_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(render_tag_initial_badge(
+                                                    &tag,
+                                                    px(22.),
+                                                    px(6.),
+                                                    px(12.),
+                                                    !over_cap,
+                                                    palette,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_size(px(12.5))
+                                                        .font_medium()
+                                                        .text_color(if over_cap {
+                                                            palette.text_muted
+                                                        } else {
+                                                            palette.text_primary
+                                                        })
+                                                        .child(format!("#{tag}")),
+                                                )
+                                                .when(over_cap, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .px_1p5()
+                                                            .py(px(1.))
+                                                            .rounded(px(4.))
+                                                            .bg(palette.surface2)
+                                                            .text_size(px(10.5))
+                                                            .text_color(palette.text_muted)
+                                                            .child("超出上限暂隐"),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .flex_shrink_0()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    Button::new(("set-rail-tag-up", idx))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .disabled(idx == 0)
+                                                        .icon(LucideIcon::ArrowUp)
+                                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                                            view.move_quick_tag(&tag_up, -1, cx);
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new(("set-rail-tag-down", idx))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .disabled(idx + 1 >= tag_total)
+                                                        .icon(LucideIcon::ArrowDown)
+                                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                                            view.move_quick_tag(&tag_down, 1, cx);
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new(("set-rail-tag-rm", idx))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(IconName::Close)
+                                                        .tooltip("从左侧快捷标签移除")
+                                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                                            view.toggle_pin_quick_tag(&tag_rm, cx);
+                                                        })),
+                                                ),
+                                        )
+                                })),
+                        )
+                    })
+                    .when(!unpinned_hot_tags.is_empty(), |col| {
+                        col.child(
+                            v_flex()
+                                .pt_1()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(palette.text_muted)
+                                        .child("从当前站点热门标签快速固定："),
+                                )
+                                .child(
+                                    h_flex().flex_wrap().gap_1p5().children(
+                                        unpinned_hot_tags.into_iter().enumerate().map(
+                                            |(idx, tag)| {
+                                                let tag_add = tag.clone();
+                                                h_flex()
+                                                    .id(("set-rail-hot-tag-add", idx))
+                                                    .px_2p5()
+                                                    .py_1()
+                                                    .rounded_full()
+                                                    .cursor_pointer()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .bg(palette.background)
+                                                    .border_1()
+                                                    .border_color(palette.border.opacity(0.75))
+                                                    .hover(|s| {
+                                                        s.border_color(palette.accent)
+                                                            .bg(palette.accent_soft)
+                                                    })
+                                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                                        view.toggle_pin_quick_tag(&tag_add, cx);
+                                                    }))
+                                                    .child(render_tag_initial_badge(
+                                                        &tag,
+                                                        px(16.),
+                                                        px(4.),
+                                                        px(10.),
+                                                        false,
+                                                        palette,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.))
+                                                            .text_color(palette.text_secondary)
+                                                            .child(format!("#{tag}")),
+                                                    )
+                                            },
+                                        ),
+                                    ),
+                                ),
+                        )
+                    })
+                    .into_any_element(),
+            ],
+        );
+
+        v_flex()
+            .w_full()
+            .gap_4()
+            .child(feature_card)
+            .child(categories_card)
+            .child(tags_card)
+            .into_any_element()
     }
 
     fn render_reading_composer_section(

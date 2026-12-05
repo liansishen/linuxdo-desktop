@@ -518,6 +518,38 @@ pub(crate) fn render_loading_spinner(
     .into_any_element()
 }
 
+/// 渲染左侧快捷标签及设置预览共用的首字圆角徽标图标。
+pub(crate) fn render_tag_initial_badge(
+    tag: &str,
+    size: Pixels,
+    radius: Pixels,
+    font_size: Pixels,
+    active: bool,
+    palette: &ClaudePalette,
+) -> AnyElement {
+    let initial = crate::rail_registry::rail_tag_initial(tag);
+    let accent = crate::theme::resolve_category_color(
+        crate::rail_registry::rail_tag_accent_hex(tag),
+        palette.dark,
+    );
+    div()
+        .w(size)
+        .h(size)
+        .flex_shrink_0()
+        .rounded(radius)
+        .bg(accent.opacity(if active { 0.24 } else { 0.14 }))
+        .border_1()
+        .border_color(accent.opacity(if active { 0.55 } else { 0.25 }))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(font_size)
+        .font_semibold()
+        .text_color(accent)
+        .child(initial)
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

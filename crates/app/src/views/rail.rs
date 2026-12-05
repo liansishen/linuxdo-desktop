@@ -8,8 +8,11 @@ use gpui_kit::{
     div, prelude::FluentBuilder as _, px, rgba,
 };
 
-use super::components::{build_text_tooltip, render_category_icon, render_round_avatar};
+use super::components::{
+    build_text_tooltip, render_category_icon, render_round_avatar, render_tag_initial_badge,
+};
 use crate::{
+    rail_registry::{RailFeatureAction, resolve_rail_features},
     theme::{ClaudePalette, resolve_category_color},
     workspace::{CfVerifyPhase, WorkspaceTabKind, WorkspaceView},
 };
@@ -34,6 +37,16 @@ impl WorkspaceView {
         let has_pending_auth_attention =
             self.oauth_waiting || self.has_pending_oauth_otp();
 
+        let visible_features: Vec<_> = resolve_rail_features(&self.app_settings.rail.feature_shortcuts)
+            .into_iter()
+            .filter(|f| f.visible)
+            .collect();
+        let visible_cats = self.visible_rail_quick_categories();
+        let visible_tags = self.visible_rail_quick_tags();
+        let show_drawer_btn = self.app_settings.rail.show_all_drawer_button;
+        let has_middle_content =
+            !visible_cats.is_empty() || !visible_tags.is_empty() || show_drawer_btn;
+
         v_flex()
             .w(width)
             .flex_shrink_0()
@@ -43,7 +56,7 @@ impl WorkspaceView {
             .border_color(palette.border)
             .py_2p5()
             .gap_1p5()
-            // 顶部：宽窄切换 + 首页入口
+            // 顶部：固定骨架（展开切换 + 首页）与自定义功能快捷入口
             .child(
                 v_flex()
                     .px_2()
@@ -75,61 +88,80 @@ impl WorkspaceView {
                             view.select_category(None, cx);
                         }),
                     ))
-                    .child(self.render_rail_action_button(
-                        "rail-new-topic-btn",
-                        LucideIcon::SquarePen,
-                        "发布新帖",
-                        self.composer.is_some(),
-                        RailBadge::None,
-                        palette,
-                        cx.listener(|view, _, window, cx| {
-                            view.open_new_topic_composer(window, cx);
-                        }),
-                    ))
-                    .child(self.render_rail_action_button(
-                        "rail-downloads-btn",
-                        LucideIcon::Download,
-                        "下载管理",
-                        self.downloads_overlay.open,
-                        {
-                            let n = self.active_downloads_count();
-                            if n > 0 {
-                                RailBadge::Count(n)
-                            } else {
-                                RailBadge::None
+                    .children(visible_features.into_iter().map(|entry| {
+                        let desc = entry.descriptor;
+                        let action = desc.action;
+                        let (id, icon, active, badge) = match action {
+                            RailFeatureAction::NewTopic => (
+                                "rail-new-topic-btn",
+                                Icon::new(LucideIcon::SquarePen),
+                                self.composer.is_some(),
+                                RailBadge::None,
+                            ),
+                            RailFeatureAction::Downloads => {
+                                let n = self.active_downloads_count();
+                                (
+                                    "rail-downloads-btn",
+                                    Icon::new(LucideIcon::Download),
+                                    self.downloads_overlay.open,
+                                    if n > 0 {
+                                        RailBadge::Count(n)
+                                    } else {
+                                        RailBadge::None
+                                    },
+                                )
                             }
-                        },
-                        palette,
-                        cx.listener(|view, _, _, cx| {
-                            view.open_downloads_overlay(cx);
-                        }),
-                    ))
-                    .child(self.render_rail_action_button(
-                        "rail-chat-btn",
-                        LucideIcon::MessagesSquare,
-                        "聊天室",
-                        self.chat_overlay.open,
-                        if self.chat_unread_total > 0 {
-                            RailBadge::Count(self.chat_unread_total)
-                        } else {
-                            RailBadge::None
-                        },
-                        palette,
-                        cx.listener(|view, _, window, cx| {
-                            view.open_chat_panel(window, cx);
-                        }),
-                    )),
+                            RailFeatureAction::Chat => (
+                                "rail-chat-btn",
+                                Icon::new(LucideIcon::MessagesSquare),
+                                self.chat_overlay.open,
+                                if self.chat_unread_total > 0 {
+                                    RailBadge::Count(self.chat_unread_total)
+                                } else {
+                                    RailBadge::None
+                                },
+                            ),
+                            RailFeatureAction::Bookmarks => (
+                                "rail-bookmarks-btn",
+                                Icon::new(LucideIcon::Bookmark),
+                                self.bookmarks_panel.open,
+                                RailBadge::None,
+                            ),
+                            RailFeatureAction::ReadLater => {
+                                let n = u32::try_from(self.local_state.read_later.len())
+                                    .unwrap_or(u32::MAX);
+                                (
+                                    "rail-read-later-btn",
+                                    Icon::new(LucideIcon::Clock),
+                                    self.read_later_panel.open,
+                                    if n > 0 {
+                                        RailBadge::Count(n)
+                                    } else {
+                                        RailBadge::None
+                                    },
+                                )
+                            }
+                        };
+                        self.render_rail_action_button(
+                            id,
+                            icon,
+                            desc.label,
+                            active,
+                            badge,
+                            palette,
+                            cx.listener(move |view, _, window, cx| {
+                                view.trigger_rail_feature_action(action, window, cx);
+                            }),
+                        )
+                    })),
             )
-            // 细分割线
-            .child(
-                div()
-                    .mx_3()
-                    .my_1()
-                    .h(px(1.))
-                    .bg(palette.border),
-            )
-            // 中部可滚动分类快捷入口 + 全部分类按钮
-            .child(
+            // 仅在中部存在可见快捷内容时展示顶部分割线
+            .when(has_middle_content, |rail| {
+                rail.child(div().mx_3().my_1().h(px(1.)).bg(palette.border))
+            })
+            // 中部可滚动板块 + 快捷标签 + 全部板块与标签入口（空时仅作弹性留白）
+            .child(if has_middle_content {
+                let show_cat_tag_sep = !visible_cats.is_empty() && !visible_tags.is_empty();
                 div()
                     .relative()
                     .flex_1()
@@ -147,25 +179,42 @@ impl WorkspaceView {
                                     .px_2()
                                     .gap_1()
                                     .children(
-                                        self.top_level_quick_categories
+                                        visible_cats
                                             .iter()
                                             .map(|cat| self.render_rail_category_item(cat, palette, cx)),
                                     )
-                                    .child(self.render_rail_action_button(
-                                        "rail-open-drawer-btn",
-                                        IconName::Plus,
-                                        "全部板块与标签",
-                                        self.drawer_open,
-                                        RailBadge::None,
-                                        palette,
-                                        cx.listener(|view, _, _, cx| {
-                                            view.toggle_drawer(cx);
-                                        }),
-                                    )),
+                                    .when(show_cat_tag_sep, |col| {
+                                        col.child(
+                                            div()
+                                                .mx_2()
+                                                .my_0p5()
+                                                .h(px(1.))
+                                                .bg(palette.border.opacity(0.65)),
+                                        )
+                                    })
+                                    .children(visible_tags.into_iter().enumerate().map(
+                                        |(idx, tag)| self.render_rail_tag_item(idx, tag, palette, cx),
+                                    ))
+                                    .when(show_drawer_btn, |col| {
+                                        col.child(self.render_rail_action_button(
+                                            "rail-open-drawer-btn",
+                                            IconName::Plus,
+                                            "全部板块与标签",
+                                            self.drawer_open,
+                                            RailBadge::None,
+                                            palette,
+                                            cx.listener(|view, _, _, cx| {
+                                                view.toggle_drawer(cx);
+                                            }),
+                                        ))
+                                    }),
                             ),
                     )
-                    .vertical_scrollbar(&self.rail_cat_scroll_handle),
-            )
+                    .vertical_scrollbar(&self.rail_cat_scroll_handle)
+                    .into_any_element()
+            } else {
+                div().flex_1().min_h_0().into_any_element()
+            })
             // 细分割线
             .child(
                 div()
@@ -585,6 +634,127 @@ impl WorkspaceView {
                             .justify_center()
                             .child(render_category_icon(cat, dot_color, px(20.)))
                             .into_any_element()
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_rail_tag_item(
+        &self,
+        idx: usize,
+        tag: String,
+        palette: ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let expanded = self.rail_expanded;
+        let active = self
+            .selected_tag
+            .as_deref()
+            .is_some_and(|sel| sel.eq_ignore_ascii_case(&tag));
+        let tag_for_ctx = tag.clone();
+        let tag_for_click = tag.clone();
+        let tag_for_remove = tag.clone();
+        let tag_tooltip = format!("#{tag}");
+
+        div()
+            .relative()
+            .w_full()
+            .when(active, |wrap| {
+                wrap.child(
+                    div()
+                        .absolute()
+                        .left(px(-6.))
+                        .top(px(10.))
+                        .bottom(px(10.))
+                        .w(px(3.))
+                        .rounded_full()
+                        .bg(palette.accent),
+                )
+            })
+            .child(
+                div()
+                    .id(("rail-tag", idx))
+                    .w_full()
+                    .h(px(if expanded { 40. } else { 44. }))
+                    .px_2p5()
+                    .rounded(px(10.))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .when(!expanded, |btn| btn.justify_center())
+                    .tooltip(build_text_tooltip(tag_tooltip.clone()))
+                    .bg(if active {
+                        palette.surface2
+                    } else {
+                        rgba(0x00000000).into()
+                    })
+                    .hover(|s| s.bg(palette.surface2))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |view, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            view.open_rail_tag_context_menu(tag_for_ctx.clone(), ev.position, cx);
+                        }),
+                    )
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.drawer_open = false;
+                        view.rail_tag_context_menu = None;
+                        view.toggle_tag(tag_for_click.clone(), cx);
+                    }))
+                    .child(if expanded {
+                        h_flex()
+                            .items_center()
+                            .gap_2p5()
+                            .min_w_0()
+                            .w_full()
+                            .child(render_tag_initial_badge(
+                                &tag,
+                                px(20.),
+                                px(6.),
+                                px(11.5),
+                                active,
+                                &palette,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(13.5))
+                                    .truncate()
+                                    .text_color(if active {
+                                        palette.text_primary
+                                    } else {
+                                        palette.text_secondary
+                                    })
+                                    .when(active, |el| el.font_semibold())
+                                    .child(tag_tooltip),
+                            )
+                            .child(
+                                div()
+                                    .id(("rail-tag-remove", idx))
+                                    .p(px(2.))
+                                    .rounded(px(4.))
+                                    .text_color(palette.text_muted)
+                                    .hover(|s| s.bg(palette.surface3).text_color(palette.text_primary))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        cx.stop_propagation();
+                                        view.toggle_pin_quick_tag(&tag_for_remove, cx);
+                                    }))
+                                    .child(Icon::new(IconName::Close).size(px(11.))),
+                            )
+                            .into_any_element()
+                    } else {
+                        render_tag_initial_badge(
+                            &tag,
+                            px(34.),
+                            px(10.),
+                            px(15.),
+                            active,
+                            &palette,
+                        )
                     }),
             )
             .into_any_element()

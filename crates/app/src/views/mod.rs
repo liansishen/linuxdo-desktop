@@ -9,6 +9,7 @@ pub mod lightbox;
 pub mod notifications;
 pub mod overlays;
 pub mod profile;
+pub mod quick_panels;
 pub mod rail;
 pub mod search_overlay;
 pub mod settings;

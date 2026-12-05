@@ -20,7 +20,7 @@ use linuxdo_discourse::{DEFAULT_FLAG_REASONS, TopicFeedFilter};
 use super::{
     components::{
         build_text_tooltip, render_category_mark_or_square, render_round_avatar,
-        render_site_favicon,
+        render_site_favicon, render_tag_initial_badge,
     },
     detail::{QUICK_REACTIONS, render_reaction_glyph},
 };
@@ -111,6 +111,14 @@ impl WorkspaceView {
             layers.push(notifs);
         }
 
+        if let Some(bookmarks) = self.render_bookmarks_overlay(&palette, cx) {
+            layers.push(bookmarks);
+        }
+
+        if let Some(read_later) = self.render_read_later_overlay(&palette, cx) {
+            layers.push(read_later);
+        }
+
         if let Some(chat) = self.render_chat_overlay(&palette, cx) {
             layers.push(chat);
         }
@@ -141,6 +149,17 @@ impl WorkspaceView {
         if let Some((cat_id, pos)) = self.rail_cat_context_menu {
             layers.push(self.render_rail_cat_context_menu_overlay(
                 cat_id,
+                pos,
+                overlay_w,
+                overlay_h,
+                &palette,
+                cx,
+            ));
+        }
+
+        if let Some((tag_name, pos)) = self.rail_tag_context_menu.clone() {
+            layers.push(self.render_rail_tag_context_menu_overlay(
+                tag_name,
                 pos,
                 overlay_w,
                 overlay_h,
@@ -612,32 +631,89 @@ impl WorkspaceView {
                                                             h_flex().flex_wrap().gap_1p5().px_1().children(
                                                                 self.top_tags.iter().enumerate().map(|(idx, tag)| {
                                                                     let active = self.selected_tag.as_deref() == Some(tag.as_str());
-                                                                    let tag_owned = tag.clone();
-                                                                    div()
-                                                                        .id(("drawer-tag", idx))
-                                                                        .px_2p5()
+                                                                    let pinned = self.is_tag_pinned_in_rail(tag);
+                                                                    let tag_for_filter = tag.clone();
+                                                                    let tag_for_pin = tag.clone();
+                                                                    h_flex()
+                                                                        .id(("drawer-tag-wrap", idx))
+                                                                        .items_center()
+                                                                        .gap_1()
+                                                                        .pl_2p5()
+                                                                        .pr_1p5()
                                                                         .py_1()
                                                                         .rounded_full()
-                                                                        .cursor_pointer()
-                                                                        .text_size(px(13.))
                                                                         .bg(if active {
                                                                             palette.accent_soft
                                                                         } else {
                                                                             palette.surface2
                                                                         })
-                                                                        .text_color(if active {
-                                                                            palette.accent
-                                                                        } else {
-                                                                            palette.text_secondary
-                                                                        })
                                                                         .when(active, |el| {
                                                                             el.border_1().border_color(palette.accent)
                                                                         })
-                                                                        .on_click(cx.listener(move |view, _, _, cx| {
-                                                                            view.drawer_open = false;
-                                                                            view.toggle_tag(tag_owned.clone(), cx);
-                                                                        }))
-                                                                        .child(format!("#{tag}"))
+                                                                        .child(
+                                                                            h_flex()
+                                                                                .id(("drawer-tag", idx))
+                                                                                .items_center()
+                                                                                .gap_1()
+                                                                                .cursor_pointer()
+                                                                                .text_size(px(13.))
+                                                                                .text_color(if active {
+                                                                                    palette.accent
+                                                                                } else {
+                                                                                    palette.text_secondary
+                                                                                })
+                                                                                .on_click(cx.listener(move |view, _, _, cx| {
+                                                                                    view.drawer_open = false;
+                                                                                    view.toggle_tag(tag_for_filter.clone(), cx);
+                                                                                }))
+                                                                                .child(render_tag_initial_badge(
+                                                                                    tag,
+                                                                                    px(16.),
+                                                                                    px(4.),
+                                                                                    px(10.),
+                                                                                    active,
+                                                                                    palette,
+                                                                                ))
+                                                                                .child(format!("#{tag}")),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .id(("drawer-tag-pin", idx))
+                                                                                .p(px(2.))
+                                                                                .rounded_full()
+                                                                                .cursor_pointer()
+                                                                                .tooltip(build_text_tooltip(if pinned {
+                                                                                    "取消固定到左侧快捷标签"
+                                                                                } else {
+                                                                                    "固定到左侧快捷标签"
+                                                                                }))
+                                                                                .bg(if pinned {
+                                                                                    palette.accent_soft
+                                                                                } else {
+                                                                                    rgba(0x00000000).into()
+                                                                                })
+                                                                                .text_color(if pinned {
+                                                                                    palette.accent
+                                                                                } else {
+                                                                                    palette.text_muted
+                                                                                })
+                                                                                .hover(|s| s.bg(palette.surface3).text_color(palette.text_primary))
+                                                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                                                    cx.stop_propagation();
+                                                                                })
+                                                                                .on_click(cx.listener(move |view, _, _, cx| {
+                                                                                    cx.stop_propagation();
+                                                                                    view.toggle_pin_quick_tag(&tag_for_pin, cx);
+                                                                                }))
+                                                                                .child(
+                                                                                    Icon::new(if pinned {
+                                                                                        LucideIcon::Pin
+                                                                                    } else {
+                                                                                        LucideIcon::PinOff
+                                                                                    })
+                                                                                    .size(px(11.5)),
+                                                                                ),
+                                                                        )
                                                                 }),
                                                             ),
                                                         ),
@@ -968,14 +1044,11 @@ impl WorkspaceView {
         palette: &ClaudePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let cat_pos = self
-            .top_level_quick_categories
-            .iter()
-            .position(|c| c.id == cat_id);
+        let visible_cats = self.visible_rail_quick_categories();
+        let cat_pos = visible_cats.iter().position(|c| c.id == cat_id);
         let can_up = cat_pos.is_some_and(|i| i > 0);
-        let can_down = cat_pos
-            .is_some_and(|i| i + 1 < self.top_level_quick_categories.len());
-        let item_count = 1 + usize::from(can_up) + usize::from(can_down);
+        let can_down = cat_pos.is_some_and(|i| i + 1 < visible_cats.len());
+        let item_count = 2 + usize::from(can_up) + usize::from(can_down);
         let est_h = (item_count as f32) * 32.0 + 18.0;
         let (x, y) = compute_popup_position(
             f32::from(pos.x),
@@ -1068,6 +1141,112 @@ impl WorkspaceView {
                         cx.listener(|view, _, _, cx| {
                             view.close_rail_cat_context_menu(cx);
                             view.reset_quick_categories(cx);
+                        }),
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn render_rail_tag_context_menu_overlay(
+        &self,
+        tag: String,
+        pos: Point<Pixels>,
+        overlay_w: f32,
+        overlay_h: f32,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let visible_tags = self.visible_rail_quick_tags();
+        let tag_pos = visible_tags
+            .iter()
+            .position(|t| t.eq_ignore_ascii_case(&tag));
+        let can_up = tag_pos.is_some_and(|i| i > 0);
+        let can_down = tag_pos.is_some_and(|i| i + 1 < visible_tags.len());
+        let item_count = 1 + usize::from(can_up) + usize::from(can_down);
+        let est_h = (item_count as f32) * 32.0 + 18.0;
+        let (x, y) = compute_popup_position(
+            f32::from(pos.x),
+            f32::from(pos.y) - 34.0,
+            176.0,
+            est_h,
+            overlay_w,
+            overlay_h,
+            8.0,
+        );
+        let left = px(x);
+        let top = px(y);
+        let tag_up = tag.clone();
+        let tag_down = tag.clone();
+        let tag_remove = tag;
+
+        div()
+            .id("rail-tag-ctx-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, _, _, cx| {
+                    view.close_rail_tag_context_menu(cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|view, _, _, cx| {
+                    view.close_rail_tag_context_menu(cx);
+                }),
+            )
+            .child(
+                v_flex()
+                    .id("rail-tag-ctx-popover")
+                    .occlude()
+                    .absolute()
+                    .left(left)
+                    .top(top)
+                    .w(px(176.))
+                    .p_1p5()
+                    .gap_0p5()
+                    .rounded(px(10.))
+                    .bg(palette.surface1)
+                    .border_1()
+                    .border_color(palette.border_strong)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when(can_up, |menu| {
+                        menu.child(Self::render_context_menu_item(
+                            "rail-tag-ctx-up",
+                            Icon::new(LucideIcon::ArrowUp),
+                            "上移一位",
+                            false,
+                            palette,
+                            cx.listener(move |view, _, _, cx| {
+                                view.close_rail_tag_context_menu(cx);
+                                view.move_quick_tag(&tag_up, -1, cx);
+                            }),
+                        ))
+                    })
+                    .when(can_down, |menu| {
+                        menu.child(Self::render_context_menu_item(
+                            "rail-tag-ctx-down",
+                            Icon::new(LucideIcon::ArrowDown),
+                            "下移一位",
+                            false,
+                            palette,
+                            cx.listener(move |view, _, _, cx| {
+                                view.close_rail_tag_context_menu(cx);
+                                view.move_quick_tag(&tag_down, 1, cx);
+                            }),
+                        ))
+                    })
+                    .child(Self::render_context_menu_item(
+                        "rail-tag-ctx-remove",
+                        Icon::new(IconName::Close),
+                        "从快捷栏移除",
+                        true,
+                        palette,
+                        cx.listener(move |view, _, _, cx| {
+                            view.close_rail_tag_context_menu(cx);
+                            view.toggle_pin_quick_tag(&tag_remove, cx);
                         }),
                     )),
             )
@@ -1440,7 +1619,13 @@ impl WorkspaceView {
         let can_flag = is_logged_in && !is_own_post;
         let imgs_expanded = self.expanded_post_images.contains(&post_id);
         let bm_existing_note = post_bm_id
-            .and_then(|bid| self.profile_panel.bookmarks.iter().find(|b| b.id == bid))
+            .and_then(|bid| {
+                self.profile_panel
+                    .bookmarks
+                    .iter()
+                    .find(|b| b.id == bid)
+                    .or_else(|| self.bookmarks_panel.items.iter().find(|b| b.id == bid))
+            })
             .map(|b| (b.name.clone(), b.reminder_at.clone()));
         let bm_label = if post_bm_id.is_some() {
             "编辑书签备注 / 提醒"

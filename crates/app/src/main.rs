@@ -8,6 +8,7 @@ mod eco_authority;
 mod http_adapter;
 mod image_cache;
 mod lightbox_gate;
+mod rail_registry;
 mod theme;
 mod views;
 mod workspace;

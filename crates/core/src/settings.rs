@@ -672,6 +672,160 @@ const fn default_show_titlebar_score_pill() -> bool {
     true
 }
 
+/// 左侧快捷栏默认最多显示的固定板块数量。
+pub const DEFAULT_RAIL_MAX_QUICK_CATEGORIES: u8 = 6;
+/// 左侧快捷栏快捷板块显示上限最大值（设为 `0` 表示不限制）。
+pub const MAX_RAIL_QUICK_CATEGORIES_CAP: u8 = 20;
+/// 左侧快捷栏默认最多显示的快捷标签数量。
+pub const DEFAULT_RAIL_MAX_QUICK_TAGS: u8 = 5;
+/// 左侧快捷栏快捷标签显示上限最大值（设为 `0` 表示不限制）。
+pub const MAX_RAIL_QUICK_TAGS_CAP: u8 = 12;
+
+/// 规范化快捷标签名称：去除空白及全部前导 `#`，过滤空串与超长文本。
+pub fn normalize_quick_tag_name(raw: &str) -> Option<String> {
+    let cleaned = raw.trim().trim_start_matches('#').trim();
+    if cleaned.is_empty() || cleaned.chars().count() > 64 {
+        return None;
+    }
+    Some(cleaned.to_string())
+}
+
+/// 左侧快捷栏单个功能入口的显隐与顺序配置项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RailShortcutItemConfig {
+    pub id: String,
+    pub visible: bool,
+}
+
+impl Default for RailShortcutItemConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            visible: true,
+        }
+    }
+}
+
+/// 返回默认的左侧功能区快捷入口有序配置清单。
+pub fn default_rail_feature_shortcuts() -> Vec<RailShortcutItemConfig> {
+    vec![
+        RailShortcutItemConfig {
+            id: "new_topic".to_string(),
+            visible: true,
+        },
+        RailShortcutItemConfig {
+            id: "downloads".to_string(),
+            visible: false,
+        },
+        RailShortcutItemConfig {
+            id: "chat".to_string(),
+            visible: false,
+        },
+        RailShortcutItemConfig {
+            id: "bookmarks".to_string(),
+            visible: true,
+        },
+        RailShortcutItemConfig {
+            id: "read_later".to_string(),
+            visible: false,
+        },
+    ]
+}
+
+/// 左侧 `NavigationRail` 自定义显示与排序偏好设置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RailSettings {
+    pub feature_shortcuts: Vec<RailShortcutItemConfig>,
+    pub show_quick_categories: bool,
+    pub max_quick_categories: u8,
+    pub show_quick_tags: bool,
+    pub max_quick_tags: u8,
+    pub show_all_drawer_button: bool,
+    pub site_pinned_quick_tags: BTreeMap<String, Vec<String>>,
+}
+
+impl Default for RailSettings {
+    fn default() -> Self {
+        Self {
+            feature_shortcuts: default_rail_feature_shortcuts(),
+            show_quick_categories: true,
+            max_quick_categories: DEFAULT_RAIL_MAX_QUICK_CATEGORIES,
+            show_quick_tags: true,
+            max_quick_tags: DEFAULT_RAIL_MAX_QUICK_TAGS,
+            show_all_drawer_button: true,
+            site_pinned_quick_tags: BTreeMap::new(),
+        }
+    }
+}
+
+impl RailSettings {
+    /// 清洗快捷入口顺序、显示上限及各站点快捷标签列表，同时保留未知 `id` 以兼容未来版本扩展。
+    pub fn normalized(&self) -> Self {
+        let mut feature_shortcuts = Vec::with_capacity(self.feature_shortcuts.len());
+        for item in &self.feature_shortcuts {
+            let trimmed_id = item.id.trim();
+            if trimmed_id.is_empty()
+                || feature_shortcuts
+                    .iter()
+                    .any(|existing: &RailShortcutItemConfig| existing.id == trimmed_id)
+            {
+                continue;
+            }
+            feature_shortcuts.push(RailShortcutItemConfig {
+                id: trimmed_id.to_string(),
+                visible: item.visible,
+            });
+        }
+
+        let max_quick_categories = if self.max_quick_categories == 0 {
+            0
+        } else {
+            self.max_quick_categories
+                .min(MAX_RAIL_QUICK_CATEGORIES_CAP)
+        };
+        let max_quick_tags = if self.max_quick_tags == 0 {
+            0
+        } else {
+            self.max_quick_tags.min(MAX_RAIL_QUICK_TAGS_CAP)
+        };
+
+        let mut site_pinned_quick_tags = BTreeMap::new();
+        for (site_key, tags) in &self.site_pinned_quick_tags {
+            let key = site_key.trim();
+            if key.is_empty() {
+                continue;
+            }
+            let mut deduped: Vec<String> = Vec::with_capacity(tags.len());
+            for raw_tag in tags {
+                let Some(norm_tag) = normalize_quick_tag_name(raw_tag) else {
+                    continue;
+                };
+                if !deduped
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&norm_tag))
+                {
+                    deduped.push(norm_tag);
+                }
+            }
+            if !deduped.is_empty() {
+                site_pinned_quick_tags.insert(key.to_string(), deduped);
+            }
+        }
+
+        Self {
+            feature_shortcuts,
+            show_quick_categories: self.show_quick_categories,
+            max_quick_categories,
+            show_quick_tags: self.show_quick_tags,
+            max_quick_tags,
+            show_all_drawer_button: self.show_all_drawer_button,
+            site_pinned_quick_tags,
+        }
+    }
+}
+
 /// 持久化桌面端偏好设置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -736,6 +890,7 @@ pub struct AppSettings {
     pub pinned_quick_category_ids: Option<Vec<u32>>,
     pub active_site: ForumSite,
     pub site_pinned_quick_category_ids: BTreeMap<String, Vec<u32>>,
+    pub rail: RailSettings,
     pub shortcut_search: String,
     pub shortcut_refresh: String,
     pub shortcut_new_topic: String,
@@ -814,6 +969,7 @@ impl Default for AppSettings {
             pinned_quick_category_ids: None,
             active_site: ForumSite::LinuxDo,
             site_pinned_quick_category_ids: BTreeMap::new(),
+            rail: RailSettings::default(),
             shortcut_search: "Ctrl+F".to_string(),
             shortcut_refresh: "Ctrl+R".to_string(),
             shortcut_new_topic: "Ctrl+N".to_string(),
@@ -916,6 +1072,7 @@ impl AppSettings {
             }
             *ids = deduped;
         }
+        out.rail = out.rail.normalized();
 
         let defaults = Self::default();
         let pairs: [(&mut String, String); 15] = [
@@ -983,6 +1140,38 @@ impl AppSettings {
                     self.site_pinned_quick_category_ids.remove(site.id());
                 }
             }
+        }
+    }
+
+    /// 读取指定站点的左侧置顶快捷标签有序列表。
+    pub fn pinned_quick_tags_for_site(&self, site: ForumSite) -> Vec<String> {
+        self.rail
+            .site_pinned_quick_tags
+            .get(site.id())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// 更新指定站点的左侧置顶快捷标签列表（自动清洗前导 `#` 与去重保序）。
+    pub fn set_pinned_quick_tags_for_site(&mut self, site: ForumSite, tags: Vec<String>) {
+        let mut deduped: Vec<String> = Vec::with_capacity(tags.len());
+        for raw in tags {
+            let Some(norm) = normalize_quick_tag_name(&raw) else {
+                continue;
+            };
+            if !deduped
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&norm))
+            {
+                deduped.push(norm);
+            }
+        }
+        if deduped.is_empty() {
+            self.rail.site_pinned_quick_tags.remove(site.id());
+        } else {
+            self.rail
+                .site_pinned_quick_tags
+                .insert(site.id().to_string(), deduped);
         }
     }
 }
@@ -1276,11 +1465,111 @@ mod tests {
         assert_eq!(dirty.update_repo, "liansishen/linuxdo-desktop");
         assert_eq!(dirty.update_mirror_prefix, "https://ghfast.top");
 
-        // 校验缺失新字段的历史 JSON 反序列化兼容默认开启顶栏积分胶囊
+        // 校验缺失新字段的历史 JSON 反序列化兼容默认开启顶栏积分胶囊与默认左侧栏设置
         let legacy_json = r#"{"dark_mode":false,"font_scale_percent":100}"#;
         let legacy_parsed: AppSettings = serde_json::from_str(legacy_json).unwrap();
         assert!(legacy_parsed.show_titlebar_score_pill);
+        assert!(legacy_parsed.rail.show_quick_categories);
+        assert!(legacy_parsed.rail.show_quick_tags);
+        assert!(legacy_parsed.rail.show_all_drawer_button);
+        assert_eq!(
+            legacy_parsed.rail.max_quick_categories,
+            DEFAULT_RAIL_MAX_QUICK_CATEGORIES
+        );
+        assert_eq!(
+            legacy_parsed.rail.max_quick_tags,
+            DEFAULT_RAIL_MAX_QUICK_TAGS
+        );
+        let default_ids: Vec<(&str, bool)> = legacy_parsed
+            .rail
+            .feature_shortcuts
+            .iter()
+            .map(|i| (i.id.as_str(), i.visible))
+            .collect();
+        assert_eq!(
+            default_ids,
+            vec![
+                ("new_topic", true),
+                ("downloads", false),
+                ("chat", false),
+                ("bookmarks", true),
+                ("read_later", false),
+            ]
+        );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rail_settings_normalization_preserves_unknown_ids_caps_limits_and_dedups_tags() {
+        let mut s = AppSettings::default();
+        s.rail.feature_shortcuts = vec![
+            RailShortcutItemConfig {
+                id: "   ".to_string(),
+                visible: true,
+            },
+            RailShortcutItemConfig {
+                id: " bookmarks ".to_string(),
+                visible: false,
+            },
+            RailShortcutItemConfig {
+                id: "micro_apps".to_string(),
+                visible: true,
+            },
+            RailShortcutItemConfig {
+                id: "bookmarks".to_string(),
+                visible: true,
+            },
+        ];
+        s.rail.max_quick_categories = 99;
+        s.rail.max_quick_tags = 99;
+        s.set_pinned_quick_tags_for_site(
+            ForumSite::LinuxDo,
+            vec![
+                "##Rust".to_string(),
+                " ".to_string(),
+                "rust".to_string(),
+                "#AI工具 ".to_string(),
+            ],
+        );
+        s.set_pinned_quick_tags_for_site(ForumSite::IdcFlare, vec!["#IDC".to_string()]);
+
+        let norm = s.normalized();
+        assert_eq!(
+            norm.rail.feature_shortcuts,
+            vec![
+                RailShortcutItemConfig {
+                    id: "bookmarks".to_string(),
+                    visible: false,
+                },
+                RailShortcutItemConfig {
+                    id: "micro_apps".to_string(),
+                    visible: true,
+                },
+            ]
+        );
+        assert_eq!(norm.rail.max_quick_categories, MAX_RAIL_QUICK_CATEGORIES_CAP);
+        assert_eq!(norm.rail.max_quick_tags, MAX_RAIL_QUICK_TAGS_CAP);
+        assert_eq!(
+            norm.pinned_quick_tags_for_site(ForumSite::LinuxDo),
+            vec!["Rust".to_string(), "AI工具".to_string()]
+        );
+        assert_eq!(
+            norm.pinned_quick_tags_for_site(ForumSite::IdcFlare),
+            vec!["IDC".to_string()]
+        );
+
+        // 0 代表不限制展示个数，必须被保留
+        let mut unlimited = AppSettings::default();
+        unlimited.rail.max_quick_categories = 0;
+        unlimited.rail.max_quick_tags = 0;
+        let unlimited_norm = unlimited.normalized();
+        assert_eq!(unlimited_norm.rail.max_quick_categories, 0);
+        assert_eq!(unlimited_norm.rail.max_quick_tags, 0);
+
+        // 验证导入/导出往返保留 rail 配置
+        let exported = export_settings_backup_json(&norm).unwrap();
+        let imported = import_settings_backup_json(&exported).unwrap();
+        assert_eq!(imported.rail, norm.rail);
     }
 }

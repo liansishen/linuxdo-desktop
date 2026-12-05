@@ -64,11 +64,13 @@ use linuxdo_core::{
         app_data_dir, logs_dir, stable_user_storage_root, user_storage_tx_lock_path_in,
     },
     settings::{
-        AiProviderKind, AppSettings, BUILTIN_ECH_DOMAINS, DohRunMode, DohServerConfig, DohSettings,
-        FontPreset, IpFamilyPreference, LogLevelPreference, MAX_CUSTOM_CF_NODES, MojianAccent,
+        AiProviderKind, AppSettings, BUILTIN_ECH_DOMAINS, DEFAULT_RAIL_MAX_QUICK_CATEGORIES,
+        DEFAULT_RAIL_MAX_QUICK_TAGS, DohRunMode, DohServerConfig, DohSettings, FontPreset,
+        IpFamilyPreference, LogLevelPreference, MAX_CUSTOM_CF_NODES,
+        MAX_RAIL_QUICK_CATEGORIES_CAP, MAX_RAIL_QUICK_TAGS_CAP, MojianAccent,
         ThemeModePreference, ThemeSkin, domain_matches_with_subdomains,
-        export_settings_backup_json, import_settings_backup_json, normalize_valid_domain_host,
-        save_settings_with_permit,
+        export_settings_backup_json, import_settings_backup_json, normalize_quick_tag_name,
+        normalize_valid_domain_host, save_settings_with_permit,
     },
     shell::{
         atomic_create_new_file_same_dir, atomic_write_file_same_dir,
@@ -133,6 +135,10 @@ use crate::{
         advance_route_and_cancel_lightbox, cancel_active_action, register_pending_action,
         try_claim_lightbox_commit,
     },
+    rail_registry::{
+        RailFeatureAction, move_rail_feature, resolve_rail_features,
+        toggle_rail_feature_visibility,
+    },
     theme::{ClaudePalette, apply_appearance_settings, is_window_appearance_dark},
     views::tier3_tools::{
         AiAssistantOverlayState, DownloadsOverlayState, EcosystemOverlayState,
@@ -152,8 +158,7 @@ const TOPIC_ROW_HEIGHT_HINT: Pixels = px(96.);
 /// 增量加载后续楼层的单批数量（与 Discourse `/t/{id}/posts.json` 上限对齐）。
 const POSTS_LOAD_BATCH: usize = 20;
 
-/// Rail 中部快捷分类与全局抽屉热门标签展示上限。
-const MAX_RAIL_QUICK_CATEGORIES: usize = 6;
+/// 全局抽屉热门标签展示上限。
 const MAX_VISIBLE_TOP_TAGS: usize = 18;
 
 /// 预清洗后的单楼层展示模型，避免重绘时重复执行 HTML 清洗、目录、图片与代码块抽取。
@@ -998,6 +1003,60 @@ pub(crate) struct NotificationsPanelState {
     pub unread_synced_at: Option<Instant>,
     pub unread_loading: bool,
     pub unread_req_gen: u64,
+}
+
+/// 独立「我的书签」弹出面板状态（紧邻左侧 NavigationRail 展开，与个人中心共享并严格隔离跨站/跨账号身份）。
+pub(crate) struct BookmarksPanelState {
+    pub open: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub items: Vec<BookmarkEntry>,
+    pub loaded_identity: Option<SessionIdentityKey>,
+    pub dirty: bool,
+    pub req_gen: u64,
+    pub scroll_handle: ScrollHandle,
+}
+
+impl Default for BookmarksPanelState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            loading: false,
+            error: None,
+            items: Vec::new(),
+            loaded_identity: None,
+            dirty: false,
+            req_gen: 0,
+            scroll_handle: ScrollHandle::new(),
+        }
+    }
+}
+
+impl BookmarksPanelState {
+    pub(crate) fn reset_for_handoff(&mut self) {
+        self.open = false;
+        self.loading = false;
+        self.error = None;
+        self.items.clear();
+        self.loaded_identity = None;
+        self.dirty = false;
+        self.req_gen = self.req_gen.wrapping_add(1);
+    }
+}
+
+/// 独立「稍后阅读」弹出面板状态。
+pub(crate) struct ReadLaterPanelState {
+    pub open: bool,
+    pub scroll_handle: ScrollHandle,
+}
+
+impl Default for ReadLaterPanelState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            scroll_handle: ScrollHandle::new(),
+        }
+    }
 }
 
 impl NotificationsPanelState {
@@ -4967,6 +5026,7 @@ pub(crate) enum SettingsCategory {
     #[default]
     Appearance,
     ListCards,
+    NavigationRail,
     ReadingComposer,
     Notifications,
     ContentFilter,
@@ -10918,6 +10978,8 @@ pub struct WorkspaceView {
     pub(crate) composer: Option<ComposerState>,
     pub(crate) search_overlay: SearchOverlayState,
     pub(crate) notifications_panel: NotificationsPanelState,
+    pub(crate) bookmarks_panel: BookmarksPanelState,
+    pub(crate) read_later_panel: ReadLaterPanelState,
     pub(crate) profile_panel: ProfilePanelState,
     pub(crate) chat_overlay: ChatOverlayState,
     pub(crate) focus_reading_mode: bool,
@@ -11104,6 +11166,7 @@ pub struct WorkspaceView {
     last_windowed_bounds: Option<Bounds<Pixels>>,
     pub(crate) tab_context_menu: Option<(WorkspaceTabKind, Point<Pixels>)>,
     pub(crate) rail_cat_context_menu: Option<(u32, Point<Pixels>)>,
+    pub(crate) rail_tag_context_menu: Option<(String, Point<Pixels>)>,
     pub(crate) pm_recipients_input: Entity<InputState>,
     pub(crate) pm_title_input: Entity<InputState>,
     pub(crate) pm_body_input: Entity<TextareaState>,
@@ -11168,6 +11231,7 @@ pub struct WorkspaceView {
     pub(crate) settings_category: SettingsCategory,
     pub(crate) settings_search_input: Entity<InputState>,
     pub(crate) settings_custom_font_input: Entity<InputState>,
+    pub(crate) settings_rail_tag_input: Entity<InputState>,
     pub(crate) settings_blocked_keyword_input: Entity<InputState>,
     pub(crate) settings_blocked_user_input: Entity<InputState>,
     pub(crate) settings_proxy_input: Entity<InputState>,
@@ -11328,6 +11392,9 @@ impl WorkspaceView {
         });
         let settings_custom_font_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("输入自定义字体名（如 JetBrains Mono，留空用预设）")
+        });
+        let settings_rail_tag_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入要添加到左侧快捷栏的标签名（无需 #）...")
         });
         let settings_blocked_keyword_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("输入要屏蔽的话题关键词...")
@@ -11631,6 +11698,8 @@ impl WorkspaceView {
             composer: None,
             search_overlay: SearchOverlayState::default(),
             notifications_panel: NotificationsPanelState::default(),
+            bookmarks_panel: BookmarksPanelState::default(),
+            read_later_panel: ReadLaterPanelState::default(),
             profile_panel: ProfilePanelState::default(),
             chat_overlay: ChatOverlayState::default(),
             focus_reading_mode: false,
@@ -11819,6 +11888,7 @@ impl WorkspaceView {
             last_windowed_bounds: None,
             tab_context_menu: None,
             rail_cat_context_menu: None,
+            rail_tag_context_menu: None,
             pm_recipients_input,
             pm_title_input,
             pm_body_input,
@@ -11882,6 +11952,7 @@ impl WorkspaceView {
             settings_category: SettingsCategory::Appearance,
             settings_search_input,
             settings_custom_font_input,
+            settings_rail_tag_input,
             settings_blocked_keyword_input,
             settings_blocked_user_input,
             settings_proxy_input,
@@ -12468,6 +12539,8 @@ impl WorkspaceView {
         self.clear_lightbox_without_cx();
         self.quoted_post_preview = None;
         self.notifications_panel.open = false;
+        self.bookmarks_panel.open = false;
+        self.read_later_panel.open = false;
         if self.chat_overlay.open {
             self.chat_overlay.open = false;
             self.message_bus.set_chat_channel(None);
@@ -12486,6 +12559,7 @@ impl WorkspaceView {
         self.downloads_overlay.open = false;
         self.tab_context_menu = None;
         self.rail_cat_context_menu = None;
+        self.rail_tag_context_menu = None;
     }
 
     pub(crate) fn close_all_overlays(&mut self, cx: &mut Context<Self>) {
@@ -14468,6 +14542,7 @@ impl WorkspaceView {
         }
         if self.tab_context_menu.take().is_some()
             || self.rail_cat_context_menu.take().is_some()
+            || self.rail_tag_context_menu.take().is_some()
             || self.post_more_menu.take().is_some()
             || self.post_context_menu.take().is_some()
         {
@@ -14503,6 +14578,14 @@ impl WorkspaceView {
         }
         if self.notifications_panel.open {
             self.close_notifications_panel(cx);
+            return true;
+        }
+        if self.bookmarks_panel.open {
+            self.close_bookmarks_panel(cx);
+            return true;
+        }
+        if self.read_later_panel.open {
+            self.close_read_later_panel(cx);
             return true;
         }
         if self.chat_overlay.open {
@@ -15104,7 +15187,17 @@ impl WorkspaceView {
                         view.profile_panel.user_actions = items;
                     }
                     Ok(TabRes::Bookmarks(items)) => {
-                        view.profile_panel.bookmarks = items;
+                        view.profile_panel.bookmarks = items.clone();
+                        let is_self_bm = view
+                            .current_user
+                            .as_ref()
+                            .is_some_and(|u| u.username.eq_ignore_ascii_case(&view.profile_panel.target_username));
+                        if is_self_bm {
+                            view.bookmarks_panel.items = items;
+                            view.bookmarks_panel.loaded_identity = Some(view.current_identity_key());
+                            view.bookmarks_panel.dirty = false;
+                            view.bookmarks_panel.error = None;
+                        }
                     }
                     Ok(TabRes::Badges(items)) => {
                         view.profile_panel.badges = items;
@@ -18671,12 +18764,167 @@ impl WorkspaceView {
         self.persist_local_state_async();
         self.show_notice(
             if added {
-                "已加入「稍后阅读」队列（可在个人中心查看）"
+                "已加入「稍后阅读」队列"
             } else {
                 "已从「稍后阅读」移出"
             },
             cx,
         );
+    }
+
+    pub(crate) fn toggle_read_later_panel(&mut self, cx: &mut Context<Self>) {
+        let was_open = self.read_later_panel.open;
+        self.close_floating_overlays_only();
+        self.read_later_panel.open = !was_open;
+        cx.notify();
+    }
+
+    pub(crate) fn close_read_later_panel(&mut self, cx: &mut Context<Self>) {
+        if self.read_later_panel.open {
+            self.read_later_panel.open = false;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn clear_read_later_topics(&mut self, cx: &mut Context<Self>) {
+        if self.local_state.read_later.is_empty() {
+            return;
+        }
+        self.local_state.read_later.clear();
+        self.persist_local_state_async();
+        self.show_notice("已清空稍后阅读队列", cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_bookmarks_panel(&mut self, cx: &mut Context<Self>) {
+        let was_open = self.bookmarks_panel.open;
+        self.close_floating_overlays_only();
+        self.bookmarks_panel.open = !was_open;
+        if self.bookmarks_panel.open && self.current_user.is_some() {
+            let cur_id = self.current_identity_key();
+            let need_fetch = self.bookmarks_panel.loaded_identity != Some(cur_id)
+                || self.bookmarks_panel.dirty
+                || (self.bookmarks_panel.items.is_empty()
+                    && self.bookmarks_panel.error.is_none());
+            if need_fetch {
+                self.load_bookmarks_panel(cx);
+                return;
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_bookmarks_panel(&mut self, cx: &mut Context<Self>) {
+        if self.bookmarks_panel.open {
+            self.bookmarks_panel.open = false;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn load_bookmarks_panel(&mut self, cx: &mut Context<Self>) {
+        let Some(username) = self.current_user.as_ref().map(|u| u.username.clone()) else {
+            self.bookmarks_panel.loading = false;
+            self.bookmarks_panel.error = None;
+            cx.notify();
+            return;
+        };
+        let req_gen = self.bookmarks_panel.req_gen.wrapping_add(1);
+        self.bookmarks_panel.req_gen = req_gen;
+        self.bookmarks_panel.loading = true;
+        self.bookmarks_panel.error = None;
+        cx.notify();
+
+        let (scope, client) = self.snapshot_ui_read_scope();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move {
+                client.fetch_user_bookmarks(&username, 0).await
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| {
+                if !view.ui_read_identity_matches(scope)
+                    || view.bookmarks_panel.req_gen != req_gen
+                {
+                    return;
+                }
+                view.bookmarks_panel.loading = false;
+                match res {
+                    Ok(items) => {
+                        view.bookmarks_panel.items = items;
+                        view.bookmarks_panel.loaded_identity = Some(scope.identity);
+                        view.bookmarks_panel.dirty = false;
+                        view.bookmarks_panel.error = None;
+                    }
+                    Err(err) => {
+                        view.bookmarks_panel.error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn delete_bookmark_from_panel(
+        &mut self,
+        bookmark_id: u64,
+        topic_id: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.require_login("移除书签", cx) {
+            return;
+        }
+        let (scope, client) = self.snapshot_ui_write_scope();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move {
+                client.delete_bookmark(bookmark_id).await
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| {
+                if !view.ui_write_identity_matches(scope) {
+                    return;
+                }
+                match res {
+                    Ok(()) => {
+                        view.bookmarks_panel.items.retain(|b| b.id != bookmark_id);
+                        view.profile_panel.bookmarks.retain(|b| b.id != bookmark_id);
+                        if let Some(tid) = topic_id {
+                            view.update_detail_or_cache_for_scope(scope, tid, |active| {
+                                if active.data.bookmark_id == Some(bookmark_id) {
+                                    active.data.bookmarked = false;
+                                    active.data.bookmark_id = None;
+                                }
+                                let post_ids: Vec<u64> = active
+                                    .data
+                                    .posts
+                                    .iter()
+                                    .filter(|p| p.bookmark_id == Some(bookmark_id))
+                                    .map(|p| p.id)
+                                    .collect();
+                                for pid in post_ids {
+                                    active.bump_post_bookmark_version(pid);
+                                    active.update_post_in_place(pid, |p| {
+                                        p.bookmarked = false;
+                                        p.bookmark_id = None;
+                                    });
+                                }
+                            });
+                        }
+                        view.show_notice("已移除该书签", cx);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        view.handle_discourse_error(&err, cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn record_topic_visit(&mut self, topic_id: u64, title: &str, slug: &str, category_id: u32) {
@@ -19002,6 +19250,8 @@ impl WorkspaceView {
         }
 
         self.notifications_panel.reset_for_handoff();
+        self.bookmarks_panel.reset_for_handoff();
+        self.read_later_panel.open = false;
 
         self.chat_overlay.reset_for_handoff();
         self.profile_panel.reset_for_handoff();
@@ -19348,6 +19598,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.rail_cat_context_menu = None;
+        self.rail_tag_context_menu = None;
         self.tab_context_menu = Some((kind, position));
         cx.notify();
     }
@@ -27721,6 +27972,12 @@ impl WorkspaceView {
                                 p.bookmark_id = new_bm_id;
                             });
                         });
+                        if new_bm_id.is_some() {
+                            view.bookmarks_panel.dirty = true;
+                        } else if let Some(bm_id) = prev_bm_id {
+                            view.bookmarks_panel.items.retain(|b| b.id != bm_id);
+                            view.profile_panel.bookmarks.retain(|b| b.id != bm_id);
+                        }
                         view.show_notice(
                             if new_bm_id.is_some() {
                                 "已将楼层添加到我的书签"
@@ -27790,6 +28047,12 @@ impl WorkspaceView {
                             active.data.bookmarked = new_bm_id.is_some();
                             active.data.bookmark_id = new_bm_id;
                         });
+                        if new_bm_id.is_some() {
+                            view.bookmarks_panel.dirty = true;
+                        } else if let Some(bm_id) = prev_bm_id {
+                            view.bookmarks_panel.items.retain(|b| b.id != bm_id);
+                            view.profile_panel.bookmarks.retain(|b| b.id != bm_id);
+                        }
                         view.show_notice(
                             if new_bm_id.is_some() {
                                 "已将当前话题加入书签"
@@ -30818,6 +31081,8 @@ impl WorkspaceView {
         self.set_unread_notifications_zero();
         self.chat_unread_total = 0;
         self.notifications_panel.reset_for_handoff();
+        self.bookmarks_panel.reset_for_handoff();
+        self.read_later_panel.open = false;
         self.chat_overlay.reset_for_handoff();
         self.composer = None;
         self.composer_minimized = false;
@@ -31661,8 +31926,273 @@ impl WorkspaceView {
             .iter()
             .filter(|entry| !entry.is_child)
             .map(|entry| entry.category.id)
-            .take(MAX_RAIL_QUICK_CATEGORIES)
             .collect()
+    }
+
+    pub(crate) fn visible_rail_quick_categories(&self) -> Vec<SiteCategory> {
+        if !self.app_settings.rail.show_quick_categories {
+            return Vec::new();
+        }
+        let max = self.app_settings.rail.max_quick_categories;
+        if max == 0 {
+            self.top_level_quick_categories.clone()
+        } else {
+            self.top_level_quick_categories
+                .iter()
+                .take(max as usize)
+                .cloned()
+                .collect()
+        }
+    }
+
+    pub(crate) fn trigger_rail_feature_action(
+        &mut self,
+        action: RailFeatureAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            RailFeatureAction::NewTopic => self.open_new_topic_composer(window, cx),
+            RailFeatureAction::Downloads => self.open_downloads_overlay(cx),
+            RailFeatureAction::Chat => self.open_chat_panel(window, cx),
+            RailFeatureAction::Bookmarks => self.toggle_bookmarks_panel(cx),
+            RailFeatureAction::ReadLater => self.toggle_read_later_panel(cx),
+        }
+    }
+
+    pub(crate) fn toggle_rail_feature_visibility(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.app_settings.rail.feature_shortcuts =
+            toggle_rail_feature_visibility(&self.app_settings.rail.feature_shortcuts, id);
+        self.persist_settings_async();
+        cx.notify();
+    }
+
+    pub(crate) fn move_rail_feature(
+        &mut self,
+        id: &str,
+        delta: isize,
+        cx: &mut Context<Self>,
+    ) {
+        self.app_settings.rail.feature_shortcuts =
+            move_rail_feature(&self.app_settings.rail.feature_shortcuts, id, delta);
+        self.persist_settings_async();
+        cx.notify();
+    }
+
+    pub(crate) fn reset_rail_features_default(&mut self, cx: &mut Context<Self>) {
+        let preserved_unknown: Vec<_> = self
+            .app_settings
+            .rail
+            .feature_shortcuts
+            .iter()
+            .filter(|item| {
+                !resolve_rail_features(&[])
+                    .iter()
+                    .any(|known| known.descriptor.id == item.id.trim())
+            })
+            .cloned()
+            .collect();
+        let mut defaults = linuxdo_core::settings::default_rail_feature_shortcuts();
+        defaults.extend(preserved_unknown);
+        self.app_settings.rail.feature_shortcuts = defaults;
+        self.persist_settings_async();
+        self.show_notice("已恢复左侧栏默认功能快捷入口", cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_rail_show_quick_categories(&mut self, cx: &mut Context<Self>) {
+        self.app_settings.rail.show_quick_categories = !self.app_settings.rail.show_quick_categories;
+        self.persist_settings_async();
+        cx.notify();
+    }
+
+    pub(crate) fn set_rail_max_quick_categories(&mut self, cap: u8, cx: &mut Context<Self>) {
+        let clamped = if cap == 0 {
+            0
+        } else {
+            cap.clamp(1, MAX_RAIL_QUICK_CATEGORIES_CAP)
+        };
+        if self.app_settings.rail.max_quick_categories != clamped {
+            self.app_settings.rail.max_quick_categories = clamped;
+            self.persist_settings_async();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn step_rail_max_quick_categories(&mut self, delta: i16, cx: &mut Context<Self>) {
+        let current = if self.app_settings.rail.max_quick_categories == 0 {
+            DEFAULT_RAIL_MAX_QUICK_CATEGORIES as i16
+        } else {
+            i16::from(self.app_settings.rail.max_quick_categories)
+        };
+        let next = (current + delta).clamp(1, i16::from(MAX_RAIL_QUICK_CATEGORIES_CAP)) as u8;
+        self.set_rail_max_quick_categories(next, cx);
+    }
+
+    pub(crate) fn toggle_rail_show_all_drawer_button(&mut self, cx: &mut Context<Self>) {
+        self.app_settings.rail.show_all_drawer_button = !self.app_settings.rail.show_all_drawer_button;
+        self.persist_settings_async();
+        cx.notify();
+    }
+
+    pub(crate) fn pinned_quick_tags_for_current_site(&self) -> Vec<String> {
+        self.app_settings.pinned_quick_tags_for_site(self.active_site)
+    }
+
+    pub(crate) fn visible_rail_quick_tags(&self) -> Vec<String> {
+        if !self.app_settings.rail.show_quick_tags {
+            return Vec::new();
+        }
+        let all = self.pinned_quick_tags_for_current_site();
+        let max = self.app_settings.rail.max_quick_tags;
+        if max == 0 {
+            all
+        } else {
+            all.into_iter().take(max as usize).collect()
+        }
+    }
+
+    pub(crate) fn is_tag_pinned_in_rail(&self, tag: &str) -> bool {
+        let Some(norm) = normalize_quick_tag_name(tag) else {
+            return false;
+        };
+        self.pinned_quick_tags_for_current_site()
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(&norm))
+    }
+
+    pub(crate) fn toggle_pin_quick_tag(&mut self, tag: &str, cx: &mut Context<Self>) {
+        let Some(norm) = normalize_quick_tag_name(tag) else {
+            return;
+        };
+        let mut tags = self.pinned_quick_tags_for_current_site();
+        let added = if let Some(pos) = tags.iter().position(|t| t.eq_ignore_ascii_case(&norm)) {
+            tags.remove(pos);
+            false
+        } else {
+            tags.push(norm.clone());
+            true
+        };
+        self.app_settings
+            .set_pinned_quick_tags_for_site(self.active_site, tags);
+        self.persist_settings_async();
+        self.show_notice(
+            if added {
+                format!("已固定标签「#{norm}」到左侧快捷栏")
+            } else {
+                format!("已将标签「#{norm}」从左侧快捷栏移除")
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn add_custom_quick_tag_from_settings_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = self.settings_rail_tag_input.read(cx).value().to_string();
+        let Some(norm) = normalize_quick_tag_name(&raw) else {
+            self.show_notice("请输入有效标签名称（例如 rust 或 ai）", cx);
+            return;
+        };
+        let mut tags = self.pinned_quick_tags_for_current_site();
+        if tags.iter().any(|t| t.eq_ignore_ascii_case(&norm)) {
+            self.show_notice(format!("标签「#{norm}」已在当前站点快捷栏中"), cx);
+            return;
+        }
+        tags.push(norm.clone());
+        self.app_settings
+            .set_pinned_quick_tags_for_site(self.active_site, tags);
+        self.settings_rail_tag_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.persist_settings_async();
+        self.show_notice(format!("已添加快捷标签「#{norm}」"), cx);
+        cx.notify();
+    }
+
+    pub(crate) fn move_quick_tag(
+        &mut self,
+        tag: &str,
+        delta: isize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(norm) = normalize_quick_tag_name(tag) else {
+            return;
+        };
+        let mut tags = self.pinned_quick_tags_for_current_site();
+        let Some(pos) = tags.iter().position(|t| t.eq_ignore_ascii_case(&norm)) else {
+            return;
+        };
+        let target = (pos as isize + delta).clamp(0, tags.len().saturating_sub(1) as isize) as usize;
+        if target == pos {
+            return;
+        }
+        let item = tags.remove(pos);
+        tags.insert(target, item);
+        self.app_settings
+            .set_pinned_quick_tags_for_site(self.active_site, tags);
+        self.persist_settings_async();
+        cx.notify();
+    }
+
+    pub(crate) fn clear_quick_tags_for_current_site(&mut self, cx: &mut Context<Self>) {
+        if self.pinned_quick_tags_for_current_site().is_empty() {
+            return;
+        }
+        self.app_settings
+            .set_pinned_quick_tags_for_site(self.active_site, Vec::new());
+        self.persist_settings_async();
+        self.show_notice("已清空当前站点的左侧快捷标签", cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_rail_show_quick_tags(&mut self, cx: &mut Context<Self>) {
+        self.app_settings.rail.show_quick_tags = !self.app_settings.rail.show_quick_tags;
+        self.persist_settings_async();
+        cx.notify();
+    }
+
+    pub(crate) fn set_rail_max_quick_tags(&mut self, cap: u8, cx: &mut Context<Self>) {
+        let clamped = if cap == 0 {
+            0
+        } else {
+            cap.clamp(1, MAX_RAIL_QUICK_TAGS_CAP)
+        };
+        if self.app_settings.rail.max_quick_tags != clamped {
+            self.app_settings.rail.max_quick_tags = clamped;
+            self.persist_settings_async();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn step_rail_max_quick_tags(&mut self, delta: i16, cx: &mut Context<Self>) {
+        let current = if self.app_settings.rail.max_quick_tags == 0 {
+            DEFAULT_RAIL_MAX_QUICK_TAGS as i16
+        } else {
+            i16::from(self.app_settings.rail.max_quick_tags)
+        };
+        let next = (current + delta).clamp(1, i16::from(MAX_RAIL_QUICK_TAGS_CAP)) as u8;
+        self.set_rail_max_quick_tags(next, cx);
+    }
+
+    pub(crate) fn open_rail_tag_context_menu(
+        &mut self,
+        tag: String,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.tab_context_menu = None;
+        self.rail_cat_context_menu = None;
+        self.rail_tag_context_menu = Some((tag, position));
+        cx.notify();
+    }
+
+    pub(crate) fn close_rail_tag_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.rail_tag_context_menu.take().is_some() {
+            cx.notify();
+        }
     }
 
     fn recompute_quick_categories(&mut self) {
@@ -31768,6 +32298,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.tab_context_menu = None;
+        self.rail_tag_context_menu = None;
         self.rail_cat_context_menu = Some((cat_id, position));
         cx.notify();
     }

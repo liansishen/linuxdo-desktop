@@ -1068,10 +1068,28 @@ impl WorkspaceView {
                             .iter_mut()
                             .find(|b| b.id == saved_id)
                         {
-                            entry.name = note_opt;
-                            entry.reminder_at = if clear_reminder { None } else { reminder_at };
+                            entry.name = note_opt.clone();
+                            entry.reminder_at = if clear_reminder {
+                                None
+                            } else {
+                                reminder_at.clone()
+                            };
                         } else if view.profile_panel.active_tab == ProfileTab::Bookmarks {
                             view.load_profile_tab_data(cx);
+                        }
+                        if let Some(entry) = view
+                            .bookmarks_panel
+                            .items
+                            .iter_mut()
+                            .find(|b| b.id == saved_id)
+                        {
+                            entry.name = note_opt;
+                            entry.reminder_at = if clear_reminder { None } else { reminder_at };
+                        } else {
+                            view.bookmarks_panel.dirty = true;
+                            if view.bookmarks_panel.open {
+                                view.load_bookmarks_panel(cx);
+                            }
                         }
                         view.show_notice("书签备注与提醒已保存", cx);
                         cx.notify();
@@ -1145,6 +1163,7 @@ impl WorkspaceView {
                             });
                         }
                         view.profile_panel.bookmarks.retain(|b| b.id != bm_id);
+                        view.bookmarks_panel.items.retain(|b| b.id != bm_id);
                         view.show_notice("已移除该书签", cx);
                         cx.notify();
                     }
