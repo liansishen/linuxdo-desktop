@@ -70,6 +70,7 @@ pub use crate::api_models::{ReadonlyPostSnapshot, ReadonlyTopicStreamSnapshot};
 pub use crate::error::TransportStage;
 
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
+const DEFAULT_FALLBACK_PROFILE: Profile = Profile::Chrome157;
 const DEFAULT_ACCEPT_LANGUAGE: &str = "zh-CN,zh;q=0.9,en;q=0.8";
 const BROWSER_ACCEPT_ENCODING: &str = "gzip, deflate, br, zstd";
 const CSRF_FAILURE_COOLDOWN: Duration = Duration::from_secs(15);
@@ -331,7 +332,7 @@ impl EcoIsolatedClient {
             .active_profile
             .read()
             .map(|p| *p)
-            .unwrap_or(Profile::Edge148);
+            .unwrap_or(DEFAULT_FALLBACK_PROFILE);
         let transport = main.transport_config();
         let http = build_single_client(20, &transport, profile)?;
         let cookie_store = Arc::new(SharedCookieStore::from_snapshot(initial_cookies));
@@ -797,10 +798,20 @@ pub(crate) fn compute_sec_fetch_site(target_url: &str, base_url: &str) -> &'stat
 }
 
 /// 根据真实浏览器 User-Agent 主版本选择最接近的 BoringSSL + HTTP/2 指纹预设。
+///
+/// `wreq-util` 中 Edge 与 Chrome 共享同一套 Chromium TLS/HTTP2 协议栈；对于 150+ 的 Edge 版本，
+/// 映射到同代 Chrome 150～157 预设以对齐 ML-DSA 签名、SigAlgs GREASE 与 Chromium Trust Anchors 等现代 TLS 特征，
+/// 实际发送的 Edge User-Agent 与 `Sec-CH-UA*` 请求头仍由 `apply_browser_identity_headers` 严格覆盖。
 pub fn resolve_browser_emulation(user_agent: &str) -> Profile {
     if let Some(v) = parse_ua_major(user_agent, "Edg/") {
         return match v {
-            148.. => Profile::Edge148,
+            157.. => Profile::Chrome157,
+            154..=156 => Profile::Chrome154,
+            153 => Profile::Chrome153,
+            152 => Profile::Chrome152,
+            151 => Profile::Chrome151,
+            150 => Profile::Chrome150,
+            148..=149 => Profile::Edge148,
             147 => Profile::Edge147,
             146 => Profile::Edge146,
             145 => Profile::Edge145,
@@ -823,7 +834,13 @@ pub fn resolve_browser_emulation(user_agent: &str) -> Profile {
     }
     if let Some(v) = parse_ua_major(user_agent, "Chrome/") {
         return match v {
-            149.. => Profile::Chrome149,
+            157.. => Profile::Chrome157,
+            154..=156 => Profile::Chrome154,
+            153 => Profile::Chrome153,
+            152 => Profile::Chrome152,
+            151 => Profile::Chrome151,
+            150 => Profile::Chrome150,
+            149 => Profile::Chrome149,
             148 => Profile::Chrome148,
             147 => Profile::Chrome147,
             146 => Profile::Chrome146,
@@ -853,7 +870,7 @@ pub fn resolve_browser_emulation(user_agent: &str) -> Profile {
             _ => Profile::Chrome119,
         };
     }
-    Profile::Edge148
+    DEFAULT_FALLBACK_PROFILE
 }
 
 fn build_emulation_for_profile(profile: Profile) -> Emulation {
@@ -1822,7 +1839,7 @@ impl DiscourseClient {
             .active_profile
             .read()
             .map(|p| *p)
-            .unwrap_or(Profile::Edge148);
+            .unwrap_or(DEFAULT_FALLBACK_PROFILE);
         let (http, http_no_redirect, http_long_poll, http_cdn) =
             build_http_clients(&norm, profile)?;
         *self.inner.http.write().expect("HTTP 客户端写锁被污染") = http;
@@ -2635,7 +2652,7 @@ impl DiscourseClient {
                 .active_profile
                 .read()
                 .map(|p| *p)
-                .unwrap_or(Profile::Edge148);
+                .unwrap_or(DEFAULT_FALLBACK_PROFILE);
             if target_profile != current_profile {
                 let transport_snapshot = self.transport_config();
                 match build_http_clients(&transport_snapshot, target_profile) {
@@ -6933,7 +6950,7 @@ impl DiscourseClient {
                 .active_profile
                 .read()
                 .map(|p| *p)
-                .unwrap_or(Profile::Edge148)
+                .unwrap_or(DEFAULT_FALLBACK_PROFILE)
         });
         let transport = self.transport_config();
         build_single_client(timeout_secs, &transport, profile)
@@ -7138,7 +7155,7 @@ impl DiscourseClient {
             .active_profile
             .read()
             .map(|p| *p)
-            .unwrap_or(Profile::Edge148);
+            .unwrap_or(DEFAULT_FALLBACK_PROFILE);
         let transport = self.transport_config();
         let builder = Client::builder()
             .emulation(build_emulation_for_profile(profile))
@@ -8172,6 +8189,36 @@ mod tests {
     fn resolves_closest_edge_or_chrome_emulation_from_ua() {
         assert_eq!(
             resolve_browser_emulation(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.4370.45"
+            ),
+            Profile::Chrome157
+        );
+        assert_eq!(
+            resolve_browser_emulation(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36 Edg/154.0.0.0"
+            ),
+            Profile::Chrome154
+        );
+        assert_eq!(
+            resolve_browser_emulation(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36 Edg/152.0.0.0"
+            ),
+            Profile::Chrome152
+        );
+        assert_eq!(
+            resolve_browser_emulation(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36 Edg/150.0.0.0"
+            ),
+            Profile::Chrome150
+        );
+        assert_eq!(
+            resolve_browser_emulation(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36 Edg/148.0.0.0"
+            ),
+            Profile::Edge148
+        );
+        assert_eq!(
+            resolve_browser_emulation(
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
             ),
             Profile::Edge131
@@ -8184,11 +8231,43 @@ mod tests {
         );
         assert_eq!(
             resolve_browser_emulation(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36"
+            ),
+            Profile::Chrome157
+        );
+        assert_eq!(
+            resolve_browser_emulation(
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
             ),
             Profile::Chrome144
         );
-        assert_eq!(resolve_browser_emulation(""), Profile::Edge148);
+        assert_eq!(resolve_browser_emulation(""), Profile::Chrome157);
+    }
+
+    #[test]
+    fn chrome_157_emulation_enables_mldsa_grease_sigalgs_and_chromium_trust_anchors() {
+        let emu = wreq::IntoEmulation::into_emulation(build_emulation_for_profile(
+            Profile::Chrome157,
+        ));
+        let tls = emu
+            .tls_options
+            .expect("Chrome 157 预设必须携带 TLS 配置");
+        let sigalgs = tls
+            .sigalgs_list
+            .as_deref()
+            .expect("Chrome 157 预设必须配置签名算法列表");
+        assert!(sigalgs.contains("mldsa44"));
+        assert!(sigalgs.contains("mldsa65"));
+        assert!(sigalgs.contains("mldsa87"));
+        assert_eq!(tls.grease_sigalgs_enabled, Some(true));
+        let anchors = tls
+            .trust_anchors
+            .as_deref()
+            .expect("启用 emulation-chromium-pki 后必须携带 Chromium Trust Anchors");
+        assert!(!anchors.is_empty());
+        assert!(
+            build_single_client(20, &NetworkTransportConfig::default(), Profile::Chrome157).is_ok()
+        );
     }
 
     #[test]
