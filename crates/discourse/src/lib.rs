@@ -61,7 +61,7 @@ pub use mock::{filter_topics, generate_mock_dataset};
 pub use models::{CategoryDef, PostReply, TopicSummary};
 pub use scheduler::{
     PhysicalHostSlotGuard, RateLimitConfig, RateLimitScope, RequestPriority, RequestScheduler,
-    canonical_host_for_deny_and_scope,
+    canonical_host_for_deny_and_scope, is_avatar_media_path,
 };
 pub use tier3_services::{
     AiChatMessage, AiCompletionRequest, CdkAccountInfo, CdkProjectDetail, CdkReceivedItem,

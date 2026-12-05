@@ -23,7 +23,8 @@ use gpui_kit::http_client::{
 };
 use linuxdo_discourse::{
     AnonymousMediaFetchOutcome, DiscourseClient, DiscourseError, MediaEntryContext,
-    canonical_host_for_deny_and_scope, parse_retry_after_secs, sanitize_url_for_log,
+    RateLimitScope, canonical_host_for_deny_and_scope, is_avatar_media_path,
+    is_strict_main_origin_for_auth, parse_retry_after_secs, sanitize_url_for_log,
 };
 use linuxdo_media::{DiskMediaCache, MAX_CACHEABLE_MEDIA_BYTES};
 use tokio::{
@@ -258,6 +259,24 @@ fn response_has_cf_mitigated(headers: &[(String, String)]) -> bool {
         .any(|(k, v)| k.eq_ignore_ascii_case("cf-mitigated") && !v.trim().is_empty())
 }
 
+fn is_main_origin_public_avatar_cacheable_final_url(
+    final_url: &str,
+    main_base_url: &str,
+) -> bool {
+    let lower = final_url.trim().to_ascii_lowercase();
+    if lower.contains("/uploads/secure-uploads/")
+        || lower.contains("/secure-media-uploads/")
+        || lower.contains("/secure-uploads/")
+    {
+        return false;
+    }
+    if is_strict_main_origin_for_auth(final_url, main_base_url) {
+        is_avatar_media_path(final_url)
+    } else {
+        true
+    }
+}
+
 async fn fetch_main_origin_fallback_for_adapter(
     discourse: &DiscourseClient,
     limiter: &Arc<SameOriginLimiter>,
@@ -265,22 +284,24 @@ async fn fetch_main_origin_fallback_for_adapter(
     entry_ctx: &MediaEntryContext,
     fallback_url: &str,
     origin_permit: &mut Option<SameOriginPermit>,
-) -> Result<RawFetchPayload, DiscourseError> {
+) -> Result<(RawFetchPayload, String), DiscourseError> {
+    let fallback_scope = discourse.scope_for_url(fallback_url);
+    let fallback_is_main_avatar = fallback_scope == RateLimitScope::MainAvatar;
     if is_host_in_cooldown(host_cooldown, fallback_url)
         || discourse.is_cf_verifying()
-        || discourse.is_cf_or_rate_limited()
+        || discourse.is_cf_or_rate_limited_for_scope(&fallback_scope)
     {
         return Err(DiscourseError::RateLimited {
             retry_after_secs: Some(30),
         });
     }
-    if origin_permit.is_none() {
-        // 外层仅持同源图片并发闸门（1..=2），全局 SchedulerPermit 统一交由内层按实际每跳 scope 单层获取，杜绝嵌套死锁
+    if origin_permit.is_none() && !fallback_is_main_avatar {
+        // 外层仅持同源非头像图片并发闸门（1..=2），全局 SchedulerPermit 统一交由内层按实际每跳 scope 单层获取，杜绝嵌套死锁
         let cap = image_concurrency_cap(discourse.rate_limit_config().max_concurrent);
         let origin_p = limiter.acquire(cap).await;
         if is_host_in_cooldown(host_cooldown, fallback_url)
             || discourse.is_cf_verifying()
-            || discourse.is_cf_or_rate_limited()
+            || discourse.is_cf_or_rate_limited_for_scope(&fallback_scope)
         {
             return Err(DiscourseError::RateLimited {
                 retry_after_secs: Some(30),
@@ -289,9 +310,10 @@ async fn fetch_main_origin_fallback_for_adapter(
         *origin_permit = Some(origin_p);
     }
     let snap = discourse.materialize_main_origin_fallback_auth_snapshot(entry_ctx, fallback_url)?;
-    discourse
-        .fetch_main_origin_readonly_media_with_snapshot(snap, fallback_url)
-        .await
+    let (status, headers, bytes, final_url) = discourse
+        .fetch_main_origin_readonly_media_with_snapshot_and_final_url(snap, fallback_url)
+        .await?;
+    Ok(((status, headers, bytes), final_url))
 }
 
 fn is_host_in_cooldown(host_map: &Mutex<HashMap<String, Instant>>, url_str: &str) -> bool {
@@ -467,11 +489,12 @@ impl HttpClient for DiscourseGpuiHttpClient {
             let (tx, rx) = oneshot::channel();
             tokio_handle.spawn(async move {
                 let is_public_anon = entry_ctx.is_public_anonymous;
+                let is_main_avatar = entry_ctx.scope == RateLimitScope::MainAvatar;
                 let route_snap = &entry_ctx.route_snapshot;
 
-                // 1. 仅可证公共匿名媒体允许读写共享磁盘缓存（统一 "pub:v1:" 命名空间）；
-                // 主站受保护媒体严禁写入或命中共享磁盘缓存，避免跨用户泄漏。
-                if is_public_anon {
+                // 1. 仅可证公共匿名媒体与明确的同源公开头像路径允许命中共享磁盘缓存（统一 "pub:v1:" 命名空间）；
+                // 主站受保护媒体与常规上传图严禁写入或命中共享磁盘缓存，避免跨用户泄漏。
+                if is_public_anon || is_main_avatar {
                     let cache_for_read = Arc::clone(&media_cache);
                     let cache_key = format!("pub:v1:{uri_str}");
                     if let Ok(Some((mime, cached_bytes))) =
@@ -554,9 +577,9 @@ impl HttpClient for DiscourseGpuiHttpClient {
                     armed: true,
                 };
 
-                // 4. 外层仅管控直连主站图片的同源并发闸门（1..=2），全局 RequestScheduler 许可统一交由内层 client 按每跳目标
-                // scope 单层获取并在跳转前释放，消除外层/内层双重 SchedulerPermit 自死锁及与 SameOriginLimiter 的 AB-BA 死锁。
-                let mut same_origin_permit = if hits_main_origin {
+                // 4. 外层仅管控直连主站非头像图片的同源并发闸门（1..=2），同源公开头像交由内层 MainAvatar 独立 8/24 桶调度，
+                // 避免与主站 API/大图抢占；全局 RequestScheduler 许可统一交由内层按每跳 scope 单层获取，消除双重自死锁及 AB-BA 死锁。
+                let mut same_origin_permit = if hits_main_origin && !is_main_avatar {
                     let cap = image_concurrency_cap(discourse.rate_limit_config().max_concurrent);
                     let origin_permit = limiter.acquire(cap).await;
                     if discourse.is_cf_verifying() || discourse.is_cf_or_rate_limited() {
@@ -579,7 +602,8 @@ impl HttpClient for DiscourseGpuiHttpClient {
                     None
                 };
 
-                let mut allow_public_disk_cache = is_public_anon;
+                let mut allow_public_disk_cache = is_public_anon || is_main_avatar;
+                let mut require_avatar_final_url_check = !is_public_anon && is_main_avatar;
                 let cache_epoch = media_cache.current_committed_epoch();
                 let mut observed_final_url = entry_ctx.target_url.clone();
                 let fetch_res: Result<RawFetchPayload, DiscourseError> = if is_public_anon {
@@ -611,9 +635,12 @@ impl HttpClient for DiscourseGpuiHttpClient {
                                     && !discourse.is_cf_verifying()
                                     && !discourse.is_cf_or_rate_limited()
                                 {
-                                    allow_public_disk_cache = false;
+                                    let fallback_is_avatar =
+                                        discourse.scope_for_url(&uri_str) == RateLimitScope::MainAvatar;
+                                    allow_public_disk_cache = fallback_is_avatar;
+                                    require_avatar_final_url_check = fallback_is_avatar;
                                     observed_final_url = uri_str.clone();
-                                    fetch_main_origin_fallback_for_adapter(
+                                    match fetch_main_origin_fallback_for_adapter(
                                         &discourse,
                                         &limiter,
                                         &host_cooldown,
@@ -622,6 +649,13 @@ impl HttpClient for DiscourseGpuiHttpClient {
                                         &mut same_origin_permit,
                                     )
                                     .await
+                                    {
+                                        Ok((payload, final_fallback_url)) => {
+                                            observed_final_url = final_fallback_url;
+                                            Ok(payload)
+                                        }
+                                        Err(fallback_err) => Err(fallback_err),
+                                    }
                                 } else {
                                     Ok((status, headers, bytes))
                                 }
@@ -631,6 +665,7 @@ impl HttpClient for DiscourseGpuiHttpClient {
                         }
                         Ok(AnonymousMediaFetchOutcome::RedirectLimitExceeded) => {
                             allow_public_disk_cache = false;
+                            require_avatar_final_url_check = false;
                             Err(DiscourseError::Network(
                                 "公共匿名媒体重定向跳数超出安全上限".to_string(),
                             ))
@@ -640,8 +675,9 @@ impl HttpClient for DiscourseGpuiHttpClient {
                         }) => {
                             // 跨入主站受保护资源或公网主站兜底回退：严禁写入公共匿名缓存，改走只读认证快照
                             allow_public_disk_cache = false;
+                            require_avatar_final_url_check = false;
                             observed_final_url = target_url.clone();
-                            fetch_main_origin_fallback_for_adapter(
+                            match fetch_main_origin_fallback_for_adapter(
                                 &discourse,
                                 &limiter,
                                 &host_cooldown,
@@ -650,6 +686,13 @@ impl HttpClient for DiscourseGpuiHttpClient {
                                 &mut same_origin_permit,
                             )
                             .await
+                            {
+                                Ok((payload, final_fallback_url)) => {
+                                    observed_final_url = final_fallback_url;
+                                    Ok(payload)
+                                }
+                                Err(fallback_err) => Err(fallback_err),
+                            }
                         }
                         Err(err) => {
                             match &err {
@@ -670,9 +713,12 @@ impl HttpClient for DiscourseGpuiHttpClient {
                                 && !discourse.is_cf_verifying()
                                 && !discourse.is_cf_or_rate_limited()
                             {
-                                allow_public_disk_cache = false;
+                                let fallback_is_avatar =
+                                    discourse.scope_for_url(&uri_str) == RateLimitScope::MainAvatar;
+                                allow_public_disk_cache = fallback_is_avatar;
+                                require_avatar_final_url_check = fallback_is_avatar;
                                 observed_final_url = uri_str.clone();
-                                fetch_main_origin_fallback_for_adapter(
+                                match fetch_main_origin_fallback_for_adapter(
                                     &discourse,
                                     &limiter,
                                     &host_cooldown,
@@ -681,6 +727,13 @@ impl HttpClient for DiscourseGpuiHttpClient {
                                     &mut same_origin_permit,
                                 )
                                 .await
+                                {
+                                    Ok((payload, final_fallback_url)) => {
+                                        observed_final_url = final_fallback_url;
+                                        Ok(payload)
+                                    }
+                                    Err(fallback_err) => Err(fallback_err),
+                                }
                             } else {
                                 Err(err)
                             }
@@ -689,12 +742,19 @@ impl HttpClient for DiscourseGpuiHttpClient {
                 } else {
                     match discourse.materialize_media_auth_snapshot(&entry_ctx) {
                         Ok(snap) => {
-                            discourse
-                                .fetch_main_origin_readonly_media_with_snapshot(
+                            match discourse
+                                .fetch_main_origin_readonly_media_with_snapshot_and_final_url(
                                     snap,
                                     &entry_ctx.target_url,
                                 )
                                 .await
+                            {
+                                Ok((status, headers, bytes, final_url)) => {
+                                    observed_final_url = final_url;
+                                    Ok((status, headers, bytes))
+                                }
+                                Err(err) => Err(err),
+                            }
                         }
                         Err(err) => Err(err),
                     }
@@ -706,6 +766,12 @@ impl HttpClient for DiscourseGpuiHttpClient {
                             && status == 200
                             && bytes.len() <= MAX_CACHEABLE_MEDIA_BYTES
                             && is_response_public_cacheable(&headers)
+                            && !observed_final_url.to_ascii_lowercase().contains("secure-uploads")
+                            && (!require_avatar_final_url_check
+                                || is_main_origin_public_avatar_cacheable_final_url(
+                                    &observed_final_url,
+                                    &route_snap.base_url,
+                                ))
                             && let Some(mime) = infer_cacheable_mime(&uri_str, &headers)
                         {
                             let cache_for_write = Arc::clone(&media_cache);
@@ -1128,6 +1194,228 @@ mod tests {
                 for res in api_res {
                     assert!(res.unwrap().is_none());
                 }
+            }
+
+            srv.abort();
+        });
+    }
+
+    #[test]
+    fn main_origin_avatar_bypasses_same_origin_cap_and_caches_only_public_responses() {
+        use std::{
+            collections::HashMap as StdHashMap,
+            sync::{
+                Arc, Mutex as StdMutex,
+                atomic::{AtomicUsize, Ordering as AtomicOrdering},
+            },
+        };
+
+        use futures::future::join_all;
+        use gpui_kit::http_client::{AsyncBody, HttpClient, Method, Request, StatusCode};
+        use linuxdo_discourse::{DiscourseClient, RateLimitConfig};
+        use linuxdo_media::DiskMediaCache;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        use super::DiscourseGpuiHttpClient;
+
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let base = format!("http://127.0.0.1:{port}");
+
+            let active_avatars = Arc::new(AtomicUsize::new(0));
+            let peak_avatars = Arc::new(AtomicUsize::new(0));
+            let hits_by_path = Arc::new(StdMutex::new(StdHashMap::<String, usize>::new()));
+
+            let active_c = Arc::clone(&active_avatars);
+            let peak_c = Arc::clone(&peak_avatars);
+            let hits_c = Arc::clone(&hits_by_path);
+
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let active_c = Arc::clone(&active_c);
+                    let peak_c = Arc::clone(&peak_c);
+                    let hits_c = Arc::clone(&hits_c);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/")
+                            .to_string();
+                        {
+                            let mut map = hits_c.lock().unwrap();
+                            *map.entry(path.clone()).or_insert(0) += 1;
+                        }
+
+                        if path.contains("/redir_secure/") {
+                            let hdr = "HTTP/1.1 302 Found\r\nLocation: /uploads/secure-uploads/secret.png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(hdr.as_bytes()).await;
+                            return;
+                        }
+
+                        let is_timed_avatar = path.contains("/user_avatar/127.0.0.1/u_");
+                        if is_timed_avatar {
+                            let cur = active_c.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                            let _ = peak_c.fetch_max(cur, AtomicOrdering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                            active_c.fetch_sub(1, AtomicOrdering::SeqCst);
+                        }
+
+                        let body = b"PNG!";
+                        let extra = if path.contains("/with_cookie/") {
+                            "Cache-Control: public, max-age=3600\r\nSet-Cookie: sid=bad; Path=/\r\n"
+                        } else if path.contains("/private/") {
+                            "Cache-Control: private, max-age=3600\r\n"
+                        } else {
+                            "Cache-Control: public, max-age=3600\r\n"
+                        };
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                        let _ = stream.write_all(body).await;
+                    });
+                }
+            });
+
+            let temp_path = std::env::temp_dir().join(format!(
+                "linuxdo_http_adapter_avatar_cache_{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let _guard = TempDirGuard(temp_path.clone());
+            let cache = Arc::new(DiskMediaCache::new(temp_path, 1024 * 1024, 1024 * 1024));
+
+            let client = DiscourseClient::new(&base).unwrap();
+            client.set_rate_limit(RateLimitConfig {
+                max_concurrent: 2,
+                max_per_window: 24,
+                window_seconds: 3,
+            });
+            let adapter = DiscourseGpuiHttpClient::new(
+                client,
+                tokio::runtime::Handle::current(),
+                Arc::clone(&cache),
+            );
+
+            // 1. 同时请求 4 张同源公开头像：实测并发必须突破外层 SameOriginLimiter(1..=2) 上限
+            let futs = (0..4).map(|i| {
+                let req = Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("{base}/user_avatar/127.0.0.1/u_{i}/96/{i}.png"))
+                    .body(AsyncBody::empty())
+                    .unwrap();
+                adapter.send(req)
+            });
+            let res_list = join_all(futs).await;
+            for r in res_list {
+                assert_eq!(r.unwrap().status(), StatusCode::OK);
+            }
+            assert!(
+                peak_avatars.load(AtomicOrdering::SeqCst) >= 3,
+                "同源公开头像应绕过外层 SameOriginLimiter(2) 并发卡口"
+            );
+
+            // 2. 等待 pub:v1 公共缓存写盘完成后二次请求 u_0：应命中磁盘缓存且不再打向服务端
+            let u0_url = format!("{base}/user_avatar/127.0.0.1/u_0/96/0.png");
+            let u0_cache_key = format!("pub:v1:{u0_url}");
+            let mut cached = false;
+            for _ in 0..40 {
+                if cache.get_cached_bytes(&u0_cache_key).is_some() {
+                    cached = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(cached, "200 + public 同源公开头像应写入 pub:v1 公共磁盘缓存");
+
+            let hit_req = Request::builder()
+                .method(Method::GET)
+                .uri(&u0_url)
+                .body(AsyncBody::empty())
+                .unwrap();
+            let hit_resp = adapter.send(hit_req).await.unwrap();
+            assert_eq!(hit_resp.status(), StatusCode::OK);
+            assert_eq!(
+                hit_resp
+                    .headers()
+                    .get("X-Linuxdo-Media-Cache")
+                    .and_then(|v| v.to_str().ok()),
+                Some("HIT")
+            );
+            assert_eq!(
+                hits_by_path
+                    .lock()
+                    .unwrap()
+                    .get("/user_avatar/127.0.0.1/u_0/96/0.png")
+                    .copied(),
+                Some(1)
+            );
+
+            // 3. 含 Set-Cookie、Cache-Control: private 或 302 跳转至 /uploads/secure-uploads/ 的同源头像绝不写盘
+            let non_cache_paths = [
+                "/user_avatar/127.0.0.1/with_cookie/96/1.png",
+                "/user_avatar/127.0.0.1/private/96/1.png",
+                "/user_avatar/127.0.0.1/redir_secure/96/1.png",
+            ];
+            for path in non_cache_paths {
+                let url = format!("{base}{path}");
+                let r1 = adapter
+                    .send(
+                        Request::builder()
+                            .method(Method::GET)
+                            .uri(&url)
+                            .body(AsyncBody::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(r1.status(), StatusCode::OK);
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            for path in non_cache_paths {
+                let url = format!("{base}{path}");
+                assert!(
+                    cache.get_cached_bytes(&format!("pub:v1:{url}")).is_none(),
+                    "{path} 不允许写入 pub:v1 公共磁盘缓存"
+                );
+                let r2 = adapter
+                    .send(
+                        Request::builder()
+                            .method(Method::GET)
+                            .uri(&url)
+                            .body(AsyncBody::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(r2.status(), StatusCode::OK);
+                assert!(r2.headers().get("X-Linuxdo-Media-Cache").is_none());
+            }
+            {
+                let map = hits_by_path.lock().unwrap();
+                assert_eq!(map.get("/user_avatar/127.0.0.1/with_cookie/96/1.png").copied(), Some(2));
+                assert_eq!(map.get("/user_avatar/127.0.0.1/private/96/1.png").copied(), Some(2));
+                assert_eq!(map.get("/user_avatar/127.0.0.1/redir_secure/96/1.png").copied(), Some(2));
+                assert_eq!(map.get("/uploads/secure-uploads/secret.png").copied(), Some(2));
             }
 
             srv.abort();

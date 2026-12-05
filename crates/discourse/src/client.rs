@@ -62,7 +62,7 @@ use crate::{
     error::DiscourseError,
     scheduler::{
         PhysicalHostSlotGuard, RateLimitConfig, RateLimitScope, RequestPriority, RequestScheduler,
-        SchedulerPermit, canonical_host_for_deny_and_scope,
+        SchedulerPermit, canonical_host_for_deny_and_scope, is_avatar_media_path,
     },
 };
 
@@ -5517,9 +5517,21 @@ impl DiscourseClient {
     /// 按同步物化快照拉取主站受保护只读媒体（持内层 permit 后做第 3 层 CF/429 双检、跨源不可逆剥离凭据并支持可控 5 跳）。
     pub async fn fetch_main_origin_readonly_media_with_snapshot(
         &self,
-        mut snapshot: MediaAuthSnapshot,
+        snapshot: MediaAuthSnapshot,
         target_url: &str,
     ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), DiscourseError> {
+        let (status, headers, bytes, _) = self
+            .fetch_main_origin_readonly_media_with_snapshot_and_final_url(snapshot, target_url)
+            .await?;
+        Ok((status, headers, bytes))
+    }
+
+    /// 按同步物化快照拉取主站受保护只读媒体，并返回终态响应 URL（供上层区分受保护重定向与公共头像写盘策略）。
+    pub async fn fetch_main_origin_readonly_media_with_snapshot_and_final_url(
+        &self,
+        mut snapshot: MediaAuthSnapshot,
+        target_url: &str,
+    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>, String), DiscourseError> {
         let cdn_cfg = MediaCdnConfig {
             cdn_url: snapshot.cdn_url.clone(),
             s3_cdn_url: snapshot.s3_cdn_url.clone(),
@@ -5550,7 +5562,9 @@ impl DiscourseClient {
             self.inner
                 .scheduler
                 .check_direct_admission_for_scope(&req_scope, RequestPriority::Low)?;
-            if self.inner.scheduler.is_cf_verifying() && req_scope == RateLimitScope::Main {
+            if self.inner.scheduler.is_cf_verifying()
+                && matches!(req_scope, RateLimitScope::Main | RateLimitScope::MainAvatar)
+            {
                 return Err(DiscourseError::RateLimited {
                     retry_after_secs: Some(5),
                 });
@@ -5572,7 +5586,8 @@ impl DiscourseClient {
             } else {
                 CookieInjectionMode::None
             };
-            let client = self.build_readonly_client(20)?;
+            // 复用零 Cookie 仓连接池（随代理/DoH/指纹热更新同步重建），Cookie 仍通过 ReadOnly 模式逐请求注入实现 HTTP/2 多路复用
+            let client = self.http_cdn();
             let mut req = apply_browser_identity_headers(
                 client.get(&curr),
                 &snapshot.user_agent,
@@ -5671,7 +5686,7 @@ impl DiscourseClient {
                 bytes = bytes.len(),
                 "主站只读媒体拉取完成"
             );
-            return Ok((status, headers, bytes));
+            return Ok((status, headers, bytes, final_url));
         }
         Err(DiscourseError::Parse("只读媒体重定向超限".to_string()))
     }
@@ -6955,13 +6970,6 @@ impl DiscourseClient {
         EcoCommitResult::Committed
     }
 
-    pub(crate) fn build_readonly_client(
-        &self,
-        timeout_secs: u64,
-    ) -> Result<Client, DiscourseError> {
-        self.build_readonly_client_with_profile(timeout_secs, None)
-    }
-
     pub(crate) fn build_readonly_client_with_profile(
         &self,
         timeout_secs: u64,
@@ -7505,14 +7513,6 @@ fn commit_write_scope_mutations_to_main(
     inner
         .cookie_store
         .apply_sequenced_mutations_if_newer(&filtered);
-}
-
-fn is_avatar_media_path(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
-    lower.contains("/user_avatar/")
-        || lower.contains("/letter_avatar_proxy/")
-        || lower.contains("/letter_avatar/")
-        || lower.contains("/external_avatar/")
 }
 
 fn collect_non_main_cdn_hosts(base_url: &str, cdn_cfg: &MediaCdnConfig) -> Vec<String> {
@@ -12562,5 +12562,195 @@ mod tests {
         assert!(!is_avatar_media_path(
             "https://cdn.ldstatic.com/uploads/default/original/4X/a/b/c.png"
         ));
+    }
+
+    #[test]
+    fn main_origin_avatar_entry_context_and_concurrent_readonly_fetch() {
+        use std::sync::{
+            Mutex as StdMutex,
+            atomic::{AtomicUsize, Ordering as AtomicOrdering},
+        };
+        use futures::future::join_all;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. 无独立 CDN 站点的媒体入口上下文断言（严格维持非匿名、识别为 MainAvatar）
+        let idc = DiscourseClient::new("https://idcflare.com").unwrap();
+        let idc_avatar_ctx =
+            idc.capture_media_entry_context("https://idcflare.com/user_avatar/idcflare.com/neo/96/1.png");
+        assert_eq!(idc_avatar_ctx.scope, RateLimitScope::MainAvatar);
+        assert!(!idc_avatar_ctx.is_public_anonymous);
+        assert!(!idc_avatar_ctx.used_cdn);
+
+        let idc_upload_ctx =
+            idc.capture_media_entry_context("https://idcflare.com/uploads/default/original/1X/pic.png");
+        assert_eq!(idc_upload_ctx.scope, RateLimitScope::Main);
+        assert!(!idc_upload_ctx.is_public_anonymous);
+
+        // 2. 本地 mock server 并发拉取 6 张同源头像 + 1 个主站 API，校验连接池复用、只读 Cookie、响应 Set-Cookie 不写回与 final_url
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let base = format!("http://127.0.0.1:{port}");
+
+            let active_avatars = Arc::new(AtomicUsize::new(0));
+            let peak_avatars = Arc::new(AtomicUsize::new(0));
+            let seen_cookies = Arc::new(StdMutex::new(Vec::<String>::new()));
+
+            let active_c = Arc::clone(&active_avatars);
+            let peak_c = Arc::clone(&peak_avatars);
+            let cookies_c = Arc::clone(&seen_cookies);
+
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let active_c = Arc::clone(&active_c);
+                    let peak_c = Arc::clone(&peak_c);
+                    let cookies_c = Arc::clone(&cookies_c);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let raw_req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let path = raw_req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        for line in raw_req.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("cookie")
+                            {
+                                cookies_c.lock().unwrap().push(v.trim().to_string());
+                            }
+                        }
+
+                        if path.starts_with("/session/current.json") {
+                            let body = b"{}";
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes()).await;
+                            let _ = stream.write_all(body).await;
+                        } else if path.contains("redirect.png") {
+                            let hdr = "HTTP/1.1 302 Found\r\nLocation: /user_avatar/127.0.0.1/final/96/9.png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(hdr.as_bytes()).await;
+                        } else {
+                            let cur = active_c.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                            let _ = peak_c.fetch_max(cur, AtomicOrdering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                            active_c.fetch_sub(1, AtomicOrdering::SeqCst);
+
+                            let body = b"PNG_AVATAR";
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nCache-Control: public, max-age=3600\r\nSet-Cookie: leaked_avatar=yes; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes()).await;
+                            let _ = stream.write_all(body).await;
+                        }
+                    });
+                }
+            });
+
+            let client = DiscourseClient::new(&base).unwrap();
+            client.set_rate_limit(RateLimitConfig {
+                max_concurrent: 1,
+                max_per_window: 2,
+                window_seconds: 3,
+            });
+            client.apply_session_with_test_csrf(&PersistedSession {
+                site_origin: base.clone(),
+                username: Some("neo".to_string()),
+                user_agent: DEFAULT_USER_AGENT.to_string(),
+                csrf_token: Some("csrf-ok".to_string()),
+                cookies: vec![
+                    StoredCookie {
+                        name: "_t".to_string(),
+                        value: "sess123".to_string(),
+                        domain: "127.0.0.1".to_string(),
+                        path: "/".to_string(),
+                        secure: false,
+                        http_only: true,
+                        expires_at_unix: None,
+                    },
+                    StoredCookie {
+                        name: "cf_clearance".to_string(),
+                        value: "cf_ok".to_string(),
+                        domain: "127.0.0.1".to_string(),
+                        path: "/".to_string(),
+                        secure: false,
+                        http_only: true,
+                        expires_at_unix: None,
+                    },
+                ],
+                ..Default::default()
+            });
+
+            let avatar_futs = (0..6).map(|i| {
+                let c = client.clone();
+                let url = format!("{base}/user_avatar/127.0.0.1/u_{i}/96/{i}.png");
+                async move {
+                    let ctx = c.capture_media_entry_context(&url);
+                    assert_eq!(ctx.scope, RateLimitScope::MainAvatar);
+                    assert!(!ctx.is_public_anonymous);
+                    let snap = c.materialize_media_auth_snapshot(&ctx)?;
+                    c.fetch_main_origin_readonly_media_with_snapshot_and_final_url(
+                        snap,
+                        &ctx.target_url,
+                    )
+                    .await
+                }
+            });
+
+            let (avatar_results, api_res) =
+                futures::join!(join_all(avatar_futs), client.fetch_current_user());
+
+            assert!(api_res.is_ok(), "主站 API 不应被头像阻塞或报错: {api_res:?}");
+            for res in avatar_results {
+                let (status, _hdrs, bytes, final_url) = res.unwrap();
+                assert_eq!(status, 200);
+                assert_eq!(bytes, b"PNG_AVATAR");
+                assert!(final_url.contains("/user_avatar/127.0.0.1/"));
+            }
+            assert!(
+                peak_avatars.load(AtomicOrdering::SeqCst) >= 2,
+                "即便主站 max_concurrent=1，同源头像仍应实现高并发放行"
+            );
+
+            // 校验请求携带只读 Cookie 且响应 Set-Cookie 未污染共享仓
+            let cookie_logs = seen_cookies.lock().unwrap().clone();
+            assert!(cookie_logs.iter().any(|c| c.contains("_t=sess123")));
+            assert!(cookie_logs.iter().any(|c| c.contains("cf_clearance=cf_ok")));
+            assert!(
+                !client
+                    .cookie_store()
+                    .export_all()
+                    .iter()
+                    .any(|c| c.name == "leaked_avatar"),
+                "只读媒体拉取响应的 Set-Cookie 绝不可回写共享仓"
+            );
+
+            // 校验 302 重定向准确返回终态 final_url
+            let redir_url = format!("{base}/user_avatar/127.0.0.1/redirect.png");
+            let redir_ctx = client.capture_media_entry_context(&redir_url);
+            let redir_snap = client.materialize_media_auth_snapshot(&redir_ctx).unwrap();
+            let (r_status, _r_hdrs, _r_bytes, r_final_url) = client
+                .fetch_main_origin_readonly_media_with_snapshot_and_final_url(
+                    redir_snap,
+                    &redir_ctx.target_url,
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_status, 200);
+            assert_eq!(
+                r_final_url,
+                format!("{base}/user_avatar/127.0.0.1/final/96/9.png")
+            );
+
+            server.abort();
+        });
     }
 }
