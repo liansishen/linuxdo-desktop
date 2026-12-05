@@ -777,6 +777,9 @@ impl WorkspaceView {
                 Some(WorkspaceTabKind::LdStore) => {
                     self.render_ld_store_tab_view(&palette, cx)
                 }
+                Some(WorkspaceTabKind::NewTopic) => {
+                    self.render_new_topic_tab_view(&palette, cx)
+                }
                 None | Some(WorkspaceTabKind::Topic(_)) => {
                     let ai_auto_hidden = self.ai_assistant_overlay.open
                         && self.app_settings.ai_drawer_auto_hide_reading_rail;
@@ -1454,6 +1457,10 @@ impl WorkspaceView {
                                 .text_color(type_icon_color)
                                 .into_any_element(),
                             WorkspaceTabKind::LdStore => Icon::new(LucideIcon::ShoppingBag)
+                                .size(px(12.5))
+                                .text_color(type_icon_color)
+                                .into_any_element(),
+                            WorkspaceTabKind::NewTopic => Icon::new(LucideIcon::SquarePen)
                                 .size(px(12.5))
                                 .text_color(type_icon_color)
                                 .into_any_element(),

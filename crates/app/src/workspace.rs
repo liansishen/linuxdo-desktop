@@ -1465,10 +1465,11 @@ impl NotificationsPanelState {
     }
 }
 
-/// 多标签页标识：支持话题、个人中心（`None` 表示当前登录/个人页）、设置中心与 LD 士多在右侧共享标签栏切换。
+/// 多标签页标识：支持话题、发布新帖、个人中心（`None` 表示当前登录/个人页）、设置中心与 LD 士多在右侧共享标签栏切换。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum WorkspaceTabKind {
     Topic(u64),
+    NewTopic,
     Profile(Option<String>),
     Settings,
     LdStore,
@@ -1478,6 +1479,7 @@ impl WorkspaceTabKind {
     pub(crate) fn dom_key(&self) -> String {
         match self {
             Self::Topic(id) => format!("topic-{id}"),
+            Self::NewTopic => "new-topic".to_string(),
             Self::Profile(None) => "profile-self".to_string(),
             Self::Profile(Some(uname)) => format!("profile-{}", uname.to_lowercase()),
             Self::Settings => "settings".to_string(),
@@ -8046,15 +8048,16 @@ fn should_close_composer_for_tabs(
     mode: &ComposerMode,
     open_tabs: &[WorkspaceTab],
 ) -> bool {
-    let reply_tid = match mode {
-        ComposerMode::NewTopic => return false,
+    match mode {
+        ComposerMode::NewTopic => !open_tabs
+            .iter()
+            .any(|t| t.kind == WorkspaceTabKind::NewTopic),
         ComposerMode::Reply { topic_id, .. } | ComposerMode::EditPost { topic_id, .. } => {
-            *topic_id
+            !open_tabs
+                .iter()
+                .any(|t| t.kind == WorkspaceTabKind::Topic(*topic_id))
         }
-    };
-    !open_tabs
-        .iter()
-        .any(|t| t.kind == WorkspaceTabKind::Topic(reply_tid))
+    }
 }
 
 pub(crate) fn guess_mime_and_image_flag(
@@ -8416,7 +8419,11 @@ pub(crate) fn evaluate_orphan_composer_close(
     if input.is_submitting || input.is_uploading {
         return OrphanComposerCloseDecision::KeepRetained {
             try_save_first: false,
-            reason: "当前回复正在发送或上传附件，已保留编辑器防止关闭标签丢失内容",
+            reason: if matches!(input.mode, ComposerMode::NewTopic) {
+                "当前新话题正在发送或上传附件，已保留编辑内容防止关闭标签丢失"
+            } else {
+                "当前回复正在发送或上传附件，已保留编辑器防止关闭标签丢失内容"
+            },
         };
     }
     if input.has_in_flight_draft_op_for_key {
@@ -10198,6 +10205,7 @@ pub(crate) struct TabUpsertPolicy {
     pub open_as_retained: bool,
     pub protected_for_replace: HashSet<u64>,
     pub protected_for_lru: HashSet<u64>,
+    pub protect_new_topic_tab: bool,
     pub last_left_tab: Option<WorkspaceTabKind>,
     pub access_seq: u64,
     pub new_instance_id: u64,
@@ -10222,6 +10230,9 @@ fn find_lru_evictable_tab_index(
                 return false;
             }
             if policy.last_left_tab.as_ref() == Some(&t.kind) {
+                return false;
+            }
+            if policy.protect_new_topic_tab && t.kind == WorkspaceTabKind::NewTopic {
                 return false;
             }
             if let WorkspaceTabKind::Topic(tid) = t.kind
@@ -10423,6 +10434,7 @@ fn upsert_open_tab_in(
         open_as_retained: !matches!(kind, WorkspaceTabKind::Topic(_)),
         protected_for_replace: HashSet::new(),
         protected_for_lru: HashSet::new(),
+        protect_new_topic_tab: false,
         last_left_tab: None,
         access_seq: next_seq,
         new_instance_id: 0,
@@ -12565,9 +12577,15 @@ impl WorkspaceView {
     pub(crate) fn close_all_overlays(&mut self, cx: &mut Context<Self>) {
         let notifications_were_open = self.notifications_panel.open;
         self.close_floating_overlays_only();
-        self.composer = None;
-        self.composer_minimized = false;
-        self.active_composer_submission_id = None;
+        if self
+            .composer
+            .as_ref()
+            .is_some_and(|c| !matches!(c.mode, ComposerMode::NewTopic))
+        {
+            self.composer = None;
+            self.composer_minimized = false;
+            self.active_composer_submission_id = None;
+        }
         if notifications_were_open {
             let weak = cx.weak_entity();
             cx.defer(move |cx| {
@@ -14553,14 +14571,21 @@ impl WorkspaceView {
             cx.notify();
             return true;
         }
-        if let Some(comp) = self.composer.as_mut()
+        let is_new_topic_composer = self
+            .composer
+            .as_ref()
+            .is_some_and(|c| matches!(c.mode, ComposerMode::NewTopic));
+        let active_composer_focused = !is_new_topic_composer
+            || self.active_tab == Some(WorkspaceTabKind::NewTopic);
+        if active_composer_focused
+            && let Some(comp) = self.composer.as_mut()
             && !self.composer_minimized
-            && comp.autocomplete.take().is_some()
+            && (comp.autocomplete.take().is_some() || std::mem::take(&mut comp.emoji_picker_open))
         {
             cx.notify();
             return true;
         }
-        if self.composer.is_some() {
+        if self.composer.is_some() && !is_new_topic_composer {
             if self.app_settings.docked_composer {
                 if !self.composer_minimized {
                     self.composer_minimized = true;
@@ -17692,6 +17717,7 @@ impl WorkspaceView {
             self.pending_composer_upload_replacements = parked.pending_upload_replacements;
             self.align_restored_composer_and_uncertain_to_current_session();
             if let Some(comp) = self.composer.as_mut() {
+                let is_new_topic = matches!(comp.mode, ComposerMode::NewTopic);
                 comp.instance_id = comp.instance_id.max(1);
                 let sync_id = comp.instance_id;
                 self.pending_composer_inputs_sync = Some((
@@ -17716,6 +17742,14 @@ impl WorkspaceView {
                         sync_req.clone(),
                     );
                     self.schedule_or_run_pending_draft_resave_for_key(sync_req, cx);
+                }
+                if is_new_topic {
+                    let _ = self.upsert_open_tab(
+                        WorkspaceTabKind::NewTopic,
+                        "发布新帖",
+                        "new-topic",
+                        cx,
+                    );
                 }
             }
             if !self
@@ -17774,6 +17808,15 @@ impl WorkspaceView {
         self.composer = None;
         self.composer_minimized = false;
         self.composer_resize_drag = None;
+        self.composer_body_slot_height.set(None);
+        self.open_tabs
+            .retain(|t| t.kind != WorkspaceTabKind::NewTopic);
+        if self.last_left_tab == Some(WorkspaceTabKind::NewTopic) {
+            self.last_left_tab = None;
+        }
+        if self.active_tab == Some(WorkspaceTabKind::NewTopic) {
+            self.active_tab = self.open_tabs.first().map(|t| t.kind.clone());
+        }
         self.active_composer_submission_id = None;
         self.uncertain_submissions.clear();
         self.selected_uncertain_key = None;
@@ -18209,6 +18252,18 @@ impl WorkspaceView {
                         view.commit_session_identity_change(Some(user.clone()), true);
                         if same_uid {
                             view.align_restored_composer_and_uncertain_to_current_session();
+                            if view
+                                .composer
+                                .as_ref()
+                                .is_some_and(|c| matches!(c.mode, ComposerMode::NewTopic))
+                            {
+                                let _ = view.upsert_open_tab(
+                                    WorkspaceTabKind::NewTopic,
+                                    "发布新帖",
+                                    "new-topic",
+                                    cx,
+                                );
+                            }
                         } else {
                             view.maybe_restore_parked_identity_work(cx);
                         }
@@ -18453,6 +18508,13 @@ impl WorkspaceView {
                 {
                     self.selected_uncertain_key =
                         self.uncertain_submissions.keys().next().cloned();
+                }
+                if self
+                    .composer
+                    .as_ref()
+                    .is_none_or(|c| !matches!(c.mode, ComposerMode::NewTopic))
+                {
+                    self.remove_new_topic_tab_after_composer_replaced(cx);
                 }
             }
         }
@@ -19391,6 +19453,8 @@ impl WorkspaceView {
         cx: &Context<Self>,
     ) -> bool {
         let has_draft_text = !self.composer_body_input.read(cx).value().trim().is_empty();
+        let has_title_text = matches!(comp.mode, ComposerMode::NewTopic)
+            && !self.composer_title_input.read(cx).value().trim().is_empty();
         let active_uid = self.current_user.as_ref().map(|u| u.id);
         let dkey_tuple = (self.active_site, active_uid, comp.draft_key.clone());
         let has_active_op = !comp.draft_key.is_empty()
@@ -19400,6 +19464,7 @@ impl WorkspaceView {
         let has_pending_sync = !comp.draft_key.is_empty()
             && self.pending_draft_sync_by_key.contains_key(&dkey_tuple);
         has_draft_text
+            || has_title_text
             || has_active_op
             || has_saved_fp
             || has_pending_sync
@@ -19407,6 +19472,36 @@ impl WorkspaceView {
             || comp.submitting
             || comp.uploading_count > 0
             || matches!(comp.mode, ComposerMode::EditPost { .. })
+    }
+
+    fn sending_or_uncertain_new_topic(&self) -> bool {
+        if let Some(comp) = &self.composer
+            && (comp.submitting || comp.uploading_count > 0)
+            && matches!(comp.mode, ComposerMode::NewTopic)
+        {
+            return true;
+        }
+        let active_uid = self.current_user.as_ref().map(|u| u.id);
+        let key: InFlightSubmitTargetKey = (
+            self.active_site,
+            self.session_gen,
+            active_uid,
+            SubmissionTargetKey::NewTopic,
+        );
+        if self.in_flight_submit_targets.contains_key(&key) {
+            return true;
+        }
+        self.uncertain_submissions.values().any(|uncertain| {
+            uncertain.ctx.site == self.active_site
+                && uncertain.ctx.session_gen == self.session_gen
+                && uncertain.ctx.author_user_id == active_uid
+                && matches!(uncertain.ctx.mode, ComposerMode::NewTopic)
+        }) || self.in_flight_resend_backups.values().any(|backup| {
+            backup.ctx.site == self.active_site
+                && backup.ctx.session_gen == self.session_gen
+                && backup.ctx.author_user_id == active_uid
+                && matches!(backup.ctx.mode, ComposerMode::NewTopic)
+        })
     }
 
     fn replace_protected_topic_ids(&self, cx: &Context<Self>) -> HashSet<u64> {
@@ -19425,10 +19520,16 @@ impl WorkspaceView {
         let access_seq = self.next_tab_access_seq();
         let new_instance_id = self.next_tab_instance_id();
         let protected = self.replace_protected_topic_ids(cx);
+        let protect_new_topic_tab = self.sending_or_uncertain_new_topic()
+            || self.composer.as_ref().is_some_and(|comp| {
+                matches!(comp.mode, ComposerMode::NewTopic)
+                    && self.composer_has_unsaved_or_active_draft(comp, cx)
+            });
         TabUpsertPolicy {
             open_as_retained,
             protected_for_replace: protected.clone(),
             protected_for_lru: protected,
+            protect_new_topic_tab,
             last_left_tab: self.last_left_tab.clone(),
             access_seq,
             new_instance_id,
@@ -19948,6 +20049,24 @@ impl WorkspaceView {
                     true
                 }
             }
+            WorkspaceTabKind::NewTopic => {
+                self.flush_reading_timings_with_cx(cx);
+                if !self.upsert_open_tab(WorkspaceTabKind::NewTopic, "发布新帖", "new-topic", cx) {
+                    return false;
+                }
+                if let Some(intent) = history_nav.take() {
+                    self.commit_history_nav_intent(intent);
+                }
+                if let Some(prev) = prev_active {
+                    self.last_left_tab = Some(prev);
+                }
+                self.cancel_pending_topic_navigation(true);
+                self.bump_committed_detail_gen();
+                self.active_tab = Some(WorkspaceTabKind::NewTopic);
+                self.composer_minimized = false;
+                cx.notify();
+                true
+            }
             WorkspaceTabKind::Profile(target_opt) => {
                 let title = match &target_opt {
                     None => self
@@ -20272,6 +20391,17 @@ impl WorkspaceView {
                         cx,
                     );
                 }
+                self.nav_restoring = false;
+            }
+            WorkspaceTabKind::NewTopic => {
+                self.nav_restoring = true;
+                self.close_floating_overlays_only();
+                self.cancel_pending_topic_navigation(true);
+                let _ = self.switch_workspace_tab_inner(
+                    WorkspaceTabKind::NewTopic,
+                    Some(intent),
+                    cx,
+                );
                 self.nav_restoring = false;
             }
         }
@@ -22530,6 +22660,25 @@ impl WorkspaceView {
         }
     }
 
+    fn detach_new_topic_tab_without_switch(&mut self) {
+        self.open_tabs
+            .retain(|t| t.kind != WorkspaceTabKind::NewTopic);
+        if self.last_left_tab == Some(WorkspaceTabKind::NewTopic) {
+            self.last_left_tab = None;
+        }
+        if self.active_tab == Some(WorkspaceTabKind::NewTopic) {
+            self.active_tab = None;
+        }
+    }
+
+    fn remove_new_topic_tab_after_composer_replaced(&mut self, cx: &mut Context<Self>) {
+        if self.active_tab == Some(WorkspaceTabKind::NewTopic) {
+            self.close_workspace_tab(WorkspaceTabKind::NewTopic, cx);
+        } else {
+            self.detach_new_topic_tab_without_switch();
+        }
+    }
+
     pub(crate) fn open_new_topic_composer(
         &mut self,
         window: &mut Window,
@@ -22538,11 +22687,43 @@ impl WorkspaceView {
         if !self.require_login("发布新话题", cx) {
             return;
         }
+        self.close_floating_overlays_only();
+        let already_composing_new_topic = self
+            .composer
+            .as_ref()
+            .is_some_and(|c| matches!(c.mode, ComposerMode::NewTopic));
+        if already_composing_new_topic {
+            self.cancel_pending_topic_navigation(true);
+            if !self.switch_workspace_tab_inner(WorkspaceTabKind::NewTopic, None, cx) {
+                return;
+            }
+            self.composer_minimized = false;
+            self.composer_body_slot_height.set(None);
+            let title_empty = self
+                .composer_title_input
+                .read(cx)
+                .value()
+                .trim()
+                .is_empty();
+            let handle = if title_empty {
+                self.composer_title_input.read(cx).focus_handle(cx)
+            } else {
+                self.composer_body_input.read(cx).focus_handle(cx)
+            };
+            handle.focus(window, cx);
+            cx.notify();
+            return;
+        }
+
+        self.cancel_pending_topic_navigation(true);
+        if !self.switch_workspace_tab_inner(WorkspaceTabKind::NewTopic, None, cx) {
+            return;
+        }
         let default_cat = self
             .selected_category_id
             .or_else(|| self.ordered_categories.first().map(|c| c.category.id));
-        self.close_floating_overlays_only();
         self.composer_minimized = false;
+        self.composer_body_slot_height.set(None);
         self.reset_composer_draft_tracking();
         let instance_id = self.next_composer_instance_id();
         self.composer_title_input
@@ -22613,6 +22794,7 @@ impl WorkspaceView {
 
         self.close_floating_overlays_only();
         self.composer_minimized = false;
+        self.composer_body_slot_height.set(None);
         self.reset_composer_draft_tracking();
         let instance_id = self.next_composer_instance_id();
         self.composer_body_input
@@ -22662,6 +22844,7 @@ impl WorkspaceView {
             autocomplete: None,
             autocomplete_req_gen: 0,
         });
+        self.remove_new_topic_tab_after_composer_replaced(cx);
         let handle = self.composer_body_input.read(cx).focus_handle(cx);
         handle.focus(window, cx);
         cx.notify();
@@ -22713,6 +22896,7 @@ impl WorkspaceView {
 
         self.close_floating_overlays_only();
         self.composer_minimized = false;
+        self.composer_body_slot_height.set(None);
         self.reset_composer_draft_tracking();
         let instance_id = self.next_composer_instance_id();
         self.composer_body_input.update(cx, |s, cx| {
@@ -22745,6 +22929,7 @@ impl WorkspaceView {
             autocomplete: None,
             autocomplete_req_gen: 0,
         });
+        self.remove_new_topic_tab_after_composer_replaced(cx);
         let handle = self.composer_body_input.read(cx).focus_handle(cx);
         handle.focus(window, cx);
         cx.notify();
@@ -22891,10 +23076,19 @@ impl WorkspaceView {
     }
 
     pub(crate) fn close_composer(&mut self, cx: &mut Context<Self>) {
+        let closed_new_topic = self
+            .composer
+            .as_ref()
+            .is_some_and(|c| matches!(c.mode, ComposerMode::NewTopic));
         if self.composer.take().is_some() {
             self.composer_minimized = false;
             self.composer_resize_drag = None;
+            self.composer_body_slot_height.set(None);
             self.reset_composer_draft_tracking();
+            if closed_new_topic {
+                self.close_workspace_tab(WorkspaceTabKind::NewTopic, cx);
+                return;
+            }
             cx.notify();
         }
     }
@@ -25587,6 +25781,7 @@ impl WorkspaceView {
                         if should_close_composer {
                             view.composer = None;
                             view.composer_minimized = false;
+                            view.composer_body_slot_height.set(None);
                             view.reset_composer_draft_tracking();
                         } else {
                             if same_composer_instance {
@@ -25618,6 +25813,9 @@ impl WorkspaceView {
                         }
 
                         if out.enqueued {
+                            if should_close_composer && matches!(ctx.mode, ComposerMode::NewTopic) {
+                                view.close_workspace_tab(WorkspaceTabKind::NewTopic, cx);
+                            }
                             view.show_notice(
                                 if kept_new_edits {
                                     format!(
@@ -25703,6 +25901,9 @@ impl WorkspaceView {
                                 view.reading_tracker
                                     .mark_posts_reported_external(tid, &[new_no]);
                                 if matches!(ctx.mode, ComposerMode::NewTopic) {
+                                    if should_close_composer {
+                                        view.detach_new_topic_tab_without_switch();
+                                    }
                                     view.reload_topics(cx);
                                     view.open_topic_for_navigation(tid, Some(1), false, cx);
                                     view.show_notice("新话题已发布成功", cx);
@@ -25717,11 +25918,22 @@ impl WorkspaceView {
                                         cx,
                                     );
                                 }
+                            } else if should_close_composer
+                                && matches!(ctx.mode, ComposerMode::NewTopic)
+                            {
+                                view.close_workspace_tab(WorkspaceTabKind::NewTopic, cx);
                             }
                         } else if let Some(tid) = out.topic_id {
+                            if should_close_composer && matches!(ctx.mode, ComposerMode::NewTopic) {
+                                view.detach_new_topic_tab_without_switch();
+                            }
                             view.reload_topics(cx);
                             view.open_topic_for_navigation(tid, Some(1), false, cx);
                             view.show_notice("发布成功，正在打开新话题", cx);
+                        } else if should_close_composer
+                            && matches!(ctx.mode, ComposerMode::NewTopic)
+                        {
+                            view.close_workspace_tab(WorkspaceTabKind::NewTopic, cx);
                         }
                     }
                     Ok(SubmitRes::Updated(target_tid, post)) => {
@@ -25730,6 +25942,7 @@ impl WorkspaceView {
                         if should_close_composer {
                             view.composer = None;
                             view.composer_minimized = false;
+                            view.composer_body_slot_height.set(None);
                             view.reset_composer_draft_tracking();
                         } else if same_composer_instance {
                             view.active_composer_submission_id = None;
@@ -25792,7 +26005,11 @@ impl WorkspaceView {
                         if should_close_composer {
                             view.composer = None;
                             view.composer_minimized = false;
+                            view.composer_body_slot_height.set(None);
                             view.reset_composer_draft_tracking();
+                            if matches!(ctx.mode, ComposerMode::NewTopic) {
+                                view.close_workspace_tab(WorkspaceTabKind::NewTopic, cx);
+                            }
                         } else {
                             if same_composer_instance {
                                 view.active_composer_submission_id = None;
@@ -26226,7 +26443,11 @@ impl WorkspaceView {
         if should_close_composer {
             self.composer = None;
             self.composer_minimized = false;
+            self.composer_body_slot_height.set(None);
             self.reset_composer_draft_tracking();
+            if matches!(ctx.mode, ComposerMode::NewTopic) {
+                self.close_workspace_tab(WorkspaceTabKind::NewTopic, cx);
+            }
         } else {
             let same_instance = self.active_composer_submission_id == Some(ctx.submission_id);
             if same_instance {
@@ -31086,6 +31307,7 @@ impl WorkspaceView {
         self.chat_overlay.reset_for_handoff();
         self.composer = None;
         self.composer_minimized = false;
+        self.composer_body_slot_height.set(None);
         self.active_composer_submission_id = None;
         self.topics.clear();
         self.filtered_indices.clear();
@@ -32740,6 +32962,7 @@ impl WorkspaceView {
                 self.profile_panel.loading_header || self.profile_panel.loading_list
             }
             Some(WorkspaceTabKind::LdStore) => self.ecosystem_overlay.store_loading,
+            Some(WorkspaceTabKind::NewTopic) => false,
             Some(WorkspaceTabKind::Settings) | None => self.topics_loading,
         }
     }
@@ -32768,6 +32991,7 @@ impl WorkspaceView {
             Some(WorkspaceTabKind::LdStore) => {
                 self.refresh_ld_store(true, cx);
             }
+            Some(WorkspaceTabKind::NewTopic) => {}
             None => self.refresh_all(cx),
         }
     }
@@ -39266,11 +39490,22 @@ mod tests {
         pinned_200.is_preview = false;
 
         let new_topic = super::ComposerMode::NewTopic;
+        let mut tab_new_topic = preview_200.clone();
+        tab_new_topic.kind = super::WorkspaceTabKind::NewTopic;
+        tab_new_topic.is_preview = false;
         assert!(!super::should_close_composer_for_tabs(
+            &new_topic,
+            &[tab_new_topic.clone(), preview_200.clone()],
+        ));
+        assert!(!super::should_close_composer_for_tabs(
+            &new_topic,
+            std::slice::from_ref(&tab_new_topic),
+        ));
+        assert!(super::should_close_composer_for_tabs(
             &new_topic,
             std::slice::from_ref(&preview_200),
         ));
-        assert!(!super::should_close_composer_for_tabs(&new_topic, &[]));
+        assert!(super::should_close_composer_for_tabs(&new_topic, &[]));
 
         let reply_200 = super::ComposerMode::Reply {
             topic_id: 200,
@@ -40635,6 +40870,7 @@ mod tests {
             open_as_retained: true,
             protected_for_replace: HashSet::new(),
             protected_for_lru: lru_protected,
+            protect_new_topic_tab: false,
             last_left_tab: Some(super::WorkspaceTabKind::Topic(3)),
             access_seq: 17,
             new_instance_id: 17,
@@ -40676,6 +40912,155 @@ mod tests {
         );
         assert_eq!(tabs.len(), 16);
         assert!(!tabs.iter().any(|t| t.kind == super::WorkspaceTabKind::Topic(1000)));
+    }
+
+    #[test]
+    fn new_topic_tab_is_singleton_retained_and_protected_from_lru_eviction() {
+        let mut tabs: Vec<super::WorkspaceTab> = Vec::new();
+        let mut cache = std::collections::HashMap::new();
+
+        // 1. 多次打开发布新帖标签（中间穿插普通帖子预览槽与设置页），始终仅保留唯一非预览 NewTopic 标签
+        for (seq, inst_id) in [(1_u64, 1_u64), (3, 2), (5, 3)] {
+            assert_eq!(
+                super::upsert_open_tab_with_policy(
+                    &mut tabs,
+                    &mut cache,
+                    None,
+                    super::WorkspaceTabKind::NewTopic,
+                    "发布新帖",
+                    "new-topic",
+                    &super::TabUpsertPolicy {
+                        open_as_retained: true,
+                        access_seq: seq,
+                        new_instance_id: inst_id,
+                        ..Default::default()
+                    },
+                ),
+                super::TabUpsertOutcome::Updated
+            );
+            if seq == 1 {
+                assert_eq!(
+                    super::upsert_open_tab_with_policy(
+                        &mut tabs,
+                        &mut cache,
+                        Some(&super::WorkspaceTabKind::NewTopic),
+                        super::WorkspaceTabKind::Topic(101),
+                        "预览 101",
+                        "t101",
+                        &super::TabUpsertPolicy {
+                            open_as_retained: false,
+                            access_seq: 2,
+                            new_instance_id: 10,
+                            ..Default::default()
+                        },
+                    ),
+                    super::TabUpsertOutcome::Updated
+                );
+            } else if seq == 3 {
+                assert_eq!(
+                    super::upsert_open_tab_with_policy(
+                        &mut tabs,
+                        &mut cache,
+                        Some(&super::WorkspaceTabKind::Topic(101)),
+                        super::WorkspaceTabKind::Topic(202),
+                        "预览 202",
+                        "t202",
+                        &super::TabUpsertPolicy {
+                            open_as_retained: false,
+                            access_seq: 4,
+                            new_instance_id: 11,
+                            ..Default::default()
+                        },
+                    ),
+                    super::TabUpsertOutcome::Updated
+                );
+                assert_eq!(
+                    super::upsert_open_tab_with_policy(
+                        &mut tabs,
+                        &mut cache,
+                        Some(&super::WorkspaceTabKind::Topic(202)),
+                        super::WorkspaceTabKind::Settings,
+                        "设置中心",
+                        "settings",
+                        &super::TabUpsertPolicy {
+                            open_as_retained: true,
+                            access_seq: 4,
+                            new_instance_id: 12,
+                            ..Default::default()
+                        },
+                    ),
+                    super::TabUpsertOutcome::Updated
+                );
+            }
+        }
+        let new_topic_tabs: Vec<_> = tabs
+            .iter()
+            .filter(|t| t.kind == super::WorkspaceTabKind::NewTopic)
+            .collect();
+        assert_eq!(new_topic_tabs.len(), 1);
+        assert!(!new_topic_tabs[0].is_preview);
+        assert!(!tabs.iter().any(|t| t.kind == super::WorkspaceTabKind::Topic(101)));
+        assert!(tabs.iter().any(|t| t.kind == super::WorkspaceTabKind::Topic(202)));
+        assert!(tabs.iter().any(|t| t.kind == super::WorkspaceTabKind::Settings));
+
+        // 2. 满 16 标签上限且 protect_new_topic_tab = true 时，最久未访问的 NewTopic 也不会被 LRU 淘汰
+        tabs.clear();
+        tabs.push(super::WorkspaceTab {
+            instance_id: 1,
+            kind: super::WorkspaceTabKind::NewTopic,
+            title: "发布新帖".into(),
+            slug: "new-topic".into(),
+            scroll_y: 0.0,
+            last_post_number: None,
+            pinned: false,
+            is_preview: false,
+            last_accessed_seq: 1,
+            pending_target_post: None,
+            background_open_gen: 0,
+            load_state: super::TopicTabLoadState::Idle,
+        });
+        for i in 2..=16_u64 {
+            tabs.push(super::WorkspaceTab {
+                instance_id: i,
+                kind: super::WorkspaceTabKind::Topic(i),
+                title: format!("T{i}"),
+                slug: format!("t{i}"),
+                scroll_y: 0.0,
+                last_post_number: None,
+                pinned: false,
+                is_preview: false,
+                last_accessed_seq: i,
+                pending_target_post: None,
+                background_open_gen: 0,
+                load_state: super::TopicTabLoadState::Idle,
+            });
+        }
+        let policy = super::TabUpsertPolicy {
+            open_as_retained: true,
+            protect_new_topic_tab: true,
+            access_seq: 17,
+            new_instance_id: 17,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::upsert_open_tab_with_policy(
+                &mut tabs,
+                &mut cache,
+                Some(&super::WorkspaceTabKind::Topic(16)),
+                super::WorkspaceTabKind::Topic(999),
+                "新话题 999",
+                "t999",
+                &policy,
+            ),
+            super::TabUpsertOutcome::Updated
+        );
+        assert_eq!(tabs.len(), 16);
+        assert!(
+            tabs.iter()
+                .any(|t| t.kind == super::WorkspaceTabKind::NewTopic)
+        );
+        assert!(!tabs.iter().any(|t| t.kind == super::WorkspaceTabKind::Topic(2)));
+        assert!(tabs.iter().any(|t| t.kind == super::WorkspaceTabKind::Topic(999)));
     }
 
     #[test]
@@ -42597,11 +42982,17 @@ mod tests {
             post_number: 2,
         };
 
-        // 1. 新主题或绑定话题标签仍在，绝不触发孤立关闭
+        let mut tab_new_topic = tab_200.clone();
+        tab_new_topic.instance_id = 2;
+        tab_new_topic.kind = WorkspaceTabKind::NewTopic;
+        tab_new_topic.title = "发布新帖".into();
+        tab_new_topic.slug = "new-topic".into();
+
+        // 1. 绑定 NewTopic / Topic 标签仍在时，绝不触发孤立关闭
         assert_eq!(
             evaluate_orphan_composer_close(OrphanComposerCloseInput {
                 mode: &ComposerMode::NewTopic,
-                open_tabs: &[],
+                open_tabs: &[tab_new_topic.clone(), tab_200.clone()],
                 has_non_empty_content: true,
                 matches_saved_fingerprint: false,
                 is_submitting: false,
@@ -42632,6 +43023,21 @@ mod tests {
         // 2. 标签移除后若正文空或已安全落盘（非提交/上传），可立即关闭
         assert_eq!(
             evaluate_orphan_composer_close(OrphanComposerCloseInput {
+                mode: &ComposerMode::NewTopic,
+                open_tabs: std::slice::from_ref(&tab_200),
+                has_non_empty_content: false,
+                matches_saved_fingerprint: false,
+                is_submitting: false,
+                is_uploading: false,
+                has_in_flight_draft_op_for_key: false,
+                auto_save_enabled: true,
+                rate_or_cf_limited: false,
+                can_auto_conditional_save: true,
+            }),
+            OrphanComposerCloseDecision::CloseNow
+        );
+        assert_eq!(
+            evaluate_orphan_composer_close(OrphanComposerCloseInput {
                 mode: &reply_200,
                 open_tabs: &[],
                 has_non_empty_content: false,
@@ -42651,6 +43057,8 @@ mod tests {
             (&edit_200, false, false, false, true, false, true),
             (&reply_200, true, false, false, true, false, true),
             (&reply_200, false, true, false, true, false, true),
+            (&ComposerMode::NewTopic, true, false, false, true, false, true),
+            (&ComposerMode::NewTopic, false, true, false, true, false, true),
             (&reply_200, false, false, true, true, false, true),
             (&reply_200, false, false, false, false, false, true),
             (&reply_200, false, false, false, true, true, true),
@@ -42677,7 +43085,25 @@ mod tests {
             ));
         }
 
-        // 4. 满足安全条件写的脏回复保留编辑器并请求先尝试落盘
+        // 4. 满足安全条件写的脏新话题 / 回复保留编辑器并请求先尝试落盘
+        assert!(matches!(
+            evaluate_orphan_composer_close(OrphanComposerCloseInput {
+                mode: &ComposerMode::NewTopic,
+                open_tabs: std::slice::from_ref(&tab_200),
+                has_non_empty_content: true,
+                matches_saved_fingerprint: false,
+                is_submitting: false,
+                is_uploading: false,
+                has_in_flight_draft_op_for_key: false,
+                auto_save_enabled: true,
+                rate_or_cf_limited: false,
+                can_auto_conditional_save: true,
+            }),
+            OrphanComposerCloseDecision::KeepRetained {
+                try_save_first: true,
+                ..
+            }
+        ));
         assert!(matches!(
             evaluate_orphan_composer_close(OrphanComposerCloseInput {
                 mode: &reply_200,
@@ -43405,6 +43831,7 @@ mod tests {
             open_as_retained: false,
             protected_for_replace: std::collections::HashSet::new(),
             protected_for_lru: std::collections::HashSet::new(),
+            protect_new_topic_tab: false,
             last_left_tab: None,
             access_seq: 2,
             new_instance_id: 2,

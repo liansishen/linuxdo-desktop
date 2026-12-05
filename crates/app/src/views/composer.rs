@@ -33,6 +33,9 @@ impl WorkspaceView {
             return None;
         }
         let state = self.composer.as_ref()?;
+        if matches!(state.mode, ComposerMode::NewTopic) {
+            return None;
+        }
         let (header_title, header_sub, submit_label) = Self::composer_labels(&state.mode);
 
         if self.composer_minimized {
@@ -226,6 +229,9 @@ impl WorkspaceView {
             return None;
         }
         let state = self.composer.as_ref()?;
+        if matches!(state.mode, ComposerMode::NewTopic) {
+            return None;
+        }
         let (header_title, header_sub, submit_label) = Self::composer_labels(&state.mode);
         let measured_body_h = self
             .composer_body_slot_height
@@ -284,6 +290,102 @@ impl WorkspaceView {
                 )
                 .into_any_element(),
         )
+    }
+
+    /// 将「发布新帖」渲染为工作区右侧独立单例空白标签页。
+    pub(crate) fn render_new_topic_tab_view(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let root = v_flex()
+            .id("new-topic-tab-page")
+            .flex_1()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(palette.background);
+
+        if let Some(state) = self
+            .composer
+            .as_ref()
+            .filter(|c| matches!(c.mode, ComposerMode::NewTopic))
+        {
+            let (header_title, header_sub, submit_label) = Self::composer_labels(&state.mode);
+            let body_height_px = self
+                .composer_body_slot_height
+                .get()
+                .map(|slot_h| (slot_h - 16.0).max(160.0))
+                .unwrap_or(360.0);
+            let card = self.render_composer_card(
+                false,
+                body_height_px,
+                header_title,
+                header_sub,
+                submit_label,
+                palette,
+                cx,
+            );
+            root.child(
+                v_flex()
+                    .flex_1()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .px_6()
+                    .py_5()
+                    .items_center()
+                    .child(
+                        div()
+                            .id("new-topic-tab-card")
+                            .w_full()
+                            .max_w(px(860.))
+                            .flex_1()
+                            .min_h_0()
+                            .rounded(px(12.))
+                            .bg(palette.surface1)
+                            .border_1()
+                            .border_color(palette.border_strong)
+                            .overflow_hidden()
+                            .child(card),
+                    ),
+            )
+            .into_any_element()
+        } else {
+            root.child(
+                v_flex()
+                    .flex_1()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .px_6()
+                    .child(
+                        Icon::new(LucideIcon::SquarePen)
+                            .size(px(32.))
+                            .text_color(palette.text_muted),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(14.5))
+                            .font_medium()
+                            .text_color(palette.text_secondary)
+                            .child("新建话题编辑器未开启"),
+                    )
+                    .child(
+                        Button::new("new-topic-tab-reopen-btn")
+                            .primary()
+                            .small()
+                            .icon(LucideIcon::SquarePen)
+                            .label("开始编写新话题")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.open_new_topic_composer(window, cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+        }
     }
 
     fn composer_labels(mode: &ComposerMode) -> (String, String, &'static str) {

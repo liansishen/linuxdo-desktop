@@ -95,7 +95,7 @@ impl WorkspaceView {
                             RailFeatureAction::NewTopic => (
                                 "rail-new-topic-btn",
                                 Icon::new(LucideIcon::SquarePen),
-                                self.composer.is_some(),
+                                matches!(self.active_tab, Some(WorkspaceTabKind::NewTopic)),
                                 RailBadge::None,
                             ),
                             RailFeatureAction::Downloads => {
