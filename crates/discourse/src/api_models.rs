@@ -263,6 +263,10 @@ pub struct TopicListItem {
     pub new_posts: u32,
     #[serde(default)]
     pub last_read_post_number: Option<u32>,
+    #[serde(default)]
+    pub highest_post_number: u32,
+    #[serde(default)]
+    pub notification_level: Option<u8>,
     pub has_accepted_answer: bool,
     pub tags: Vec<String>,
     /// 关注动态等回复流条目点击后直达的楼层号。
@@ -441,7 +445,18 @@ impl std::fmt::Debug for PreloadedSiteConfig {
     }
 }
 
-/// 首页 HTML `data-preloaded` 解析出的完整首屏快照（配置 + 登录态 + 用户 + 板块 + 首页话题）。
+/// 首页 HTML `data-preloaded` 中单个话题的全局追踪状态（对应 `topicTrackingStates`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreloadedTopicTrackingState {
+    pub topic_id: u64,
+    pub last_read_post_number: Option<u32>,
+    pub highest_post_number: u32,
+    pub category_id: Option<u32>,
+    pub notification_level: u8,
+    pub created_in_new_period: bool,
+}
+
+/// 首页 HTML `data-preloaded` 解析出的完整首屏快照（配置 + 登录态 + 用户 + 板块 + 首页话题 + 追踪状态）。
 #[derive(Debug, Clone)]
 pub struct PreloadedHomeSnapshot {
     pub config: PreloadedSiteConfig,
@@ -449,6 +464,7 @@ pub struct PreloadedHomeSnapshot {
     pub current_user: Option<CurrentUser>,
     pub site_info: Option<SiteInfo>,
     pub topic_list: Option<TopicListPage>,
+    pub topic_tracking_states: Vec<PreloadedTopicTrackingState>,
 }
 
 /// 编辑器图片与附件上传成功结果（`/uploads.json` 或 S3 直传合并响应）。
@@ -1199,6 +1215,10 @@ struct RawTopicItem {
     #[serde(default)]
     last_read_post_number: Option<u32>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
+    highest_post_number: u32,
+    #[serde(default)]
+    notification_level: Option<u8>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     has_accepted_answer: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     tags: Vec<RawTag>,
@@ -1684,6 +1704,8 @@ pub fn parse_topic_list_json(
                 unread_posts: t.unread_posts,
                 new_posts: t.new_posts,
                 last_read_post_number: t.last_read_post_number,
+                highest_post_number: t.highest_post_number.max(t.posts_count),
+                notification_level: t.notification_level.map(|lvl| lvl.min(3)),
                 has_accepted_answer: t.has_accepted_answer,
                 tags,
                 jump_post_number: None,
@@ -3736,7 +3758,64 @@ pub fn parse_preloaded_site_config_html(html: &str) -> Result<PreloadedSiteConfi
     Ok(parse_preloaded_config_from_root(html, &root))
 }
 
-/// 从 Discourse 首页 HTML 解析首屏所需的完整预加载快照（配置、当前用户、板块信息与首页话题列表）。
+/// 从 `data-preloaded` 解析 `topicTrackingStates` 数组，单条格式异常自动跳过不影响首页渲染。
+fn parse_preloaded_topic_tracking_states(
+    raw: Option<&serde_json::Value>,
+) -> Vec<PreloadedTopicTrackingState> {
+    let Some(decoded) = decode_embedded_json_value(raw) else {
+        return Vec::new();
+    };
+    let Some(items) = decoded.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(topic_id) = obj
+            .get("topic_id")
+            .and_then(parse_value_u64)
+            .filter(|&id| id > 0)
+        else {
+            continue;
+        };
+        let last_read_post_number = obj
+            .get("last_read_post_number")
+            .and_then(parse_value_u32)
+            .filter(|&n| n > 0);
+        let highest_post_number = obj
+            .get("highest_post_number")
+            .and_then(parse_value_u32)
+            .unwrap_or(1)
+            .max(1);
+        let category_id = obj
+            .get("category_id")
+            .and_then(parse_value_u32)
+            .filter(|&id| id > 0);
+        let notification_level = obj
+            .get("notification_level")
+            .and_then(parse_value_u32)
+            .and_then(|n| u8::try_from(n).ok())
+            .unwrap_or(1)
+            .min(3);
+        let created_in_new_period = obj
+            .get("created_in_new_period")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| last_read_post_number.is_none());
+        out.push(PreloadedTopicTrackingState {
+            topic_id,
+            last_read_post_number,
+            highest_post_number,
+            category_id,
+            notification_level,
+            created_in_new_period,
+        });
+    }
+    out
+}
+
+/// 从 Discourse 首页 HTML 解析首屏所需的完整预加载快照（配置、当前用户与登录态、板块信息、首页话题列表与全局追踪状态）。
 pub fn parse_preloaded_home_html(html: &str, base_url: &str) -> Result<PreloadedHomeSnapshot, String> {
     let raw_preloaded = extract_preloaded_json_str(html)
         .ok_or_else(|| "首页 HTML 中未找到 data-preloaded 节点".to_string())?;
@@ -3802,6 +3881,7 @@ pub fn parse_preloaded_home_html(html: &str, base_url: &str) -> Result<Preloaded
             let json_str = serde_json::to_string(&envelope).ok()?;
             parse_topic_list_json(&json_str, base_url, 0).ok()
         });
+    let topic_tracking_states = parse_preloaded_topic_tracking_states(root.get("topicTrackingStates"));
 
     Ok(PreloadedHomeSnapshot {
         config,
@@ -3809,6 +3889,7 @@ pub fn parse_preloaded_home_html(html: &str, base_url: &str) -> Result<Preloaded
         current_user,
         site_info,
         topic_list,
+        topic_tracking_states,
     })
 }
 
@@ -4106,6 +4187,8 @@ pub fn parse_following_feed_json(
                 unread_posts: 0,
                 new_posts: 0,
                 last_read_post_number: None,
+                highest_post_number: posts_count,
+                notification_level: None,
                 has_accepted_answer: false,
                 tags: Vec::new(),
                 jump_post_number: Some(post_no),
@@ -7113,6 +7196,108 @@ mod tests {
         assert_eq!(
             parse_notification_channel_recent_read_states(&bus_val),
             vec![(101, true), (102, false), (103, true)]
+        );
+    }
+
+    #[test]
+    fn parses_topic_list_highest_post_number_and_notification_level_safely() {
+        let json = r#"{
+            "users": [],
+            "topic_list": {
+                "topics": [
+                    {
+                        "id": 101,
+                        "title": "常规已读新增楼层",
+                        "slug": "regular",
+                        "category_id": 1,
+                        "posts_count": 5,
+                        "highest_post_number": 8,
+                        "last_read_post_number": 5,
+                        "notification_level": 1,
+                        "unseen": false
+                    },
+                    {
+                        "id": 102,
+                        "title": "追踪异常值与空值兜底",
+                        "slug": "clamped",
+                        "category_id": 1,
+                        "posts_count": 3,
+                        "highest_post_number": null,
+                        "notification_level": 9,
+                        "unseen": false
+                    },
+                    {
+                        "id": 103,
+                        "title": "字段缺省",
+                        "slug": "missing",
+                        "category_id": 1,
+                        "posts_count": 2
+                    },
+                    {
+                        "id": 104,
+                        "title": "显式空级别",
+                        "slug": "null-level",
+                        "category_id": 1,
+                        "posts_count": 2,
+                        "highest_post_number": 4,
+                        "notification_level": null
+                    }
+                ]
+            }
+        }"#;
+        let page = parse_topic_list_json(json, "https://linux.do", 0).unwrap();
+        assert_eq!(page.topics.len(), 4);
+        assert_eq!(page.topics[0].highest_post_number, 8);
+        assert_eq!(page.topics[0].notification_level, Some(1));
+        assert_eq!(page.topics[1].highest_post_number, 3);
+        assert_eq!(page.topics[1].notification_level, Some(3));
+        assert_eq!(page.topics[2].highest_post_number, 2);
+        assert_eq!(page.topics[2].notification_level, None);
+        assert_eq!(page.topics[3].highest_post_number, 4);
+        assert_eq!(page.topics[3].notification_level, None);
+    }
+
+    #[test]
+    fn parses_preloaded_topic_tracking_states_for_string_and_array_payloads() {
+        let preloaded_string_html = r#"<html><head></head><body><script id="data-preloaded" type="application/json">{"currentUser":"{\"id\":1,\"username\":\"alice\"}","topicTrackingStates":"[{\"topic_id\":10,\"last_read_post_number\":4,\"highest_post_number\":9,\"category_id\":4,\"notification_level\":2,\"created_in_new_period\":false},{\"topic_id\":11,\"last_read_post_number\":null,\"highest_post_number\":3,\"notification_level\":9},{\"topic_id\":0,\"highest_post_number\":2},{\"unexpected\":true}]"}</script></body></html>"#;
+        let snap1 = parse_preloaded_home_html(preloaded_string_html, "https://linux.do").unwrap();
+        assert_eq!(snap1.topic_tracking_states.len(), 2);
+        assert_eq!(
+            snap1.topic_tracking_states[0],
+            PreloadedTopicTrackingState {
+                topic_id: 10,
+                last_read_post_number: Some(4),
+                highest_post_number: 9,
+                category_id: Some(4),
+                notification_level: 2,
+                created_in_new_period: false,
+            }
+        );
+        assert_eq!(
+            snap1.topic_tracking_states[1],
+            PreloadedTopicTrackingState {
+                topic_id: 11,
+                last_read_post_number: None,
+                highest_post_number: 3,
+                category_id: None,
+                notification_level: 3,
+                created_in_new_period: true,
+            }
+        );
+
+        let preloaded_array_html = r#"<html><head></head><body><script id="data-preloaded" type="application/json">{"currentUser":{"id":1,"username":"alice"},"topicTrackingStates":[{"topic_id":"22","last_read_post_number":"7","highest_post_number":10,"category_id":0,"notification_level":0,"created_in_new_period":false},"bad-item"]}</script></body></html>"#;
+        let snap2 = parse_preloaded_home_html(preloaded_array_html, "https://linux.do").unwrap();
+        assert_eq!(snap2.topic_tracking_states.len(), 1);
+        assert_eq!(
+            snap2.topic_tracking_states[0],
+            PreloadedTopicTrackingState {
+                topic_id: 22,
+                last_read_post_number: Some(7),
+                highest_post_number: 10,
+                category_id: None,
+                notification_level: 0,
+                created_in_new_period: false,
+            }
         );
     }
 }

@@ -2,7 +2,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     future::Future,
     rc::Rc,
     sync::{
@@ -92,7 +92,8 @@ use linuxdo_discourse::{
     MESSAGE_BUS_CURSOR_ESTABLISHED_CHANNEL, MediaEntryContext, MessageBusEvent, MessageBusHandle,
     MyChatChannels, NotificationAlertPayload, NotificationItem, NotificationListData, PostBoost,
     PostPoll, PostReaction, PostRevisionDetail, PreloadedHomeSnapshot, PreloadedLoginState,
-    PreloadedSiteConfig, RateLimitConfig, ReadonlyPostSnapshot, ReadonlyTopicStreamSnapshot,
+    PreloadedSiteConfig, PreloadedTopicTrackingState, RateLimitConfig, ReadonlyPostSnapshot,
+    ReadonlyTopicStreamSnapshot,
     RecoveryPersistSettlement, RequestPriority, SearchPostHit, SearchUserHit, SessionHandoffBundle,
     SiteCategory, SiteInfo, SitePostLimits, TopPeriod, TopicDetailData, TopicFeedFilter,
     TopicListItem, TopicListPage, TopicPost, TrustLevelProgress, UserActionItem, UserBadgeItem,
@@ -6173,6 +6174,569 @@ pub(crate) fn is_stale_latest_bus_event_for_loaded_list(
     watermark.is_some_and(|wm| ev_ts < wm)
 }
 
+fn extract_json_u32(v: &serde_json::Value) -> Option<u32> {
+    extract_json_u64(v).and_then(|n| u32::try_from(n).ok())
+}
+
+/// 全局单话题实时追踪状态（对齐 Discourse 网页端 `topic-tracking-state.js` 与 CFluxDo `TrackedTopicState`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TrackedTopicState {
+    pub topic_id: u64,
+    pub last_read_post_number: Option<u32>,
+    pub highest_post_number: u32,
+    pub category_id: Option<u32>,
+    pub notification_level: Option<u8>,
+    pub is_seen: bool,
+    pub deleted: bool,
+}
+
+/// 工作区级全局话题追踪表：汇总预加载快照、列表回灌与 MessageBus 实时事件并双向同步展示列表。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TopicTrackingStateMap {
+    pub states: HashMap<u64, TrackedTopicState>,
+}
+
+impl TopicTrackingStateMap {
+    pub(crate) fn clear(&mut self) {
+        self.states.clear();
+    }
+
+    /// 合入首页 HTML `data-preloaded` 提取的 `topicTrackingStates`。
+    pub(crate) fn merge_from_preloaded(
+        &mut self,
+        items: &[PreloadedTopicTrackingState],
+        replace: bool,
+    ) {
+        if replace {
+            self.states.clear();
+        }
+        for item in items {
+            if item.topic_id == 0 {
+                continue;
+            }
+            let highest = item.highest_post_number.max(1);
+            let last_read = item.last_read_post_number.filter(|&n| n > 0);
+            let category_id = item.category_id.filter(|&id| id > 0);
+            let level = item.notification_level.min(3);
+            self.states
+                .entry(item.topic_id)
+                .and_modify(|existing| {
+                    existing.highest_post_number = existing.highest_post_number.max(highest);
+                    existing.last_read_post_number = match (existing.last_read_post_number, last_read)
+                    {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    };
+                    if existing.category_id.is_none() {
+                        existing.category_id = category_id;
+                    }
+                    existing.notification_level = Some(level);
+                    if last_read.is_some() {
+                        existing.is_seen = true;
+                    }
+                })
+                .or_insert_with(|| TrackedTopicState {
+                    topic_id: item.topic_id,
+                    last_read_post_number: last_read,
+                    highest_post_number: highest,
+                    category_id,
+                    notification_level: Some(level),
+                    is_seen: last_read.is_some(),
+                    deleted: false,
+                });
+        }
+    }
+
+    /// 用全局追踪状态双向单调合并更新列表卡片，确保新回复实时累加且异端已读及时消点。
+    pub(crate) fn sync_topics_from_tracking(&self, topics: &mut [TopicListItem]) -> bool {
+        if topics.is_empty() || self.states.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for topic in topics.iter_mut() {
+            let Some(tracked) = self.states.get(&topic.id) else {
+                continue;
+            };
+            if tracked.deleted {
+                continue;
+            }
+            let old_highest = topic.highest_post_number.max(topic.posts_count);
+            let highest = tracked.highest_post_number.max(old_highest);
+            let last_read = match (tracked.last_read_post_number, topic.last_read_post_number) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            let next_level = tracked
+                .notification_level
+                .map(|lvl| lvl.min(3))
+                .or(topic.notification_level);
+            let next_unseen = last_read.is_none() && !tracked.is_seen && topic.unseen;
+            let next_unread = if next_level == Some(0) {
+                0
+            } else if next_level.is_some_and(|lvl| lvl >= 2) {
+                last_read
+                    .map(|lr| highest.saturating_sub(lr))
+                    .unwrap_or(0)
+            } else if topic.unread_posts > 0 {
+                last_read
+                    .map(|lr| highest.saturating_sub(lr))
+                    .unwrap_or(topic.unread_posts)
+            } else {
+                0
+            };
+            let next_new_posts = if next_unread == 0 || topic.new_posts == 0 {
+                0
+            } else {
+                next_unread
+            };
+
+            let highest_delta = highest.saturating_sub(old_highest);
+            let next_posts_count = if highest_delta > 0 {
+                topic.posts_count.saturating_add(highest_delta)
+            } else {
+                topic.posts_count
+            };
+            let next_reply_count = next_posts_count.saturating_sub(1);
+            let next_highest_post = topic.highest_post_number.max(highest);
+
+            if topic.unseen != next_unseen
+                || topic.unread_posts != next_unread
+                || topic.new_posts != next_new_posts
+                || topic.last_read_post_number != last_read
+                || topic.highest_post_number != next_highest_post
+                || topic.notification_level != next_level
+                || topic.posts_count != next_posts_count
+                || topic.reply_count != next_reply_count
+            {
+                topic.unseen = next_unseen;
+                topic.unread_posts = next_unread;
+                topic.new_posts = next_new_posts;
+                topic.last_read_post_number = last_read;
+                topic.highest_post_number = next_highest_post;
+                topic.notification_level = next_level;
+                topic.posts_count = next_posts_count;
+                topic.reply_count = next_reply_count;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// 将刷新/翻页拿到的列表项状态单调回灌进全局追踪表。
+    pub(crate) fn absorb_topic_list(&mut self, topics: &[TopicListItem]) {
+        for topic in topics {
+            if topic.id == 0 {
+                continue;
+            }
+            if !(topic.unread_posts > 0
+                || topic.new_posts > 0
+                || topic.last_read_post_number.is_some()
+                || topic.notification_level.is_some())
+            {
+                continue;
+            }
+            let highest = topic.highest_post_number.max(topic.posts_count).max(1);
+            let tracked_unread = topic.unread_posts.max(topic.new_posts);
+            let inferred_last_read = if topic.unseen {
+                None
+            } else if topic.last_read_post_number.is_some() {
+                topic.last_read_post_number.filter(|&n| n > 0)
+            } else if tracked_unread > 0 {
+                Some(highest.saturating_sub(tracked_unread))
+            } else {
+                None
+            };
+            let category_id = (topic.category_id > 0).then_some(topic.category_id);
+            let existing = self.states.get(&topic.id).cloned();
+            let next_highest = existing
+                .as_ref()
+                .map(|e| e.highest_post_number.max(highest))
+                .unwrap_or(highest);
+            let next_last_read = match (
+                existing.as_ref().and_then(|e| e.last_read_post_number),
+                inferred_last_read,
+            ) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            let next_level = match topic.notification_level {
+                Some(lvl) => Some(lvl.min(3)),
+                None if tracked_unread > 0 => Some(
+                    existing
+                        .as_ref()
+                        .and_then(|e| e.notification_level)
+                        .unwrap_or(2)
+                        .clamp(2, 3),
+                ),
+                None => existing.as_ref().and_then(|e| e.notification_level),
+            };
+            let next_is_seen =
+                existing.as_ref().is_some_and(|e| e.is_seen) || next_last_read.is_some();
+            self.states.insert(
+                topic.id,
+                TrackedTopicState {
+                    topic_id: topic.id,
+                    last_read_post_number: next_last_read,
+                    highest_post_number: next_highest,
+                    category_id: category_id.or_else(|| existing.as_ref().and_then(|e| e.category_id)),
+                    notification_level: next_level,
+                    is_seen: next_is_seen,
+                    deleted: existing.as_ref().is_some_and(|e| e.deleted),
+                },
+            );
+        }
+    }
+
+    /// 消费 MessageBus 列表与生命周期事件（不受当前 `feed_filter` 限制），返回受影响的话题 ID 列表。
+    pub(crate) fn apply_message_bus_event(
+        &mut self,
+        channel: &str,
+        data: &serde_json::Value,
+    ) -> Vec<u64> {
+        let is_supported_channel = channel == "/latest"
+            || channel == "/new"
+            || channel == "/unread"
+            || channel.starts_with("/unread/")
+            || channel == "/delete"
+            || channel == "/recover";
+        if !is_supported_channel {
+            return Vec::new();
+        }
+        let msg_type = data
+            .get("message_type")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let payload = data.get("payload").filter(|v| !v.is_null());
+
+        if matches!(msg_type, "dismiss_new_posts" | "dismiss_new") {
+            let mut ids: Vec<u64> = Vec::new();
+            if let Some(tid) = data
+                .get("topic_id")
+                .and_then(extract_json_u64)
+                .filter(|&id| id > 0)
+            {
+                ids.push(tid);
+            }
+            if let Some(arr) = payload
+                .and_then(|p| p.get("topic_ids"))
+                .or_else(|| data.get("topic_ids"))
+                .and_then(|v| v.as_array())
+            {
+                for item in arr {
+                    if let Some(tid) = extract_json_u64(item).filter(|&id| id > 0)
+                        && !ids.contains(&tid)
+                    {
+                        ids.push(tid);
+                    }
+                }
+            }
+            let mut affected = Vec::new();
+            for tid in ids {
+                if let Some(st) = self.states.get_mut(&tid) {
+                    if msg_type == "dismiss_new_posts" {
+                        let target = st
+                            .highest_post_number
+                            .max(st.last_read_post_number.unwrap_or(0))
+                            .max(1);
+                        st.last_read_post_number = Some(target);
+                    }
+                    st.is_seen = true;
+                    affected.push(tid);
+                }
+            }
+            return affected;
+        }
+
+        let Some(topic_id) = data
+            .get("topic_id")
+            .and_then(extract_json_u64)
+            .filter(|&id| id > 0)
+        else {
+            return Vec::new();
+        };
+
+        if channel == "/delete" || matches!(msg_type, "delete" | "destroy") {
+            if let Some(st) = self.states.get_mut(&topic_id) {
+                st.deleted = true;
+                return vec![topic_id];
+            }
+            return Vec::new();
+        }
+        if channel == "/recover" || msg_type == "recover" {
+            if let Some(st) = self.states.get_mut(&topic_id) {
+                st.deleted = false;
+                return vec![topic_id];
+            }
+            return Vec::new();
+        }
+
+        if msg_type == "muted" {
+            let category_id = payload
+                .and_then(|p| p.get("category_id"))
+                .and_then(extract_json_u32)
+                .filter(|&id| id > 0);
+            self.states
+                .entry(topic_id)
+                .and_modify(|st| {
+                    st.notification_level = Some(0);
+                    if st.category_id.is_none() {
+                        st.category_id = category_id;
+                    }
+                })
+                .or_insert_with(|| TrackedTopicState {
+                    topic_id,
+                    last_read_post_number: None,
+                    highest_post_number: 1,
+                    category_id,
+                    notification_level: Some(0),
+                    is_seen: false,
+                    deleted: false,
+                });
+            return vec![topic_id];
+        }
+        if msg_type == "unmuted" {
+            if let Some(st) = self.states.get_mut(&topic_id)
+                && st.notification_level == Some(0)
+            {
+                st.notification_level = Some(1);
+                return vec![topic_id];
+            }
+            return Vec::new();
+        }
+
+        let existing = self.states.get(&topic_id).cloned();
+        let payload_highest = payload
+            .and_then(|p| p.get("highest_post_number"))
+            .and_then(extract_json_u32)
+            .filter(|&n| n > 0);
+        let payload_lr = payload
+            .and_then(|p| p.get("last_read_post_number"))
+            .and_then(extract_json_u32)
+            .filter(|&n| n > 0);
+        let payload_lvl = payload
+            .and_then(|p| p.get("notification_level"))
+            .and_then(extract_json_u32)
+            .and_then(|n| u8::try_from(n).ok())
+            .map(|lvl| lvl.min(3));
+        let payload_cat = payload
+            .and_then(|p| p.get("category_id"))
+            .and_then(extract_json_u32)
+            .filter(|&id| id > 0);
+
+        match msg_type {
+            "unread" | "new_post" => {
+                let base_highest = existing.as_ref().map(|e| e.highest_post_number).unwrap_or(0);
+                let highest = payload_highest
+                    .map(|h| h.max(base_highest))
+                    .unwrap_or_else(|| base_highest.saturating_add(1).max(1));
+                let last_read = match (
+                    payload_lr,
+                    existing.as_ref().and_then(|e| e.last_read_post_number),
+                ) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                }
+                .or_else(|| Some(highest.saturating_sub(1).max(1)));
+                let notif_level = payload_lvl
+                    .or_else(|| existing.as_ref().and_then(|e| e.notification_level))
+                    .unwrap_or(2)
+                    .clamp(2, 3);
+                self.states.insert(
+                    topic_id,
+                    TrackedTopicState {
+                        topic_id,
+                        last_read_post_number: last_read,
+                        highest_post_number: highest,
+                        category_id: payload_cat
+                            .or_else(|| existing.as_ref().and_then(|e| e.category_id)),
+                        notification_level: Some(notif_level),
+                        is_seen: true,
+                        deleted: existing.as_ref().is_some_and(|e| e.deleted),
+                    },
+                );
+                vec![topic_id]
+            }
+            "read" => {
+                let highest = payload_highest
+                    .unwrap_or(0)
+                    .max(payload_lr.unwrap_or(0))
+                    .max(existing.as_ref().map(|e| e.highest_post_number).unwrap_or(1))
+                    .max(1);
+                let last_read = match (
+                    payload_lr,
+                    existing.as_ref().and_then(|e| e.last_read_post_number),
+                ) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                let notif_level = payload_lvl
+                    .or_else(|| existing.as_ref().and_then(|e| e.notification_level));
+                self.states.insert(
+                    topic_id,
+                    TrackedTopicState {
+                        topic_id,
+                        last_read_post_number: last_read,
+                        highest_post_number: highest,
+                        category_id: payload_cat
+                            .or_else(|| existing.as_ref().and_then(|e| e.category_id)),
+                        notification_level: notif_level,
+                        is_seen: true,
+                        deleted: existing.as_ref().is_some_and(|e| e.deleted),
+                    },
+                );
+                vec![topic_id]
+            }
+            "new_topic" => {
+                let highest = payload_highest
+                    .unwrap_or(1)
+                    .max(existing.as_ref().map(|e| e.highest_post_number).unwrap_or(1))
+                    .max(1);
+                let last_read = match (
+                    payload_lr,
+                    existing.as_ref().and_then(|e| e.last_read_post_number),
+                ) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                let notif_level = payload_lvl
+                    .or_else(|| existing.as_ref().and_then(|e| e.notification_level));
+                self.states.insert(
+                    topic_id,
+                    TrackedTopicState {
+                        topic_id,
+                        last_read_post_number: last_read,
+                        highest_post_number: highest,
+                        category_id: payload_cat
+                            .or_else(|| existing.as_ref().and_then(|e| e.category_id)),
+                        notification_level: notif_level,
+                        is_seen: existing.as_ref().is_some_and(|e| e.is_seen)
+                            || last_read.is_some(),
+                        deleted: existing.as_ref().is_some_and(|e| e.deleted),
+                    },
+                );
+                vec![topic_id]
+            }
+            "latest" => {
+                if let Some(hp) = payload_highest
+                    && let Some(st) = self.states.get_mut(&topic_id)
+                    && hp > st.highest_post_number
+                {
+                    st.highest_post_number = hp;
+                    return vec![topic_id];
+                }
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    pub(crate) fn record_local_read(
+        &mut self,
+        topic_id: u64,
+        last_read: u32,
+        highest: u32,
+        notification_level: Option<u8>,
+    ) {
+        if topic_id == 0 || last_read == 0 {
+            return;
+        }
+        let next_highest = highest.max(last_read).max(1);
+        self.states
+            .entry(topic_id)
+            .and_modify(|st| {
+                st.last_read_post_number =
+                    Some(st.last_read_post_number.unwrap_or(0).max(last_read));
+                st.highest_post_number = st.highest_post_number.max(next_highest);
+                if let Some(lvl) = notification_level {
+                    st.notification_level = Some(lvl.min(3));
+                }
+                st.is_seen = true;
+            })
+            .or_insert_with(|| TrackedTopicState {
+                topic_id,
+                last_read_post_number: Some(last_read),
+                highest_post_number: next_highest,
+                category_id: None,
+                notification_level: notification_level.map(|lvl| lvl.min(3)),
+                is_seen: true,
+                deleted: false,
+            });
+    }
+
+    pub(crate) fn record_notification_level(
+        &mut self,
+        topic_id: u64,
+        level: u8,
+        highest_hint: u32,
+        last_read_hint: Option<u32>,
+    ) {
+        if topic_id == 0 {
+            return;
+        }
+        let clamped = level.min(3);
+        self.states
+            .entry(topic_id)
+            .and_modify(|st| {
+                st.notification_level = Some(clamped);
+                if highest_hint > 0 {
+                    st.highest_post_number = st.highest_post_number.max(highest_hint);
+                }
+                if let Some(lr) = last_read_hint.filter(|&n| n > 0) {
+                    st.last_read_post_number =
+                        Some(st.last_read_post_number.unwrap_or(0).max(lr));
+                    st.is_seen = true;
+                }
+            })
+            .or_insert_with(|| TrackedTopicState {
+                topic_id,
+                last_read_post_number: last_read_hint.filter(|&n| n > 0),
+                highest_post_number: highest_hint.max(last_read_hint.unwrap_or(0)).max(1),
+                category_id: None,
+                notification_level: Some(clamped),
+                is_seen: last_read_hint.is_some_and(|n| n > 0),
+                deleted: false,
+            });
+    }
+
+    pub(crate) fn update_highest_post_number(
+        &mut self,
+        topic_id: u64,
+        highest: u32,
+        last_read_hint: Option<u32>,
+        notification_level_hint: Option<u8>,
+    ) {
+        if topic_id == 0 || highest == 0 {
+            return;
+        }
+        if let Some(st) = self.states.get_mut(&topic_id) {
+            st.highest_post_number = st.highest_post_number.max(highest);
+            if let Some(lr) = last_read_hint.filter(|&n| n > 0) {
+                st.last_read_post_number = Some(st.last_read_post_number.unwrap_or(0).max(lr));
+                st.is_seen = true;
+            }
+            if let Some(lvl) = notification_level_hint {
+                st.notification_level = Some(lvl.min(3));
+            }
+        } else if last_read_hint.is_some()
+            || notification_level_hint.is_some_and(|lvl| lvl == 0 || lvl >= 2)
+        {
+            self.states.insert(
+                topic_id,
+                TrackedTopicState {
+                    topic_id,
+                    last_read_post_number: last_read_hint.filter(|&n| n > 0),
+                    highest_post_number: highest.max(1),
+                    category_id: None,
+                    notification_level: notification_level_hint.map(|lvl| lvl.min(3)),
+                    is_seen: last_read_hint.is_some_and(|n| n > 0),
+                    deleted: false,
+                },
+            );
+        }
+    }
+}
+
 /// 帖子编辑历史（Revision Diff）弹窗状态。
 #[derive(Clone, Debug)]
 pub(crate) struct PostRevisionDialogState {
@@ -8476,6 +9040,7 @@ fn mark_linked_notifications_read(
 }
 
 /// 按每批最多 20 个楼层切分阅读计时参数，避免截断丢弃后续楼层已读上报。
+#[cfg(test)]
 fn chunk_reading_timings(post_numbers: &[u32], elapsed_ms: u64) -> Vec<Vec<(u32, u64)>> {
     let mut sorted: Vec<u32> = post_numbers.iter().copied().filter(|&n| n > 0).collect();
     sorted.sort_unstable();
@@ -8801,6 +9366,581 @@ pub(crate) fn infer_current_post_number_from_snapshot(
         .map(|rp| rp.post.post_number)
 }
 
+const READING_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
+const READING_RUSH_MIN_ELAPSED: Duration = Duration::from_secs(2);
+const READING_PAUSE_UNLESS_SCROLLED: Duration = Duration::from_secs(180);
+const READING_MAX_POST_TRACKING_MS: u64 = 360_000;
+const READING_MAX_BATCH_TOPIC_TIME_MS: u64 = 60_000;
+const READING_MAX_TICK_DELTA_MS: u64 = 5_000;
+const READING_RETRY_BACKOFF_SECS: [u64; 4] = [5, 10, 20, 40];
+
+/// 基于当前滚动偏移与视口高度计算真实可见的楼层号列表（用于持续阅读时长与已读范围追踪）。
+pub(crate) fn infer_visible_post_numbers_from_snapshot(
+    rendered_posts: &[RenderedPost],
+    snap: &RenderedPostLayoutSnapshot,
+    topic_id: u64,
+    scrolled_y: f32,
+    viewport_height: f32,
+    max_offset_y: f32,
+) -> Vec<u32> {
+    if rendered_posts.is_empty() {
+        return Vec::new();
+    }
+    let mut visible = Vec::new();
+    let vp_h = viewport_height.max(300.0);
+    if snap.topic_id == Some(topic_id) && snap.measured && !snap.post_tops.is_empty() {
+        let view_top = scrolled_y.max(0.0);
+        let view_bottom = view_top + vp_h;
+        let last_top = snap.post_tops.last().map(|&(_, y)| y).unwrap_or(0.0);
+        let estimated_total_h = (max_offset_y.max(0.0) + vp_h).max(last_top + 200.0);
+        for i in 0..snap.post_tops.len() {
+            let (no, top_y) = snap.post_tops[i];
+            if no == 0 {
+                continue;
+            }
+            let bottom_y = snap
+                .post_tops
+                .get(i + 1)
+                .map(|&(_, next_y)| next_y.max(top_y + 1.0))
+                .unwrap_or_else(|| estimated_total_h.max(top_y + 120.0));
+            let height = (bottom_y - top_y).max(1.0);
+            let margin = if height >= 36.0 { 16.0 } else { 0.0 };
+            if bottom_y > view_top + margin && top_y < view_bottom - margin {
+                visible.push(no);
+            }
+        }
+        if (max_offset_y <= 1.0 || (max_offset_y - scrolled_y) <= 120.0)
+            && let Some(&(last_no, _)) = snap.post_tops.last()
+            && last_no > 0
+        {
+            visible.push(last_no);
+        }
+        if visible.is_empty()
+            && let Some(anchor) = infer_current_post_number_from_snapshot(
+                rendered_posts,
+                snap,
+                topic_id,
+                scrolled_y,
+                max_offset_y,
+            )
+        {
+            visible.push(anchor);
+        }
+    } else if rendered_posts.len() <= 20 && max_offset_y <= 1.0 {
+        for rp in rendered_posts {
+            if rp.post.post_number > 0 {
+                visible.push(rp.post.post_number);
+            }
+        }
+    } else if let Some(anchor) = infer_current_post_number_from_snapshot(
+        rendered_posts,
+        snap,
+        topic_id,
+        scrolled_y,
+        max_offset_y,
+    ) {
+        let pos = rendered_posts
+            .iter()
+            .position(|rp| rp.post.post_number == anchor)
+            .unwrap_or(0);
+        let start = pos.saturating_sub(1);
+        let end = (pos + 2).min(rendered_posts.len().saturating_sub(1));
+        for rp in &rendered_posts[start..=end] {
+            if rp.post.post_number > 0 {
+                visible.push(rp.post.post_number);
+            }
+        }
+    }
+    visible.sort_unstable();
+    visible.dedup();
+    visible
+}
+
+/// 将合并后的楼层计时按 Discourse 单批上限（20 楼）切分，并按楼层占比分摊 `topic_time_ms` 避免多批重复放大总时长。
+pub(crate) fn split_reading_timing_batch_for_request(
+    topic_time_ms: u64,
+    timings: &BTreeMap<u32, u64>,
+) -> Vec<(u64, Vec<(u32, u64)>)> {
+    let entries: Vec<(u32, u64)> = timings
+        .iter()
+        .filter(|&(no, ms)| *no > 0 && *ms > 0)
+        .map(|(&no, &ms)| (no, ms.clamp(500, READING_MAX_BATCH_TOPIC_TIME_MS)))
+        .collect();
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let chunks: Vec<&[(u32, u64)]> = entries.chunks(20).collect();
+    if chunks.len() == 1 {
+        let time_ms = topic_time_ms.clamp(1000, READING_MAX_BATCH_TOPIC_TIME_MS);
+        return vec![(time_ms, chunks[0].to_vec())];
+    }
+    let total_posts = entries.len() as u64;
+    let max_total = READING_MAX_BATCH_TOPIC_TIME_MS.saturating_mul(chunks.len() as u64);
+    let effective_total = topic_time_ms.min(max_total).max(1000 * chunks.len() as u64);
+    chunks
+        .into_iter()
+        .map(|chunk| {
+            let share = (effective_total.saturating_mul(chunk.len() as u64)) / total_posts.max(1);
+            (
+                share.clamp(1000, READING_MAX_BATCH_TOPIC_TIME_MS),
+                chunk.to_vec(),
+            )
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConsolidatedReadingTiming {
+    pub topic_id: u64,
+    pub topic_time_ms: u64,
+    pub timings: BTreeMap<u32, u64>,
+    pub retry_attempts: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReadingTimingDispatchBatch {
+    pub dispatch_seq: u64,
+    pub topic_id: u64,
+    pub topic_time_ms: u64,
+    pub timings: BTreeMap<u32, u64>,
+    pub post_numbers: Vec<u32>,
+    pub highest_seen: u32,
+    pub retry_attempts: usize,
+}
+
+/// 持续阅读时间追踪器（对齐 Discourse 网页版 `ScreenTrack` 与 CFluxDo `ScreenTrack`）。
+#[derive(Debug, Clone)]
+pub(crate) struct ReadingScreenTracker {
+    topic_id: Option<u64>,
+    topic_opened_at: Option<Instant>,
+    last_tick: Instant,
+    last_scrolled: Instant,
+    last_flush_elapsed: Duration,
+    pending_topic_time_ms: u64,
+    timings: HashMap<u32, u64>,
+    total_timings: HashMap<u32, u64>,
+    read_posts: HashSet<u32>,
+    onscreen: Vec<u32>,
+    consolidated: Vec<ConsolidatedReadingTiming>,
+    in_flight_seq: Option<u64>,
+    next_dispatch_seq: u64,
+    has_focus: bool,
+    cf_frozen: bool,
+    ajax_failures: usize,
+    block_sending_until: Option<Instant>,
+}
+
+impl Default for ReadingScreenTracker {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self {
+            topic_id: None,
+            topic_opened_at: None,
+            last_tick: now,
+            last_scrolled: now,
+            last_flush_elapsed: Duration::ZERO,
+            pending_topic_time_ms: 0,
+            timings: HashMap::new(),
+            total_timings: HashMap::new(),
+            read_posts: HashSet::new(),
+            onscreen: Vec::new(),
+            consolidated: Vec::new(),
+            in_flight_seq: None,
+            next_dispatch_seq: 0,
+            has_focus: true,
+            cf_frozen: false,
+            ajax_failures: 0,
+            block_sending_until: None,
+        }
+    }
+}
+
+impl ReadingScreenTracker {
+    pub(crate) fn active_topic_id(&self) -> Option<u64> {
+        self.topic_id
+    }
+
+    pub(crate) fn topic_opened_at(&self) -> Option<(u64, Instant)> {
+        Some((self.topic_id?, self.topic_opened_at?))
+    }
+
+    pub(crate) fn has_pending_consolidated(&self) -> bool {
+        !self.consolidated.is_empty()
+    }
+
+    pub(crate) fn has_inflight_or_consolidated_for_topic(&self, topic_id: u64) -> bool {
+        (self.topic_id == Some(topic_id) && self.in_flight_seq.is_some())
+            || self.consolidated.iter().any(|c| c.topic_id == topic_id)
+    }
+
+    /// 开始追踪新话题（切出旧话题前应先调 `stop_and_drain` 刷出余量）。
+    pub(crate) fn start(
+        &mut self,
+        topic_id: u64,
+        initial_read_posts: HashSet<u32>,
+        now: Instant,
+    ) {
+        self.topic_id = Some(topic_id);
+        self.topic_opened_at = Some(now);
+        self.last_tick = now;
+        self.last_scrolled = now;
+        self.last_flush_elapsed = Duration::ZERO;
+        self.pending_topic_time_ms = 0;
+        self.timings.clear();
+        self.total_timings.clear();
+        self.read_posts = initial_read_posts;
+        self.onscreen.clear();
+        self.cf_frozen = false;
+    }
+
+    /// 彻底重置整个追踪器（用于切站、切账号、登出）。
+    pub(crate) fn clear_all(&mut self, now: Instant) {
+        self.topic_id = None;
+        self.topic_opened_at = None;
+        self.last_tick = now;
+        self.last_scrolled = now;
+        self.last_flush_elapsed = Duration::ZERO;
+        self.pending_topic_time_ms = 0;
+        self.timings.clear();
+        self.total_timings.clear();
+        self.read_posts.clear();
+        self.onscreen.clear();
+        self.consolidated.clear();
+        self.in_flight_seq = None;
+        self.ajax_failures = 0;
+        self.block_sending_until = None;
+        self.cf_frozen = false;
+    }
+
+    pub(crate) fn set_onscreen(&mut self, mut post_numbers: Vec<u32>) {
+        post_numbers.retain(|&n| n > 0);
+        post_numbers.sort_unstable();
+        post_numbers.dedup();
+        self.onscreen = post_numbers;
+    }
+
+    pub(crate) fn record_activity(&mut self, now: Instant) {
+        self.last_scrolled = now;
+    }
+
+    pub(crate) fn mark_posts_reported_external(&mut self, topic_id: u64, post_numbers: &[u32]) {
+        if self.topic_id == Some(topic_id) {
+            for &no in post_numbers {
+                if no > 0 {
+                    self.read_posts.insert(no);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn set_has_focus(&mut self, has_focus: bool, now: Instant) {
+        if self.has_focus == has_focus {
+            return;
+        }
+        self.has_focus = has_focus;
+        self.last_tick = now;
+        if has_focus {
+            self.last_scrolled = now;
+        }
+    }
+
+    pub(crate) fn set_cf_frozen(&mut self, frozen: bool, now: Instant) {
+        if self.cf_frozen == frozen {
+            return;
+        }
+        self.cf_frozen = frozen;
+        if frozen {
+            self.timings.clear();
+            self.consolidated.clear();
+            self.pending_topic_time_ms = 0;
+            self.in_flight_seq = None;
+            self.ajax_failures = 0;
+            self.block_sending_until = None;
+        } else {
+            self.last_tick = now;
+            self.last_scrolled = now;
+            self.last_flush_elapsed = Duration::ZERO;
+        }
+    }
+
+    fn accumulate_tick_delta(&mut self, now: Instant) {
+        if self.cf_frozen || !self.has_focus || self.topic_id.is_none() {
+            self.last_tick = now;
+            return;
+        }
+        if now.saturating_duration_since(self.last_scrolled) > READING_PAUSE_UNLESS_SCROLLED {
+            self.last_tick = now;
+            return;
+        }
+        let raw_diff = now.saturating_duration_since(self.last_tick);
+        self.last_tick = now;
+        let clamped_ms = (raw_diff.as_millis() as u64).min(READING_MAX_TICK_DELTA_MS);
+        self.last_flush_elapsed += Duration::from_millis(clamped_ms);
+        if clamped_ms == 0 {
+            return;
+        }
+        self.pending_topic_time_ms = self.pending_topic_time_ms.saturating_add(clamped_ms);
+        for &post_no in &self.onscreen {
+            let total_ms = self.total_timings.get(&post_no).copied().unwrap_or(0);
+            if total_ms < READING_MAX_POST_TRACKING_MS {
+                let entry = self.timings.entry(post_no).or_insert(0);
+                *entry = entry.saturating_add(clamped_ms);
+            }
+        }
+    }
+
+    fn consolidate_current_timings(&mut self, topic_id: u64, force_posts_hint: &[u32]) {
+        if self.cf_frozen {
+            return;
+        }
+        let mut new_timings = BTreeMap::new();
+        for (&post_no, ms_ref) in &mut self.timings {
+            let ms = *ms_ref;
+            *ms_ref = 0;
+            if ms == 0 {
+                continue;
+            }
+            let prev_total = self.total_timings.get(&post_no).copied().unwrap_or(0);
+            if prev_total < READING_MAX_POST_TRACKING_MS {
+                self.total_timings
+                    .insert(post_no, prev_total.saturating_add(ms));
+                new_timings.insert(post_no, ms);
+            }
+        }
+        if !force_posts_hint.is_empty() {
+            let fallback_ms = self.pending_topic_time_ms.clamp(500, 1000);
+            for &post_no in force_posts_hint {
+                if post_no == 0 || new_timings.contains_key(&post_no) {
+                    continue;
+                }
+                let prev_total = self.total_timings.get(&post_no).copied().unwrap_or(0);
+                if prev_total < READING_MAX_POST_TRACKING_MS {
+                    self.total_timings
+                        .insert(post_no, prev_total.saturating_add(fallback_ms));
+                    new_timings.insert(post_no, fallback_ms);
+                }
+            }
+        }
+        if !new_timings.is_empty() {
+            let topic_ms = self.pending_topic_time_ms.max(1000);
+            self.merge_into_consolidated(topic_id, topic_ms, &new_timings, 0);
+            self.pending_topic_time_ms = 0;
+        }
+        self.last_flush_elapsed = Duration::ZERO;
+    }
+
+    fn merge_into_consolidated(
+        &mut self,
+        topic_id: u64,
+        topic_time_ms: u64,
+        timings: &BTreeMap<u32, u64>,
+        retry_attempts: usize,
+    ) {
+        if self.cf_frozen || timings.is_empty() {
+            return;
+        }
+        if let Some(existing) = self
+            .consolidated
+            .iter_mut()
+            .find(|c| c.topic_id == topic_id)
+        {
+            existing.topic_time_ms = existing.topic_time_ms.saturating_add(topic_time_ms);
+            existing.retry_attempts = existing.retry_attempts.max(retry_attempts);
+            for (&post_no, &ms) in timings {
+                let entry = existing.timings.entry(post_no).or_insert(0);
+                *entry = entry.saturating_add(ms);
+            }
+        } else {
+            self.consolidated.push(ConsolidatedReadingTiming {
+                topic_id,
+                topic_time_ms,
+                timings: timings.clone(),
+                retry_attempts,
+            });
+        }
+    }
+
+    fn pop_ready_batch(&mut self, now: Instant) -> Option<ReadingTimingDispatchBatch> {
+        if self.cf_frozen || self.in_flight_seq.is_some() || self.consolidated.is_empty() {
+            return None;
+        }
+        if let Some(until) = self.block_sending_until
+            && until > now
+        {
+            return None;
+        }
+        let item = self.consolidated.pop()?;
+        Some(self.make_dispatch_batch(item))
+    }
+
+    fn make_dispatch_batch(&mut self, item: ConsolidatedReadingTiming) -> ReadingTimingDispatchBatch {
+        self.next_dispatch_seq = self.next_dispatch_seq.wrapping_add(1).max(1);
+        let dispatch_seq = self.next_dispatch_seq;
+        self.in_flight_seq = Some(dispatch_seq);
+        let post_numbers: Vec<u32> = item.timings.keys().copied().collect();
+        let highest_seen = post_numbers.iter().copied().max().unwrap_or(0);
+        ReadingTimingDispatchBatch {
+            dispatch_seq,
+            topic_id: item.topic_id,
+            topic_time_ms: item.topic_time_ms,
+            timings: item.timings,
+            post_numbers,
+            highest_seen,
+            retry_attempts: item.retry_attempts,
+        }
+    }
+
+    /// 每秒推进一次计时并在满足 rush 首报（2s 未报新楼）或 60s 周期续报条件时产出待发批次。
+    pub(crate) fn tick(&mut self, now: Instant) -> Option<ReadingTimingDispatchBatch> {
+        if self.cf_frozen {
+            return None;
+        }
+        self.accumulate_tick_delta(now);
+        if let Some(topic_id) = self.topic_id
+            && self.has_focus
+            && self.in_flight_seq.is_none()
+        {
+            let opened_elapsed = self
+                .topic_opened_at
+                .map(|t| now.saturating_duration_since(t))
+                .unwrap_or(Duration::ZERO);
+            let has_rush = opened_elapsed >= READING_RUSH_MIN_ELAPSED
+                && (self.total_timings.is_empty()
+                    || self.last_flush_elapsed >= Duration::from_secs(5))
+                && self.timings.iter().any(|(no, &ms)| {
+                    ms > 0
+                        && !self.total_timings.contains_key(no)
+                        && !self.read_posts.contains(no)
+                });
+            let periodic_ready = self.last_flush_elapsed >= READING_FLUSH_INTERVAL
+                && self.pending_topic_time_ms >= 1_000;
+            if has_rush || periodic_ready {
+                self.consolidate_current_timings(topic_id, &[]);
+            }
+        }
+        self.pop_ready_batch(now)
+    }
+
+    /// 立即刷出指定话题的可上报余量（支持补全短帖读到底时的尾部楼层集合）。
+    pub(crate) fn flush_now(
+        &mut self,
+        topic_id: u64,
+        posts_hint: &[u32],
+        now: Instant,
+    ) -> Option<ReadingTimingDispatchBatch> {
+        if self.cf_frozen || self.topic_id != Some(topic_id) {
+            return None;
+        }
+        self.accumulate_tick_delta(now);
+        self.consolidate_current_timings(topic_id, posts_hint);
+        self.pop_ready_batch(now)
+    }
+
+    /// 离开话题或退出前收集并导出最后一段未发阅读时长并停止对当前话题的采集。
+    pub(crate) fn stop_and_drain(&mut self, now: Instant) -> Option<ReadingTimingDispatchBatch> {
+        let Some(topic_id) = self.topic_id else {
+            return self.pop_ready_batch(now);
+        };
+        if self.cf_frozen {
+            self.topic_id = None;
+            self.topic_opened_at = None;
+            self.last_flush_elapsed = Duration::ZERO;
+            self.pending_topic_time_ms = 0;
+            self.timings.clear();
+            self.total_timings.clear();
+            self.read_posts.clear();
+            self.onscreen.clear();
+            return None;
+        }
+        self.accumulate_tick_delta(now);
+        let opened_elapsed = self
+            .topic_opened_at
+            .map(|t| now.saturating_duration_since(t))
+            .unwrap_or(Duration::ZERO);
+        let has_unreported = self
+            .timings
+            .iter()
+            .any(|(no, &ms)| ms > 0 && !self.read_posts.contains(no));
+        if self.pending_topic_time_ms >= 1_000
+            || (has_unreported && opened_elapsed >= READING_RUSH_MIN_ELAPSED)
+        {
+            self.consolidate_current_timings(topic_id, &[]);
+        }
+        self.topic_id = None;
+        self.topic_opened_at = None;
+        self.last_flush_elapsed = Duration::ZERO;
+        self.pending_topic_time_ms = 0;
+        self.timings.clear();
+        self.total_timings.clear();
+        self.read_posts.clear();
+        self.onscreen.clear();
+
+        if self.block_sending_until.is_some_and(|until| until > now) {
+            return None;
+        }
+        if let Some(pos) = self
+            .consolidated
+            .iter()
+            .rposition(|c| c.topic_id == topic_id)
+        {
+            let item = self.consolidated.remove(pos);
+            return Some(self.make_dispatch_batch(item));
+        }
+        self.pop_ready_batch(now)
+    }
+
+    pub(crate) fn on_dispatch_succeeded(
+        &mut self,
+        dispatch_seq: u64,
+        topic_id: u64,
+        post_numbers: &[u32],
+    ) {
+        if self.topic_id == Some(topic_id) {
+            for &no in post_numbers {
+                if no > 0 {
+                    self.read_posts.insert(no);
+                }
+            }
+        }
+        if self.in_flight_seq == Some(dispatch_seq) {
+            self.in_flight_seq = None;
+        }
+        self.ajax_failures = 0;
+        self.block_sending_until = None;
+        self.last_flush_elapsed = Duration::ZERO;
+    }
+
+    pub(crate) fn on_dispatch_failed(
+        &mut self,
+        dispatch_seq: u64,
+        batch: ReadingTimingDispatchBatch,
+        is_cf_challenge: bool,
+        retryable: bool,
+        now: Instant,
+    ) {
+        if self.in_flight_seq == Some(dispatch_seq) {
+            self.in_flight_seq = None;
+        }
+        self.last_flush_elapsed = Duration::ZERO;
+        if is_cf_challenge {
+            self.set_cf_frozen(true, now);
+            return;
+        }
+        if retryable && batch.retry_attempts < READING_RETRY_BACKOFF_SECS.len() {
+            let delay_secs =
+                READING_RETRY_BACKOFF_SECS[batch.retry_attempts.min(READING_RETRY_BACKOFF_SECS.len() - 1)];
+            self.ajax_failures = batch.retry_attempts + 1;
+            self.block_sending_until = Some(now + Duration::from_secs(delay_secs));
+            self.merge_into_consolidated(
+                batch.topic_id,
+                batch.topic_time_ms,
+                &batch.timings,
+                batch.retry_attempts + 1,
+            );
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BottomSyncDecision {
     SkipCooldownOrPending,
@@ -8852,18 +9992,30 @@ fn apply_topic_read_progress(
         if topic.id != topic_id {
             continue;
         }
+        let effective_highest = topic.highest_post_number.max(topic.posts_count);
         let prev_last = topic.last_read_post_number.unwrap_or(0);
         let next_last = prev_last
             .max(max_read_post)
-            .min(topic.posts_count.max(max_read_post));
-        let next_unread = topic.posts_count.saturating_sub(next_last);
+            .min(effective_highest.max(max_read_post));
+        let next_highest = topic.highest_post_number.max(next_last);
+        let next_unread = if topic.notification_level == Some(0)
+            || (topic.notification_level == Some(1)
+                && topic.unread_posts == 0
+                && topic.new_posts == 0)
+        {
+            0
+        } else {
+            effective_highest.saturating_sub(next_last)
+        };
         if topic.unseen
             || topic.last_read_post_number != Some(next_last)
+            || topic.highest_post_number != next_highest
             || topic.unread_posts != next_unread
             || topic.new_posts != 0
         {
             topic.unseen = false;
             topic.last_read_post_number = Some(next_last);
+            topic.highest_post_number = next_highest;
             topic.unread_posts = next_unread;
             topic.new_posts = 0;
             changed = true;
@@ -9887,6 +11039,7 @@ pub struct WorkspaceView {
     pub(crate) topics_auto_load_queued: bool,
     topics_req_gen: u64,
     pub(crate) topic_list_updates: TopicListUpdatesTracker,
+    pub(crate) topic_tracking_states: TopicTrackingStateMap,
     pub(crate) selected_topic_id: Option<u64>,
     pub(crate) topic_list_state: ListState,
     pub(crate) global_search_scroll_handle: ScrollHandle,
@@ -9993,7 +11146,8 @@ pub struct WorkspaceView {
     pub(crate) rendered_post_layout: Rc<RefCell<RenderedPostLayoutSnapshot>>,
     pub(crate) scroll_anchor: Option<(u64, u32, Instant, f32)>,
     scroll_anchor_expected_y: Option<f32>,
-    topic_opened_at: Option<(u64, Instant, Vec<u32>)>,
+    reading_tracker: ReadingScreenTracker,
+    reading_tracker_loop_gen: u64,
     pub(crate) site_post_limits: SitePostLimits,
     pub(crate) user_premium_min_post_length: Option<u32>,
     preloaded_config_fetched_at: Option<Instant>,
@@ -10600,6 +11754,7 @@ impl WorkspaceView {
             topics_auto_load_queued: false,
             topics_req_gen: 1,
             topic_list_updates: TopicListUpdatesTracker::new(initial_topic_scope),
+            topic_tracking_states: TopicTrackingStateMap::default(),
             selected_topic_id: None,
             topic_list_state: ListState::new(0, ListAlignment::Top, px(400.)),
             global_search_scroll_handle: ScrollHandle::new(),
@@ -10705,7 +11860,8 @@ impl WorkspaceView {
             rendered_post_layout: Rc::new(RefCell::new(RenderedPostLayoutSnapshot::default())),
             scroll_anchor: None,
             scroll_anchor_expected_y: None,
-            topic_opened_at: None,
+            reading_tracker: ReadingScreenTracker::default(),
+            reading_tracker_loop_gen: 0,
             site_post_limits: SitePostLimits::default(),
             user_premium_min_post_length: None,
             preloaded_config_fetched_at: None,
@@ -11213,6 +12369,8 @@ impl WorkspaceView {
     fn on_window_activation_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.window_active = window.is_window_active();
         self.sync_message_bus_background_mode();
+        let focused = self.is_reading_tracker_focused();
+        self.reading_tracker.set_has_focus(focused, Instant::now());
         if !self.window_active && self.timeline_scrub_drag {
             self.cancel_timeline_scrub(cx);
         }
@@ -11854,6 +13012,7 @@ impl WorkspaceView {
         self.pending_scroll_y = None;
         self.detail_scroll_handle.set_offset(point(px(0.), px(0.)));
         self.last_detail_scroll_y = 0.0;
+        self.record_detail_scroll_activity();
         cx.notify();
     }
 
@@ -11875,6 +13034,7 @@ impl WorkspaceView {
         let max_y = f32::from(self.detail_scroll_handle.max_offset().y).max(0.0);
         self.detail_scroll_handle.set_offset(point(px(0.), px(-max_y)));
         self.last_detail_scroll_y = -max_y;
+        self.record_detail_scroll_activity();
         cx.notify();
     }
 
@@ -13417,7 +14577,7 @@ impl WorkspaceView {
             {
                 self.last_left_tab = Some(prev);
             }
-            self.flush_reading_timings();
+            self.flush_reading_timings_with_cx(cx);
             if let Some(intent) = history_nav.take() {
                 self.commit_history_nav_intent(intent);
             }
@@ -17694,6 +18854,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.window_hidden_to_tray = true;
+        self.reading_tracker.set_has_focus(false, Instant::now());
         self.sync_message_bus_background_mode();
         prune_topic_detail_cache(
             &mut self.topic_detail_cache,
@@ -17717,6 +18878,8 @@ impl WorkspaceView {
     ) {
         self.window_hidden_to_tray = false;
         self.window_active = window.is_window_active();
+        let focused = self.is_reading_tracker_focused();
+        self.reading_tracker.set_has_focus(focused, Instant::now());
         self.sync_message_bus_background_mode();
         self.lru_image_cache
             .update(cx, |cache, _| cache.leave_tray_hidden_mode(Some(window)));
@@ -17780,6 +18943,9 @@ impl WorkspaceView {
 
     fn invalidate_account_scoped_caches(&mut self) {
         self.clear_topic_detail_cache();
+        self.topic_tracking_states.clear();
+        self.reading_tracker.clear_all(Instant::now());
+        self.reading_tracker_loop_gen = self.reading_tracker_loop_gen.wrapping_add(1);
         self.inaccessible_topics.clear();
         self.active_foreground_load_token = None;
         self.detail = None;
@@ -18334,7 +19500,7 @@ impl WorkspaceView {
                 } = existing_load_state
                     && pending_target.is_none_or(|pno| loading_target == Some(pno))
                 {
-                    self.flush_reading_timings();
+                    self.flush_reading_timings_with_cx(cx);
                     self.pending_history_nav = None;
                     if let Some(intent) = history_nav.take() {
                         self.commit_history_nav_intent(intent);
@@ -18388,7 +19554,7 @@ impl WorkspaceView {
                 if let TopicTabLoadState::Failed(_) = existing_load_state
                     && pending_target.is_none()
                 {
-                    self.flush_reading_timings();
+                    self.flush_reading_timings_with_cx(cx);
                     self.pending_history_nav = None;
                     if let Some(intent) = history_nav.take() {
                         self.commit_history_nav_intent(intent);
@@ -18434,7 +19600,7 @@ impl WorkspaceView {
                 };
                 if let Some(cached) = cached_hit {
                     self.touch_topic_detail_cache(topic_id);
-                    self.flush_reading_timings();
+                    self.flush_reading_timings_with_cx(cx);
                     self.pending_history_nav = None;
                     if let Some(intent) = history_nav.take() {
                         self.commit_history_nav_intent(intent);
@@ -18495,14 +19661,9 @@ impl WorkspaceView {
                     }
                     self.post_scroll_queued = false;
                     self.clear_error_toast();
-                    let post_numbers: Vec<u32> = cached
-                        .rendered_posts
-                        .iter()
-                        .map(|rp| rp.post.post_number)
-                        .collect();
                     self.detail = Some(cached);
                     self.detail_identity = Some(self.current_identity_key());
-                    self.topic_opened_at = Some((topic_id, Instant::now(), post_numbers));
+                    self.start_reading_tracker_for_active_topic(cx);
                     self.promote_tab_activation_deeplink_displays(topic_id);
                     self.sync_active_topic_new_posts(topic_id, cx);
                     cx.notify();
@@ -18541,7 +19702,7 @@ impl WorkspaceView {
                         .unwrap_or_else(|| "登录 / 个人中心".to_string()),
                     Some(u) => format!("用户 · @{u}"),
                 };
-                self.flush_reading_timings();
+                self.flush_reading_timings_with_cx(cx);
                 let next_kind = WorkspaceTabKind::Profile(target_opt.clone());
                 if !self.upsert_open_tab(next_kind.clone(), &title, "profile", cx) {
                     return false;
@@ -18569,7 +19730,7 @@ impl WorkspaceView {
                 true
             }
             WorkspaceTabKind::Settings => {
-                self.flush_reading_timings();
+                self.flush_reading_timings_with_cx(cx);
                 if !self.upsert_open_tab(WorkspaceTabKind::Settings, "设置中心", "settings", cx) {
                     return false;
                 }
@@ -18587,7 +19748,7 @@ impl WorkspaceView {
                 true
             }
             WorkspaceTabKind::LdStore => {
-                self.flush_reading_timings();
+                self.flush_reading_timings_with_cx(cx);
                 if !self.upsert_open_tab(WorkspaceTabKind::LdStore, "LD 士多", "ld-store", cx) {
                     return false;
                 }
@@ -18670,7 +19831,7 @@ impl WorkspaceView {
         if closed_active {
             self.bump_committed_detail_gen();
             if self.open_tabs.is_empty() {
-                self.flush_reading_timings();
+                self.flush_reading_timings_with_cx(cx);
                 self.active_tab = None;
                 self.selected_topic_id = None;
                 self.detail = None;
@@ -18709,7 +19870,7 @@ impl WorkspaceView {
         self.discard_all_pending_deeplink_displays(None);
         self.last_left_tab = None;
         self.active_tab = None;
-        self.flush_reading_timings();
+        self.flush_reading_timings_with_cx(cx);
         self.selected_topic_id = None;
         self.detail = None;
         self.detail_identity = None;
@@ -19846,52 +21007,74 @@ impl WorkspaceView {
             || ev.channel == "/new"
             || ev.channel == "/unread"
             || ev.channel.starts_with("/unread/")
+            || ev.channel == "/delete"
+            || ev.channel == "/recover"
         {
             self.sync_topic_list_updates_scope();
-            let action = classify_topic_list_bus_event(
-                &ev.channel,
-                &ev.data,
-                &self.topic_list_updates.scope,
-                &self.category_map,
-                &self.topics,
-            );
-            let mut action_topic_id = None;
-            let mut stale_skipped = false;
-            let changed = match action {
-                TopicListBusAction::Add(tid) => {
-                    action_topic_id = Some(tid);
-                    if is_stale_latest_bus_event_for_loaded_list(
-                        &ev.channel,
-                        tid,
-                        &ev.data,
-                        self.topic_list_updates.refreshed_bumped_watermark,
-                        &self.topics,
-                    ) {
-                        stale_skipped = true;
-                        false
-                    } else {
-                        self.topic_list_updates.record_update(tid)
+            let is_list_update_channel = ev.channel == "/latest"
+                || ev.channel == "/new"
+                || ev.channel == "/unread"
+                || ev.channel.starts_with("/unread/");
+            let mut notify_ui = false;
+            if is_list_update_channel {
+                let action = classify_topic_list_bus_event(
+                    &ev.channel,
+                    &ev.data,
+                    &self.topic_list_updates.scope,
+                    &self.category_map,
+                    &self.topics,
+                );
+                let mut action_topic_id = None;
+                let mut stale_skipped = false;
+                let changed = match action {
+                    TopicListBusAction::Add(tid) => {
+                        action_topic_id = Some(tid);
+                        if is_stale_latest_bus_event_for_loaded_list(
+                            &ev.channel,
+                            tid,
+                            &ev.data,
+                            self.topic_list_updates.refreshed_bumped_watermark,
+                            &self.topics,
+                        ) {
+                            stale_skipped = true;
+                            false
+                        } else {
+                            self.topic_list_updates.record_update(tid)
+                        }
                     }
+                    TopicListBusAction::Remove(tid) => {
+                        action_topic_id = Some(tid);
+                        self.topic_list_updates.remove_topic(tid)
+                    }
+                    TopicListBusAction::Ignore => false,
+                };
+                if stale_skipped {
+                    debug!(
+                        channel = %ev.channel,
+                        topic_id = action_topic_id.unwrap_or(0),
+                        "跳过已包含于当前已刷新列表快照中的旧列表推送"
+                    );
+                } else if changed {
+                    debug!(
+                        channel = %ev.channel,
+                        topic_id = action_topic_id.unwrap_or(0),
+                        pending = self.topic_list_updates.pending_count(),
+                        "帖子列表待刷新计数变更"
+                    );
+                    notify_ui = true;
                 }
-                TopicListBusAction::Remove(tid) => {
-                    action_topic_id = Some(tid);
-                    self.topic_list_updates.remove_topic(tid)
-                }
-                TopicListBusAction::Ignore => false,
-            };
-            if stale_skipped {
-                debug!(
-                    channel = %ev.channel,
-                    topic_id = action_topic_id.unwrap_or(0),
-                    "跳过已包含于当前已刷新列表快照中的旧列表推送"
-                );
-            } else if changed {
-                debug!(
-                    channel = %ev.channel,
-                    topic_id = action_topic_id.unwrap_or(0),
-                    pending = self.topic_list_updates.pending_count(),
-                    "帖子列表待刷新计数变更"
-                );
+            }
+            let touched = self
+                .topic_tracking_states
+                .apply_message_bus_event(&ev.channel, &ev.data);
+            if !touched.is_empty()
+                && self
+                    .topic_tracking_states
+                    .sync_topics_from_tracking(&mut self.topics)
+            {
+                notify_ui = true;
+            }
+            if notify_ui {
                 cx.notify();
             }
             return;
@@ -19915,10 +21098,23 @@ impl WorkspaceView {
             let tid = match route {
                 TopicChannelRoute::Main(id) | TopicChannelRoute::Reactions(id) => id,
             };
+            let expected_identity = self.current_identity_key();
+            if let TopicChannelRoute::Main(_) = route
+                && let Some(next_lvl) = ev
+                    .data
+                    .get("notification_level_change")
+                    .and_then(extract_json_u64)
+                    .and_then(|n| u8::try_from(n).ok())
+                    .map(|n| n.min(3))
+            {
+                if self.sync_topic_notification_level_change(expected_identity, tid, next_lvl) {
+                    cx.notify();
+                }
+                return;
+            }
             if self.selected_topic_id != Some(tid) || !self.app_settings.auto_fetch_topic_updates {
                 return;
             }
-            let expected_identity = self.current_identity_key();
             if self.detail_identity != Some(expected_identity) {
                 return;
             }
@@ -20060,9 +21256,11 @@ impl WorkspaceView {
                         }
                         let mut changed = false;
                         let mut updated_posts_count = None;
+                        let mut updated_highest = None;
                         if let Some(active) = self.detail.as_mut().filter(|d| d.data.id == tid) {
                             changed |= active.remove_destroyed_post(post_id);
                             updated_posts_count = Some(active.data.posts_count);
+                            updated_highest = Some(active.data.highest_post_number);
                         }
                         if let Some(cached) = self
                             .topic_detail_cache
@@ -20073,9 +21271,18 @@ impl WorkspaceView {
                             if updated_posts_count.is_none() {
                                 updated_posts_count = Some(cached.data.posts_count);
                             }
+                            if updated_highest.is_none() {
+                                updated_highest = Some(cached.data.highest_post_number);
+                            }
                         }
                         if changed {
-                            self.sync_topic_row_stats(tid, updated_posts_count, None, None);
+                            self.sync_topic_row_stats(
+                                tid,
+                                updated_posts_count,
+                                updated_highest,
+                                None,
+                                None,
+                            );
                             cx.notify();
                         }
                     }
@@ -20115,9 +21322,16 @@ impl WorkspaceView {
                         .filter(|d| d.data.id == tid)
                         .map(|d| d.data.posts_count)
                         .or(posts_count);
+                    let row_highest = self
+                        .detail
+                        .as_ref()
+                        .filter(|d| d.data.id == tid)
+                        .map(|d| d.data.highest_post_number)
+                        .or(posts_count);
                     changed |= self.sync_topic_row_stats(
                         tid,
                         row_posts_count,
+                        row_highest,
                         like_count,
                         last_posted_at.as_deref(),
                     );
@@ -20246,15 +21460,100 @@ impl WorkspaceView {
         }
     }
 
+    fn sync_topic_notification_level_change(
+        &mut self,
+        expected_identity: SessionIdentityKey,
+        topic_id: u64,
+        next_level: u8,
+    ) -> bool {
+        let clamped = next_level.min(3);
+        let mut changed = self.update_live_detail_and_cache_for_topic(
+            expected_identity,
+            topic_id,
+            |d| {
+                if d.data.notification_level != clamped {
+                    d.data.notification_level = clamped;
+                    true
+                } else {
+                    false
+                }
+            },
+        );
+        let mut highest_hint = self
+            .detail
+            .as_ref()
+            .filter(|d| d.data.id == topic_id)
+            .map(|d| d.data.highest_post_number.max(d.data.posts_count))
+            .unwrap_or(0);
+        let mut last_read_hint = self
+            .detail
+            .as_ref()
+            .filter(|d| d.data.id == topic_id)
+            .and_then(|d| d.data.last_read_post_number);
+        if let Some(topic) = self.topics.iter_mut().find(|t| t.id == topic_id) {
+            let eff_highest = topic
+                .highest_post_number
+                .max(topic.posts_count)
+                .max(highest_hint);
+            highest_hint = highest_hint.max(eff_highest);
+            if last_read_hint.is_none() {
+                last_read_hint = topic.last_read_post_number;
+            } else if let Some(lr) = last_read_hint.filter(|&n| n > 0) {
+                topic.last_read_post_number =
+                    Some(topic.last_read_post_number.unwrap_or(0).max(lr));
+            }
+            if topic.highest_post_number < eff_highest {
+                topic.highest_post_number = eff_highest;
+                changed = true;
+            }
+            let next_unread = if clamped == 0 {
+                0
+            } else if clamped >= 2 {
+                topic
+                    .last_read_post_number
+                    .map(|lr| eff_highest.saturating_sub(lr))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let next_new_posts = if next_unread == 0 || topic.new_posts == 0 {
+                0
+            } else {
+                next_unread
+            };
+            if topic.notification_level != Some(clamped)
+                || topic.unread_posts != next_unread
+                || topic.new_posts != next_new_posts
+            {
+                topic.notification_level = Some(clamped);
+                topic.unread_posts = next_unread;
+                topic.new_posts = next_new_posts;
+                changed = true;
+            }
+        }
+        self.topic_tracking_states.record_notification_level(
+            topic_id,
+            clamped,
+            highest_hint,
+            last_read_hint,
+        );
+        changed
+    }
+
     fn sync_topic_row_stats(
         &mut self,
         topic_id: u64,
         posts_count: Option<u32>,
+        highest_post_number: Option<u32>,
         like_count: Option<u32>,
         last_posted_at: Option<&str>,
     ) -> bool {
         let mut changed = false;
+        let mut updated_highest_for_tracking = None;
+        let mut updated_lr_for_tracking = None;
+        let mut updated_lvl_for_tracking = None;
         if let Some(topic) = self.topics.iter_mut().find(|t| t.id == topic_id) {
+            let prev_effective_highest = topic.highest_post_number.max(topic.posts_count);
             if let Some(pc) = posts_count {
                 let next_rc = pc.saturating_sub(1);
                 if topic.posts_count != pc || topic.reply_count != next_rc {
@@ -20263,6 +21562,35 @@ impl WorkspaceView {
                     changed = true;
                 }
             }
+            let next_highest = match highest_post_number {
+                Some(hp) => hp.max(topic.posts_count),
+                None if posts_count.is_some_and(|pc| pc > prev_effective_highest) => {
+                    posts_count.unwrap_or(0).max(topic.highest_post_number)
+                }
+                None => topic.highest_post_number,
+            };
+            if topic.highest_post_number != next_highest {
+                topic.highest_post_number = next_highest;
+                changed = true;
+            }
+            let effective_highest = topic.highest_post_number.max(topic.posts_count);
+            if let Some(lr) = topic.last_read_post_number
+                && (topic.notification_level.is_some_and(|lvl| lvl >= 2)
+                    || topic.unread_posts > 0
+                    || topic.new_posts > 0)
+            {
+                let next_unread = effective_highest.saturating_sub(lr);
+                if topic.unread_posts != next_unread {
+                    topic.unread_posts = next_unread;
+                    if topic.new_posts > 0 || next_unread == 0 {
+                        topic.new_posts = if next_unread == 0 { 0 } else { next_unread };
+                    }
+                    changed = true;
+                }
+            }
+            updated_highest_for_tracking = Some(effective_highest);
+            updated_lr_for_tracking = topic.last_read_post_number;
+            updated_lvl_for_tracking = topic.notification_level;
             if let Some(lc) = like_count
                 && topic.like_count != lc
             {
@@ -20276,6 +21604,14 @@ impl WorkspaceView {
                 topic.last_posted_at = ts.to_string();
                 changed = true;
             }
+        }
+        if let Some(highest) = updated_highest_for_tracking {
+            self.topic_tracking_states.update_highest_post_number(
+                topic_id,
+                highest,
+                updated_lr_for_tracking,
+                updated_lvl_for_tracking,
+            );
         }
         changed
     }
@@ -20468,6 +21804,7 @@ impl WorkspaceView {
                         let mut added_contiguous_new = false;
                         let mut needs_stream_sync = false;
                         let mut updated_posts_count = None;
+                        let mut updated_highest = None;
 
                         if let Some(active) = view.detail.as_mut().filter(|d| d.data.id == tid) {
                             let (cnt, inserted_tail) = active.apply_realtime_posts_batch_with_intents(
@@ -20483,6 +21820,7 @@ impl WorkspaceView {
                             needs_stream_sync = !inserted_tail
                                 && active.pending_realtime_tail_post_number.is_some();
                             updated_posts_count = Some(active.data.posts_count);
+                            updated_highest = Some(active.data.highest_post_number);
                         }
                         if let Some(cached) = view
                             .topic_detail_cache
@@ -20497,9 +21835,12 @@ impl WorkspaceView {
                                 &in_flight_reactions,
                                 origin,
                             );
+                            if updated_highest.is_none() {
+                                updated_highest = Some(cached.data.highest_post_number);
+                            }
                         }
                         if let Some(pc) = updated_posts_count {
-                            view.sync_topic_row_stats(tid, Some(pc), None, None);
+                            view.sync_topic_row_stats(tid, Some(pc), updated_highest, None, None);
                         }
 
                         if needs_stream_sync && batch_has_created {
@@ -24055,8 +25396,18 @@ impl WorkspaceView {
                                     active.data.draft_sequence = seq;
                                 }
                                 let snapshot = active.clone();
+                                let highest_hint = active.data.highest_post_number.max(new_no);
+                                let notif_level_hint = Some(active.data.notification_level);
                                 view.cache_topic_detail(&snapshot);
                                 apply_topic_read_progress(&mut view.topics, tid, new_no);
+                                view.topic_tracking_states.record_local_read(
+                                    tid,
+                                    new_no,
+                                    highest_hint,
+                                    notif_level_hint,
+                                );
+                                view.reading_tracker
+                                    .mark_posts_reported_external(tid, &[new_no]);
                                 view.highlighted_post_number = Some(new_no);
                                 view.pending_scroll_y = None;
                                 view.pending_scroll_post = Some(new_no);
@@ -24071,15 +25422,31 @@ impl WorkspaceView {
                                 );
                             } else if let Some(tid) = target_tid {
                                 let current_identity = view.current_identity_key();
+                                let mut highest_hint = new_no;
+                                let mut notif_level_hint = None;
                                 if let Some(cached) = view.topic_detail_cache.get_mut(&tid)
                                     && cached.owner_identity == Some(current_identity)
                                 {
                                     cached.upsert_post(new_post, origin);
+                                    cached.reported_read_posts.insert(new_no);
                                     cached.data.posts_count = cached.data.posts_count.max(new_no);
                                     cached.data.highest_post_number =
                                         cached.data.highest_post_number.max(new_no);
+                                    cached.data.last_read_post_number = Some(
+                                        cached.data.last_read_post_number.unwrap_or(0).max(new_no),
+                                    );
+                                    highest_hint = cached.data.highest_post_number;
+                                    notif_level_hint = Some(cached.data.notification_level);
                                 }
                                 apply_topic_read_progress(&mut view.topics, tid, new_no);
+                                view.topic_tracking_states.record_local_read(
+                                    tid,
+                                    new_no,
+                                    highest_hint,
+                                    notif_level_hint,
+                                );
+                                view.reading_tracker
+                                    .mark_posts_reported_external(tid, &[new_no]);
                                 if matches!(ctx.mode, ComposerMode::NewTopic) {
                                     view.reload_topics(cx);
                                     view.open_topic_for_navigation(tid, Some(1), false, cx);
@@ -26435,13 +27802,14 @@ impl WorkspaceView {
             3 => 0,
             _ => 1,
         };
+        let cur_scope = self.current_identity_key();
         let label = match next_level {
             0 => "免打扰",
             2 => "追踪中（有新回复提示）",
             3 => "特别关注（通知提醒）",
             _ => "常规提醒",
         };
-        active.data.notification_level = next_level;
+        let _ = self.sync_topic_notification_level_change(cur_scope, topic_id, next_level);
         cx.notify();
 
         let (scope, client) = self.snapshot_ui_write_scope();
@@ -26461,15 +27829,19 @@ impl WorkspaceView {
                 }
                 match res {
                     Ok(()) => {
-                        view.update_detail_or_cache_for_scope(scope, topic_id, |active| {
-                            active.data.notification_level = next_level;
-                        });
+                        view.sync_topic_notification_level_change(
+                            scope.identity,
+                            topic_id,
+                            next_level,
+                        );
                         view.show_notice(format!("已将本帖订阅设为：{label}"), cx);
                     }
                     Err(err) => {
-                        view.update_detail_or_cache_for_scope(scope, topic_id, |active| {
-                            active.data.notification_level = prev_level;
-                        });
+                        view.sync_topic_notification_level_change(
+                            scope.identity,
+                            topic_id,
+                            prev_level,
+                        );
                         view.handle_discourse_error(&err, cx);
                     }
                 }
@@ -29568,6 +30940,7 @@ impl WorkspaceView {
                             Err(DiscourseError::Network(err.to_string())),
                             Err(DiscourseError::Network(err.to_string())),
                             None,
+                            Vec::new(),
                             cx,
                         );
                     });
@@ -29635,7 +31008,7 @@ impl WorkspaceView {
                 return;
             }
 
-            let (user_res, site_res, topics_res, preloaded_cfg, login_state) =
+            let (user_res, site_res, topics_res, preloaded_cfg, preloaded_tracking, login_state) =
                 spawn_tokio(&tokio_rt, async move {
                     match c_boot.fetch_preloaded_home_snapshot().await {
                         Ok(snap) => {
@@ -29666,6 +31039,7 @@ impl WorkspaceView {
                                 site_res,
                                 topics_res,
                                 Some(snap.config),
+                                snap.topic_tracking_states,
                                 snap.login_state,
                             )
                         }
@@ -29698,6 +31072,7 @@ impl WorkspaceView {
                                 )),
                                 Err(err),
                                 None,
+                                Vec::new(),
                                 PreloadedLoginState::Unknown,
                             )
                         }
@@ -29740,6 +31115,7 @@ impl WorkspaceView {
                                         )),
                                         Err(err),
                                         None,
+                                        Vec::new(),
                                         PreloadedLoginState::Unknown,
                                     )
                                 }
@@ -29758,6 +31134,7 @@ impl WorkspaceView {
                                                 retry_after_secs: Some(rem),
                                             }),
                                             None,
+                                            Vec::new(),
                                             inferred_login,
                                         )
                                     } else {
@@ -29777,6 +31154,7 @@ impl WorkspaceView {
                                                     )),
                                                     Err(err),
                                                     None,
+                                                    Vec::new(),
                                                     inferred_login,
                                                 )
                                             }
@@ -29804,6 +31182,7 @@ impl WorkspaceView {
                                                     other_site,
                                                     topics_res,
                                                     None,
+                                                    Vec::new(),
                                                     inferred_login,
                                                 )
                                             }
@@ -29821,6 +31200,7 @@ impl WorkspaceView {
                         Err(DiscourseError::Network(e.to_string())),
                         Err(DiscourseError::Network(e.to_string())),
                         None,
+                        Vec::new(),
                         PreloadedLoginState::Unknown,
                     )
                 });
@@ -29855,6 +31235,7 @@ impl WorkspaceView {
                     site_res,
                     topics_res,
                     preloaded_cfg,
+                    preloaded_tracking,
                     cx,
                 );
             });
@@ -29880,6 +31261,7 @@ impl WorkspaceView {
         site_res: Result<SiteInfo, DiscourseError>,
         topics_res: Result<TopicListPage, DiscourseError>,
         preloaded_cfg: Option<PreloadedSiteConfig>,
+        preloaded_tracking: Vec<PreloadedTopicTrackingState>,
         cx: &mut Context<Self>,
     ) {
         let _ = self
@@ -30148,6 +31530,11 @@ impl WorkspaceView {
 
         if let Ok(site) = site_res {
             self.apply_site_info(site);
+        }
+
+        if !topics_blocked && !preloaded_tracking.is_empty() && self.current_user.is_some() {
+            self.topic_tracking_states
+                .merge_from_preloaded(&preloaded_tracking, true);
         }
 
         match topics_res {
@@ -30656,6 +32043,9 @@ impl WorkspaceView {
     fn apply_preloaded_topic_list_page(&mut self, page: TopicListPage) {
         self.message_bus.set_topic_list_tracking_enabled(true);
         self.topics = page.topics;
+        self.topic_tracking_states.absorb_topic_list(&self.topics);
+        self.topic_tracking_states
+            .sync_topics_from_tracking(&mut self.topics);
         self.has_more_topics = page.has_more;
         self.next_topics_page = page.next_page;
         let boot_scope = self.current_topic_list_query_scope();
@@ -31415,17 +32805,24 @@ impl WorkspaceView {
                     client
                         .fetch_preloaded_home_snapshot()
                         .await
-                        .map(|snap| (snap.config, snap.site_info, snap.topic_list))
+                        .map(|snap| {
+                            (
+                                snap.config,
+                                snap.site_info,
+                                snap.topic_list,
+                                snap.topic_tracking_states,
+                            )
+                        })
                 } else {
                     client
                         .fetch_preloaded_site_config()
                         .await
-                        .map(|cfg| (cfg, None, None))
+                        .map(|cfg| (cfg, None, None, Vec::new()))
                 }
             })
             .await;
             match res {
-                Ok(Ok((cfg, site_info, topic_list))) => {
+                Ok(Ok((cfg, site_info, topic_list, topic_tracking))) => {
                     let ack_plan = this
                         .update(cx, |view, cx| {
                             if view.active_site != expected_site
@@ -31440,6 +32837,12 @@ impl WorkspaceView {
                                 && view.ordered_categories.is_empty()
                             {
                                 view.apply_site_info(site);
+                            }
+                            if !topic_tracking.is_empty() && view.current_user.is_some() {
+                                view.topic_tracking_states
+                                    .merge_from_preloaded(&topic_tracking, false);
+                                view.topic_tracking_states
+                                    .sync_topics_from_tracking(&mut view.topics);
                             }
                             if let Some(page) = topic_list
                                 && !page.topics.is_empty()
@@ -31703,6 +33106,8 @@ impl WorkspaceView {
                     }
                 };
                 let fresh_posts_count = fresh.posts_count;
+                let fresh_highest_post = fresh.highest_post_number.max(fresh_posts_count);
+                let fresh_notification_level = fresh.notification_level;
 
                 let mut added_count = 0usize;
                 let mut reconciled_stream = false;
@@ -31738,11 +33143,24 @@ impl WorkspaceView {
                     );
                 }
 
-                if let Some(topic) = view.topics.iter_mut().find(|t| t.id == topic_id)
-                    && fresh_posts_count > topic.posts_count
-                {
-                    topic.posts_count = fresh_posts_count;
-                    topic.reply_count = fresh_posts_count.saturating_sub(1);
+                let mut row_stats_changed = false;
+                if let Some(topic) = view.topics.iter_mut().find(|t| t.id == topic_id) {
+                    let target_pc = fresh_posts_count.max(topic.posts_count);
+                    let target_hp = fresh_highest_post.max(topic.highest_post_number);
+                    if topic.notification_level != Some(fresh_notification_level) {
+                        row_stats_changed |= view.sync_topic_notification_level_change(
+                            expected_identity,
+                            topic_id,
+                            fresh_notification_level,
+                        );
+                    }
+                    row_stats_changed |= view.sync_topic_row_stats(
+                        topic_id,
+                        Some(target_pc),
+                        Some(target_hp),
+                        None,
+                        None,
+                    );
                 }
 
                 if !still_has_pending_gap {
@@ -31768,7 +33186,7 @@ impl WorkspaceView {
                     if added_count > 0 {
                         view.show_notice(format!("已自动同步 {added_count} 条新回复"), cx);
                         cx.notify();
-                    } else if reconciled_stream {
+                    } else if reconciled_stream || row_stats_changed {
                         cx.notify();
                     }
                 }
@@ -31918,6 +33336,9 @@ impl WorkspaceView {
                             view.background_polling_suspended_by_cf = false;
                             view.pending_cf_retry_topics = false;
                             view.topics = page.topics;
+                            view.topic_tracking_states.absorb_topic_list(&view.topics);
+                            view.topic_tracking_states
+                                .sync_topics_from_tracking(&mut view.topics);
                             view.has_more_topics = page.has_more;
                             view.following_before_cursor = page.next_before;
                             view.topic_list_updates.confirm_refresh_success(req_gen);
@@ -31978,6 +33399,9 @@ impl WorkspaceView {
                             view.cf_auto_circuit_until = None;
                         }
                         view.topics = page.topics;
+                        view.topic_tracking_states.absorb_topic_list(&view.topics);
+                        view.topic_tracking_states
+                            .sync_topics_from_tracking(&mut view.topics);
                         view.has_more_topics = page.has_more;
                         view.next_topics_page = page.next_page;
                         view.topic_list_updates.confirm_refresh_success(req_gen);
@@ -32060,6 +33484,9 @@ impl WorkspaceView {
                                     view.topics.push(topic);
                                 }
                             }
+                            view.topic_tracking_states.absorb_topic_list(&view.topics);
+                            view.topic_tracking_states
+                                .sync_topics_from_tracking(&mut view.topics);
                             view.has_more_topics = page_data.has_more;
                             view.following_before_cursor = page_data.next_before;
                             view.recompute_filtered_indices();
@@ -32120,6 +33547,9 @@ impl WorkspaceView {
                                 view.topics.push(topic);
                             }
                         }
+                        view.topic_tracking_states.absorb_topic_list(&view.topics);
+                        view.topic_tracking_states
+                            .sync_topics_from_tracking(&mut view.topics);
                         view.has_more_topics = page_data.has_more;
                         view.next_topics_page = page_data.next_page;
                         view.recompute_filtered_indices();
@@ -32417,7 +33847,7 @@ impl WorkspaceView {
         };
         if let Some(cached) = cached_hit {
             self.touch_topic_detail_cache(topic_id);
-            self.flush_reading_timings();
+            self.flush_reading_timings_with_cx(cx);
             if !self.nav_restoring
                 && history_nav.is_none()
                 && self.active_tab != Some(target_kind.clone())
@@ -32541,14 +33971,9 @@ impl WorkspaceView {
                 topic.unseen = false;
                 topic.new_posts = 0;
             }
-            let post_numbers: Vec<u32> = cached
-                .rendered_posts
-                .iter()
-                .map(|rp| rp.post.post_number)
-                .collect();
             self.detail = Some(cached);
             self.detail_identity = Some(cur_id);
-            self.topic_opened_at = Some((topic_id, Instant::now(), post_numbers));
+            self.start_reading_tracker_for_active_topic(cx);
             self.sync_active_topic_new_posts(topic_id, cx);
             cx.notify();
             return;
@@ -32587,7 +34012,7 @@ impl WorkspaceView {
             && self.detail.as_ref().is_some_and(|d| d.data.id == topic_id);
 
         // 3. 在清空前台与替换标签前提交历史快照并条件保存旧标签缓存（force_refresh 时禁止回写刚删除的旧缓存）
-        self.flush_reading_timings();
+        self.flush_reading_timings_with_cx(cx);
         if !self.nav_restoring
             && history_nav.is_none()
             && prev_active.as_ref() != Some(&target_kind)
@@ -32863,10 +34288,37 @@ impl WorkspaceView {
                     data.created_by_username = merged.created_by_username;
                     data.created_by_name = merged.created_by_name;
                 }
-                if let Some(topic) = self.topics.iter_mut().find(|t| t.id == topic_id)
-                    && let Some(lr) = data.last_read_post_number
-                {
-                    apply_topic_read_progress(std::slice::from_mut(topic), topic_id, lr);
+                if let Some(topic) = self.topics.iter_mut().find(|t| t.id == topic_id) {
+                    let target_hp = data
+                        .highest_post_number
+                        .max(data.posts_count)
+                        .max(topic.highest_post_number);
+                    if topic.highest_post_number < target_hp {
+                        topic.highest_post_number = target_hp;
+                    }
+                    if topic.posts_count < data.posts_count {
+                        topic.posts_count = data.posts_count;
+                        topic.reply_count = data.posts_count.saturating_sub(1);
+                    }
+                    topic.notification_level = Some(data.notification_level.min(3));
+                    if let Some(lr) = data.last_read_post_number {
+                        apply_topic_read_progress(std::slice::from_mut(topic), topic_id, lr);
+                    }
+                }
+                if let Some(lr) = data.last_read_post_number.filter(|&n| n > 0) {
+                    self.topic_tracking_states.record_local_read(
+                        topic_id,
+                        lr,
+                        data.highest_post_number.max(data.posts_count),
+                        Some(data.notification_level),
+                    );
+                } else {
+                    self.topic_tracking_states.record_notification_level(
+                        topic_id,
+                        data.notification_level,
+                        data.highest_post_number.max(data.posts_count),
+                        None,
+                    );
                 }
 
                 let mut in_window_resume_post = None;
@@ -33159,11 +34611,6 @@ impl WorkspaceView {
             topic.new_posts = 0;
         }
 
-        let post_numbers: Vec<u32> = active
-            .rendered_posts
-            .iter()
-            .map(|rp| rp.post.post_number)
-            .collect();
         let tid = active.data.id;
         self.record_topic_visit(
             tid,
@@ -33228,7 +34675,7 @@ impl WorkspaceView {
         self.post_scroll_queued = false;
         self.detail = Some(active);
         self.detail_identity = Some(params.expected_identity);
-        self.topic_opened_at = Some((tid, Instant::now(), post_numbers));
+        self.start_reading_tracker_for_active_topic(cx);
 
         if params.explicit_target.is_none_or(|n| {
             self.detail
@@ -33846,8 +35293,6 @@ impl WorkspaceView {
                             cx.notify();
                             return;
                         }
-                        let new_numbers: Vec<u32> =
-                            posts.iter().map(|p| p.post_number).collect();
                         let origin = view.site_origin();
                         if let Some(active) = view.detail.as_mut()
                             && active.data.id == topic_id
@@ -33866,14 +35311,9 @@ impl WorkspaceView {
                             let snapshot = active.clone();
                             view.cache_topic_detail(&snapshot);
                         }
-                        if let Some((opened_tid, _, ref mut recorded)) = view.topic_opened_at
-                            && opened_tid == topic_id
-                        {
-                            for num in new_numbers {
-                                if !recorded.contains(&num) {
-                                    recorded.push(num);
-                                }
-                            }
+                        if view.reading_tracker.active_topic_id() == Some(topic_id) {
+                            view.reading_tracker.record_activity(Instant::now());
+                            view.sync_reading_tracker_onscreen();
                         }
                     }
                     Err(err) => {
@@ -33887,75 +35327,149 @@ impl WorkspaceView {
         .detach();
     }
 
-    fn dispatch_reading_timings_batches(
-        &self,
-        topic_id: u64,
-        elapsed_ms: u64,
-        unreported_posts: &[u32],
-    ) {
-        if self.account_switch_in_flight
-            || !self.app_settings.auto_report_read_timings
-            || self.current_user.is_none()
-            || !self.client.has_auth_token()
-            || unreported_posts.is_empty()
-            || self.client.is_cf_or_rate_limited()
+    fn is_reading_tracker_focused(&self) -> bool {
+        self.window_active && !self.window_hidden_to_tray
+    }
+
+    pub(crate) fn record_detail_scroll_activity(&mut self) {
+        if self.reading_tracker.active_topic_id().is_none() {
+            return;
+        }
+        self.reading_tracker.record_activity(Instant::now());
+        self.sync_reading_tracker_onscreen();
+    }
+
+    fn sync_reading_tracker_onscreen(&mut self) {
+        let Some(active_tid) = self.reading_tracker.active_topic_id() else {
+            return;
+        };
+        let Some(active) = self.detail.as_ref().filter(|d| d.data.id == active_tid) else {
+            return;
+        };
+        let offset_y = f32::from(self.detail_scroll_handle.offset().y);
+        let max_offset_y = f32::from(self.detail_scroll_handle.max_offset().y).max(0.0);
+        let scrolled_y = (-offset_y).max(0.0);
+        let bounds_h = f32::from(self.detail_scroll_handle.bounds().size.height);
+        let viewport_height = if bounds_h > 1.0 { bounds_h } else { 600.0 };
+        let Ok(snap) = self.rendered_post_layout.try_borrow() else {
+            return;
+        };
+        let visible = infer_visible_post_numbers_from_snapshot(
+            &active.rendered_posts,
+            &snap,
+            active_tid,
+            scrolled_y,
+            viewport_height,
+            max_offset_y,
+        );
+        self.reading_tracker.set_onscreen(visible);
+    }
+
+    fn start_reading_tracker_for_active_topic(&mut self, cx: &mut Context<Self>) {
+        let cur_id = self.current_identity_key();
+        let Some(active) = self.detail.as_ref() else {
+            return;
+        };
+        if self.detail_identity != Some(cur_id) {
+            return;
+        }
+        let tid = active.data.id;
+        let last_read = active.data.last_read_post_number.unwrap_or(0);
+        let mut initial_read_posts = active.reported_read_posts.clone();
+        if last_read > 0 {
+            for rp in &active.rendered_posts {
+                let no = rp.post.post_number;
+                if no > 0 && no <= last_read {
+                    initial_read_posts.insert(no);
+                }
+            }
+        }
+        let now = Instant::now();
+        self.reading_tracker.start(tid, initial_read_posts, now);
+        self.reading_tracker
+            .set_has_focus(self.is_reading_tracker_focused(), now);
+        self.reading_tracker
+            .set_cf_frozen(self.client.is_cf_or_rate_limited(), now);
+        self.sync_reading_tracker_onscreen();
+        self.ensure_reading_tracker_loop(cx);
+    }
+
+    fn ensure_reading_tracker_loop(&mut self, cx: &mut Context<Self>) {
+        if self.reading_tracker.active_topic_id().is_none()
+            && !self.reading_tracker.has_pending_consolidated()
         {
             return;
         }
-        let batches = chunk_reading_timings(unreported_posts, elapsed_ms);
-        if batches.is_empty() {
-            return;
-        }
-        let client = self.client.pinned_write_client_for_current_session();
-        self.tokio_rt.spawn(async move {
-            for (idx, timings) in batches.into_iter().enumerate() {
-                if idx > 0 {
-                    tokio::time::sleep(Duration::from_millis(120)).await;
-                }
-                match client.report_timings(topic_id, elapsed_ms, &timings).await {
-                    Ok(()) => {}
-                    Err(
-                        err @ (DiscourseError::CfChallenge { .. }
-                        | DiscourseError::RateLimited { .. }),
-                    ) => {
-                        debug!("阅读进度上报遇限流或挑战，提前终止剩余分批: {err}");
-                        break;
+        self.reading_tracker_loop_gen = self.reading_tracker_loop_gen.wrapping_add(1).max(1);
+        let expected_gen = self.reading_tracker_loop_gen;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(1))
+                    .await;
+                let mut should_continue = false;
+                let updated = this.update(cx, |view, cx| {
+                    if view.reading_tracker_loop_gen != expected_gen
+                        || view.account_switch_in_flight
+                    {
+                        return;
                     }
-                    Err(err) => {
-                        debug!("静默上报阅读进度未成功（忽略）: {err}");
+                    if view.reading_tracker.active_topic_id().is_none()
+                        && !view.reading_tracker.has_pending_consolidated()
+                    {
+                        return;
                     }
+                    let now = Instant::now();
+                    let focused = view.is_reading_tracker_focused();
+                    view.reading_tracker.set_has_focus(focused, now);
+                    let cf_limited = view.client.is_cf_or_rate_limited();
+                    view.reading_tracker.set_cf_frozen(cf_limited, now);
+                    view.sync_reading_tracker_onscreen();
+                    if let Some(batch) = view.reading_tracker.tick(now) {
+                        view.dispatch_reading_timing_batch(batch, cx);
+                    }
+                    should_continue = view.reading_tracker.active_topic_id().is_some()
+                        || view.reading_tracker.has_pending_consolidated();
+                });
+                if updated.is_err() || !should_continue {
+                    break;
                 }
             }
-        });
+        })
+        .detach();
     }
 
-    fn collect_and_writeback_read_progress(
+    fn commit_confirmed_read_progress(
         &mut self,
         topic_id: u64,
-        fallback_posts: &[u32],
-    ) -> (Vec<u32>, bool) {
-        let mut to_report = Vec::new();
-        let mut max_read = fallback_posts.iter().copied().max().unwrap_or(0);
+        confirmed_posts: &[u32],
+        cx: &mut Context<Self>,
+    ) {
+        if topic_id == 0 || confirmed_posts.is_empty() {
+            return;
+        }
+        let mut max_read = confirmed_posts.iter().copied().max().unwrap_or(0);
         let mut synced_detail_posts_count: Option<u32> = None;
         let mut synced_all_loaded = false;
+        let mut detail_changed = false;
+        let mut tracking_highest = max_read;
+        let mut tracking_level: Option<u8> = None;
 
         let cur_id = self.current_identity_key();
         if let Some(active) = self.detail.as_mut().filter(|d| d.data.id == topic_id)
             && self.detail_identity == Some(cur_id)
         {
-            for rp in &active.rendered_posts {
-                let no = rp.post.post_number;
-                if active.reported_read_posts.insert(no) {
-                    to_report.push(no);
-                }
-                max_read = max_read.max(no);
-            }
-            for &no in fallback_posts {
-                if active.reported_read_posts.insert(no) {
-                    to_report.push(no);
+            for &no in confirmed_posts {
+                if no > 0 && active.reported_read_posts.insert(no) {
+                    detail_changed = true;
                 }
             }
-            if active.is_stream_fully_loaded() {
+            let all_rendered_confirmed = !active.rendered_posts.is_empty()
+                && active
+                    .rendered_posts
+                    .iter()
+                    .all(|rp| active.reported_read_posts.contains(&rp.post.post_number));
+            if active.is_stream_fully_loaded() && all_rendered_confirmed {
                 synced_all_loaded = true;
                 max_read = max_read
                     .max(active.data.highest_post_number)
@@ -33964,11 +35478,14 @@ impl WorkspaceView {
                     synced_detail_posts_count = Some(active.data.posts_count);
                 }
             }
-            if max_read > 0 {
-                let next_lr = active.data.last_read_post_number.unwrap_or(0).max(max_read);
+            let next_lr = active.data.last_read_post_number.unwrap_or(0).max(max_read);
+            if next_lr > 0 && active.data.last_read_post_number != Some(next_lr) {
                 active.data.last_read_post_number = Some(next_lr);
-                max_read = max_read.max(next_lr);
+                detail_changed = true;
             }
+            max_read = max_read.max(next_lr);
+            tracking_highest = active.data.highest_post_number.max(max_read);
+            tracking_level = Some(active.data.notification_level);
             let snapshot = active.clone();
             self.cache_topic_detail(&snapshot);
         } else if let Some(cached) = self
@@ -33976,19 +35493,17 @@ impl WorkspaceView {
             .get_mut(&topic_id)
             .filter(|c| c.owner_identity == Some(cur_id))
         {
-            for rp in &cached.rendered_posts {
-                let no = rp.post.post_number;
-                if cached.reported_read_posts.insert(no) {
-                    to_report.push(no);
-                }
-                max_read = max_read.max(no);
-            }
-            for &no in fallback_posts {
-                if cached.reported_read_posts.insert(no) {
-                    to_report.push(no);
+            for &no in confirmed_posts {
+                if no > 0 && cached.reported_read_posts.insert(no) {
+                    detail_changed = true;
                 }
             }
-            if cached.is_stream_fully_loaded() {
+            let all_rendered_confirmed = !cached.rendered_posts.is_empty()
+                && cached
+                    .rendered_posts
+                    .iter()
+                    .all(|rp| cached.reported_read_posts.contains(&rp.post.post_number));
+            if cached.is_stream_fully_loaded() && all_rendered_confirmed {
                 synced_all_loaded = true;
                 max_read = max_read
                     .max(cached.data.highest_post_number)
@@ -33997,11 +35512,14 @@ impl WorkspaceView {
                     synced_detail_posts_count = Some(cached.data.posts_count);
                 }
             }
-            if max_read > 0 {
-                let next_lr = cached.data.last_read_post_number.unwrap_or(0).max(max_read);
+            let next_lr = cached.data.last_read_post_number.unwrap_or(0).max(max_read);
+            if next_lr > 0 && cached.data.last_read_post_number != Some(next_lr) {
                 cached.data.last_read_post_number = Some(next_lr);
-                max_read = max_read.max(next_lr);
+                detail_changed = true;
             }
+            max_read = max_read.max(next_lr);
+            tracking_highest = cached.data.highest_post_number.max(max_read);
+            tracking_level = Some(cached.data.notification_level);
         }
 
         let mut list_meta_changed = false;
@@ -34021,8 +35539,219 @@ impl WorkspaceView {
             }
         }
 
-        let changed = apply_topic_read_progress(&mut self.topics, topic_id, max_read);
-        (to_report, changed || list_meta_changed)
+        let list_changed = apply_topic_read_progress(&mut self.topics, topic_id, max_read);
+        if max_read > 0 {
+            self.topic_tracking_states.record_local_read(
+                topic_id,
+                max_read,
+                tracking_highest.max(max_read),
+                tracking_level,
+            );
+        }
+        if detail_changed || list_changed || list_meta_changed {
+            cx.notify();
+        }
+    }
+
+    fn dispatch_reading_timing_batch(
+        &mut self,
+        batch: ReadingTimingDispatchBatch,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Instant::now();
+        if self.account_switch_in_flight {
+            self.reading_tracker
+                .on_dispatch_failed(batch.dispatch_seq, batch, false, false, now);
+            return;
+        }
+        if !self.app_settings.auto_report_read_timings
+            || self.current_user.is_none()
+            || !self.client.has_auth_token()
+        {
+            let tid = batch.topic_id;
+            let posts = batch.post_numbers.clone();
+            self.reading_tracker
+                .on_dispatch_succeeded(batch.dispatch_seq, tid, &posts);
+            self.commit_confirmed_read_progress(tid, &posts, cx);
+            return;
+        }
+        if self.client.is_cf_or_rate_limited() {
+            self.reading_tracker
+                .on_dispatch_failed(batch.dispatch_seq, batch, true, false, now);
+            return;
+        }
+        let chunks =
+            split_reading_timing_batch_for_request(batch.topic_time_ms, &batch.timings);
+        if chunks.is_empty() {
+            let tid = batch.topic_id;
+            self.reading_tracker
+                .on_dispatch_succeeded(batch.dispatch_seq, tid, &[]);
+            return;
+        }
+
+        let (scope, client) = self.snapshot_ui_write_scope();
+        let tokio_rt = self.tokio_rt.clone();
+        let topic_id = batch.topic_id;
+        let dispatch_seq = batch.dispatch_seq;
+        let retry_attempts = batch.retry_attempts;
+
+        cx.spawn(async move |this, cx| {
+            let outcome = spawn_tokio(&tokio_rt, async move {
+                let mut confirmed_posts: Vec<u32> = Vec::new();
+                let mut remaining_chunks: Vec<(u64, Vec<(u32, u64)>)> = Vec::new();
+                let mut failure_info: Option<(bool, bool, String)> = None;
+
+                for (idx, (chunk_time_ms, chunk_timings)) in chunks.into_iter().enumerate() {
+                    if let Some((is_cf, retryable, _)) = &failure_info {
+                        if !*is_cf && *retryable {
+                            remaining_chunks.push((chunk_time_ms, chunk_timings));
+                        }
+                        continue;
+                    }
+                    if idx > 0 {
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    }
+                    match client
+                        .report_timings(topic_id, chunk_time_ms, &chunk_timings)
+                        .await
+                    {
+                        Ok(()) => {
+                            confirmed_posts.extend(chunk_timings.iter().map(|&(no, _)| no));
+                        }
+                        Err(err) => {
+                            let is_cf = matches!(err, DiscourseError::CfChallenge { .. });
+                            let retryable = match &err {
+                                DiscourseError::CfChallenge { .. } => false,
+                                DiscourseError::RateLimited { .. }
+                                | DiscourseError::Transport { .. } => true,
+                                DiscourseError::HttpStatus { status, .. }
+                                    if *status >= 500 || *status == 408 =>
+                                {
+                                    true
+                                }
+                                _ => false,
+                            };
+                            let err_msg = err.to_string();
+                            if !is_cf && retryable {
+                                remaining_chunks.push((chunk_time_ms, chunk_timings));
+                            }
+                            failure_info = Some((is_cf, retryable, err_msg));
+                        }
+                    }
+                }
+                (confirmed_posts, remaining_chunks, failure_info)
+            })
+            .await;
+
+            let (confirmed_posts, remaining_chunks, failure_info) = match outcome {
+                Ok(res) => res,
+                Err(err) => (
+                    Vec::new(),
+                    Vec::new(),
+                    Some((false, false, format!("阅读计时任务执行异常: {err}"))),
+                ),
+            };
+
+            let _ = this.update(cx, |view, cx| {
+                if !view.ui_write_identity_matches(scope) {
+                    return;
+                }
+                let cb_now = Instant::now();
+                if !confirmed_posts.is_empty() {
+                    view.reading_tracker
+                        .mark_posts_reported_external(topic_id, &confirmed_posts);
+                    view.commit_confirmed_read_progress(topic_id, &confirmed_posts, cx);
+                }
+                match failure_info {
+                    None => {
+                        view.reading_tracker.on_dispatch_succeeded(
+                            dispatch_seq,
+                            topic_id,
+                            &confirmed_posts,
+                        );
+                    }
+                    Some((is_cf, retryable, err_msg)) => {
+                        if is_cf {
+                            debug!("阅读进度上报遇 Cloudflare 挑战（冻结计时队列）: {err_msg}");
+                        } else {
+                            debug!("阅读进度上报未完成（retryable={retryable}）: {err_msg}");
+                        }
+                        let mut rem_timings: BTreeMap<u32, u64> = BTreeMap::new();
+                        let mut rem_topic_ms = 0u64;
+                        for (ct, entries) in remaining_chunks {
+                            rem_topic_ms = rem_topic_ms.saturating_add(ct);
+                            for (no, ms) in entries {
+                                let e = rem_timings.entry(no).or_insert(0);
+                                *e = e.saturating_add(ms);
+                            }
+                        }
+                        let rem_posts: Vec<u32> = rem_timings.keys().copied().collect();
+                        let rem_highest = rem_posts.iter().copied().max().unwrap_or(0);
+                        let retry_batch = ReadingTimingDispatchBatch {
+                            dispatch_seq,
+                            topic_id,
+                            topic_time_ms: rem_topic_ms.clamp(1000, READING_MAX_BATCH_TOPIC_TIME_MS),
+                            timings: rem_timings,
+                            post_numbers: rem_posts,
+                            highest_seen: rem_highest,
+                            retry_attempts,
+                        };
+                        view.reading_tracker.on_dispatch_failed(
+                            dispatch_seq,
+                            retry_batch,
+                            is_cf,
+                            retryable,
+                            cb_now,
+                        );
+                        if !is_cf && retryable {
+                            view.ensure_reading_tracker_loop(cx);
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn dispatch_reading_timing_batch_detached(&self, batch: ReadingTimingDispatchBatch) {
+        if self.account_switch_in_flight
+            || !self.app_settings.auto_report_read_timings
+            || self.current_user.is_none()
+            || !self.client.has_auth_token()
+            || self.client.is_cf_or_rate_limited()
+        {
+            return;
+        }
+        let chunks =
+            split_reading_timing_batch_for_request(batch.topic_time_ms, &batch.timings);
+        if chunks.is_empty() {
+            return;
+        }
+        let client = self.client.pinned_write_client_for_current_session();
+        let topic_id = batch.topic_id;
+        self.tokio_rt.spawn(async move {
+            for (idx, (chunk_time_ms, chunk_timings)) in chunks.into_iter().enumerate() {
+                if idx > 0 {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+                match client
+                    .report_timings(topic_id, chunk_time_ms, &chunk_timings)
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(
+                        err @ (DiscourseError::CfChallenge { .. }
+                        | DiscourseError::RateLimited { .. }),
+                    ) => {
+                        debug!("离场阅读进度上报遇限流或挑战，提前终止剩余分批: {err}");
+                        break;
+                    }
+                    Err(err) => {
+                        debug!("静默上报离场阅读进度未成功（忽略）: {err}");
+                    }
+                }
+            }
+        });
     }
 
     pub(crate) fn has_unsynced_loaded_read_progress(&self) -> bool {
@@ -34042,7 +35771,9 @@ impl WorkspaceView {
             return false;
         }
         let tid = active.data.id;
-        if self.pending_bottom_sync_topic == Some(tid) {
+        if self.pending_bottom_sync_topic == Some(tid)
+            || self.reading_tracker.has_inflight_or_consolidated_for_topic(tid)
+        {
             return false;
         }
         if let Some((last_tid, last_at)) = self.last_bottom_sync_at
@@ -34074,18 +35805,39 @@ impl WorkspaceView {
         if self.detail_identity != Some(cur_id) {
             return;
         }
-        let Some(active) = self.detail.as_ref() else {
+        let Some((tid, later_remaining, loaded_posts, unreported_posts)) =
+            self.detail.as_ref().map(|active| {
+                let mut loaded = Vec::with_capacity(active.rendered_posts.len());
+                let mut unreported = Vec::new();
+                for rp in &active.rendered_posts {
+                    let no = rp.post.post_number;
+                    if no > 0 {
+                        loaded.push(no);
+                        if !active.reported_read_posts.contains(&no) {
+                            unreported.push(no);
+                        }
+                    }
+                }
+                (
+                    active.data.id,
+                    active.later_remaining_count(),
+                    loaded,
+                    unreported,
+                )
+            })
+        else {
             return;
         };
-        let tid = active.data.id;
-        let later_remaining = active.later_remaining_count();
-        let Some((opened_tid, opened_at, _)) = &self.topic_opened_at else {
-            return;
-        };
-        if *opened_tid != tid {
+        if self.reading_tracker.has_inflight_or_consolidated_for_topic(tid) {
             return;
         }
-        let expected_opened_at = *opened_at;
+        let Some((opened_tid, opened_at)) = self.reading_tracker.topic_opened_at() else {
+            return;
+        };
+        if opened_tid != tid {
+            return;
+        }
+        let expected_opened_at = opened_at;
         let elapsed = expected_opened_at.elapsed();
         match evaluate_bottom_sync_step(
             tid,
@@ -34104,9 +35856,9 @@ impl WorkspaceView {
                         .await;
                     let _ = this.update(cx, |view, cx| {
                         let same_session = view.ui_write_detail_matches(scope, tid)
-                            && view.topic_opened_at.as_ref().is_some_and(
-                                |(open_tid, open_at, _)| {
-                                    *open_tid == tid && *open_at == expected_opened_at
+                            && view.reading_tracker.topic_opened_at().is_some_and(
+                                |(open_tid, open_at)| {
+                                    open_tid == tid && open_at == expected_opened_at
                                 },
                             );
                         if !same_session {
@@ -34124,35 +35876,43 @@ impl WorkspaceView {
                 })
                 .detach();
             }
-            BottomSyncDecision::ExecuteSync { elapsed_ms } => {
+            BottomSyncDecision::ExecuteSync { .. } => {
                 if self.pending_bottom_sync_topic == Some(tid) {
                     self.pending_bottom_sync_topic = None;
                 }
                 self.last_bottom_sync_at = Some((tid, Instant::now()));
-                let (unreported, changed) = self.collect_and_writeback_read_progress(tid, &[]);
-                self.dispatch_reading_timings_batches(tid, elapsed_ms, &unreported);
-                if changed || !unreported.is_empty() {
-                    cx.notify();
+                let now = Instant::now();
+                self.reading_tracker.record_activity(now);
+                self.sync_reading_tracker_onscreen();
+                if let Some(batch) = self.reading_tracker.flush_now(tid, &unreported_posts, now) {
+                    self.dispatch_reading_timing_batch(batch, cx);
+                } else if unreported_posts.is_empty() && !loaded_posts.is_empty() {
+                    self.commit_confirmed_read_progress(tid, &loaded_posts, cx);
                 }
             }
         }
     }
 
-    fn flush_reading_timings(&mut self) {
-        let Some((topic_id, opened_at, post_numbers)) = self.topic_opened_at.take() else {
+    fn flush_reading_timings_with_cx(&mut self, cx: &mut Context<Self>) {
+        self.sync_reading_tracker_onscreen();
+        let Some(batch) = self.reading_tracker.stop_and_drain(Instant::now()) else {
             return;
         };
         if self.account_switch_in_flight {
             return;
         }
-        let elapsed = opened_at.elapsed();
-        if post_numbers.is_empty() || elapsed < Duration::from_secs(2) {
+        self.dispatch_reading_timing_batch(batch, cx);
+    }
+
+    fn flush_reading_timings(&mut self) {
+        self.sync_reading_tracker_onscreen();
+        let Some(batch) = self.reading_tracker.stop_and_drain(Instant::now()) else {
+            return;
+        };
+        if self.account_switch_in_flight {
             return;
         }
-        let (unreported, _changed) =
-            self.collect_and_writeback_read_progress(topic_id, &post_numbers);
-        let elapsed_ms = (elapsed.as_millis() as u64).clamp(1000, 300_000);
-        self.dispatch_reading_timings_batches(topic_id, elapsed_ms, &unreported);
+        self.dispatch_reading_timing_batch_detached(batch);
     }
 
     /// 发起系统默认浏览器 OAuth（User API Key + OTP）一键授权登录。
@@ -35262,10 +37022,16 @@ impl WorkspaceView {
         let should_refresh_list =
             !is_cf_mode && (user_changed || had_cf_block || retry_topics || list_was_empty);
 
-        let (preloaded_cfg, preloaded_site, preloaded_topics) = match preloaded_snapshot {
-            Some(snap) => (Some(snap.config), snap.site_info, snap.topic_list),
-            None => (None, None, None),
-        };
+        let (preloaded_cfg, preloaded_site, preloaded_topics, preloaded_tracking) =
+            match preloaded_snapshot {
+                Some(snap) => (
+                    Some(snap.config),
+                    snap.site_info,
+                    snap.topic_list,
+                    snap.topic_tracking_states,
+                ),
+                None => (None, None, None, Vec::new()),
+            };
 
         if let Some(ref user) = verified_user {
             info!("WebView2 会话生效，当前用户: @{}", user.username);
@@ -35421,6 +37187,12 @@ impl WorkspaceView {
         {
             self.apply_site_info(site_info);
             recovered_from_snapshot = true;
+        }
+        if !preloaded_tracking.is_empty() && self.current_user.is_some() {
+            self.topic_tracking_states
+                .merge_from_preloaded(&preloaded_tracking, false);
+            self.topic_tracking_states
+                .sync_topics_from_tracking(&mut self.topics);
         }
 
         if should_refresh_list {
@@ -36562,6 +38334,8 @@ mod tests {
             unread_posts: 1,
             new_posts: 0,
             last_read_post_number: None,
+            highest_post_number: 3,
+            notification_level: None,
             jump_post_number: None,
             has_accepted_answer: false,
             tags: tags.iter().map(|s| (*s).to_string()).collect(),
@@ -37267,6 +39041,392 @@ mod tests {
         assert_eq!(list[0].last_read_post_number, Some(45));
         assert_eq!(list[0].unread_posts, 0);
         assert!(crate::views::topic_list::is_topic_fully_read(&list[0]));
+    }
+
+    #[test]
+    fn topic_tracking_state_map_syncs_preloaded_message_bus_and_level_downgrade() {
+        use linuxdo_discourse::PreloadedTopicTrackingState;
+
+        let mut map = super::TopicTrackingStateMap::default();
+        map.merge_from_preloaded(
+            &[
+                PreloadedTopicTrackingState {
+                    topic_id: 10,
+                    last_read_post_number: Some(5),
+                    highest_post_number: 5,
+                    category_id: Some(4),
+                    notification_level: 2,
+                    created_in_new_period: false,
+                },
+                PreloadedTopicTrackingState {
+                    topic_id: 20,
+                    last_read_post_number: None,
+                    highest_post_number: 3,
+                    category_id: Some(4),
+                    notification_level: 1,
+                    created_in_new_period: true,
+                },
+                PreloadedTopicTrackingState {
+                    topic_id: 30,
+                    last_read_post_number: Some(2),
+                    highest_post_number: 4,
+                    category_id: Some(4),
+                    notification_level: 0,
+                    created_in_new_period: false,
+                },
+            ],
+            true,
+        );
+
+        let mut t10 = sample_topic(10, "追踪贴", "alice", &[]);
+        t10.posts_count = 5;
+        t10.highest_post_number = 5;
+        t10.last_read_post_number = Some(5);
+
+        let mut t20 = sample_topic(20, "未看新帖", "bob", &[]);
+        t20.posts_count = 3;
+        t20.highest_post_number = 3;
+        t20.unseen = true;
+
+        let mut t30 = sample_topic(30, "静音帖", "carol", &[]);
+        t30.posts_count = 4;
+        t30.highest_post_number = 4;
+        t30.last_read_post_number = Some(2);
+        t30.unread_posts = 2;
+
+        let mut list = vec![t10, t20, t30];
+        assert!(map.sync_topics_from_tracking(&mut list));
+        assert_eq!(list[0].notification_level, Some(2));
+        assert_eq!(list[0].unread_posts, 0);
+        assert!(list[1].unseen);
+        assert_eq!(list[2].notification_level, Some(0));
+        assert_eq!(list[2].unread_posts, 0);
+
+        // 1. 收到 /unread/99 推送 3 条新回复 -> highest 升至 8，追踪未读变为 3
+        let touched = map.apply_message_bus_event(
+            "/unread/99",
+            &serde_json::json!({
+                "topic_id": 10,
+                "message_type": "unread",
+                "payload": { "highest_post_number": 8, "notification_level": 2 }
+            }),
+        );
+        assert_eq!(touched, vec![10]);
+        assert!(map.sync_topics_from_tracking(&mut list));
+        assert_eq!(list[0].highest_post_number, 8);
+        assert_eq!(list[0].posts_count, 8);
+        assert_eq!(list[0].unread_posts, 3);
+
+        // 2. 先 absorb 后 sync：服务端列表将级别从 2 降为 1，同时保留追踪表里更高的 highest(8) 与 lr(5)
+        let mut refreshed = sample_topic(10, "追踪贴", "alice", &[]);
+        refreshed.posts_count = 6;
+        refreshed.highest_post_number = 6;
+        refreshed.last_read_post_number = Some(4);
+        refreshed.notification_level = Some(1);
+        refreshed.unread_posts = 0;
+        let mut refreshed_list = vec![refreshed];
+        map.absorb_topic_list(&refreshed_list);
+        assert!(map.sync_topics_from_tracking(&mut refreshed_list));
+        assert_eq!(refreshed_list[0].notification_level, Some(1));
+        assert_eq!(refreshed_list[0].highest_post_number, 8);
+        assert_eq!(refreshed_list[0].last_read_post_number, Some(5));
+        assert_eq!(refreshed_list[0].unread_posts, 0);
+        assert_eq!(
+            crate::views::topic_list::resolve_topic_unread_badge(&refreshed_list[0]),
+            Some(crate::views::topic_list::TopicUnreadBadge::RegularNewCount(3))
+        );
+
+        // 3. 覆盖 read / muted / unmuted / dismiss_new_posts / latest / delete / recover
+        let read_touched = map.apply_message_bus_event(
+            "/unread",
+            &serde_json::json!({
+                "topic_id": 10,
+                "message_type": "read",
+                "payload": { "highest_post_number": 8, "last_read_post_number": 8 }
+            }),
+        );
+        assert_eq!(read_touched, vec![10]);
+        map.sync_topics_from_tracking(&mut refreshed_list);
+        assert_eq!(refreshed_list[0].last_read_post_number, Some(8));
+        assert!(crate::views::topic_list::is_topic_fully_read(&refreshed_list[0]));
+
+        assert_eq!(
+            map.apply_message_bus_event(
+                "/unread",
+                &serde_json::json!({ "topic_id": 30, "message_type": "unmuted" })
+            ),
+            vec![30]
+        );
+        assert_eq!(
+            map.states.get(&30).and_then(|s| s.notification_level),
+            Some(1)
+        );
+        assert_eq!(
+            map.apply_message_bus_event(
+                "/unread",
+                &serde_json::json!({ "topic_id": 30, "message_type": "muted" })
+            ),
+            vec![30]
+        );
+        assert_eq!(
+            map.states.get(&30).and_then(|s| s.notification_level),
+            Some(0)
+        );
+
+        assert_eq!(
+            map.apply_message_bus_event(
+                "/latest",
+                &serde_json::json!({
+                    "topic_id": 20,
+                    "message_type": "latest",
+                    "payload": { "highest_post_number": 6 }
+                })
+            ),
+            vec![20]
+        );
+        assert_eq!(
+            map.apply_message_bus_event(
+                "/new",
+                &serde_json::json!({
+                    "message_type": "dismiss_new",
+                    "payload": { "topic_ids": [20] }
+                })
+            ),
+            vec![20]
+        );
+        assert!(map.states.get(&20).is_some_and(|s| s.is_seen));
+
+        assert_eq!(
+            map.apply_message_bus_event("/delete", &serde_json::json!({ "topic_id": 20 })),
+            vec![20]
+        );
+        assert!(map.states.get(&20).is_some_and(|s| s.deleted));
+        assert_eq!(
+            map.apply_message_bus_event("/recover", &serde_json::json!({ "topic_id": 20 })),
+            vec![20]
+        );
+        assert!(map.states.get(&20).is_some_and(|s| !s.deleted));
+    }
+
+    #[test]
+    fn reading_screen_tracker_covers_rush_periodic_pause_backoff_cf_and_split() {
+        use std::collections::{BTreeMap, HashSet};
+        use std::time::{Duration, Instant};
+
+        use linuxdo_discourse::TopicPost;
+
+        let make_rendered = |id: u64, post_number: u32| {
+            super::build_rendered_post(
+                TopicPost {
+                    id,
+                    post_number,
+                    post_type: 1,
+                    user_id: None,
+                    username: "u".into(),
+                    name: None,
+                    avatar_url: None,
+                    cooked: "<p>body</p>".into(),
+                    created_at: "2026-01-01T00:00:00Z".into(),
+                    updated_at: "2026-01-01T00:00:00Z".into(),
+                    like_count: 0,
+                    liked: false,
+                    bookmarked: false,
+                    bookmark_id: None,
+                    reactions: vec![],
+                    current_user_reaction: None,
+                    can_edit: false,
+                    version: 1,
+                    raw: None,
+                    reply_count: 0,
+                    reply_to_post_number: None,
+                    reply_to_user: None,
+                    moderator: false,
+                    admin: false,
+                    accepted_answer: false,
+                    read: true,
+                    ios_device_name: None,
+                    boosts: vec![],
+                    boosts_loaded: false,
+                    can_boost: false,
+                    can_boost_loaded: false,
+                    deleted_at: None,
+                    hidden: false,
+                    polls: vec![],
+                    polls_votes: std::collections::HashMap::new(),
+                },
+                super::SITE_ORIGIN,
+            )
+        };
+
+        // 1. 可见楼层范围推断与大于 20 楼的分摊拆分
+        let rendered = vec![
+            make_rendered(1, 1),
+            make_rendered(2, 2),
+            make_rendered(3, 5),
+            make_rendered(4, 6),
+        ];
+        let mut snap = super::RenderedPostLayoutSnapshot::default();
+        snap.record_raw_posts(42, vec![(1, 108.0), (2, 520.0), (5, 1600.0), (6, 2100.0)]);
+        snap.finalize_frame(42, 100.0);
+        assert_eq!(
+            super::infer_visible_post_numbers_from_snapshot(&rendered, &snap, 42, 0.0, 600.0, 1900.0),
+            vec![1, 2]
+        );
+        assert_eq!(
+            super::infer_visible_post_numbers_from_snapshot(
+                &rendered, &snap, 42, 1480.0, 600.0, 1900.0
+            ),
+            vec![2, 5, 6]
+        );
+        assert_eq!(
+            super::infer_visible_post_numbers_from_snapshot(
+                &rendered, &snap, 42, 1500.0, 600.0, 1900.0
+            ),
+            vec![5, 6]
+        );
+
+        let mut huge_timings = BTreeMap::new();
+        for no in 1..=45u32 {
+            huge_timings.insert(no, 2_000);
+        }
+        let split = super::split_reading_timing_batch_for_request(90_000, &huge_timings);
+        assert_eq!(split.len(), 3);
+        assert_eq!(split[0].0, 40_000);
+        assert_eq!(split[1].0, 40_000);
+        assert_eq!(split[2].0, 10_000);
+        assert_eq!(split[0].1.len(), 20);
+        assert_eq!(split[1].1.len(), 20);
+        assert_eq!(split[2].1.len(), 5);
+
+        // 2. Rush 2s 首报 + 5s 连续滚动防抖 + 60s 持续阅读续报
+        let mut tracker = super::ReadingScreenTracker::default();
+        let t0 = Instant::now();
+        tracker.start(100, HashSet::from([1]), t0);
+        tracker.set_onscreen(vec![1, 2, 3]);
+        assert!(tracker.tick(t0 + Duration::from_secs(1)).is_none());
+
+        let rush1 = tracker
+            .tick(t0 + Duration::from_secs(2))
+            .expect("满 2 秒应触发首次 rush");
+        assert_eq!(rush1.topic_id, 100);
+        assert_eq!(rush1.post_numbers, vec![1, 2, 3]);
+        tracker.on_dispatch_succeeded(rush1.dispatch_seq, 100, &rush1.post_numbers);
+
+        // 新露出的 4 楼：未满 5 秒防抖间隔不立即高频发送，满 5 秒后触发
+        tracker.set_onscreen(vec![4]);
+        assert!(tracker.tick(t0 + Duration::from_secs(4)).is_none());
+        assert!(tracker.tick(t0 + Duration::from_secs(6)).is_none());
+        let rush2 = tracker
+            .tick(t0 + Duration::from_secs(7))
+            .expect("间隔满 5 秒后应补发新增未读楼层");
+        assert_eq!(rush2.post_numbers, vec![4]);
+        tracker.on_dispatch_succeeded(rush2.dispatch_seq, 100, &rush2.post_numbers);
+
+        // 停留在 #4 持续阅读 60 秒触发周期续报（不再有新楼也续报累加 total_msecs_viewed）
+        let mut cursor = t0 + Duration::from_secs(7);
+        let mut periodic_batch = None;
+        for step in 1..=12 {
+            cursor += Duration::from_secs(5);
+            if step % 4 == 0 {
+                tracker.record_activity(cursor);
+            }
+            if let Some(b) = tracker.tick(cursor) {
+                periodic_batch = Some(b);
+                break;
+            }
+        }
+        let periodic = periodic_batch.expect("持续阅读满 60 秒必须触发周期续报");
+        assert_eq!(periodic.topic_id, 100);
+        assert!(periodic.topic_time_ms >= 60_000);
+        assert_eq!(periodic.post_numbers, vec![4]);
+        tracker.on_dispatch_succeeded(periodic.dispatch_seq, 100, &periodic.post_numbers);
+
+        // 3. 失焦与超过 3 分钟无滚动停止累加
+        tracker.set_has_focus(false, cursor);
+        cursor += Duration::from_secs(15);
+        assert!(tracker.tick(cursor).is_none());
+        tracker.set_has_focus(true, cursor);
+        tracker.record_activity(cursor);
+        let idle_at = cursor + Duration::from_secs(181);
+        assert!(tracker.tick(idle_at).is_none());
+        tracker.record_activity(idle_at);
+        let resumed = tracker.tick(idle_at + Duration::from_secs(4));
+        assert!(resumed.is_none());
+
+        // 4. 单楼累计满 6 分钟封顶后不再上报该楼
+        let mut cap_tracker = super::ReadingScreenTracker::default();
+        let cap_t0 = Instant::now();
+        cap_tracker.start(200, HashSet::new(), cap_t0);
+        cap_tracker.set_onscreen(vec![1]);
+        let mut cap_cur = cap_t0;
+        for step in 1..=75 {
+            cap_cur += Duration::from_secs(5);
+            if step % 6 == 0 {
+                cap_tracker.record_activity(cap_cur);
+            }
+            if let Some(b) = cap_tracker.tick(cap_cur) {
+                cap_tracker.on_dispatch_succeeded(b.dispatch_seq, 200, &b.post_numbers);
+            }
+        }
+        cap_cur += Duration::from_secs(5);
+        cap_tracker.record_activity(cap_cur);
+        let after_cap = cap_tracker.stop_and_drain(cap_cur + Duration::from_secs(5));
+        assert!(after_cap.is_none(), "单楼累计满 6 分钟后不应继续收集计时");
+
+        // 5. 失败退避 5/10/20/40 秒且退避期离场不强发；CF 挑战冻结并清空队列
+        let mut retry_tracker = super::ReadingScreenTracker::default();
+        let rt0 = Instant::now();
+        retry_tracker.start(300, HashSet::new(), rt0);
+        retry_tracker.set_onscreen(vec![1]);
+        let first = retry_tracker
+            .tick(rt0 + Duration::from_secs(2))
+            .expect("首批触发");
+        retry_tracker.set_onscreen(vec![]);
+        let seq1 = first.dispatch_seq;
+        retry_tracker.on_dispatch_failed(seq1, first, false, true, rt0 + Duration::from_secs(2));
+        // 退避 5s 期间不重发也不因 stop_and_drain 强发
+        assert!(retry_tracker.tick(rt0 + Duration::from_secs(6)).is_none());
+        let retry1 = retry_tracker
+            .tick(rt0 + Duration::from_secs(7))
+            .expect("第 1 次 5s 退避到期应重发");
+        assert_eq!(retry1.retry_attempts, 1);
+
+        // 纯验证失败重试队列按 5/10/20/40 秒退避并在第 4 次失败后彻底放弃
+        let mut last_seq = retry1.dispatch_seq;
+        let mut retry_batch = retry1;
+        let mut check_at = rt0 + Duration::from_secs(7);
+        for wait in [10u64, 20, 40] {
+            retry_tracker.on_dispatch_failed(last_seq, retry_batch, false, true, check_at);
+            assert!(
+                retry_tracker
+                    .tick(check_at + Duration::from_secs(wait - 1))
+                    .is_none()
+            );
+            check_at += Duration::from_secs(wait);
+            let next_b = retry_tracker.tick(check_at).expect("退避到期应继续重发");
+            last_seq = next_b.dispatch_seq;
+            retry_batch = next_b;
+        }
+        retry_tracker.on_dispatch_failed(last_seq, retry_batch, false, true, check_at);
+        assert!(!retry_tracker.has_pending_consolidated());
+        assert!(retry_tracker.stop_and_drain(check_at + Duration::from_secs(120)).is_none());
+
+        // 退避期内离场调用 stop_and_drain 不强发并保留在队列；随后 CF 挑战立即清空
+        let mut cf_tracker = super::ReadingScreenTracker::default();
+        let ct0 = Instant::now();
+        cf_tracker.start(400, HashSet::new(), ct0);
+        cf_tracker.set_onscreen(vec![1]);
+        let cf_b1 = cf_tracker.tick(ct0 + Duration::from_secs(2)).unwrap();
+        let cf_seq = cf_b1.dispatch_seq;
+        cf_tracker.on_dispatch_failed(cf_seq, cf_b1, false, true, ct0 + Duration::from_secs(2));
+        assert!(
+            cf_tracker
+                .stop_and_drain(ct0 + Duration::from_secs(3))
+                .is_none()
+        );
+        assert!(cf_tracker.has_pending_consolidated());
+        cf_tracker.set_cf_frozen(true, ct0 + Duration::from_secs(3));
+        assert!(!cf_tracker.has_pending_consolidated());
     }
 
     #[test]
@@ -41692,6 +43852,8 @@ mod tests {
             unread_posts: 0,
             new_posts: 1,
             last_read_post_number: None,
+            highest_post_number: 1,
+            notification_level: None,
             has_accepted_answer: false,
             tags: tags.iter().map(|s| (*s).to_string()).collect(),
             jump_post_number: None,

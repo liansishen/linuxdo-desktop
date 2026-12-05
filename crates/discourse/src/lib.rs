@@ -18,7 +18,7 @@ pub use api_models::{
     GroupItem, HashtagCandidate, MESSAGE_BUS_CURSOR_ESTABLISHED_CHANNEL, MentionGroupCandidate,
     MentionUserCandidate, MessageBusCursorEstablishedPayload, MessageBusEvent, MyChatChannels, NotificationAlertPayload, NotificationItem, NotificationListData, PostBoost,
     PostPoll, PostPollOption, PostReaction, PostRevisionDetail, PreloadedHomeSnapshot,
-    PreloadedLoginState, PreloadedSiteConfig, ReactionToggleResult, ReadonlyPostSnapshot,
+    PreloadedLoginState, PreloadedSiteConfig, PreloadedTopicTrackingState, ReactionToggleResult, ReadonlyPostSnapshot,
     ReadonlyTopicStreamSnapshot,
     ReplyToUser, SearchPostHit, SearchUserHit, SiteCategory, SiteInfo, SitePostLimits, TopPeriod,
     TopicDetailData, TopicFeedFilter, TopicListItem, TopicListPage, TopicParticipant, TopicPost,

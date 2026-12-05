@@ -30,12 +30,60 @@ use crate::{
     },
 };
 
+/// 帖子列表卡片右上角未读提示形态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TopicUnreadBadge {
+    /// 追踪/关注话题或显式未读计数（强调色胶囊 `N`）。
+    TrackedCount(u32),
+    /// 普通已读话题产生的新增楼层计数（次级浅灰胶囊 `+N`）。
+    RegularNewCount(u32),
+    /// 尚未读过的全新话题（强调色小圆点）。
+    UnseenDot,
+}
+
+/// 取话题在列表口径下的有效最高楼层号（兼容缺失 `highest_post_number` 的旧数据或回退构造）。
+#[inline]
+pub(crate) fn topic_effective_highest_post_number(topic: &TopicListItem) -> u32 {
+    topic.highest_post_number.max(topic.posts_count)
+}
+
+/// 统一计算列表卡片右上角未读提示（静音帖返回 `None`，追踪未读显示 `N`，普通已读新增显示 `+N`，未看新帖显示蓝点）。
+pub(crate) fn resolve_topic_unread_badge(topic: &TopicListItem) -> Option<TopicUnreadBadge> {
+    if topic.notification_level == Some(0) {
+        return None;
+    }
+    let tracked_unread = topic.unread_posts.max(topic.new_posts);
+    if tracked_unread > 0 {
+        return Some(TopicUnreadBadge::TrackedCount(tracked_unread));
+    }
+    if !topic.unseen
+        && let Some(last_read) = topic.last_read_post_number.filter(|&n| n > 0)
+    {
+        let delta = topic_effective_highest_post_number(topic).saturating_sub(last_read);
+        if delta > 0 {
+            if topic.notification_level.is_some_and(|lvl| lvl >= 2) {
+                return Some(TopicUnreadBadge::TrackedCount(delta));
+            }
+            return Some(TopicUnreadBadge::RegularNewCount(delta));
+        }
+    }
+    if topic.unseen {
+        Some(TopicUnreadBadge::UnseenDot)
+    } else {
+        None
+    }
+}
+
 /// 判定帖子列表卡片是否应展示为“全楼层已读”次要灰色样式。
 pub(crate) fn is_topic_fully_read(topic: &TopicListItem) -> bool {
+    if topic.notification_level == Some(0) && topic.last_read_post_number.is_some() {
+        return true;
+    }
     !topic.unseen
         && topic.unread_posts == 0
         && topic.new_posts == 0
-        && topic.last_read_post_number.unwrap_or(0) >= topic.posts_count.max(1)
+        && topic.last_read_post_number.unwrap_or(0)
+            >= topic_effective_highest_post_number(topic).max(1)
 }
 
 /// 解析话题卡片的背景色、标题颜色与左侧选中指示条可见性。
@@ -735,7 +783,7 @@ impl WorkspaceView {
 
         let palette = *cx.global::<ClaudePalette>();
         let topic_id = topic.id;
-        let topic_posts_count = topic.posts_count;
+        let topic_highest_post = topic_effective_highest_post_number(topic);
         let topic_last_read = topic.last_read_post_number;
         let jump_post = topic.jump_post_number;
         let card_dom_seed = (topic_id as usize)
@@ -743,8 +791,12 @@ impl WorkspaceView {
             .wrapping_add(jump_post.unwrap_or(0) as usize);
         let is_selected = self.selected_topic_id == Some(topic_id);
         let inaccessible_kind = self.topic_inaccessible_kind(topic_id);
-        let has_unread = inaccessible_kind.is_none()
-            && (topic.unseen || topic.unread_posts > 0 || topic.new_posts > 0);
+        let unread_badge = if inaccessible_kind.is_none() {
+            resolve_topic_unread_badge(topic)
+        } else {
+            None
+        };
+        let has_unread = unread_badge.is_some();
         let is_fully_read = is_topic_fully_read(topic);
         let dim_read = is_fully_read || inaccessible_kind.is_some();
         let category = self.category_map.get(&topic.category_id);
@@ -788,9 +840,11 @@ impl WorkspaceView {
             });
             let live_topic = view.topics.iter().find(|t| t.id == topic_id);
             let live_has_unread = live_topic
-                .map(|t| t.unseen || t.unread_posts > 0 || t.new_posts > 0)
+                .map(|t| resolve_topic_unread_badge(t).is_some())
                 .unwrap_or(has_unread);
-            let live_posts_count = live_topic.map(|t| t.posts_count).unwrap_or(topic_posts_count);
+            let live_posts_count = live_topic
+                .map(topic_effective_highest_post_number)
+                .unwrap_or(topic_highest_post);
             let live_last_read = live_topic
                 .and_then(|t| t.last_read_post_number)
                 .or(topic_last_read);
@@ -1010,9 +1064,14 @@ pub(crate) fn render_topic_card_visual(
                             .child(label),
                     )
                 })
-                .when(has_unread && inaccessible_kind.is_none(), |row| {
-                    if topic.unread_posts > 0 {
-                        row.child(
+                .when_some(
+                    if has_unread && inaccessible_kind.is_none() {
+                        resolve_topic_unread_badge(topic)
+                    } else {
+                        None
+                    },
+                    |row, badge| match badge {
+                        TopicUnreadBadge::TrackedCount(count) => row.child(
                             div()
                                 .mt(px(2.))
                                 .px_1p5()
@@ -1023,10 +1082,24 @@ pub(crate) fn render_topic_card_visual(
                                 .text_size(px(11.5))
                                 .font_semibold()
                                 .text_color(palette.accent)
-                                .child(topic.unread_posts.to_string()),
-                        )
-                    } else {
-                        row.child(
+                                .child(count.to_string()),
+                        ),
+                        TopicUnreadBadge::RegularNewCount(count) => row.child(
+                            div()
+                                .mt(px(2.))
+                                .px_1p5()
+                                .py(px(1.))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(palette.surface2)
+                                .border_1()
+                                .border_color(palette.border.opacity(0.8))
+                                .text_size(px(11.5))
+                                .font_medium()
+                                .text_color(palette.text_secondary)
+                                .child(format!("+{count}")),
+                        ),
+                        TopicUnreadBadge::UnseenDot => row.child(
                             div()
                                 .mt(px(6.))
                                 .w(px(7.))
@@ -1034,9 +1107,9 @@ pub(crate) fn render_topic_card_visual(
                                 .flex_shrink_0()
                                 .rounded_full()
                                 .bg(palette.accent),
-                        )
-                    }
-                }),
+                        ),
+                    },
+                ),
         )
         // 可选 2 行正文摘要
         .when_some(excerpt_text, |card, excerpt| {
@@ -1265,7 +1338,8 @@ mod tests {
     use linuxdo_discourse::TopicListItem;
 
     use super::{
-        is_topic_fully_read, resolve_topic_card_chrome, should_switch_to_cached_topic_tab,
+        TopicUnreadBadge, is_topic_fully_read, resolve_topic_card_chrome,
+        resolve_topic_unread_badge, should_switch_to_cached_topic_tab,
     };
     use crate::theme::ClaudePalette;
 
@@ -1295,6 +1369,8 @@ mod tests {
             unread_posts: unread,
             new_posts: 0,
             last_read_post_number: last_read,
+            highest_post_number: posts_count,
+            notification_level: None,
             has_accepted_answer: false,
             tags: Vec::new(),
             jump_post_number: None,
@@ -1419,5 +1495,80 @@ mod tests {
             Some(20),
             None,
         ));
+    }
+
+    #[test]
+    fn resolve_topic_unread_badge_and_dimming_cover_option2_matrix() {
+        // 1. 静音未读帖：不显示角标且未读完不灰显；静音且已有已读记录：不显示角标且灰显
+        let mut muted_unseen = sample_topic(8, None, 3);
+        muted_unseen.unseen = true;
+        muted_unseen.notification_level = Some(0);
+        assert_eq!(resolve_topic_unread_badge(&muted_unseen), None);
+        assert!(!is_topic_fully_read(&muted_unseen));
+
+        let mut muted_read_with_new = sample_topic(8, Some(5), 3);
+        muted_read_with_new.notification_level = Some(0);
+        assert_eq!(resolve_topic_unread_badge(&muted_read_with_new), None);
+        assert!(is_topic_fully_read(&muted_read_with_new));
+
+        // 2. 追踪帖显式 unread_posts > 0 或 new_posts > 0 -> TrackedCount
+        let tracked_unread = sample_topic(15, Some(10), 5);
+        assert_eq!(
+            resolve_topic_unread_badge(&tracked_unread),
+            Some(TopicUnreadBadge::TrackedCount(5))
+        );
+        assert!(!is_topic_fully_read(&tracked_unread));
+
+        let mut tracked_new_only = sample_topic(15, None, 0);
+        tracked_new_only.new_posts = 4;
+        tracked_new_only.notification_level = Some(2);
+        assert_eq!(
+            resolve_topic_unread_badge(&tracked_new_only),
+            Some(TopicUnreadBadge::TrackedCount(4))
+        );
+        assert!(!is_topic_fully_read(&tracked_new_only));
+
+        // 3. 追踪/关注 (>= 2) 即使服务端 unread_posts=0，只要 highest > last_read 也显示 TrackedCount
+        let mut watching_delta = sample_topic(10, Some(10), 0);
+        watching_delta.highest_post_number = 14;
+        watching_delta.notification_level = Some(3);
+        assert_eq!(
+            resolve_topic_unread_badge(&watching_delta),
+            Some(TopicUnreadBadge::TrackedCount(4))
+        );
+        assert!(!is_topic_fully_read(&watching_delta));
+
+        // 4. 选项 2 核心：普通 Regular(1) 或 None 已读帖有新增楼层 -> 次级 RegularNewCount(N) 且不灰显
+        let mut regular_new = sample_topic(12, Some(8), 0);
+        regular_new.notification_level = Some(1);
+        assert_eq!(
+            resolve_topic_unread_badge(&regular_new),
+            Some(TopicUnreadBadge::RegularNewCount(4))
+        );
+        assert!(!is_topic_fully_read(&regular_new));
+
+        let mut deleted_floor_regular = sample_topic(10, Some(10), 0);
+        deleted_floor_regular.highest_post_number = 12;
+        deleted_floor_regular.notification_level = Some(1);
+        assert_eq!(
+            resolve_topic_unread_badge(&deleted_floor_regular),
+            Some(TopicUnreadBadge::RegularNewCount(2))
+        );
+        assert!(!is_topic_fully_read(&deleted_floor_regular));
+
+        // 5. 全新未看 -> UnseenDot；全楼层已读 -> 无角标且灰显
+        let mut unseen = sample_topic(5, None, 0);
+        unseen.unseen = true;
+        assert_eq!(
+            resolve_topic_unread_badge(&unseen),
+            Some(TopicUnreadBadge::UnseenDot)
+        );
+        assert!(!is_topic_fully_read(&unseen));
+
+        let mut fully_read = sample_topic(10, Some(12), 0);
+        fully_read.highest_post_number = 12;
+        fully_read.notification_level = Some(1);
+        assert_eq!(resolve_topic_unread_badge(&fully_read), None);
+        assert!(is_topic_fully_read(&fully_read));
     }
 }

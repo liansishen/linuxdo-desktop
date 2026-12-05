@@ -638,6 +638,7 @@ impl WorkspaceView {
         let max_offset_y = f32::from(self.detail_scroll_handle.max_offset().y).max(0.0);
         if (offset_y - self.last_detail_scroll_y).abs() > 2.0 {
             self.last_detail_scroll_y = offset_y;
+            self.record_detail_scroll_activity();
             if self.hover_reaction_picker.is_some() || self.post_more_menu.is_some() {
                 let weak_scroll = cx.weak_entity();
                 cx.defer(move |cx| {
@@ -6507,6 +6508,8 @@ mod tests {
             unread_posts: 0,
             new_posts: 0,
             last_read_post_number: None,
+            highest_post_number: 10,
+            notification_level: None,
             has_accepted_answer: false,
             tags: vec![],
             jump_post_number: None,

@@ -89,6 +89,8 @@ fn preview_sample_topic_and_category() -> (TopicListItem, SiteCategory) {
         unread_posts: 3,
         new_posts: 0,
         last_read_post_number: None,
+        highest_post_number: 37,
+        notification_level: Some(2),
         has_accepted_answer: true,
         tags: vec!["Rust".to_string(), "GPUI".to_string(), "开源分享".to_string()],
         jump_post_number: None,
