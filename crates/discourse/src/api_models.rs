@@ -20,6 +20,67 @@ where
     Ok(Option::<u32>::deserialize(deserializer)?.unwrap_or_else(default_post_type))
 }
 
+fn deserialize_optional_u32<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    match v {
+        serde_json::Value::Number(n) => Ok(n.as_u64().and_then(|x| u32::try_from(x).ok())),
+        serde_json::Value::String(s) => Ok(s.trim().parse::<u32>().ok()),
+        _ => Ok(None),
+    }
+}
+
+fn deserialize_null_duration_minutes<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    let Some(v) = val else {
+        return Ok(0);
+    };
+    match v {
+        serde_json::Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                Ok(u32::try_from(u).unwrap_or(u32::MAX))
+            } else if let Some(f) = n.as_f64().filter(|f| f.is_finite() && *f >= 0.0) {
+                Ok(f.round() as u32)
+            } else {
+                Ok(0)
+            }
+        }
+        serde_json::Value::String(s) => Ok(s.trim().parse::<u32>().unwrap_or(0)),
+        _ => Ok(0),
+    }
+}
+
+fn deserialize_u32_or_bool<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    let Some(v) = val else {
+        return Ok(0);
+    };
+    match v {
+        serde_json::Value::Bool(b) => Ok(u32::from(b)),
+        serde_json::Value::Number(n) => Ok(n
+            .as_u64()
+            .and_then(|x| u32::try_from(x).ok())
+            .unwrap_or(0)),
+        serde_json::Value::String(s) => Ok(s.trim().parse::<u32>().unwrap_or(0)),
+        _ => Ok(0),
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
 fn deserialize_optional_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -281,7 +342,7 @@ impl RawTag {
 }
 
 /// 当前登录用户概要信息。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CurrentUser {
     pub id: u64,
     pub username: String,
@@ -299,6 +360,8 @@ pub struct CurrentUser {
     pub gamification_score: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub admin: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub pending_posts_count: u32,
 }
 
 /// 必选标签组要求（来自 `/site.json` 分类定义或 `/tags/filter/search.json` 上下文）。
@@ -556,7 +619,7 @@ pub struct SiteCategory {
     pub allowed_tag_items: Vec<SiteTopTag>,
     #[serde(default)]
     pub allowed_tag_groups: Vec<String>,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub allow_global_tags: bool,
     /// 服务端是否在分类元数据中同时显式下发了 `allowed_tags` 与 `allowed_tag_groups`（公共 `/site.json` 省略这两个字段时为 `false`）。
     #[serde(default)]
@@ -568,7 +631,45 @@ pub struct SiteCategory {
     #[serde(default)]
     pub min_first_post_length: Option<u32>,
     #[serde(default)]
+    pub create_as_post_voting_default: bool,
+    #[serde(default)]
+    pub only_post_voting_in_this_category: bool,
+    #[serde(default)]
     pub custom_fields: serde_json::Value,
+}
+
+impl Default for SiteCategory {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            name: String::new(),
+            slug: String::new(),
+            color: default_cat_color(),
+            text_color: String::new(),
+            topic_count: 0,
+            parent_category_id: None,
+            position: 0,
+            description_text: None,
+            has_children: false,
+            read_restricted: false,
+            uploaded_logo_url: None,
+            icon: None,
+            topic_template: None,
+            minimum_required_tags: 0,
+            required_tag_groups: Vec::new(),
+            allowed_tags: Vec::new(),
+            allowed_tag_items: Vec::new(),
+            allowed_tag_groups: Vec::new(),
+            allow_global_tags: true,
+            tag_restrictions_known: false,
+            permission: None,
+            min_post_length: None,
+            min_first_post_length: None,
+            create_as_post_voting_default: false,
+            only_post_voting_in_this_category: false,
+            custom_fields: serde_json::Value::Null,
+        }
+    }
 }
 
 impl SiteCategory {
@@ -725,7 +826,7 @@ fn default_max_tags_per_topic() -> u32 {
     5
 }
 
-/// 站点字数与附件上传限制（解析自页面预加载 `siteSettings`）。
+/// 站点字数与附件上传限制（解析自页面预加载 `siteSettings` 与 `site`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SitePostLimits {
     pub min_post_length: u32,
@@ -749,12 +850,24 @@ pub struct SitePostLimits {
     pub authorized_extensions: Vec<String>,
     #[serde(default)]
     pub enable_direct_s3_uploads: bool,
+    #[serde(default)]
+    pub default_composer_category: Option<u32>,
+    #[serde(default)]
+    pub tagging_enabled: Option<bool>,
+    #[serde(default = "default_true")]
+    pub allow_uncategorized_topics: bool,
+    #[serde(default)]
+    pub uncategorized_category_id: Option<u32>,
+    #[serde(default)]
+    pub topic_featured_link_enabled: bool,
+    #[serde(default)]
+    pub topic_featured_link_allowed_category_ids: Vec<u32>,
 }
 
 impl Default for SitePostLimits {
     fn default() -> Self {
         Self {
-            min_post_length: 20,
+            min_post_length: 8,
             min_first_post_length: 20,
             min_personal_message_post_length: 10,
             min_topic_title_length: 15,
@@ -769,6 +882,12 @@ impl Default for SitePostLimits {
             max_image_size_kb: 4096,
             authorized_extensions: Vec::new(),
             enable_direct_s3_uploads: false,
+            default_composer_category: None,
+            tagging_enabled: None,
+            allow_uncategorized_topics: true,
+            uncategorized_category_id: None,
+            topic_featured_link_enabled: false,
+            topic_featured_link_allowed_category_ids: Vec::new(),
         }
     }
 }
@@ -859,7 +978,7 @@ pub struct PreloadedHomeSnapshot {
 }
 
 /// 编辑器图片与附件上传成功结果（`/uploads.json` 或 S3 直传合并响应）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct UploadResult {
     pub id: Option<i64>,
     pub url: String,
@@ -867,6 +986,10 @@ pub struct UploadResult {
     pub original_filename: String,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    #[serde(default)]
+    pub thumbnail_width: Option<u32>,
+    #[serde(default)]
+    pub thumbnail_height: Option<u32>,
     pub filesize: Option<u64>,
     pub human_filesize: Option<String>,
 }
@@ -881,12 +1004,26 @@ impl UploadResult {
             .filter(|s| !s.is_empty())
             .unwrap_or(self.url.trim());
         let safe_name = sanitize_markdown_alt(&self.original_filename);
-        let is_image = (self.width.is_some() && self.height.is_some())
-            || is_image_filename(&self.original_filename);
+        if is_video_filename(&self.original_filename) {
+            return format!("![{safe_name}|video]({target})");
+        }
+        if is_audio_filename(&self.original_filename) {
+            return format!("![{safe_name}|audio]({target})");
+        }
+
+        let (eff_w, eff_h) = match (self.thumbnail_width, self.thumbnail_height) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => (Some(w), Some(h)),
+            _ => match (self.width, self.height) {
+                (Some(w), Some(h)) if w > 0 && h > 0 => (Some(w), Some(h)),
+                _ => (None, None),
+            },
+        };
+        let is_image =
+            (eff_w.is_some() && eff_h.is_some()) || is_image_filename(&self.original_filename);
 
         if is_image {
-            match (self.width, self.height) {
-                (Some(w), Some(h)) if w > 0 && h > 0 => format!("![{safe_name}|{w}x{h}]({target})"),
+            match (eff_w, eff_h) {
+                (Some(w), Some(h)) => format!("![{safe_name}|{w}x{h}]({target})"),
                 _ => format!("![{safe_name}]({target})"),
             }
         } else if let Some(human) = self
@@ -914,12 +1051,44 @@ fn sanitize_markdown_alt(raw: &str) -> String {
 }
 
 fn is_image_filename(filename: &str) -> bool {
-    let Some(ext) = filename.trim().rsplit('.').next() else {
+    let Some((_, ext)) = filename.trim().rsplit_once('.') else {
         return false;
     };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "ico" | "avif" | "svg"
+        "jpg"
+            | "jpeg"
+            | "png"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "ico"
+            | "avif"
+            | "svg"
+            | "heic"
+            | "heif"
+            | "tif"
+            | "tiff"
+    )
+}
+
+fn is_video_filename(filename: &str) -> bool {
+    let Some((_, ext)) = filename.trim().rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mov" | "mp4" | "webm" | "m4v" | "3gp" | "ogv" | "avi" | "mpeg" | "mkv"
+    )
+}
+
+fn is_audio_filename(filename: &str) -> bool {
+    let Some((_, ext)) = filename.trim().rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp3" | "ogg" | "oga" | "opus" | "wav" | "m4a" | "m4b" | "m4p" | "m4r" | "aac" | "flac"
     )
 }
 
@@ -1018,6 +1187,53 @@ pub struct PostPoll {
     pub chart_type: Option<String>,
 }
 
+/// 待审核帖子或待审新话题条目（兼容 `enqueued` 响应 `pending_post`、`topic.json` `pending_posts` 与 `/posts/{username}/pending.json`）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PendingPost {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub id: u64,
+    #[serde(default, deserialize_with = "deserialize_optional_u64")]
+    pub topic_id: Option<u64>,
+    #[serde(default)]
+    pub topic_url: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(
+        default,
+        alias = "raw_text",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub raw: String,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_u32")]
+    pub category_id: Option<u32>,
+    #[serde(default)]
+    pub username: Option<String>,
+}
+
+impl PendingPost {
+    /// 是否为尚待创建的新话题（而非对已有话题的回复）。
+    pub fn is_new_topic(&self) -> bool {
+        self.topic_id.is_none()
+    }
+}
+
+/// 话题定时任务信息（来自话题详情顶层 `topic_timer`）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TopicTimerInfo {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub status_type: String,
+    #[serde(default, deserialize_with = "deserialize_null_duration_minutes")]
+    pub duration_minutes: u32,
+    #[serde(default)]
+    pub execute_at: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub based_on_last_post: bool,
+    #[serde(default, deserialize_with = "deserialize_optional_u32")]
+    pub category_id: Option<u32>,
+}
+
 /// 真实帖子楼层模型。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TopicPost {
@@ -1045,6 +1261,20 @@ pub struct TopicPost {
     pub current_user_reaction: Option<String>,
     #[serde(default)]
     pub can_edit: bool,
+    #[serde(default)]
+    pub can_delete: bool,
+    #[serde(default)]
+    pub can_recover: bool,
+    #[serde(default)]
+    pub can_wiki: bool,
+    #[serde(default)]
+    pub can_view_edit_history: bool,
+    #[serde(default)]
+    pub wiki: bool,
+    #[serde(default)]
+    pub user_deleted: bool,
+    #[serde(default)]
+    pub edit_reason: Option<String>,
     #[serde(default)]
     pub raw: Option<String>,
     pub reply_count: u32,
@@ -1077,6 +1307,55 @@ pub struct TopicPost {
     pub version: u32,
 }
 
+impl Default for TopicPost {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            post_number: 0,
+            post_type: 1,
+            user_id: None,
+            username: String::new(),
+            name: None,
+            avatar_url: None,
+            cooked: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            like_count: 0,
+            liked: false,
+            bookmarked: false,
+            bookmark_id: None,
+            reactions: Vec::new(),
+            current_user_reaction: None,
+            can_edit: false,
+            can_delete: false,
+            can_recover: false,
+            can_wiki: false,
+            can_view_edit_history: false,
+            wiki: false,
+            user_deleted: false,
+            edit_reason: None,
+            raw: None,
+            reply_count: 0,
+            reply_to_post_number: None,
+            reply_to_user: None,
+            moderator: false,
+            admin: false,
+            accepted_answer: false,
+            read: false,
+            ios_device_name: None,
+            boosts: Vec::new(),
+            boosts_loaded: false,
+            can_boost: false,
+            can_boost_loaded: false,
+            deleted_at: None,
+            hidden: false,
+            polls: Vec::new(),
+            polls_votes: HashMap::new(),
+            version: 1,
+        }
+    }
+}
+
 fn default_post_version() -> u32 {
     1
 }
@@ -1092,7 +1371,7 @@ pub struct TopicParticipant {
 }
 
 /// 真实话题详情载荷（含楼层流 `stream_post_ids` 与已加载楼层）。
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TopicDetailData {
     pub id: u64,
     pub title: String,
@@ -1139,6 +1418,79 @@ pub struct TopicDetailData {
     /// 权威楼层流末尾 Post ID（大主题取自 `post_stream.lastId`，常规主题在省略 `lastId` 时回落为 `stream_post_ids.last()`）。
     #[serde(default)]
     pub stream_last_id: Option<u64>,
+    #[serde(default = "default_true")]
+    pub can_create_post: bool,
+    #[serde(default)]
+    pub can_edit: bool,
+    #[serde(default = "default_topic_archetype")]
+    pub archetype: String,
+    #[serde(default)]
+    pub pm_with_non_human_user: bool,
+    #[serde(default)]
+    pub slow_mode_seconds: u32,
+    #[serde(default)]
+    pub slow_mode_enabled_until: Option<String>,
+    #[serde(default)]
+    pub topic_timer: Option<TopicTimerInfo>,
+    #[serde(default)]
+    pub reply_cost: Option<u32>,
+    #[serde(default)]
+    pub is_warning: bool,
+    #[serde(default)]
+    pub queued_posts_count: u32,
+    #[serde(default)]
+    pub pending_posts: Vec<PendingPost>,
+}
+
+fn default_topic_archetype() -> String {
+    "regular".to_string()
+}
+
+impl Default for TopicDetailData {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            title: String::new(),
+            slug: String::new(),
+            category_id: 0,
+            posts_count: 0,
+            last_read_post_number: None,
+            highest_post_number: 0,
+            views: 0,
+            like_count: 0,
+            participant_count: 0,
+            participants: Vec::new(),
+            created_by_user_id: None,
+            created_by_username: None,
+            created_by_name: None,
+            notification_level: 0,
+            bookmarked: false,
+            bookmark_id: None,
+            draft_sequence: 0,
+            created_at: String::new(),
+            last_posted_at: String::new(),
+            closed: false,
+            archived: false,
+            has_accepted_answer: false,
+            tags: Vec::new(),
+            tag_items: Vec::new(),
+            stream_post_ids: Vec::new(),
+            posts: Vec::new(),
+            is_mega_topic: false,
+            stream_last_id: None,
+            can_create_post: true,
+            can_edit: false,
+            archetype: default_topic_archetype(),
+            pm_with_non_human_user: false,
+            slow_mode_seconds: 0,
+            slow_mode_enabled_until: None,
+            topic_timer: None,
+            reply_cost: None,
+            is_warning: false,
+            queued_posts_count: 0,
+            pending_posts: Vec::new(),
+        }
+    }
 }
 
 impl TopicDetailData {
@@ -1154,6 +1506,11 @@ impl TopicDetailData {
                 .map(SiteTopTag::from_name)
                 .collect()
         }
+    }
+
+    /// 是否为站内私信主题（`archetype == "private_message"`）。
+    pub fn is_private_message(&self) -> bool {
+        self.archetype == "private_message"
     }
 }
 
@@ -1183,6 +1540,8 @@ pub struct ReadonlyTopicStreamSnapshot {
     /// 权威楼层流末尾 Post ID（大主题取自 `post_stream.lastId`，常规主题回落为 `stream_post_ids.last()`）。
     #[serde(default)]
     pub stream_last_id: Option<u64>,
+    #[serde(default)]
+    pub pending_posts: Vec<PendingPost>,
 }
 
 fn default_notification_level() -> u8 {
@@ -1452,14 +1811,115 @@ pub struct NotificationAlertPayload {
     pub notification_id: Option<u64>,
 }
 
+/// 发帖、回帖与私信接口的可选高级参数。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CreatePostOptions {
+    pub typing_duration_msecs: Option<u64>,
+    pub composer_open_duration_msecs: Option<u64>,
+    pub featured_link: Option<String>,
+    pub create_as_post_voting: bool,
+    pub whisper: bool,
+}
+
 /// 发帖或回帖接口响应解析结果。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CreatePostOutcome {
     pub post: Option<TopicPost>,
     pub topic_id: Option<u64>,
     pub enqueued: bool,
     pub pending_count: u32,
     pub draft_sequence: Option<u32>,
+    pub pending_post: Option<PendingPost>,
+}
+
+/// 单条云端草稿读取结果（来自 `GET /drafts/{draft_key}.json`）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CloudDraftSingle {
+    pub draft_key: String,
+    pub data_json: String,
+    pub draft_sequence: u32,
+    #[serde(default)]
+    pub reply: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub category_id: Option<u32>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub reply_to_post_number: Option<u32>,
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub recipients: Vec<String>,
+    #[serde(default)]
+    pub archetype_id: Option<String>,
+    #[serde(default)]
+    pub composer_time: Option<u64>,
+    #[serde(default)]
+    pub typing_time: Option<u64>,
+}
+
+/// 云端草稿列表条目（来自 `GET /drafts.json`）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CloudDraftRecord {
+    pub draft_key: String,
+    pub data_json: String,
+    pub draft_sequence: u32,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub excerpt: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub topic_id: Option<u64>,
+    #[serde(default)]
+    pub archetype: Option<String>,
+    #[serde(default)]
+    pub reply: Option<String>,
+    #[serde(default)]
+    pub draft_title: Option<String>,
+    #[serde(default)]
+    pub category_id: Option<u32>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub reply_to_post_number: Option<u32>,
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub recipients: Vec<String>,
+    #[serde(default)]
+    pub archetype_id: Option<String>,
+}
+
+/// 可提及群组配额信息（来自 `GET /composer/mentions` 的 `groups` 映射）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MentionCheckGroupInfo {
+    #[serde(default, deserialize_with = "deserialize_u32_or_bool")]
+    pub user_count: u32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub max_mentions: u32,
+}
+
+/// `@` 提及有效性校验结果（来自 `GET /composer/mentions`）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ComposerMentionCheckResult {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub valid: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub groups: HashMap<String, MentionCheckGroupInfo>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub cannot_see: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub groups_with_too_many_members: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub invalid_groups: Vec<String>,
 }
 
 /// 将站内相对资源 URL（如分类图标、头像、上传图片）转换为绝对 URL。
@@ -1572,6 +2032,10 @@ struct RawSiteCategory {
     min_post_length: Option<serde_json::Value>,
     #[serde(default)]
     min_first_post_length: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    create_as_post_voting_default: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    only_post_voting_in_this_category: bool,
     #[serde(default)]
     custom_fields: serde_json::Value,
 }
@@ -1787,6 +2251,20 @@ struct RawPostItem {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     can_edit: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
+    can_delete: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    can_recover: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    can_wiki: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    can_view_edit_history: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    wiki: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    user_deleted: bool,
+    #[serde(default)]
+    edit_reason: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     bookmarked: bool,
     #[serde(default)]
     bookmark_id: Option<u64>,
@@ -1870,6 +2348,24 @@ struct RawTopicDetails {
     notification_level: Option<u8>,
     #[serde(default)]
     created_by: Option<RawTopicCreatedBy>,
+    #[serde(default)]
+    can_create_post: Option<bool>,
+    #[serde(default)]
+    can_edit: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawTopicTimer {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    status_type: String,
+    #[serde(default, deserialize_with = "deserialize_null_duration_minutes")]
+    duration_minutes: u32,
+    #[serde(default)]
+    execute_at: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    based_on_last_post: bool,
+    #[serde(default, deserialize_with = "deserialize_optional_u32")]
+    category_id: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1941,6 +2437,24 @@ struct RawTopicDetailEnvelope {
         deserialize_with = "deserialize_optional_u64"
     )]
     last_id: Option<u64>,
+    #[serde(default)]
+    archetype: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pm_with_non_human_user: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    slow_mode_seconds: u32,
+    #[serde(default)]
+    slow_mode_enabled_until: Option<String>,
+    #[serde(default)]
+    topic_timer: Option<RawTopicTimer>,
+    #[serde(default, deserialize_with = "deserialize_optional_u32")]
+    reply_cost: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    is_warning: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    queued_posts_count: u32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pending_posts: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2050,7 +2564,7 @@ pub fn parse_site_info_json(json: &str, base_url: &str) -> Result<SiteInfo, serd
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
-            let allow_global_tags = c.allow_global_tags.unwrap_or(false);
+            let allow_global_tags = c.allow_global_tags.unwrap_or(true);
             SiteCategory {
                 id: c.id,
                 name: c.name,
@@ -2076,6 +2590,8 @@ pub fn parse_site_info_json(json: &str, base_url: &str) -> Result<SiteInfo, serd
                 permission: c.permission,
                 min_post_length,
                 min_first_post_length,
+                create_as_post_voting_default: c.create_as_post_voting_default,
+                only_post_voting_in_this_category: c.only_post_voting_in_this_category,
                 custom_fields: c.custom_fields,
             }
         })
@@ -2262,9 +2778,8 @@ pub fn parse_topic_detail_json(
     let mut created_by_user_id: Option<u64> = None;
     let mut created_by_username: Option<String> = None;
     let mut created_by_name: Option<String> = None;
-    let participants: Vec<TopicParticipant> = raw
-        .details
-        .map(|d| {
+    let (can_create_post, can_edit, participants) = match raw.details {
+        Some(d) => {
             if let Some(level) = d.notification_level {
                 notification_level = level.min(3);
             }
@@ -2273,7 +2788,10 @@ pub fn parse_topic_detail_json(
                 created_by_username = clean_optional_str(creator.username);
                 created_by_name = clean_optional_str(creator.name);
             }
-            d.participants
+            let can_create_post = d.can_create_post == Some(true);
+            let can_edit = d.can_edit == Some(true);
+            let participants = d
+                .participants
                 .into_iter()
                 .take(8)
                 .map(|p| TopicParticipant {
@@ -2283,14 +2801,38 @@ pub fn parse_topic_detail_json(
                     avatar_url: resolve_avatar_url(&p.avatar_template, base_url, 96),
                     post_count: p.post_count,
                 })
-                .collect()
-        })
-        .unwrap_or_default();
+                .collect();
+            (can_create_post, can_edit, participants)
+        }
+        None => (true, false, Vec::new()),
+    };
     let participant_count = if raw.participant_count == 0 && !participants.is_empty() {
         participants.len() as u32
     } else {
         raw.participant_count
     };
+    let archetype = clean_optional_str(raw.archetype).unwrap_or_else(default_topic_archetype);
+    let slow_mode_enabled_until = clean_optional_str(raw.slow_mode_enabled_until);
+    let topic_timer = raw.topic_timer.and_then(|t| {
+        let status_type = t.status_type.trim().to_string();
+        let execute_at = clean_optional_str(t.execute_at);
+        if status_type.is_empty() && execute_at.is_none() && t.duration_minutes == 0 {
+            None
+        } else {
+            Some(TopicTimerInfo {
+                status_type,
+                duration_minutes: t.duration_minutes,
+                execute_at,
+                based_on_last_post: t.based_on_last_post,
+                category_id: t.category_id,
+            })
+        }
+    });
+    let pending_posts: Vec<PendingPost> = raw
+        .pending_posts
+        .iter()
+        .filter_map(|v| parse_pending_post_value_with_topic(v, Some(raw.id)))
+        .collect();
 
     Ok(TopicDetailData {
         id: raw.id,
@@ -2322,6 +2864,17 @@ pub fn parse_topic_detail_json(
         posts,
         is_mega_topic,
         stream_last_id,
+        can_create_post,
+        can_edit,
+        archetype,
+        pm_with_non_human_user: raw.pm_with_non_human_user,
+        slow_mode_seconds: raw.slow_mode_seconds,
+        slow_mode_enabled_until,
+        topic_timer,
+        reply_cost: raw.reply_cost,
+        is_warning: raw.is_warning,
+        queued_posts_count: raw.queued_posts_count,
+        pending_posts,
     })
 }
 
@@ -2408,6 +2961,8 @@ pub fn parse_readonly_topic_stream_json(
             deserialize_with = "deserialize_optional_u64"
         )]
         last_id: Option<u64>,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        pending_posts: Vec<serde_json::Value>,
     }
 
     let raw: RawReadonlyTopicEnvelope = serde_json::from_str(json)?;
@@ -2427,6 +2982,11 @@ pub fn parse_readonly_topic_stream_json(
         .into_iter()
         .map(|p| p.into_snapshot(Some(raw.id)))
         .collect();
+    let pending_posts = raw
+        .pending_posts
+        .iter()
+        .filter_map(|v| parse_pending_post_value_with_topic(v, Some(raw.id)))
+        .collect();
     Ok(ReadonlyTopicStreamSnapshot {
         topic_id: raw.id,
         stream_post_ids: ps.stream,
@@ -2434,6 +2994,7 @@ pub fn parse_readonly_topic_stream_json(
         posts,
         is_mega_topic,
         stream_last_id,
+        pending_posts,
     })
 }
 
@@ -2499,16 +3060,19 @@ pub fn parse_create_post_response(json: &str, base_url: &str) -> Result<CreatePo
         serde_json::from_str(json).map_err(|e| format!("响应 JSON 解析失败: {e}"))?;
 
     if val.get("action").and_then(|a| a.as_str()) == Some("enqueued") {
+        let pending_post = val.get("pending_post").and_then(parse_pending_post_value);
         let pending_count = val
             .get("pending_count")
             .and_then(|c| c.as_u64())
             .unwrap_or(1) as u32;
+        let topic_id = pending_post.as_ref().and_then(|p| p.topic_id);
         return Ok(CreatePostOutcome {
             post: None,
-            topic_id: None,
+            topic_id,
             enqueued: true,
             pending_count,
             draft_sequence: None,
+            pending_post,
         });
     }
 
@@ -2557,18 +3121,24 @@ pub fn parse_create_post_response(json: &str, base_url: &str) -> Result<CreatePo
         enqueued: false,
         pending_count: 0,
         draft_sequence,
+        pending_post: None,
     })
 }
 
-fn extract_error_list(val: &serde_json::Value) -> Option<String> {
+pub(crate) fn extract_error_list(val: &serde_json::Value) -> Option<String> {
     if let Some(arr) = val.get("errors").and_then(|e| e.as_array()) {
-        let joined: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+        let joined: Vec<&str> = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+            .collect();
         if !joined.is_empty() {
             return Some(joined.join("；"));
         }
     }
     val.get("error")
         .and_then(|e| e.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(str::to_string)
 }
 
@@ -3798,6 +4368,13 @@ fn convert_raw_post(raw: RawPostItem, base_url: &str) -> TopicPost {
         reactions,
         current_user_reaction,
         can_edit: raw.can_edit,
+        can_delete: raw.can_delete,
+        can_recover: raw.can_recover,
+        can_wiki: raw.can_wiki,
+        can_view_edit_history: raw.can_view_edit_history,
+        wiki: raw.wiki,
+        user_deleted: raw.user_deleted,
+        edit_reason: clean_optional_str(raw.edit_reason),
         raw: clean_optional_str(raw.raw),
         reply_count: raw.reply_count,
         reply_to_post_number: raw.reply_to_post_number,
@@ -4113,6 +4690,7 @@ fn parse_preloaded_config_from_root(
     let (has_setup_meta, cdn_url, s3_cdn_url, s3_base_url) = extract_discourse_setup_attrs(html);
 
     let site_settings = decode_embedded_json_value(root.get("siteSettings"));
+    let site_obj = decode_embedded_json_value(root.get("site"));
     let current_user = decode_embedded_json_value(root.get("currentUser"));
 
     let mut limits = SitePostLimits::default();
@@ -4194,6 +4772,27 @@ fn parse_preloaded_config_from_root(
         {
             limits.enable_direct_s3_uploads = b;
         }
+        if let Some(v) = settings
+            .get("default_composer_category")
+            .and_then(parse_positive_u32)
+        {
+            limits.default_composer_category = Some(v);
+        }
+        if let Some(b) = settings.get("tagging_enabled").and_then(|v| v.as_bool()) {
+            limits.tagging_enabled = Some(b);
+        }
+        if let Some(b) = settings
+            .get("allow_uncategorized_topics")
+            .and_then(|v| v.as_bool())
+        {
+            limits.allow_uncategorized_topics = b;
+        }
+        if let Some(b) = settings
+            .get("topic_featured_link_enabled")
+            .and_then(|v| v.as_bool())
+        {
+            limits.topic_featured_link_enabled = b;
+        }
         if let Some(ext_val) = settings.get("authorized_extensions") {
             if let Some(raw_str) = ext_val.as_str() {
                 limits.authorized_extensions = raw_str
@@ -4217,6 +4816,30 @@ fn parse_preloaded_config_from_root(
             .and_then(|v| v.as_str())
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty());
+    }
+
+    limits.uncategorized_category_id = site_obj
+        .as_ref()
+        .and_then(|s| s.get("uncategorized_category_id"))
+        .and_then(parse_positive_u32)
+        .or_else(|| {
+            site_settings
+                .as_ref()
+                .and_then(|s| s.get("uncategorized_category_id"))
+                .and_then(parse_positive_u32)
+        });
+    if let Some(arr) = site_obj
+        .as_ref()
+        .and_then(|s| s.get("topic_featured_link_allowed_category_ids"))
+        .or_else(|| {
+            site_settings
+                .as_ref()
+                .and_then(|s| s.get("topic_featured_link_allowed_category_ids"))
+        })
+        .and_then(|v| v.as_array())
+    {
+        limits.topic_featured_link_allowed_category_ids =
+            arr.iter().filter_map(parse_positive_u32).collect();
     }
 
     let user_premium_min_post_length = current_user
@@ -4840,6 +5463,10 @@ pub fn parse_upload_result_json(
         #[serde(default)]
         height: Option<u32>,
         #[serde(default)]
+        thumbnail_width: Option<u32>,
+        #[serde(default)]
+        thumbnail_height: Option<u32>,
+        #[serde(default)]
         filesize: Option<u64>,
         #[serde(default)]
         human_filesize: Option<String>,
@@ -4859,6 +5486,8 @@ pub fn parse_upload_result_json(
         original_filename,
         width: raw.width,
         height: raw.height,
+        thumbnail_width: raw.thumbnail_width,
+        thumbnail_height: raw.thumbnail_height,
         filesize: raw.filesize,
         human_filesize: clean_optional_str(raw.human_filesize),
     })
@@ -4951,7 +5580,7 @@ pub struct GroupDirectoryPage {
 }
 
 /// 帖子楼层修订版本与 Diff 详情（来自 `/posts/{id}/revisions/*.json`）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PostRevisionDetail {
     pub post_id: u64,
     pub first_revision: u32,
@@ -4963,6 +5592,8 @@ pub struct PostRevisionDetail {
     pub version_count: u32,
     pub username: String,
     pub display_username: Option<String>,
+    #[serde(default)]
+    pub acting_user_name: Option<String>,
     pub avatar_url: Option<String>,
     pub created_at: String,
     pub edit_reason: Option<String>,
@@ -4972,6 +5603,18 @@ pub struct PostRevisionDetail {
     pub title_after: Option<String>,
     pub tags_before: Vec<String>,
     pub tags_after: Vec<String>,
+    #[serde(default)]
+    pub category_id_before: Option<u32>,
+    #[serde(default)]
+    pub category_id_after: Option<u32>,
+    #[serde(default)]
+    pub wiki_before: Option<bool>,
+    #[serde(default)]
+    pub wiki_after: Option<bool>,
+    #[serde(default)]
+    pub reply_to_post_number_before: Option<u32>,
+    #[serde(default)]
+    pub reply_to_post_number_after: Option<u32>,
     pub diff_error: bool,
 }
 
@@ -5438,7 +6081,17 @@ pub fn parse_groups_json(json: &str, base_url: &str) -> Result<GroupDirectoryPag
     })
 }
 
-/// 解析 `/posts/{id}/revisions/*.json` 编辑历史与 Diff。
+fn extract_revision_pair(
+    val: Option<&serde_json::Value>,
+) -> (Option<&serde_json::Value>, Option<&serde_json::Value>) {
+    match val {
+        Some(serde_json::Value::Array(arr)) => (arr.first(), arr.get(1)),
+        Some(serde_json::Value::Object(map)) => (map.get("previous"), map.get("current")),
+        _ => (None, None),
+    }
+}
+
+/// 解析 `/posts/{id}/revisions/*.json` 编辑历史与 Diff（兼容 `[previous, current]` 数组与对象格式）。
 pub fn parse_post_revision_json(
     json: &str,
     post_id: u64,
@@ -5482,6 +6135,10 @@ pub fn parse_post_revision_json(
         .get("display_username")
         .and_then(|v| v.as_str())
         .and_then(|s| clean_optional_str(Some(s.to_string())));
+    let acting_user_name = val
+        .get("acting_user_name")
+        .and_then(|v| v.as_str())
+        .and_then(|s| clean_optional_str(Some(s.to_string())));
     let avatar_url = val
         .get("avatar_template")
         .and_then(|v| v.as_str())
@@ -5506,30 +6163,51 @@ pub fn parse_post_revision_json(
         .and_then(|v| v.as_str())
         .and_then(|s| clean_optional_str(Some(s.to_string())));
 
-    let title_changes = val.get("title_changes");
-    let title_before = title_changes
-        .and_then(|t| t.get("previous"))
+    let (title_prev, title_curr) = extract_revision_pair(val.get("title_changes"));
+    let title_before = title_prev
         .and_then(|v| v.as_str())
         .and_then(|s| clean_optional_str(Some(s.to_string())));
-    let title_after = title_changes
-        .and_then(|t| t.get("current"))
+    let title_after = title_curr
         .and_then(|v| v.as_str())
         .and_then(|s| clean_optional_str(Some(s.to_string())));
 
-    let extract_tags = |obj: Option<&serde_json::Value>, key: &str| -> Vec<String> {
-        obj.and_then(|t| t.get(key))
-            .and_then(|v| v.as_array())
+    let extract_tags = |v: Option<&serde_json::Value>| -> Vec<String> {
+        v.and_then(|x| x.as_array())
             .map(|arr| {
                 arr.iter()
-                    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
-                    .map(str::to_string)
+                    .filter_map(|item| {
+                        item.as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .or_else(|| {
+                                item.get("name")
+                                    .and_then(|n| n.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                            })
+                    })
                     .collect()
             })
             .unwrap_or_default()
     };
-    let tags_changes = val.get("tags_changes");
-    let tags_before = extract_tags(tags_changes, "previous");
-    let tags_after = extract_tags(tags_changes, "current");
+    let (tags_prev, tags_curr) = extract_revision_pair(val.get("tags_changes"));
+    let tags_before = extract_tags(tags_prev);
+    let tags_after = extract_tags(tags_curr);
+
+    let (cat_prev, cat_curr) = extract_revision_pair(val.get("category_id_changes"));
+    let category_id_before = cat_prev.and_then(parse_value_u32);
+    let category_id_after = cat_curr.and_then(parse_value_u32);
+
+    let (wiki_prev, wiki_curr) = extract_revision_pair(val.get("wiki_changes"));
+    let wiki_before = wiki_prev.and_then(|v| v.as_bool());
+    let wiki_after = wiki_curr.and_then(|v| v.as_bool());
+
+    let (reply_prev, reply_curr) = extract_revision_pair(val.get("reply_to_post_number_changes"));
+    let reply_to_post_number_before = reply_prev.and_then(parse_value_u32);
+    let reply_to_post_number_after = reply_curr.and_then(parse_value_u32);
+
     let diff_error = val
         .get("diff_error")
         .and_then(|v| v.as_bool())
@@ -5546,6 +6224,7 @@ pub fn parse_post_revision_json(
         version_count,
         username,
         display_username,
+        acting_user_name,
         avatar_url,
         created_at,
         edit_reason,
@@ -5555,8 +6234,427 @@ pub fn parse_post_revision_json(
         title_after,
         tags_before,
         tags_after,
+        category_id_before,
+        category_id_after,
+        wiki_before,
+        wiki_after,
+        reply_to_post_number_before,
+        reply_to_post_number_after,
         diff_error,
     })
+}
+
+fn parse_pending_post_value(val: &serde_json::Value) -> Option<PendingPost> {
+    parse_pending_post_value_with_topic(val, None)
+}
+
+fn parse_pending_post_value_with_topic(
+    val: &serde_json::Value,
+    fallback_topic_id: Option<u64>,
+) -> Option<PendingPost> {
+    let mut parsed: PendingPost = serde_json::from_value(val.clone()).ok()?;
+    if parsed.id == 0 {
+        return None;
+    }
+    if parsed.topic_id.is_none() {
+        parsed.topic_id = fallback_topic_id;
+    }
+    parsed.topic_url = clean_optional_str(parsed.topic_url);
+    parsed.title = clean_optional_str(parsed.title);
+    parsed.created_at = clean_optional_str(parsed.created_at);
+    parsed.username = clean_optional_str(parsed.username);
+    Some(parsed)
+}
+
+/// 解析 `GET /posts/{username}/pending.json` 响应体。
+pub fn parse_pending_posts_json(json: &str) -> Result<Vec<PendingPost>, serde_json::Error> {
+    let val: serde_json::Value = serde_json::from_str(json)?;
+    let list = if let Some(arr) = val.get("pending_posts").and_then(|v| v.as_array()) {
+        arr.as_slice()
+    } else if let Some(arr) = val.as_array() {
+        arr.as_slice()
+    } else {
+        return Ok(Vec::new());
+    };
+    Ok(list.iter().filter_map(parse_pending_post_value).collect())
+}
+
+#[derive(Default)]
+struct ParsedDraftPayload {
+    reply: Option<String>,
+    title: Option<String>,
+    category_id: Option<u32>,
+    tags: Vec<String>,
+    reply_to_post_number: Option<u32>,
+    action: Option<String>,
+    recipients: Vec<String>,
+    archetype_id: Option<String>,
+    composer_time: Option<u64>,
+    typing_time: Option<u64>,
+}
+
+fn parse_draft_payload_fields(raw_data: Option<&serde_json::Value>) -> (String, ParsedDraftPayload) {
+    let (data_json, obj_opt) = match raw_data {
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return (String::new(), ParsedDraftPayload::default());
+            }
+            let parsed = serde_json::from_str::<serde_json::Value>(trimmed).ok();
+            (s.clone(), parsed)
+        }
+        Some(v @ serde_json::Value::Object(_)) => {
+            (serde_json::to_string(v).unwrap_or_default(), Some(v.clone()))
+        }
+        _ => return (String::new(), ParsedDraftPayload::default()),
+    };
+
+    let Some(obj) = obj_opt.and_then(|v| v.as_object().cloned()) else {
+        return (data_json, ParsedDraftPayload::default());
+    };
+
+    let reply = obj.get("reply").and_then(|v| v.as_str()).map(str::to_string);
+    let title = obj.get("title").and_then(|v| v.as_str()).map(str::to_string);
+    let category_id = obj
+        .get("categoryId")
+        .or_else(|| obj.get("category_id"))
+        .and_then(parse_positive_u32);
+    let tags = obj
+        .get("tags")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    item.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            item.get("name")
+                                .and_then(|n| n.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let reply_to_post_number = obj
+        .get("replyToPostNumber")
+        .or_else(|| obj.get("reply_to_post_number"))
+        .and_then(parse_positive_u32);
+    let action = obj
+        .get("action")
+        .and_then(|v| v.as_str())
+        .and_then(|s| clean_optional_str(Some(s.to_string())));
+    let recipients = match obj.get("recipients") {
+        Some(serde_json::Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+        Some(serde_json::Value::String(s)) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    };
+    let archetype_id = obj
+        .get("archetypeId")
+        .or_else(|| obj.get("archetype_id"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| clean_optional_str(Some(s.to_string())));
+    let composer_time = obj
+        .get("composerTime")
+        .or_else(|| obj.get("composer_time"))
+        .and_then(parse_value_u64);
+    let typing_time = obj
+        .get("typingTime")
+        .or_else(|| obj.get("typing_time"))
+        .and_then(parse_value_u64);
+
+    (
+        data_json,
+        ParsedDraftPayload {
+            reply,
+            title,
+            category_id,
+            tags,
+            reply_to_post_number,
+            action,
+            recipients,
+            archetype_id,
+            composer_time,
+            typing_time,
+        },
+    )
+}
+
+fn infer_topic_id_from_draft_key(draft_key: &str) -> Option<u64> {
+    let rest = draft_key.strip_prefix("topic_")?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u64>().ok().filter(|&id| id > 0)
+    }
+}
+
+/// 解析 `GET /drafts/{draft_key}.json` 响应体。
+pub fn parse_cloud_draft_single_json(
+    json: &str,
+    draft_key: &str,
+) -> Result<Option<CloudDraftSingle>, serde_json::Error> {
+    let val: serde_json::Value = serde_json::from_str(json)?;
+    let Some(raw_draft) = val.get("draft") else {
+        return Ok(None);
+    };
+    if raw_draft.is_null() {
+        return Ok(None);
+    }
+    if raw_draft.as_str().is_some_and(|s| s.trim().is_empty()) {
+        return Ok(None);
+    }
+    let (data_json, payload) = parse_draft_payload_fields(Some(raw_draft));
+    let draft_sequence = val
+        .get("draft_sequence")
+        .or_else(|| val.get("sequence"))
+        .and_then(parse_value_u32)
+        .unwrap_or(0);
+    Ok(Some(CloudDraftSingle {
+        draft_key: draft_key.trim().to_string(),
+        data_json,
+        draft_sequence,
+        reply: payload.reply,
+        title: payload.title,
+        category_id: payload.category_id,
+        tags: payload.tags,
+        reply_to_post_number: payload.reply_to_post_number,
+        action: payload.action,
+        recipients: payload.recipients,
+        archetype_id: payload.archetype_id,
+        composer_time: payload.composer_time,
+        typing_time: payload.typing_time,
+    }))
+}
+
+/// 解析 `GET /drafts.json` 草稿列表响应体。
+pub fn parse_cloud_drafts_list_json(
+    json: &str,
+    base_url: &str,
+) -> Result<Vec<CloudDraftRecord>, serde_json::Error> {
+    let val: serde_json::Value = serde_json::from_str(json)?;
+    let items = if let Some(arr) = val.get("drafts").and_then(|v| v.as_array()) {
+        arr.as_slice()
+    } else if let Some(arr) = val.as_array() {
+        arr.as_slice()
+    } else {
+        return Ok(Vec::new());
+    };
+
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(draft_key) = obj
+            .get("draft_key")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let (data_json, payload) = parse_draft_payload_fields(obj.get("data"));
+        let draft_sequence = obj
+            .get("draft_sequence")
+            .or_else(|| obj.get("sequence"))
+            .and_then(parse_value_u32)
+            .unwrap_or(0);
+        let title = obj
+            .get("title")
+            .and_then(|v| v.as_str())
+            .and_then(|s| clean_optional_str(Some(s.to_string())));
+        let excerpt = obj
+            .get("excerpt")
+            .and_then(|v| v.as_str())
+            .map(clean_excerpt_text)
+            .filter(|s| !s.is_empty());
+        let updated_at = obj
+            .get("updated_at")
+            .or_else(|| obj.get("created_at"))
+            .and_then(|v| v.as_str())
+            .and_then(|s| clean_optional_str(Some(s.to_string())));
+        let username = obj
+            .get("username")
+            .and_then(|v| v.as_str())
+            .and_then(|s| clean_optional_str(Some(s.to_string())));
+        let avatar_url = obj
+            .get("avatar_template")
+            .and_then(|v| v.as_str())
+            .and_then(|tmpl| resolve_avatar_url(tmpl, base_url, 96));
+        let topic_id = obj
+            .get("topic_id")
+            .and_then(parse_value_u64)
+            .filter(|&id| id > 0)
+            .or_else(|| infer_topic_id_from_draft_key(&draft_key));
+        let archetype = obj
+            .get("archetype")
+            .and_then(|v| v.as_str())
+            .and_then(|s| clean_optional_str(Some(s.to_string())));
+
+        out.push(CloudDraftRecord {
+            draft_key,
+            data_json,
+            draft_sequence,
+            title,
+            excerpt,
+            updated_at,
+            username,
+            avatar_url,
+            topic_id,
+            archetype,
+            reply: payload.reply,
+            draft_title: payload.title,
+            category_id: payload.category_id,
+            tags: payload.tags,
+            reply_to_post_number: payload.reply_to_post_number,
+            action: payload.action,
+            recipients: payload.recipients,
+            archetype_id: payload.archetype_id,
+        });
+    }
+    Ok(out)
+}
+
+/// 解析 `GET /composer/mentions` 校验响应体。
+pub fn parse_composer_mentions_json(
+    json: &str,
+) -> Result<ComposerMentionCheckResult, serde_json::Error> {
+    serde_json::from_str(json)
+}
+
+fn match_quote_open_tag(bytes: &[u8], start: usize) -> Option<usize> {
+    let prefix = b"[quote";
+    if bytes.len().saturating_sub(start) < prefix.len() + 1 {
+        return None;
+    }
+    if !bytes[start..start + prefix.len()].eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    let next = bytes[start + prefix.len()];
+    if !(next == b']' || next == b'=' || next == b':' || next.is_ascii_whitespace()) {
+        return None;
+    }
+    let mut pos = start + prefix.len();
+    let mut quote_char: Option<u8> = None;
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if let Some(q) = quote_char {
+            if b == b'\\' && pos + 1 < bytes.len() {
+                pos += 2;
+                continue;
+            }
+            if b == q {
+                quote_char = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote_char = Some(b);
+        } else if b == b']' {
+            return Some(pos + 1);
+        } else if b == b'\n' {
+            return None;
+        }
+        pos += 1;
+    }
+    None
+}
+
+fn match_quote_close_tag(bytes: &[u8], start: usize) -> Option<usize> {
+    let prefix = b"[/quote";
+    if bytes.len().saturating_sub(start) < prefix.len() + 1 {
+        return None;
+    }
+    if !bytes[start..start + prefix.len()].eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    let mut pos = start + prefix.len();
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() && bytes[pos] != b'\n' {
+        pos += 1;
+    }
+    if pos < bytes.len() && bytes[pos] == b']' {
+        Some(pos + 1)
+    } else {
+        None
+    }
+}
+
+/// 剥离 Discourse 正文中的 `[quote...]...[/quote]` 嵌套引用块。
+///
+/// 支持带属性或不带属性的开标签（如 `[quote="用户, post:1, topic:2"]` 与 `[quote]`）、
+/// 大小写不敏感匹配以及多层嵌套引用；若遇到未闭合的残留标签或引号属性内的 `]`，
+/// 均能安全容错而不会误删正常正文。
+pub fn strip_discourse_quotes(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut open_stack: Vec<usize> = Vec::new();
+    let mut matched_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut idx = 0usize;
+
+    while idx < len {
+        if bytes[idx] == b'[' {
+            if let Some(close_end) = match_quote_close_tag(bytes, idx) {
+                if let Some(open_start) = open_stack.pop() {
+                    matched_ranges.push((open_start, close_end));
+                }
+                idx = close_end;
+                continue;
+            }
+            if let Some(open_end) = match_quote_open_tag(bytes, idx) {
+                open_stack.push(idx);
+                idx = open_end;
+                continue;
+            }
+        }
+        idx += 1;
+    }
+
+    if matched_ranges.is_empty() {
+        return raw.trim().to_string();
+    }
+
+    matched_ranges.sort_unstable_by_key(|r| r.0);
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(matched_ranges.len());
+    for (start, end) in matched_ranges {
+        if let Some((_, last_end)) = merged.last_mut()
+            && start <= *last_end
+        {
+            if end > *last_end {
+                *last_end = end;
+            }
+        } else {
+            merged.push((start, end));
+        }
+    }
+
+    let mut out = String::with_capacity(raw.len());
+    let mut cursor = 0usize;
+    for (start, end) in merged {
+        if start > cursor {
+            out.push_str(&raw[cursor..start]);
+        }
+        cursor = cursor.max(end);
+    }
+    if cursor < len {
+        out.push_str(&raw[cursor..]);
+    }
+    out.trim().to_string()
 }
 
 fn extract_style_css_number(chunk: &str, var_name: &str) -> Option<u32> {
@@ -6793,6 +7891,8 @@ mod tests {
             permission: None,
             min_post_length: Some(50),
             min_first_post_length: Some(80),
+            create_as_post_voting_default: false,
+            only_post_voting_in_this_category: false,
             custom_fields: serde_json::json!({
                 "warden_min_post_length": "50",
                 "warden_min_first_post_length": "80"
@@ -6909,6 +8009,8 @@ mod tests {
             original_filename: "logs.zip".into(),
             width: None,
             height: None,
+            thumbnail_width: None,
+            thumbnail_height: None,
             filesize: Some(2048),
             human_filesize: Some("2 KB".into()),
         };
@@ -8267,5 +9369,380 @@ mod tests {
             ]
         );
         assert_eq!(detail.resolved_tag_items(), detail.tag_items);
+    }
+
+    #[test]
+    fn parses_enqueued_pending_posts_across_all_three_shapes_and_counts() {
+        let enqueued_json = r#"{
+            "action": "enqueued",
+            "pending_count": 2,
+            "pending_post": {
+                "id": 9001,
+                "raw": "待审回复正文",
+                "created_at": "2026-12-01T10:00:00Z"
+            }
+        }"#;
+        let out = parse_create_post_response(enqueued_json, "https://linux.do").unwrap();
+        assert!(out.enqueued);
+        assert_eq!(out.pending_count, 2);
+        let pp = out.pending_post.expect("应解析 pending_post");
+        assert_eq!(pp.id, 9001);
+        assert_eq!(pp.raw, "待审回复正文");
+        assert!(pp.is_new_topic());
+
+        let pending_list_json = r#"{
+            "pending_posts": [
+                {
+                    "id": 9002,
+                    "topic_id": 500,
+                    "topic_url": "/t/test/500",
+                    "title": "话题标题",
+                    "raw_text": "待审回复内容",
+                    "created_at": "2026-12-01T11:00:00Z",
+                    "category_id": 4,
+                    "username": "alice"
+                },
+                {
+                    "id": 9003,
+                    "topic_id": null,
+                    "title": "待审新主题",
+                    "raw_text": "新主题正文",
+                    "category_id": 11
+                }
+            ]
+        }"#;
+        let list = parse_pending_posts_json(pending_list_json).unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(!list[0].is_new_topic());
+        assert_eq!(list[0].topic_id, Some(500));
+        assert_eq!(list[0].topic_url.as_deref(), Some("/t/test/500"));
+        assert_eq!(list[0].raw, "待审回复内容");
+        assert_eq!(list[0].category_id, Some(4));
+        assert_eq!(list[0].username.as_deref(), Some("alice"));
+        assert!(list[1].is_new_topic());
+        assert_eq!(list[1].title.as_deref(), Some("待审新主题"));
+
+        let session_json = r#"{"current_user":{"id":1,"username":"alice","pending_posts_count":3}}"#;
+        let cur = parse_current_session_json(session_json).unwrap().unwrap();
+        assert_eq!(cur.pending_posts_count, 3);
+    }
+
+    #[test]
+    fn parses_topic_detail_permissions_slow_mode_timer_pm_and_post_flags() {
+        let json = r#"{
+            "id": 4201,
+            "title": "慢速与私信字段测试",
+            "slug": "pm-slow-mode",
+            "category_id": 4,
+            "posts_count": 1,
+            "archetype": "private_message",
+            "pm_with_non_human_user": true,
+            "slow_mode_seconds": 300,
+            "slow_mode_enabled_until": "2026-12-10T00:00:00Z",
+            "reply_cost": 5,
+            "is_warning": true,
+            "queued_posts_count": 4,
+            "topic_timer": {
+                "status_type": "close",
+                "duration_minutes": 1440,
+                "execute_at": "2026-12-09T12:00:00Z",
+                "based_on_last_post": true,
+                "category_id": 4
+            },
+            "pending_posts": [
+                {"id": 777, "raw": "待审草稿", "created_at": "2026-12-08T00:00:00Z"}
+            ],
+            "details": {
+                "can_create_post": false,
+                "can_edit": true,
+                "participants": []
+            },
+            "post_stream": {
+                "stream": [10],
+                "posts": [
+                    {
+                        "id": 10,
+                        "post_number": 1,
+                        "username": "alice",
+                        "cooked": "<p>hi</p>",
+                        "created_at": "2026-12-01T00:00:00Z",
+                        "updated_at": "2026-12-01T01:00:00Z",
+                        "can_delete": true,
+                        "can_recover": false,
+                        "can_wiki": true,
+                        "can_view_edit_history": true,
+                        "wiki": true,
+                        "user_deleted": false,
+                        "edit_reason": "勘误"
+                    }
+                ]
+            }
+        }"#;
+        let detail = parse_topic_detail_json(json, "https://linux.do").unwrap();
+        assert!(!detail.can_create_post);
+        assert!(detail.can_edit);
+        assert!(detail.is_private_message());
+        assert!(detail.pm_with_non_human_user);
+        assert_eq!(detail.slow_mode_seconds, 300);
+        assert_eq!(
+            detail.slow_mode_enabled_until.as_deref(),
+            Some("2026-12-10T00:00:00Z")
+        );
+        assert_eq!(detail.reply_cost, Some(5));
+        assert!(detail.is_warning);
+        assert_eq!(detail.queued_posts_count, 4);
+        assert_eq!(detail.pending_posts.len(), 1);
+        assert_eq!(detail.pending_posts[0].topic_id, Some(4201));
+        let timer = detail.topic_timer.as_ref().expect("应解析 topic_timer");
+        assert_eq!(timer.status_type, "close");
+        assert_eq!(timer.duration_minutes, 1440);
+        assert!(timer.based_on_last_post);
+        assert_eq!(timer.category_id, Some(4));
+
+        let post = &detail.posts[0];
+        assert!(post.can_delete);
+        assert!(!post.can_recover);
+        assert!(post.can_wiki);
+        assert!(post.can_view_edit_history);
+        assert!(post.wiki);
+        assert!(!post.user_deleted);
+        assert_eq!(post.edit_reason.as_deref(), Some("勘误"));
+
+        // details 存在但省略 can_create_post -> false；整个 details 缺失 -> true
+        let omitted_can_create = r#"{"id":1,"details":{"can_edit":false},"post_stream":{"stream":[],"posts":[]}}"#;
+        assert!(!parse_topic_detail_json(omitted_can_create, "https://linux.do").unwrap().can_create_post);
+        let no_details = r#"{"id":2,"pending_posts":[{"id":88,"raw":"p"}],"post_stream":{"stream":[],"posts":[]}}"#;
+        let d_no_details = parse_topic_detail_json(no_details, "https://linux.do").unwrap();
+        assert!(d_no_details.can_create_post);
+        assert!(!d_no_details.is_private_message());
+
+        let ro = parse_readonly_topic_stream_json(no_details).unwrap();
+        assert_eq!(ro.pending_posts.len(), 1);
+        assert_eq!(ro.pending_posts[0].id, 88);
+    }
+
+    #[test]
+    fn site_defaults_post_voting_and_preloaded_composer_fields_match_spec() {
+        assert_eq!(SitePostLimits::default().min_post_length, 8);
+        assert!(SitePostLimits::default().allow_uncategorized_topics);
+        assert!(SiteCategory::default().allow_global_tags);
+
+        let site_json = r#"{
+            "categories": [
+                {
+                    "id": 5,
+                    "name": "问答区",
+                    "slug": "qa",
+                    "create_as_post_voting_default": true,
+                    "only_post_voting_in_this_category": true
+                }
+            ],
+            "top_tags": [],
+            "can_tag_topics": true
+        }"#;
+        let site = parse_site_info_json(site_json, "https://linux.do").unwrap();
+        assert!(site.categories[0].allow_global_tags);
+        assert!(site.categories[0].create_as_post_voting_default);
+        assert!(site.categories[0].only_post_voting_in_this_category);
+
+        let html = r#"<html><body><script id="data-preloaded" type="application/json">{
+            "siteSettings": {
+                "default_composer_category": "4",
+                "tagging_enabled": true,
+                "allow_uncategorized_topics": false,
+                "topic_featured_link_enabled": true
+            },
+            "site": {
+                "uncategorized_category_id": 1,
+                "topic_featured_link_allowed_category_ids": [4, "11", -1]
+            }
+        }</script></body></html>"#;
+        let cfg = parse_preloaded_site_config_html(html).unwrap();
+        assert_eq!(cfg.limits.min_post_length, 8);
+        assert_eq!(cfg.limits.default_composer_category, Some(4));
+        assert_eq!(cfg.limits.tagging_enabled, Some(true));
+        assert!(!cfg.limits.allow_uncategorized_topics);
+        assert_eq!(cfg.limits.uncategorized_category_id, Some(1));
+        assert!(cfg.limits.topic_featured_link_enabled);
+        assert_eq!(
+            cfg.limits.topic_featured_link_allowed_category_ids,
+            vec![4, 11]
+        );
+
+        let html_neg_cat = r#"<html><body><script id="data-preloaded" type="application/json">{
+            "siteSettings": {"default_composer_category": -1}
+        }</script></body></html>"#;
+        let cfg_neg = parse_preloaded_site_config_html(html_neg_cat).unwrap();
+        assert_eq!(cfg_neg.limits.default_composer_category, None);
+        assert!(cfg_neg.limits.allow_uncategorized_topics);
+    }
+
+    #[test]
+    fn strips_nested_discourse_quotes_and_preserves_non_quote_content() {
+        assert_eq!(
+            strip_discourse_quotes("[quote=\"Alice, post:1, topic:2\"]引用文本[/quote]\n\n正文回复"),
+            "正文回复"
+        );
+        assert_eq!(
+            strip_discourse_quotes(
+                "[QUOTE=\"外层 [tag], post:1\"]外层\n[quote=\"内层\"]内层[/quote]\n外层2[/QUOTE]\n净内容"
+            ),
+            "净内容"
+        );
+        assert_eq!(
+            strip_discourse_quotes("前段 [quote]引文[/quote] 后段"),
+            "前段  后段"
+        );
+        assert_eq!(
+            strip_discourse_quotes("[quotes]不是引用标签[/quotes]"),
+            "[quotes]不是引用标签[/quotes]"
+        );
+        assert_eq!(
+            strip_discourse_quotes("[quote=\"unclosed\"]outer [quote]inner[/quote] reply"),
+            "[quote=\"unclosed\"]outer  reply"
+        );
+        assert_eq!(strip_discourse_quotes("[quote]只有引用[/quote]"), "");
+    }
+
+    #[test]
+    fn parses_cloud_drafts_upload_markdown_mentions_and_array_revisions() {
+        let single_json = r#"{
+            "draft": "{\"reply\":\"草稿正文\",\"title\":\"标题\",\"categoryId\":4,\"tags\":[{\"id\":1,\"name\":\"rust\"},\"gpui\"],\"replyToPostNumber\":2,\"action\":\"reply\",\"composerTime\":1200,\"typingTime\":800}",
+            "draft_sequence": 7
+        }"#;
+        let single = parse_cloud_draft_single_json(single_json, "topic_100")
+            .unwrap()
+            .expect("应解析单条草稿");
+        assert_eq!(single.draft_key, "topic_100");
+        assert_eq!(single.draft_sequence, 7);
+        assert_eq!(single.reply.as_deref(), Some("草稿正文"));
+        assert_eq!(single.category_id, Some(4));
+        assert_eq!(single.tags, vec!["rust", "gpui"]);
+        assert_eq!(single.reply_to_post_number, Some(2));
+        assert_eq!(single.composer_time, Some(1200));
+        assert_eq!(single.typing_time, Some(800));
+
+        assert!(
+            parse_cloud_draft_single_json(r#"{"draft":null,"draft_sequence":0}"#, "new_topic")
+                .unwrap()
+                .is_none()
+        );
+
+        let list_json = r#"{
+            "drafts": [
+                {
+                    "draft_key": "topic_55_post_3",
+                    "data": "{\"reply\":\"回复草稿\"}",
+                    "sequence": 4,
+                    "title": "目标话题",
+                    "excerpt": "<p>回复草稿</p>",
+                    "updated_at": "2026-12-05T08:00:00Z",
+                    "username": "alice",
+                    "avatar_template": "/user_avatar/linux.do/alice/{size}/1.png",
+                    "archetype": "private_message"
+                }
+            ]
+        }"#;
+        let drafts = parse_cloud_drafts_list_json(list_json, "https://linux.do").unwrap();
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].topic_id, Some(55));
+        assert_eq!(drafts[0].draft_sequence, 4);
+        assert_eq!(drafts[0].archetype.as_deref(), Some("private_message"));
+        assert_eq!(drafts[0].reply.as_deref(), Some("回复草稿"));
+        assert_eq!(
+            drafts[0].avatar_url.as_deref(),
+            Some("https://linux.do/user_avatar/linux.do/alice/96/1.png")
+        );
+
+        // UploadResult: 缩略图优先、视频/音频、heic/heif/tif/tiff、无点文件名
+        let thumb_img = parse_upload_result_json(
+            r#"{
+                "url": "/uploads/1.heic",
+                "short_url": "upload://1.heic",
+                "original_filename": "photo.heic",
+                "width": 4000,
+                "height": 3000,
+                "thumbnail_width": 800,
+                "thumbnail_height": 600
+            }"#,
+            "fallback.heic",
+            "https://linux.do",
+        )
+        .unwrap();
+        assert_eq!(
+            thumb_img.to_markdown(),
+            "![photo.heic|800x600](upload://1.heic)"
+        );
+
+        let tif_no_dim = UploadResult {
+            url: "https://linux.do/uploads/a.tiff".into(),
+            short_url: Some("upload://a.tiff".into()),
+            original_filename: "scan.tiff".into(),
+            ..Default::default()
+        };
+        assert_eq!(tif_no_dim.to_markdown(), "![scan.tiff](upload://a.tiff)");
+
+        let video = UploadResult {
+            url: "https://linux.do/uploads/v.mp4".into(),
+            short_url: Some("upload://v.mp4".into()),
+            original_filename: "clip.mp4".into(),
+            width: Some(1920),
+            height: Some(1080),
+            ..Default::default()
+        };
+        assert_eq!(video.to_markdown(), "![clip.mp4|video](upload://v.mp4)");
+
+        let audio = UploadResult {
+            url: "https://linux.do/uploads/a.mp3".into(),
+            short_url: Some("upload://a.mp3".into()),
+            original_filename: "voice.mp3".into(),
+            ..Default::default()
+        };
+        assert_eq!(audio.to_markdown(), "![voice.mp3|audio](upload://a.mp3)");
+
+        let no_ext_png = UploadResult {
+            url: "https://linux.do/uploads/png".into(),
+            short_url: Some("upload://png".into()),
+            original_filename: "png".into(),
+            ..Default::default()
+        };
+        assert_eq!(no_ext_png.to_markdown(), "[png|attachment](upload://png)");
+
+        let mentions_json = r#"{
+            "valid": ["alice", "devs"],
+            "groups": {"devs": {"user_count": true, "max_mentions": 10}},
+            "cannot_see": ["bob"],
+            "groups_with_too_many_members": ["all_users"],
+            "invalid_groups": ["ghost"]
+        }"#;
+        let mcheck = parse_composer_mentions_json(mentions_json).unwrap();
+        assert_eq!(mcheck.valid, vec!["alice", "devs"]);
+        assert_eq!(mcheck.groups["devs"].user_count, 1);
+        assert_eq!(mcheck.groups["devs"].max_mentions, 10);
+        assert_eq!(mcheck.cannot_see, vec!["bob"]);
+
+        let array_rev_json = r#"{
+            "post_id": 500,
+            "current_revision": 2,
+            "username": "moderator",
+            "acting_user_name": "mod_actor",
+            "title_changes": ["原标题", "新标题"],
+            "tags_changes": [["old"], ["old", "new"]],
+            "category_id_changes": [4, 11],
+            "wiki_changes": [false, true],
+            "reply_to_post_number_changes": [null, 3]
+        }"#;
+        let rev = parse_post_revision_json(array_rev_json, 500, "https://linux.do").unwrap();
+        assert_eq!(rev.acting_user_name.as_deref(), Some("mod_actor"));
+        assert_eq!(rev.title_before.as_deref(), Some("原标题"));
+        assert_eq!(rev.title_after.as_deref(), Some("新标题"));
+        assert_eq!(rev.tags_before, vec!["old"]);
+        assert_eq!(rev.tags_after, vec!["old", "new"]);
+        assert_eq!(rev.category_id_before, Some(4));
+        assert_eq!(rev.category_id_after, Some(11));
+        assert_eq!(rev.wiki_before, Some(false));
+        assert_eq!(rev.wiki_after, Some(true));
+        assert_eq!(rev.reply_to_post_number_before, None);
+        assert_eq!(rev.reply_to_post_number_after, Some(3));
     }
 }

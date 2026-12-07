@@ -2,7 +2,7 @@
 
 use std::{
     borrow::Cow,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     future::Future,
     pin::Pin,
     sync::{
@@ -32,28 +32,29 @@ use wreq_util::{Emulation, Platform, Profile};
 
 use crate::{
     api_models::{
-        BookmarkEntry, ChatChannelItem, ChatMessagesPage, ChatSearchPage, ComposerTagSelection,
+        BookmarkEntry, ChatChannelItem, ChatMessagesPage, ChatSearchPage, CloudDraftRecord,
+        CloudDraftSingle, ComposerMentionCheckResult, ComposerTagSelection, CreatePostOptions,
         CreatePostOutcome, CurrentUser, FollowingFeedPage, GlobalSearchResult, GroupDirectoryPage,
         HashtagCandidate, MentionGroupCandidate, MentionUserCandidate, MessageBusEvent,
-        MyChatChannels, NotificationListData, PostBoost, PostPoll, PostRevisionDetail,
+        MyChatChannels, NotificationListData, PendingPost, PostBoost, PostPoll, PostRevisionDetail,
         PreloadedHomeSnapshot, PreloadedLoginState, PreloadedSiteConfig, ReactionToggleResult,
         SiteInfo, SiteTopTag, TagSearchResult, TopPeriod, TopicDetailData, TopicFeedFilter,
-        TopicListPage,
-        TopicPost, TrustLevelProgress, UploadResult, UserActionItem, UserBadgeItem, UserCardInfo,
-        UserProfile, UserSummaryStats, parse_browse_chat_channels_json, parse_chat_messages_json,
-        parse_chat_search_json, parse_connect_trust_level_html, parse_create_chat_thread_json,
-        parse_create_post_response, parse_current_session_json, parse_following_feed_json,
-        parse_global_search_json, parse_groups_json, parse_hashtags_search_json,
-        parse_mention_search_json,
+        TopicListPage, TopicPost, TrustLevelProgress, UploadResult, UserActionItem, UserBadgeItem,
+        UserCardInfo, UserProfile, UserSummaryStats, extract_error_list,
+        parse_browse_chat_channels_json, parse_chat_messages_json, parse_chat_search_json,
+        parse_cloud_draft_single_json, parse_cloud_drafts_list_json, parse_composer_mentions_json,
+        parse_connect_trust_level_html, parse_create_chat_thread_json, parse_create_post_response,
+        parse_current_session_json, parse_following_feed_json, parse_global_search_json,
+        parse_groups_json, parse_hashtags_search_json, parse_mention_search_json,
         parse_message_bus_events, parse_my_chat_channels_json, parse_notifications_json,
-        parse_poll_only_response_json, parse_poll_vote_response_json, parse_post_boost_json,
-        parse_post_replies_json, parse_post_revision_json, parse_post_stream_json,
-        parse_preloaded_home_html, parse_preloaded_site_config_html, parse_reaction_toggle_json,
-        parse_readonly_post_json, parse_readonly_topic_stream_json, parse_single_post_json,
-        parse_site_info_json, parse_tag_search_json, parse_topic_detail_json,
-        parse_topic_list_json, parse_upload_result_json, parse_user_actions_json,
-        parse_user_badges_json, parse_user_bookmarks_json, parse_user_card_json,
-        parse_user_profile_json, parse_user_summary_json,
+        parse_pending_posts_json, parse_poll_only_response_json, parse_poll_vote_response_json,
+        parse_post_boost_json, parse_post_replies_json, parse_post_revision_json,
+        parse_post_stream_json, parse_preloaded_home_html, parse_preloaded_site_config_html,
+        parse_reaction_toggle_json, parse_readonly_post_json, parse_readonly_topic_stream_json,
+        parse_single_post_json, parse_site_info_json, parse_tag_search_json,
+        parse_topic_detail_json, parse_topic_list_json, parse_upload_result_json,
+        parse_user_actions_json, parse_user_badges_json, parse_user_bookmarks_json,
+        parse_user_card_json, parse_user_profile_json, parse_user_summary_json, resolve_site_url,
     },
     cf::is_cf_challenge,
     cookie_store::{
@@ -3702,6 +3703,25 @@ impl DiscourseClient {
         reply_to_post_number: Option<u32>,
         draft_key: Option<&str>,
     ) -> Result<CreatePostOutcome, DiscourseError> {
+        self.create_reply_with_options(
+            topic_id,
+            raw,
+            reply_to_post_number,
+            draft_key,
+            &CreatePostOptions::default(),
+        )
+        .await
+    }
+
+    /// 创建回复并附带可选高级参数（输入计时、打开时长、管理员悄悄话 `whisper`）。
+    pub async fn create_reply_with_options(
+        &self,
+        topic_id: u64,
+        raw: &str,
+        reply_to_post_number: Option<u32>,
+        draft_key: Option<&str>,
+        options: &CreatePostOptions,
+    ) -> Result<CreatePostOutcome, DiscourseError> {
         let scope = self.begin_pinned_write_session();
         let client = scope.client();
         client.ensure_csrf_for_write().await?;
@@ -3714,6 +3734,15 @@ impl DiscourseClient {
         }
         if let Some(dk) = draft_key.filter(|s| !s.trim().is_empty()) {
             form.push(("draft_key".to_string(), dk.to_string()));
+        }
+        if let Some(ms) = options.typing_duration_msecs {
+            form.push(("typing_duration_msecs".to_string(), ms.to_string()));
+        }
+        if let Some(ms) = options.composer_open_duration_msecs {
+            form.push(("composer_open_duration_msecs".to_string(), ms.to_string()));
+        }
+        if options.whisper {
+            form.push(("whisper".to_string(), "true".to_string()));
         }
         let url = format!("{}/posts.json", client.base_url());
         let (status, text) = client
@@ -3739,11 +3768,37 @@ impl DiscourseClient {
         tags: &[ComposerTagSelection],
         draft_key: Option<&str>,
     ) -> Result<CreatePostOutcome, DiscourseError> {
+        self.create_topic_with_options(
+            title,
+            raw,
+            Some(category_id),
+            tags,
+            draft_key,
+            &CreatePostOptions::default(),
+        )
+        .await
+    }
+
+    /// 发布新话题（支持未分类 `category_id: None`、计时防反垃圾、精选链接 `featured_link` 与问答模式）。
+    pub async fn create_topic_with_options(
+        &self,
+        title: &str,
+        raw: &str,
+        category_id: Option<u32>,
+        tags: &[ComposerTagSelection],
+        draft_key: Option<&str>,
+        options: &CreatePostOptions,
+    ) -> Result<CreatePostOutcome, DiscourseError> {
         let scope = self.begin_pinned_write_session();
         let client = scope.client();
         client.ensure_csrf_for_write().await?;
         let has_tag_ids = tags.iter().any(|t| t.id.is_some());
         let url = format!("{}/posts.json", client.base_url());
+        let featured_link = options
+            .featured_link
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let (status, text) = if has_tag_ids {
             let tag_values: Vec<serde_json::Value> = tags
                 .iter()
@@ -3764,7 +3819,9 @@ impl DiscourseClient {
                 serde_json::Value::String(title.to_string()),
             );
             body.insert("raw".to_string(), serde_json::Value::String(raw.to_string()));
-            body.insert("category".to_string(), serde_json::Value::from(category_id));
+            if let Some(cid) = category_id {
+                body.insert("category".to_string(), serde_json::Value::from(cid));
+            }
             body.insert(
                 "archetype".to_string(),
                 serde_json::Value::String("regular".to_string()),
@@ -3774,6 +3831,27 @@ impl DiscourseClient {
                 body.insert(
                     "draft_key".to_string(),
                     serde_json::Value::String(dk.to_string()),
+                );
+            }
+            if let Some(ms) = options.typing_duration_msecs {
+                body.insert("typing_duration_msecs".to_string(), serde_json::Value::from(ms));
+            }
+            if let Some(ms) = options.composer_open_duration_msecs {
+                body.insert(
+                    "composer_open_duration_msecs".to_string(),
+                    serde_json::Value::from(ms),
+                );
+            }
+            if let Some(link) = featured_link {
+                body.insert(
+                    "featured_link".to_string(),
+                    serde_json::Value::String(link.to_string()),
+                );
+            }
+            if options.create_as_post_voting {
+                body.insert(
+                    "create_as_post_voting".to_string(),
+                    serde_json::Value::String("true".to_string()),
                 );
             }
             client
@@ -3792,9 +3870,11 @@ impl DiscourseClient {
             let mut form = vec![
                 ("title".to_string(), title.to_string()),
                 ("raw".to_string(), raw.to_string()),
-                ("category".to_string(), category_id.to_string()),
                 ("archetype".to_string(), "regular".to_string()),
             ];
+            if let Some(cid) = category_id {
+                form.push(("category".to_string(), cid.to_string()));
+            }
             for tag in tags {
                 let trimmed = tag.name.trim();
                 if !trimmed.is_empty() {
@@ -3803,6 +3883,18 @@ impl DiscourseClient {
             }
             if let Some(dk) = draft_key.filter(|s| !s.trim().is_empty()) {
                 form.push(("draft_key".to_string(), dk.to_string()));
+            }
+            if let Some(ms) = options.typing_duration_msecs {
+                form.push(("typing_duration_msecs".to_string(), ms.to_string()));
+            }
+            if let Some(ms) = options.composer_open_duration_msecs {
+                form.push(("composer_open_duration_msecs".to_string(), ms.to_string()));
+            }
+            if let Some(link) = featured_link {
+                form.push(("featured_link".to_string(), link.to_string()));
+            }
+            if options.create_as_post_voting {
+                form.push(("create_as_post_voting".to_string(), "true".to_string()));
             }
             client
                 .send_text_with_priority_and_timeout(
@@ -3886,6 +3978,162 @@ impl DiscourseClient {
             .await?;
         parse_single_post_json(&text, &client.base_url())
             .map_err(|e| classify_write_parse_error(status, &text, e.to_string()))
+    }
+
+    /// 更新话题元数据（标题、分类或标签，`PUT /t/-/{topic_id}.json`，兼容 `{id, name}` JSON 与旧表单）。
+    pub async fn update_topic(
+        &self,
+        topic_id: u64,
+        title: Option<&str>,
+        category_id: Option<u32>,
+        tags: Option<&[ComposerTagSelection]>,
+    ) -> Result<(), DiscourseError> {
+        if title.is_none() && category_id.is_none() && tags.is_none() {
+            return Ok(());
+        }
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
+        let url = format!("{}/t/-/{topic_id}.json", client.base_url());
+        let use_json = tags.is_some_and(|ts| ts.is_empty() || ts.iter().any(|t| t.id.is_some()));
+        if use_json {
+            let mut body = serde_json::Map::new();
+            if let Some(t) = title {
+                body.insert("title".to_string(), serde_json::Value::String(t.to_string()));
+            }
+            if let Some(cid) = category_id {
+                body.insert("category_id".to_string(), serde_json::Value::from(cid));
+            }
+            if let Some(tag_slice) = tags {
+                let tag_values: Vec<serde_json::Value> = tag_slice
+                    .iter()
+                    .filter_map(|t| {
+                        let clean = t.name.trim();
+                        if let Some(id) = t.id {
+                            Some(serde_json::json!({ "id": id, "name": clean }))
+                        } else if !clean.is_empty() {
+                            Some(serde_json::json!({ "name": clean }))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                body.insert("tags".to_string(), serde_json::Value::Array(tag_values));
+            }
+            let _ = client
+                .send_request_with_client(
+                    &client.http_no_redirect(),
+                    Method::PUT,
+                    &url,
+                    None,
+                    Some(RequestPayload::Json(serde_json::Value::Object(body))),
+                    &[],
+                    Some(RequestPriority::High),
+                    Some(WRITE_REQUEST_TIMEOUT),
+                )
+                .await?;
+        } else {
+            let mut form: Vec<(String, String)> = Vec::new();
+            if let Some(t) = title {
+                form.push(("title".to_string(), t.to_string()));
+            }
+            if let Some(cid) = category_id {
+                form.push(("category_id".to_string(), cid.to_string()));
+            }
+            if let Some(tag_slice) = tags {
+                for tag in tag_slice {
+                    let clean = tag.name.trim();
+                    if !clean.is_empty() {
+                        form.push(("tags[]".to_string(), clean.to_string()));
+                    }
+                }
+            }
+            let _ = client
+                .send_text_with_priority_and_timeout(
+                    Method::PUT,
+                    &url,
+                    None,
+                    Some(form),
+                    &[],
+                    Some(RequestPriority::High),
+                    Some(WRITE_REQUEST_TIMEOUT),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// 删除指定楼层（`DELETE /posts/{post_id}.json`）。
+    pub async fn delete_post(&self, post_id: u64) -> Result<(), DiscourseError> {
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
+        let url = format!("{}/posts/{post_id}.json", client.base_url());
+        let _ = client
+            .send_text_with_priority_and_timeout(
+                Method::DELETE,
+                &url,
+                None,
+                None,
+                &[],
+                Some(RequestPriority::High),
+                Some(WRITE_REQUEST_TIMEOUT),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// 恢复已删除楼层（`PUT /posts/{post_id}/recover.json`）。
+    pub async fn recover_post(&self, post_id: u64) -> Result<(), DiscourseError> {
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
+        let url = format!("{}/posts/{post_id}/recover.json", client.base_url());
+        let _ = client
+            .send_text_with_priority_and_timeout(
+                Method::PUT,
+                &url,
+                None,
+                None,
+                &[],
+                Some(RequestPriority::High),
+                Some(WRITE_REQUEST_TIMEOUT),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// 获取当前用户在审核队列中的待审主题与回复（`GET /posts/{username}/pending.json`）。
+    pub async fn fetch_my_pending_posts(
+        &self,
+        username: &str,
+    ) -> Result<Vec<PendingPost>, DiscourseError> {
+        let clean = username.trim();
+        if clean.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut url = Url::parse(&format!("{}/posts", self.base_url()))
+            .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        url.path_segments_mut()
+            .map_err(|_| DiscourseError::Parse("构造待审帖子路径失败".to_string()))?
+            .push(clean)
+            .push("pending.json");
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
+            .await?;
+        parse_pending_posts_json(&text).map_err(|e| DiscourseError::Parse(e.to_string()))
+    }
+
+    /// 撤回自己的待审队列条目（`DELETE /review/{reviewable_id}`，404 视为幂等成功）。
+    pub async fn delete_reviewable(&self, reviewable_id: u64) -> Result<(), DiscourseError> {
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
+        let url = format!("{}/review/{reviewable_id}", client.base_url());
+        let _ = client
+            .send_text_allow_statuses(Method::DELETE, &url, None, None, &[404])
+            .await?;
+        Ok(())
     }
 
     /// 点赞楼层（`post_action_type_id = 2`）。
@@ -4306,6 +4554,50 @@ impl DiscourseClient {
         Ok(())
     }
 
+    /// 拉取指定键值对应的云端草稿（`GET /drafts/{draft_key}.json`；404 或空草稿返回 `Ok(None)`）。
+    pub async fn fetch_draft(
+        &self,
+        draft_key: &str,
+    ) -> Result<Option<CloudDraftSingle>, DiscourseError> {
+        let clean_key = draft_key.trim();
+        if clean_key.is_empty() {
+            return Ok(None);
+        }
+        let mut url = Url::parse(&format!("{}/drafts", self.base_url()))
+            .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        url.path_segments_mut()
+            .map_err(|_| DiscourseError::Parse("构造草稿路径失败".to_string()))?
+            .push(&format!("{clean_key}.json"));
+        let (status, text) = self
+            .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[404])
+            .await?;
+        if status == 404 {
+            return Ok(None);
+        }
+        parse_cloud_draft_single_json(&text, clean_key)
+            .map_err(|e| DiscourseError::Parse(e.to_string()))
+    }
+
+    /// 分页拉取当前账号的云端草稿列表（`GET /drafts.json`）。
+    pub async fn fetch_drafts(
+        &self,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<CloudDraftRecord>, DiscourseError> {
+        let mut url = Url::parse(&format!("{}/drafts.json", self.base_url()))
+            .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("offset", &offset.to_string());
+            pairs.append_pair("limit", &limit.clamp(1, 50).to_string());
+        }
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
+            .await?;
+        parse_cloud_drafts_list_json(&text, &self.base_url())
+            .map_err(|e| DiscourseError::Parse(e.to_string()))
+    }
+
     /// 执行一轮 MessageBus 长轮询（`Dont-Chunk: true` 稳健模式）。
     pub async fn poll_message_bus(
         &self,
@@ -4721,6 +5013,25 @@ impl DiscourseClient {
         raw: &str,
         recipients: &[String],
     ) -> Result<CreatePostOutcome, DiscourseError> {
+        self.create_private_message_with_options(
+            title,
+            raw,
+            recipients,
+            None,
+            &CreatePostOptions::default(),
+        )
+        .await
+    }
+
+    /// 发送站内私信主题并附带草稿键值与编辑器计时参数。
+    pub async fn create_private_message_with_options(
+        &self,
+        title: &str,
+        raw: &str,
+        recipients: &[String],
+        draft_key: Option<&str>,
+        options: &CreatePostOptions,
+    ) -> Result<CreatePostOutcome, DiscourseError> {
         let scope = self.begin_pinned_write_session();
         let client = scope.client();
         client.ensure_csrf_for_write().await?;
@@ -4730,12 +5041,21 @@ impl DiscourseClient {
             .filter(|r| !r.is_empty())
             .collect::<Vec<_>>()
             .join(",");
-        let form = vec![
+        let mut form = vec![
             ("title".to_string(), title.to_string()),
             ("raw".to_string(), raw.to_string()),
             ("archetype".to_string(), "private_message".to_string()),
             ("target_recipients".to_string(), target_recipients),
         ];
+        if let Some(dk) = draft_key.filter(|s| !s.trim().is_empty()) {
+            form.push(("draft_key".to_string(), dk.to_string()));
+        }
+        if let Some(ms) = options.typing_duration_msecs {
+            form.push(("typing_duration_msecs".to_string(), ms.to_string()));
+        }
+        if let Some(ms) = options.composer_open_duration_msecs {
+            form.push(("composer_open_duration_msecs".to_string(), ms.to_string()));
+        }
         let url = format!("{}/posts.json", client.base_url());
         let (status, text) = client
             .send_text_with_priority_and_timeout(
@@ -5239,12 +5559,58 @@ impl DiscourseClient {
         category_id: Option<u32>,
         limit: u32,
     ) -> Result<(Vec<MentionUserCandidate>, Vec<MentionGroupCandidate>), DiscourseError> {
+        self.search_users_for_mention_inner(term, topic_id, category_id, true, false, None, limit)
+            .await
+    }
+
+    /// 编辑器 `@` 提及用户/群组或私信收件人检索（支持群组开关与 `topic_allowed_users` 上下文控制）。
+    pub async fn search_users_for_mention_with_options(
+        &self,
+        term: &str,
+        topic_id: Option<u64>,
+        category_id: Option<u32>,
+        include_groups: bool,
+        include_messageable_groups: bool,
+        topic_allowed_users: Option<bool>,
+    ) -> Result<(Vec<MentionUserCandidate>, Vec<MentionGroupCandidate>), DiscourseError> {
+        self.search_users_for_mention_inner(
+            term,
+            topic_id,
+            category_id,
+            include_groups,
+            include_messageable_groups,
+            topic_allowed_users,
+            10,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn search_users_for_mention_inner(
+        &self,
+        term: &str,
+        topic_id: Option<u64>,
+        category_id: Option<u32>,
+        include_groups: bool,
+        include_messageable_groups: bool,
+        topic_allowed_users: Option<bool>,
+        limit: u32,
+    ) -> Result<(Vec<MentionUserCandidate>, Vec<MentionGroupCandidate>), DiscourseError> {
         let mut url = Url::parse(&format!("{}/u/search/users.json", self.base_url()))
             .map_err(|e| DiscourseError::Parse(e.to_string()))?;
         {
             let mut pairs = url.query_pairs_mut();
             pairs.append_pair("term", term.trim());
-            pairs.append_pair("include_groups", "true");
+            pairs.append_pair("include_groups", if include_groups { "true" } else { "false" });
+            if include_messageable_groups {
+                pairs.append_pair("include_messageable_groups", "true");
+            }
+            if let Some(allowed) = topic_allowed_users {
+                pairs.append_pair(
+                    "topic_allowed_users",
+                    if allowed { "true" } else { "false" },
+                );
+            }
             pairs.append_pair("limit", &limit.clamp(1, 20).to_string());
             if let Some(tid) = topic_id {
                 pairs.append_pair("topic_id", &tid.to_string());
@@ -5258,6 +5624,40 @@ impl DiscourseClient {
             .await?;
         parse_mention_search_json(&text, &self.base_url())
             .map_err(|e| DiscourseError::Parse(e.to_string()))
+    }
+
+    /// 校验编辑器正文中 `@` 提及的用户与群组有效性（`GET /composer/mentions`）。
+    pub async fn check_composer_mentions(
+        &self,
+        names: &[String],
+        topic_id: Option<u64>,
+    ) -> Result<ComposerMentionCheckResult, DiscourseError> {
+        let mut seen = HashSet::new();
+        let mut clean_names = Vec::new();
+        for raw in names {
+            let trimmed = raw.trim().trim_start_matches('@');
+            if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
+                clean_names.push(trimmed.to_string());
+            }
+        }
+        if clean_names.is_empty() {
+            return Ok(ComposerMentionCheckResult::default());
+        }
+        let mut url = Url::parse(&format!("{}/composer/mentions", self.base_url()))
+            .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            for name in &clean_names {
+                pairs.append_pair("names[]", name);
+            }
+            if let Some(tid) = topic_id {
+                pairs.append_pair("topic_id", &tid.to_string());
+            }
+        }
+        let (_status, text) = self
+            .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
+            .await?;
+        parse_composer_mentions_json(&text).map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
     /// 编辑器 `#` 分类/标签自动补全检索（`GET /hashtags/search.json`）。
@@ -5302,13 +5702,10 @@ impl DiscourseClient {
             if let Some(cid) = category_id.filter(|&id| id > 0) {
                 pairs.append_pair("categoryId", &cid.to_string());
             }
-            let selected_ids: Vec<u64> = selected_tags.iter().filter_map(|t| t.id).collect();
-            if !selected_ids.is_empty() {
-                for id in selected_ids {
+            for tag in selected_tags {
+                if let Some(id) = tag.id.filter(|&id| id > 0) {
                     pairs.append_pair("selected_tag_ids[]", &id.to_string());
-                }
-            } else {
-                for tag in selected_tags {
+                } else {
                     let clean = tag.name.trim();
                     if !clean.is_empty() {
                         pairs.append_pair("selected_tags[]", clean);
@@ -5329,6 +5726,18 @@ impl DiscourseClient {
         content_type: &str,
         bytes: Vec<u8>,
     ) -> Result<UploadResult, DiscourseError> {
+        self.upload_composer_bytes_with_s3_hint(filename, content_type, bytes, false)
+            .await
+    }
+
+    /// 上传编辑器图片或附件字节流（支持 `prefer_direct_s3` 优先走 S3 分片直传；标准上传 `404/413/422` 回退 S3）。
+    pub async fn upload_composer_bytes_with_s3_hint(
+        &self,
+        filename: &str,
+        content_type: &str,
+        bytes: Vec<u8>,
+        prefer_direct_s3: bool,
+    ) -> Result<UploadResult, DiscourseError> {
         let scope = self.begin_pinned_write_session();
         let client = scope.client();
         client.ensure_csrf_for_write().await?;
@@ -5337,42 +5746,42 @@ impl DiscourseClient {
         } else {
             filename.trim()
         };
-        let upload_client_id = uuid::Uuid::new_v4().simple().to_string();
-        let url = format!(
-            "{}/uploads.json?client_id={upload_client_id}",
-            client.base_url()
-        );
 
-        let http = client.http_no_redirect();
+        if prefer_direct_s3 {
+            match client
+                .upload_s3_presigned_or_multipart(clean_name, content_type, &bytes)
+                .await
+            {
+                Ok(res) => return Ok(res),
+                Err(s3_err @ DiscourseError::HttpStatus { status: 404 | 422, .. }) => {
+                    debug!(
+                        filename = %clean_name,
+                        error = %s3_err,
+                        "优先 S3 直传被服务端拒绝，回退常规 /uploads.json"
+                    );
+                    return client
+                        .send_standard_composer_upload(clean_name, content_type, bytes)
+                        .await;
+                }
+                Err(s3_err) => return Err(s3_err),
+            }
+        }
+
         let standard_res = client
-            .send_request_with_client(
-                &http,
-                Method::POST,
-                &url,
-                None,
-                Some(RequestPayload::Multipart {
-                    fields: vec![
-                        ("upload_type".to_string(), "composer".to_string()),
-                        ("synchronous".to_string(), "true".to_string()),
-                    ],
-                    file_field: "file".to_string(),
-                    filename: clean_name.to_string(),
-                    content_type: content_type.to_string(),
-                    bytes: bytes.clone(),
-                }),
-                &[],
-                Some(RequestPriority::Normal),
-                Some(WRITE_REQUEST_TIMEOUT),
-            )
+            .send_standard_composer_upload(clean_name, content_type, bytes.clone())
             .await;
 
         match standard_res {
-            Ok((status, text)) => parse_upload_result_json(&text, clean_name, &client.base_url())
-                .map_err(|e| classify_write_parse_error(status, &text, e.to_string())),
-            Err(err @ DiscourseError::HttpStatus { status: 404 | 422, .. }) => {
+            Ok(res) => Ok(res),
+            Err(
+                err @ DiscourseError::HttpStatus {
+                    status: 404 | 413 | 422,
+                    ..
+                },
+            ) => {
                 debug!(
                     filename = %clean_name,
-                    "常规 /uploads.json 返回 404/422，尝试 S3 直传回退"
+                    "常规 /uploads.json 返回 404/413/422，尝试 S3 直传回退"
                 );
                 match client
                     .upload_s3_presigned_or_multipart(clean_name, content_type, &bytes)
@@ -5391,6 +5800,104 @@ impl DiscourseClient {
             }
             Err(err) => Err(err),
         }
+    }
+
+    async fn send_standard_composer_upload(
+        &self,
+        clean_name: &str,
+        content_type: &str,
+        bytes: Vec<u8>,
+    ) -> Result<UploadResult, DiscourseError> {
+        let upload_client_id = uuid::Uuid::new_v4().simple().to_string();
+        let url = format!(
+            "{}/uploads.json?client_id={upload_client_id}",
+            self.base_url()
+        );
+        let http = self.http_no_redirect();
+        let (status, text) = self
+            .send_request_with_client(
+                &http,
+                Method::POST,
+                &url,
+                None,
+                Some(RequestPayload::Multipart {
+                    fields: vec![
+                        ("upload_type".to_string(), "composer".to_string()),
+                        ("synchronous".to_string(), "true".to_string()),
+                    ],
+                    file_field: "file".to_string(),
+                    filename: clean_name.to_string(),
+                    content_type: content_type.to_string(),
+                    bytes,
+                }),
+                &[],
+                Some(RequestPriority::Normal),
+                Some(WRITE_REQUEST_TIMEOUT),
+            )
+            .await?;
+        parse_upload_result_json(&text, clean_name, &self.base_url())
+            .map_err(|e| classify_write_parse_error(status, &text, e.to_string()))
+    }
+
+    /// 批量解析 `upload://` 短链对应的真实媒体 URL（`POST /uploads/lookup-urls`）。
+    pub async fn lookup_upload_urls(
+        &self,
+        short_urls: &[String],
+    ) -> Result<HashMap<String, String>, DiscourseError> {
+        let mut seen = HashSet::new();
+        let mut clean_urls = Vec::new();
+        for u in short_urls {
+            let trimmed = u.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                clean_urls.push(trimmed.to_string());
+            }
+        }
+        if clean_urls.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let scope = self.begin_pinned_write_session();
+        let client = scope.client();
+        client.ensure_csrf_for_write().await?;
+        let url = format!("{}/uploads/lookup-urls", client.base_url());
+        let http = client.http_no_redirect();
+        let (status, text) = client
+            .send_request_with_client(
+                &http,
+                Method::POST,
+                &url,
+                None,
+                Some(RequestPayload::Json(serde_json::json!({
+                    "short_urls": clean_urls
+                }))),
+                &[],
+                Some(RequestPriority::Normal),
+                Some(WRITE_REQUEST_TIMEOUT),
+            )
+            .await?;
+        let items: Vec<serde_json::Value> = serde_json::from_str(&text)
+            .map_err(|e| classify_write_parse_error(status, &text, e.to_string()))?;
+        let mut map = HashMap::new();
+        for item in items {
+            let Some(short_url) = item
+                .get("short_url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if let Some(raw_url) = item
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let resolved = resolve_site_url(raw_url, &client.base_url())
+                    .unwrap_or_else(|| raw_url.to_string());
+                map.insert(short_url.to_string(), resolved);
+            }
+        }
+        Ok(map)
     }
 
     async fn post_upload_control_json(
@@ -5436,7 +5943,12 @@ impl DiscourseClient {
         bytes: Vec<u8>,
     ) -> Result<Option<String>, DiscourseError> {
         let parsed = Url::parse(raw_url).map_err(|e| DiscourseError::Parse(e.to_string()))?;
-        if parsed.scheme() != "https"
+        let scheme_ok = if cfg!(test) {
+            is_allowed_secure_or_loopback_origin(raw_url)
+        } else {
+            parsed.scheme() == "https" && parsed.host_str().is_some_and(|h| !h.is_empty())
+        };
+        if !scheme_ok
             || parsed.host_str().is_none_or(str::is_empty)
             || !parsed.username().is_empty()
             || parsed.fragment().is_some()
@@ -5448,29 +5960,78 @@ impl DiscourseClient {
         } else {
             content_type.trim()
         };
-        let resp = storage
-            .put(parsed.as_str())
-            .header("Content-Type", mime)
-            .header("Content-Length", bytes.len().to_string())
-            .body(bytes)
-            .send()
-            .await
-            .map_err(map_wreq_send_error)?;
-        let status = resp.status().as_u16();
-        let etag = resp
-            .headers()
-            .get("etag")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        if !(200..300).contains(&status) {
-            let summary = summarize_body_for_log(&resp.text().await.unwrap_or_default());
-            return Err(DiscourseError::HttpStatus {
+        const MAX_RETRIES: u32 = 3;
+        let mut attempt: u32 = 0;
+        loop {
+            let send_res = storage
+                .put(parsed.as_str())
+                .header("Content-Type", mime)
+                .header("Content-Length", bytes.len().to_string())
+                .body(bytes.clone())
+                .send()
+                .await;
+            let resp = match send_res {
+                Ok(resp) => resp,
+                Err(err) => {
+                    let mapped = map_wreq_send_error(err);
+                    if attempt < MAX_RETRIES {
+                        let backoff_ms = 100u64 << attempt;
+                        warn!(
+                            attempt = attempt + 1,
+                            backoff_ms,
+                            error = %mapped,
+                            "S3 预签名 PUT 发送失败，准备指数退避重试"
+                        );
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(mapped);
+                }
+            };
+            let status = resp.status().as_u16();
+            let etag = resp
+                .headers()
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if (200..300).contains(&status) {
+                return Ok(etag);
+            }
+            let body_text = match resp.text().await {
+                Ok(text) => text,
+                Err(err) => {
+                    let mapped = map_wreq_body_error(err);
+                    if attempt < MAX_RETRIES {
+                        let backoff_ms = 100u64 << attempt;
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(mapped);
+                }
+            };
+            let summary = summarize_body_for_log(&body_text);
+            let err = DiscourseError::HttpStatus {
                 status,
                 body_preview: summary,
-            });
+            };
+            let retryable_status = matches!(status, 408 | 429 | 500..=599);
+            if retryable_status && attempt < MAX_RETRIES {
+                let backoff_ms = 100u64 << attempt;
+                warn!(
+                    attempt = attempt + 1,
+                    backoff_ms,
+                    status,
+                    "S3 预签名 PUT 返回临时状态码，准备指数退避重试"
+                );
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                attempt += 1;
+                continue;
+            }
+            return Err(err);
         }
-        Ok(etag)
     }
 
     async fn upload_s3_presigned_or_multipart(
@@ -6399,7 +6960,7 @@ impl DiscourseClient {
                     None => Some(None),
                     Some(RequestPayload::Form(f)) => Some(Some(RequestPayload::Form(f.clone()))),
                     Some(RequestPayload::Json(j)) => Some(Some(RequestPayload::Json(j.clone()))),
-                    Some(RequestPayload::Multipart { .. }) => None,
+                    Some(RequestPayload::Multipart { .. }) => Some(payload.clone()),
                 }
             } else {
                 None
@@ -6968,9 +7529,10 @@ impl DiscourseClient {
                 body_summary = %summary,
                 "Discourse 返回非 2xx HTTP 状态"
             );
+            let body_preview = extract_safe_business_error_preview(status, &text).unwrap_or(summary);
             return Err(SendOnceCoreErr::Other(DiscourseError::HttpStatus {
                 status,
-                body_preview: summary,
+                body_preview,
             }));
         }
 
@@ -8386,6 +8948,97 @@ pub(crate) fn summarize_body_for_log(body: &str) -> String {
         "text"
     };
     format!("[redacted {kind} body, len={}]", body.len())
+}
+
+fn contains_sensitive_credential_pattern(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const SENSITIVE_MARKERS: [&str; 17] = [
+        "bearer ",
+        "sk-live-",
+        "sk-test-",
+        "sk-proj-",
+        "sk-ant-",
+        "_forum_session=",
+        "_t=",
+        "user-api-key",
+        "api_key=",
+        "api-key:",
+        "password=",
+        "passwd=",
+        "secret=",
+        "csrf_token=",
+        "set-cookie:",
+        "authorization:",
+        "x-csrf-token:",
+    ];
+    if SENSITIVE_MARKERS.iter().any(|m| lower.contains(m)) {
+        return true;
+    }
+    const SENSITIVE_JSON_KEYS: [&str; 5] = [
+        "\"token\"",
+        "\"secret\"",
+        "\"api_key\"",
+        "\"password\"",
+        "\"cookie\"",
+    ];
+    SENSITIVE_JSON_KEYS.iter().any(|k| lower.contains(k))
+}
+
+fn sanitize_business_error_text(raw: &str) -> Option<String> {
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut last_was_space = true;
+    for ch in raw.chars() {
+        let normalized = if ch.is_control() || ch.is_whitespace() {
+            ' '
+        } else {
+            ch
+        };
+        if normalized == ' ' {
+            if !last_was_space {
+                cleaned.push(' ');
+                last_was_space = true;
+            }
+        } else {
+            cleaned.push(normalized);
+            last_was_space = false;
+        }
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let mut out: String = text.chars().take(keep).collect();
+    out.push_str("...");
+    out
+}
+
+/// 当指定业务状态码（`400|403|404|409|413|422`）返回包含 `errors` / `error` 的 JSON 时，
+/// 安全提取、清洗控制字符、截断至 `<= 300` 字符并过滤潜在凭据后作为 `body_preview`；
+/// 非 JSON / HTML / 空体或未含错误字段时返回 `None`，由调用方回落 `[redacted ...]`。
+pub(crate) fn extract_safe_business_error_preview(status: u16, body: &str) -> Option<String> {
+    if !matches!(status, 400 | 403 | 404 | 409 | 413 | 422) {
+        return None;
+    }
+    let trimmed = body.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let raw_msg = extract_error_list(&val)?;
+    let sanitized = sanitize_business_error_text(&raw_msg)?;
+    if contains_sensitive_credential_pattern(&sanitized) {
+        return None;
+    }
+    Some(truncate_chars(&sanitized, 300))
 }
 
 /// 解析 RFC 9110 HTTP-date（IMF-fixdate / RFC 2822、RFC 850 及常见 Cookie 连字符变体、asctime）。
@@ -13633,5 +14286,386 @@ mod tests {
             client.is_cf_or_rate_limited_for_scope(&credit_scope),
             "清除 Main 冷却不得影响其他独立 Host 作用域"
         );
+    }
+
+    #[test]
+    fn extract_safe_business_error_preview_sanitizes_truncates_and_redacts_secrets() {
+        let ok_422 = r#"{"errors":["  标题太短\n\t请补充  ","标签过多"],"token":"sk-live-secret"}"#;
+        let preview = extract_safe_business_error_preview(422, ok_422).unwrap();
+        assert_eq!(preview, "标题太短 请补充；标签过多");
+        assert!(!preview.contains("sk-live-secret"));
+
+        let long_msg = "a".repeat(350);
+        let long_json = serde_json::json!({ "error": long_msg }).to_string();
+        let truncated = extract_safe_business_error_preview(400, &long_json).unwrap();
+        assert!(truncated.chars().count() <= 300);
+        assert!(truncated.ends_with("..."));
+
+        let leak_in_err = r#"{"errors":["failed with Bearer eyJhbGciOiJIUzI1NiJ9"]}"#;
+        assert_eq!(extract_safe_business_error_preview(422, leak_in_err), None);
+
+        assert_eq!(extract_safe_business_error_preview(500, r#"{"errors":["boom"]}"#), None);
+        assert_eq!(extract_safe_business_error_preview(422, "<html>bad</html>"), None);
+        assert_eq!(extract_safe_business_error_preview(422, ""), None);
+        assert_eq!(extract_safe_business_error_preview(422, r#"{"ok":false}"#), None);
+    }
+
+    #[test]
+    fn mock_http_covers_error_passthrough_pending_drafts_writes_mentions_and_s3_uploads() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let captured = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+            let captured_c = Arc::clone(&captured);
+            let multipart_attempts = Arc::new(AtomicU64::new(0));
+            let multipart_attempts_c = Arc::clone(&multipart_attempts);
+            let s3_put_attempts = Arc::new(AtomicU64::new(0));
+            let s3_put_attempts_c = Arc::clone(&s3_put_attempts);
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let base = format!("http://127.0.0.1:{port}");
+            let base_srv = base.clone();
+
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let log = Arc::clone(&captured_c);
+                    let mp_hits = Arc::clone(&multipart_attempts_c);
+                    let s3_hits = Arc::clone(&s3_put_attempts_c);
+                    let srv_origin = base_srv.clone();
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let mut expected_total: Option<usize> = None;
+                        loop {
+                            let n = stream.read(&mut chunk).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                            if expected_total.is_none()
+                                && let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]);
+                                let cl = hdr_str
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        k.trim()
+                                            .eq_ignore_ascii_case("Content-Length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                expected_total = Some(hdr_end + 4 + cl);
+                            }
+                            if let Some(tot) = expected_total
+                                && buf.len() >= tot
+                            {
+                                break;
+                            }
+                        }
+                        let full = String::from_utf8_lossy(&buf).to_string();
+                        let (head, body) = full
+                            .split_once("\r\n\r\n")
+                            .map(|(h, b)| (h.to_string(), b.to_string()))
+                            .unwrap_or((full, String::new()));
+                        let req_line = head.lines().next().unwrap_or("").to_string();
+                        log.lock().unwrap().push((req_line.clone(), body.clone()));
+
+                        let respond = |status_line: &str, body_str: &str, extra_hdr: &str| {
+                            format!(
+                                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra_hdr}Connection: close\r\n\r\n{body_str}",
+                                body_str.len()
+                            )
+                        };
+
+                        let resp_raw = if req_line.starts_with("GET /session/csrf") {
+                            respond("200 OK", r#"{"csrf":"csrf-refreshed"}"#, "")
+                        } else if req_line.starts_with("POST /posts.json") && body.contains("err_422_json") {
+                            respond(
+                                "422 Unprocessable Entity",
+                                r#"{"errors":["内容过短\n无法发布"],"token":"sk-live-hidden"}"#,
+                                "",
+                            )
+                        } else if req_line.starts_with("POST /posts.json") && body.contains("err_422_html") {
+                            "HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: text/html\r\nContent-Length: 16\r\nConnection: close\r\n\r\n<html>nope</html>".to_string()
+                        } else if req_line.starts_with("POST /posts.json") {
+                            respond("200 OK", r#"{"id":701,"topic_id":88,"post_number":2}"#, "")
+                        } else if req_line.starts_with("GET /posts/alice/pending.json") {
+                            respond(
+                                "200 OK",
+                                r#"{"pending_posts":[{"id":51,"topic_id":88,"title":"待审话题","raw_text":"待审文本"}]}"#,
+                                "",
+                            )
+                        } else if req_line.starts_with("DELETE /review/51 ") {
+                            respond("404 Not Found", r#"{"errors":["not found"]}"#, "")
+                        } else if req_line.starts_with("PUT /t/-/88.json")
+                            || req_line.starts_with("DELETE /posts/701.json")
+                            || req_line.starts_with("PUT /posts/701/recover.json")
+                        {
+                            respond("200 OK", r#"{"success":"OK"}"#, "")
+                        } else if req_line.starts_with("GET /drafts/topic_88.json") {
+                            respond(
+                                "200 OK",
+                                r#"{"draft":"{\"reply\":\"恢复的草稿\"}","draft_sequence":9}"#,
+                                "",
+                            )
+                        } else if req_line.starts_with("GET /drafts/missing_key.json") {
+                            respond("404 Not Found", r#"{"errors":["not found"]}"#, "")
+                        } else if req_line.starts_with("GET /drafts.json") {
+                            respond(
+                                "200 OK",
+                                r#"{"drafts":[{"draft_key":"topic_88","data":"{\"reply\":\"abc\"}","sequence":9}]}"#,
+                                "",
+                            )
+                        } else if req_line.starts_with("GET /tags/filter/search.json") {
+                            respond("200 OK", r#"{"results":[]}"#, "")
+                        } else if req_line.starts_with("GET /u/search/users.json") {
+                            respond("200 OK", r#"{"users":[{"username":"alice"}],"groups":[]}"#, "")
+                        } else if req_line.starts_with("GET /composer/mentions") {
+                            respond(
+                                "200 OK",
+                                r#"{"valid":["alice"],"groups":{},"cannot_see":["bob"]}"#,
+                                "",
+                            )
+                        } else if req_line.starts_with("POST /uploads/lookup-urls") {
+                            respond(
+                                "200 OK",
+                                r#"[{"short_url":"upload://abc.png","url":"/uploads/default/original/1X/abc.png"}]"#,
+                                "",
+                            )
+                        } else if req_line.starts_with("POST /uploads.json") {
+                            if body.contains("too_big.png") {
+                                respond("413 Payload Too Large", r#"{"errors":["文件过大"]}"#, "")
+                            } else {
+                                let attempt = mp_hits.fetch_add(1, Ordering::SeqCst);
+                                if attempt == 0 {
+                                    respond("403 Forbidden", "BAD CSRF", "")
+                                } else {
+                                    respond(
+                                        "200 OK",
+                                        r#"{"id":1,"url":"/uploads/csrf-ok.png","short_url":"upload://csrf-ok.png","original_filename":"csrf.png"}"#,
+                                        "",
+                                    )
+                                }
+                            }
+                        } else if req_line.starts_with("POST /uploads/generate-presigned-put.json") {
+                            respond(
+                                "200 OK",
+                                &format!(
+                                    r#"{{"url":"{srv_origin}/s3-put-target","unique_identifier":"uid-s3"}}"#
+                                ),
+                                "",
+                            )
+                        } else if req_line.starts_with("PUT /s3-put-target") {
+                            let hit = s3_hits.fetch_add(1, Ordering::SeqCst);
+                            if hit < 2 {
+                                respond("503 Service Unavailable", "busy", "")
+                            } else {
+                                "HTTP/1.1 200 OK\r\nETag: \"etag-ok\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                            }
+                        } else if req_line.starts_with("POST /uploads/complete-external-upload.json") {
+                            respond(
+                                "200 OK",
+                                r#"{"id":2,"url":"/uploads/s3-done.png","short_url":"upload://s3-done.png","original_filename":"too_big.png"}"#,
+                                "",
+                            )
+                        } else {
+                            respond("200 OK", "{}", "")
+                        };
+                        let _ = stream.write_all(resp_raw.as_bytes()).await;
+                    });
+                }
+            });
+
+            let client = DiscourseClient::new(&base).unwrap();
+            client.apply_session_with_test_csrf(&PersistedSession {
+                site_origin: base.clone(),
+                username: Some("alice".to_string()),
+                user_agent: DEFAULT_USER_AGENT.to_string(),
+                csrf_token: Some("csrf-init".to_string()),
+                accept_language: None,
+                cookies: vec![],
+                ..Default::default()
+            });
+
+            // 1. 422 JSON 错误透传 vs 非 JSON 脱敏
+            let err_json = client
+                .create_reply(88, "err_422_json", None, None)
+                .await
+                .unwrap_err();
+            assert_eq!(err_json.user_facing_server_message(), Some("内容过短 无法发布"));
+            let err_html = client
+                .create_reply(88, "err_422_html", None, None)
+                .await
+                .unwrap_err();
+            assert_eq!(err_html.user_facing_server_message(), None);
+
+            // 2. 待审与撤回（允许 404 幂等）
+            let pending = client.fetch_my_pending_posts("alice").await.unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].id, 51);
+            client.delete_reviewable(51).await.unwrap();
+
+            // 3. 写接口与选项透传
+            let opts = CreatePostOptions {
+                typing_duration_msecs: Some(1500),
+                composer_open_duration_msecs: Some(4200),
+                featured_link: Some("https://example.com".into()),
+                create_as_post_voting: true,
+                whisper: true,
+            };
+            client
+                .create_reply_with_options(88, "ok reply", Some(1), Some("topic_88"), &opts)
+                .await
+                .unwrap();
+            client
+                .create_topic_with_options(
+                    "无分类主题",
+                    "正文内容",
+                    None,
+                    &[ComposerTagSelection::from_name("rust")],
+                    Some("new_topic"),
+                    &opts,
+                )
+                .await
+                .unwrap();
+            client
+                .create_private_message_with_options(
+                    "私信标题",
+                    "私信内容",
+                    &["@bob".into()],
+                    Some("new_private_message_1"),
+                    &opts,
+                )
+                .await
+                .unwrap();
+            client
+                .update_topic(
+                    88,
+                    Some("新标题"),
+                    Some(4),
+                    Some(&[
+                        ComposerTagSelection {
+                            id: Some(42),
+                            name: "Rust".into(),
+                        },
+                        ComposerTagSelection::from_name("brand-new"),
+                    ]),
+                )
+                .await
+                .unwrap();
+            client.delete_post(701).await.unwrap();
+            client.recover_post(701).await.unwrap();
+
+            // 4. 草稿读取
+            let single = client.fetch_draft("topic_88").await.unwrap().unwrap();
+            assert_eq!(single.draft_sequence, 9);
+            assert_eq!(single.reply.as_deref(), Some("恢复的草稿"));
+            assert!(client.fetch_draft("missing_key").await.unwrap().is_none());
+            let drafts = client.fetch_drafts(0, 20).await.unwrap();
+            assert_eq!(drafts.len(), 1);
+
+            // 5. 混选已有 + 新建标签检索与提及校验
+            client
+                .search_tags(
+                    "r",
+                    Some(4),
+                    &[
+                        ComposerTagSelection {
+                            id: Some(42),
+                            name: "Rust".into(),
+                        },
+                        ComposerTagSelection::from_name("new-tag"),
+                    ],
+                    None,
+                    true,
+                )
+                .await
+                .unwrap();
+            client
+                .search_users_for_mention_with_options("ali", None, None, false, true, Some(false))
+                .await
+                .unwrap();
+            let mcheck = client
+                .check_composer_mentions(&["@alice".into(), "bob".into()], Some(88))
+                .await
+                .unwrap();
+            assert_eq!(mcheck.valid, vec!["alice"]);
+            assert_eq!(mcheck.cannot_see, vec!["bob"]);
+
+            // 6. Multipart 403 BAD CSRF 自动重放 + 413 回退 S3 + S3 PUT 重试 + lookup-urls
+            let csrf_up = client
+                .upload_composer_bytes("csrf.png", "image/png", b"img".to_vec())
+                .await
+                .unwrap();
+            assert_eq!(csrf_up.short_url.as_deref(), Some("upload://csrf-ok.png"));
+
+            let s3_fallback = client
+                .upload_composer_bytes_with_s3_hint("too_big.png", "image/png", b"big".to_vec(), false)
+                .await
+                .unwrap();
+            assert_eq!(s3_fallback.short_url.as_deref(), Some("upload://s3-done.png"));
+            assert_eq!(s3_put_attempts.load(Ordering::SeqCst), 3);
+
+            let s3_direct = client
+                .upload_composer_bytes_with_s3_hint("direct.png", "image/png", b"dir".to_vec(), true)
+                .await
+                .unwrap();
+            assert_eq!(s3_direct.short_url.as_deref(), Some("upload://s3-done.png"));
+
+            let resolved = client
+                .lookup_upload_urls(&["upload://abc.png".to_string()])
+                .await
+                .unwrap();
+            assert_eq!(
+                resolved.get("upload://abc.png").map(String::as_str),
+                Some(format!("{base}/uploads/default/original/1X/abc.png").as_str())
+            );
+
+            let reqs = captured.lock().unwrap().clone();
+            let reply_req = reqs
+                .iter()
+                .find(|(l, b)| l.starts_with("POST /posts.json") && b.contains("ok+reply"))
+                .expect("应捕获 whisper 回复");
+            assert!(reply_req.1.contains("typing_duration_msecs=1500"));
+            assert!(reply_req.1.contains("composer_open_duration_msecs=4200"));
+            assert!(reply_req.1.contains("whisper=true"));
+
+            let topic_req = reqs
+                .iter()
+                .find(|(l, b)| l.starts_with("POST /posts.json") && b.contains("featured_link"))
+                .expect("应捕获无分类话题");
+            assert!(!topic_req.1.contains("category="));
+            assert!(topic_req.1.contains("create_as_post_voting=true"));
+
+            let tag_req = reqs
+                .iter()
+                .find(|(l, _)| l.starts_with("GET /tags/filter/search.json"))
+                .expect("应捕获混选标签查询");
+            assert!(tag_req.0.contains("selected_tag_ids%5B%5D=42"));
+            assert!(tag_req.0.contains("selected_tags%5B%5D=new-tag"));
+
+            let mention_req = reqs
+                .iter()
+                .find(|(l, _)| l.starts_with("GET /u/search/users.json"))
+                .expect("应捕获私信提及选项查询");
+            assert!(mention_req.0.contains("include_groups=false"));
+            assert!(mention_req.0.contains("include_messageable_groups=true"));
+            assert!(mention_req.0.contains("topic_allowed_users=false"));
+
+            let check_req = reqs
+                .iter()
+                .find(|(l, _)| l.starts_with("GET /composer/mentions"))
+                .expect("应捕获 mentions 校验查询");
+            assert!(check_req.0.contains("topic_id=88"));
+
+            srv.abort();
+        });
     }
 }
