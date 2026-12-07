@@ -419,6 +419,11 @@ impl WorkspaceView {
                 "修改后的正文将实时覆盖原楼层并记录版本修订".to_string(),
                 "保存修改",
             ),
+            ComposerMode::EditTopic { .. } => (
+                "编辑话题信息".to_string(),
+                "修改话题标题、所属板块与标签".to_string(),
+                "保存修改",
+            ),
         }
     }
 
