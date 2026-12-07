@@ -88,6 +88,24 @@ impl DiscourseError {
             } | Self::ResponseParse { .. }
         )
     }
+
+    /// 返回服务端返回的、可安全向用户展示的业务错误消息。
+    ///
+    /// 当错误为 [`DiscourseError::HttpStatus`] 且 `body_preview` 非空、非脱敏占位符
+    /// （不以 `[redacted` 开头）时返回 `Some(...)`；其余情况返回 `None`。
+    pub fn user_facing_server_message(&self) -> Option<&str> {
+        match self {
+            Self::HttpStatus { body_preview, .. } => {
+                let trimmed = body_preview.trim();
+                if trimmed.is_empty() || trimmed.starts_with("[redacted") {
+                    None
+                } else {
+                    Some(trimmed)
+                }
+            }
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -174,5 +192,48 @@ mod tests {
             .is_write_outcome_uncertain()
         );
         assert!(!DiscourseError::Parse("bad json".into()).is_write_outcome_uncertain());
+    }
+
+    #[test]
+    fn extracts_user_facing_server_message_safely() {
+        let err_422 = DiscourseError::HttpStatus {
+            status: 422,
+            body_preview: "标题太短了".into(),
+        };
+        assert_eq!(err_422.user_facing_server_message(), Some("标题太短了"));
+
+        let err_trimmed = DiscourseError::HttpStatus {
+            status: 400,
+            body_preview: "  参数格式有误  ".into(),
+        };
+        assert_eq!(
+            err_trimmed.user_facing_server_message(),
+            Some("参数格式有误")
+        );
+
+        for redacted in [
+            "[redacted json body, len=128]",
+            "[redacted html body, len=512]",
+            "[redacted empty body]",
+            "   ",
+            "",
+        ] {
+            let err = DiscourseError::HttpStatus {
+                status: 422,
+                body_preview: redacted.into(),
+            };
+            assert_eq!(err.user_facing_server_message(), None);
+        }
+
+        assert_eq!(DiscourseError::Unauthorized.user_facing_server_message(), None);
+        assert_eq!(DiscourseError::DraftConflict.user_facing_server_message(), None);
+        assert_eq!(
+            DiscourseError::Enqueued { pending_count: 1 }.user_facing_server_message(),
+            None
+        );
+        assert_eq!(
+            DiscourseError::Parse("bad".into()).user_facing_server_message(),
+            None
+        );
     }
 }
