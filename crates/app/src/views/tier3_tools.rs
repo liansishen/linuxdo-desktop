@@ -6823,6 +6823,7 @@ mod tests {
             polls: Vec::new(),
             polls_votes: HashMap::new(),
             version: 1,
+            ..Default::default()
         }
     }
 

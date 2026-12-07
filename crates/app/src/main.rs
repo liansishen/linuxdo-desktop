@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod composer_autocomplete;
+mod composer_helpers;
 mod crypto_toolbox;
 mod eco_authority;
 mod http_adapter;

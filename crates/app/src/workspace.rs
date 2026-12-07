@@ -42242,6 +42242,7 @@ mod tests {
             min_post_length: None,
             min_first_post_length: None,
             custom_fields: serde_json::Value::Null,
+            ..Default::default()
         }
     }
 
@@ -42731,6 +42732,7 @@ mod tests {
                     hidden: false,
                     polls: vec![],
                     polls_votes: std::collections::HashMap::new(),
+                    ..Default::default()
                 },
                 super::SITE_ORIGIN,
             )
@@ -43201,6 +43203,7 @@ mod tests {
                     hidden: false,
                     polls: vec![],
                     polls_votes: std::collections::HashMap::new(),
+                    ..Default::default()
                 },
                 super::SITE_ORIGIN,
             )
@@ -43629,6 +43632,7 @@ mod tests {
                     hidden: false,
                     polls: vec![],
                     polls_votes: std::collections::HashMap::new(),
+                    ..Default::default()
                 },
                 super::SITE_ORIGIN,
             )
@@ -44553,6 +44557,7 @@ mod tests {
                     created_at: String::new(),
                 },
             ],
+            ..Default::default()
         };
         let candidates = super::select_candidate_post_ids_for_reconcile(
             &stream,
@@ -44638,6 +44643,7 @@ mod tests {
             unread_high_priority_notifications: 0,
             gamification_score: None,
             admin: false,
+            ..Default::default()
         };
 
         // 1. 账号校验：未登录/跨账号越权必须阻止，同账号放行
@@ -44785,6 +44791,7 @@ mod tests {
             is_mega_topic: false,
             stream_last_id: Some(2),
             posts: vec![],
+            ..Default::default()
         };
         let mut partial = target.clone();
         partial.posts_count = 25;
@@ -44837,6 +44844,7 @@ mod tests {
                     hidden: false,
                     polls: vec![],
                     polls_votes: std::collections::HashMap::new(),
+                    ..Default::default()
                 },
                 super::SITE_ORIGIN,
             )
@@ -45062,6 +45070,7 @@ mod tests {
             hidden: false,
             polls: vec![],
             polls_votes: std::collections::HashMap::new(),
+            ..Default::default()
         };
         let stream: Vec<u64> = (1..=30).map(|n| 1000 + n as u64).collect();
         let make_detail = |range: std::ops::RangeInclusive<u32>| TopicDetailData {
@@ -45094,6 +45103,7 @@ mod tests {
             is_mega_topic: false,
             stream_last_id: stream.last().copied(),
             posts: range.map(mk_post).collect(),
+            ..Default::default()
         };
 
         let mut active = super::ActiveTopicDetail::from_data(make_detail(1..=10), super::SITE_ORIGIN);
@@ -45315,6 +45325,7 @@ mod tests {
             unread_high_priority_notifications: 0,
             gamification_score: None,
             admin: false,
+            ..Default::default()
         };
         assert_eq!(
             classify_bootstrap_session_outcome(true, &Ok(Some(user.clone())), true, Some(10)),
@@ -45621,6 +45632,7 @@ mod tests {
             hidden: false,
             polls: vec![],
             polls_votes: std::collections::HashMap::new(),
+            ..Default::default()
         };
         let make_detail = |range: std::ops::RangeInclusive<u32>, total: u32| TopicDetailData {
             id: 88,
@@ -45652,6 +45664,7 @@ mod tests {
             is_mega_topic: false,
             stream_last_id: (total > 0).then(|| 1000 + total as u64),
             posts: range.map(mk_post).collect(),
+            ..Default::default()
         };
 
         let mut active =
@@ -45718,6 +45731,7 @@ mod tests {
             hidden: false,
             polls: vec![],
             polls_votes: std::collections::HashMap::new(),
+            ..Default::default()
         };
 
         // 1. 当前窗口未到达尾楼（later_remaining_count > 0）时，收到新尾楼绝不强行插入制造空洞
@@ -45751,6 +45765,7 @@ mod tests {
             is_mega_topic: false,
             stream_last_id: Some(2004),
             posts: vec![mk_post(1, "p1"), mk_post(2, "p2")],
+            ..Default::default()
         };
         let mut active_mid = super::ActiveTopicDetail::from_data(detail_with_later, "https://linux.do");
         let (applied_mid, inserted_new_mid) =
@@ -45792,6 +45807,7 @@ mod tests {
             is_mega_topic: false,
             stream_last_id: Some(2002),
             posts: vec![mk_post(1, "p1"), mk_post(2, "p2")],
+            ..Default::default()
         };
         let mut active_tail = super::ActiveTopicDetail::from_data(detail_at_tail, "https://linux.do");
         let (applied_tail, inserted_new_tail) = active_tail.apply_realtime_posts_batch(
@@ -46007,6 +46023,7 @@ mod tests {
             hidden: false,
             polls: vec![],
             polls_votes: std::collections::HashMap::new(),
+            ..Default::default()
         };
 
         let base = TopicDetailData {
@@ -46039,6 +46056,7 @@ mod tests {
             is_mega_topic: false,
             stream_last_id: Some(3003),
             posts: vec![mk_post(1, "p1"), mk_post(2, "p2"), mk_post(3, "p3")],
+            ..Default::default()
         };
 
         let mut active = super::ActiveTopicDetail::from_data(base, "https://linux.do");
@@ -46092,6 +46110,7 @@ mod tests {
             is_mega_topic: false,
             stream_last_id: Some(3005),
             posts: vec![mk_post(4, "p4"), mk_post(5, "p5")],
+            ..Default::default()
         };
         let synced = active.apply_background_tail_sync(&fresh, "https://linux.do");
         assert_eq!(synced, 1);
@@ -46642,6 +46661,7 @@ mod tests {
             hidden: false,
             polls: vec![],
             polls_votes: std::collections::HashMap::new(),
+            ..Default::default()
         };
         let make_detail = |range: std::ops::RangeInclusive<u32>,
                            stream_end: u32,
@@ -46676,6 +46696,7 @@ mod tests {
             is_mega_topic: false,
             stream_last_id: (stream_end > 0).then(|| 5000 + stream_end as u64),
             posts: range.map(mk_post).collect(),
+            ..Default::default()
         };
 
         let mut active = super::ActiveTopicDetail::from_data(
@@ -47028,6 +47049,7 @@ mod tests {
             hidden: false,
             polls: vec![],
             polls_votes: std::collections::HashMap::new(),
+            ..Default::default()
         };
         let initial = TopicDetailData {
             id: 10,
@@ -47059,6 +47081,7 @@ mod tests {
             is_mega_topic: true,
             stream_last_id: Some(103),
             posts: vec![mk_post(1, 101), mk_post(2, 102)],
+            ..Default::default()
         };
         let mut windowed = ActiveTopicDetail::from_data(TopicDetailData {
             stream_post_ids: vec![],
@@ -47411,6 +47434,7 @@ mod tests {
                 hidden: false,
                 polls: vec![],
                 polls_votes: std::collections::HashMap::new(),
+                ..Default::default()
             })
             .collect();
         let data = linuxdo_discourse::TopicDetailData {
@@ -47443,6 +47467,7 @@ mod tests {
             is_mega_topic: false,
             stream_last_id: None,
             posts,
+            ..Default::default()
         };
         super::ActiveTopicDetail::from_data(data, "https://linux.do")
     }
@@ -47754,6 +47779,7 @@ mod tests {
             unread_high_priority_notifications: 0,
             gamification_score: Some(100),
             admin: false,
+            ..Default::default()
         };
         let mk_ldc = |uid: Option<u64>, uname: Option<&str>| LdcAccountInfo {
             user_id: uid,
@@ -47934,6 +47960,7 @@ mod tests {
             polls: vec![],
             polls_votes: std::collections::HashMap::new(),
             version: 1,
+            ..Default::default()
         }
     }
 
@@ -48078,6 +48105,7 @@ mod tests {
             is_mega_topic: false,
             stream_last_id: Some(101),
             posts: vec![base_post],
+            ..Default::default()
         };
         let mut active = ActiveTopicDetail::from_data(detail_data, "https://linux.do");
 
@@ -48218,6 +48246,7 @@ mod tests {
                 mk_stage3_test_post(102, 2, "<p>2</p>"),
                 mk_stage3_test_post(103, 3, "<p>3</p>"),
             ],
+            ..Default::default()
         };
 
         // 顺序 A：destroyed -> stats 收敛且幂等，且拦截旧 append_posts 复活
@@ -48598,6 +48627,7 @@ mod tests {
                 min_post_length: None,
                 min_first_post_length: None,
                 custom_fields: serde_json::Value::Null,
+                ..Default::default()
             },
         );
         categories.insert(
@@ -48628,6 +48658,7 @@ mod tests {
                 min_post_length: None,
                 min_first_post_length: None,
                 custom_fields: serde_json::Value::Null,
+                ..Default::default()
             },
         );
 
@@ -50472,6 +50503,7 @@ mod tests {
             min_post_length: None,
             min_first_post_length: None,
             custom_fields: serde_json::Value::Null,
+            ..Default::default()
         };
         assert!(super::validate_new_topic_tags(true, false, Some(&cat), &[], None).is_err());
         assert!(super::validate_new_topic_tags(true, true, Some(&cat), &[], None).is_ok());

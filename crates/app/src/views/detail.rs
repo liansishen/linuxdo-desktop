@@ -6546,6 +6546,7 @@ mod tests {
                 polls: vec![],
                 polls_votes: HashMap::new(),
                 version: 1,
+                ..Default::default()
             },
             clean_html: SharedString::from("<p>body</p>"),
             content_blocks: vec![],
@@ -6586,6 +6587,7 @@ mod tests {
             is_mega_topic: false,
             stream_last_id: None,
             posts: vec![],
+            ..Default::default()
         }
     }
 

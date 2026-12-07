@@ -74,6 +74,7 @@ fn preview_sample_topic_and_category() -> (TopicListItem, SiteCategory) {
         min_post_length: None,
         min_first_post_length: None,
         custom_fields: serde_json::Value::Null,
+        ..Default::default()
     };
     let topic = TopicListItem {
         id: 999_001,
