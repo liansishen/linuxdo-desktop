@@ -20,6 +20,12 @@ use crate::{
 /// 本地浏览历史和稍后阅读默认最大保留条目数。
 pub const MAX_LOCAL_ENTRIES: usize = 100;
 
+/// 本地离线草稿默认最大保留条目数。
+pub const MAX_LOCAL_DRAFTS: usize = MAX_LOCAL_ENTRIES;
+
+/// 本地离线草稿默认最大保留时长（30 天，单位：秒）。
+pub const DEFAULT_LOCAL_DRAFT_MAX_AGE_SECS: i64 = 30 * 24 * 3600;
+
 /// 本地全站搜索历史默认最大保留条目数。
 pub const MAX_SEARCH_HISTORY: usize = 20;
 
@@ -166,6 +172,41 @@ pub struct DownloadRecord {
     pub created_at_epoch: i64,
 }
 
+/// 单条本地离线草稿缓存条目（按 `(draft_key, account_username)` 隔离）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct LocalDraftEntry {
+    pub draft_key: String,
+    pub account_username: Option<String>,
+    pub mode: String,
+    pub topic_id: Option<u64>,
+    pub reply_to_post_number: Option<u32>,
+    pub title: String,
+    pub raw: String,
+    pub category_id: Option<u32>,
+    pub tags: Vec<String>,
+    pub recipients: Vec<String>,
+    pub updated_at_epoch: i64,
+    pub cloud_sequence: Option<u32>,
+}
+
+fn normalize_draft_account_username(account_username: Option<&str>) -> Option<String> {
+    account_username
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
+fn draft_entry_matches(
+    entry: &LocalDraftEntry,
+    trimmed_draft_key: &str,
+    normalized_account: Option<&str>,
+) -> bool {
+    entry.draft_key.trim() == trimmed_draft_key
+        && normalize_draft_account_username(entry.account_username.as_deref()).as_deref()
+            == normalized_account
+}
+
 /// 持久化到本地 `local_state.json` 的用户本地状态。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -183,6 +224,8 @@ pub struct LocalAppState {
     pub daily_score_history: BTreeMap<String, Vec<DailyScoreSnapshot>>,
     #[serde(default)]
     pub ldc_bound_user_id: Option<u64>,
+    #[serde(default)]
+    pub local_drafts: Vec<LocalDraftEntry>,
 }
 
 /// 获取当前 Unix 秒级时间戳。
@@ -383,6 +426,100 @@ impl LocalAppState {
                 (date.clone(), delta)
             })
             .collect()
+    }
+
+    /// 新增或更新一条本地草稿并置顶（按 `(draft_key, normalized account_username)` 去重，最多保留 `MAX_LOCAL_DRAFTS` 条）。
+    ///
+    /// - 若 `draft_key` 经 `trim` 后为空，则忽略本次写入。
+    /// - `account_username` 会裁剪首尾空白，空白字符串归一化为 `None`；匹配时忽略 ASCII 大小写。
+    /// - 若传入的 `updated_at_epoch <= 0`，将自动刷新为当前 Unix 秒级时间戳；否则保留传入值。
+    pub fn upsert_local_draft(&mut self, mut entry: LocalDraftEntry) {
+        let trimmed_key = entry.draft_key.trim();
+        if trimmed_key.is_empty() {
+            return;
+        }
+        entry.draft_key = trimmed_key.to_string();
+        entry.account_username = entry
+            .account_username
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        if entry.updated_at_epoch <= 0 {
+            entry.updated_at_epoch = now_epoch_secs();
+        }
+        let norm_account = normalize_draft_account_username(entry.account_username.as_deref());
+        self.local_drafts.retain(|existing| {
+            !draft_entry_matches(existing, &entry.draft_key, norm_account.as_deref())
+        });
+        self.local_drafts.insert(0, entry);
+        self.local_drafts.truncate(MAX_LOCAL_DRAFTS);
+    }
+
+    /// 按 `(draft_key, account_username)` 读取本地草稿（`account_username` 忽略 ASCII 大小写与首尾空白）。
+    pub fn get_local_draft(
+        &self,
+        draft_key: &str,
+        account_username: Option<&str>,
+    ) -> Option<&LocalDraftEntry> {
+        let trimmed_key = draft_key.trim();
+        if trimmed_key.is_empty() {
+            return None;
+        }
+        let norm_account = normalize_draft_account_username(account_username);
+        self.local_drafts
+            .iter()
+            .find(|entry| draft_entry_matches(entry, trimmed_key, norm_account.as_deref()))
+    }
+
+    /// 按 `(draft_key, account_username)` 删除本地草稿；若移除了对应条目则返回 `true`。
+    pub fn remove_local_draft(&mut self, draft_key: &str, account_username: Option<&str>) -> bool {
+        let trimmed_key = draft_key.trim();
+        if trimmed_key.is_empty() {
+            return false;
+        }
+        let norm_account = normalize_draft_account_username(account_username);
+        let before = self.local_drafts.len();
+        self.local_drafts
+            .retain(|entry| !draft_entry_matches(entry, trimmed_key, norm_account.as_deref()));
+        self.local_drafts.len() < before
+    }
+
+    /// 列出指定账号下的全部本地草稿（按最近更新置顶顺序返回；`None` 与空白用户名隔离为未登录槽位）。
+    pub fn list_local_drafts_for_account(
+        &self,
+        account_username: Option<&str>,
+    ) -> Vec<&LocalDraftEntry> {
+        let norm_account = normalize_draft_account_username(account_username);
+        self.local_drafts
+            .iter()
+            .filter(|entry| {
+                normalize_draft_account_username(entry.account_username.as_deref()).as_deref()
+                    == norm_account.as_deref()
+            })
+            .collect()
+    }
+
+    /// 清理超过最大保留时长 `max_age_secs` 的过期本地草稿，返回被清理的条目数。
+    ///
+    /// 若 `max_age_secs <= 0`，视作不清理并直接返回 `0`。
+    pub fn prune_expired_local_drafts(&mut self, max_age_secs: i64) -> usize {
+        self.prune_expired_local_drafts_at(now_epoch_secs(), max_age_secs)
+    }
+
+    /// 以指定基准时间戳 `now_epoch` 清理超过最大保留时长 `max_age_secs` 的过期本地草稿，返回被清理的条目数。
+    ///
+    /// - 若 `max_age_secs <= 0`，直接返回 `0` 不做清理。
+    /// - 保留 `updated_at_epoch >= now_epoch.saturating_sub(max_age_secs)` 的草稿（包含边界相等及未来时间戳）。
+    pub fn prune_expired_local_drafts_at(&mut self, now_epoch: i64, max_age_secs: i64) -> usize {
+        if max_age_secs <= 0 {
+            return 0;
+        }
+        let cutoff = now_epoch.saturating_sub(max_age_secs);
+        let before = self.local_drafts.len();
+        self.local_drafts
+            .retain(|entry| entry.updated_at_epoch >= cutoff);
+        before - self.local_drafts.len()
     }
 }
 
@@ -639,5 +776,218 @@ mod tests {
         assert_eq!(load_local_state_from(&missing).unwrap(), LocalAppState::default());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn sample_draft(
+        draft_key: &str,
+        account_username: Option<&str>,
+        raw: &str,
+        updated_at_epoch: i64,
+    ) -> LocalDraftEntry {
+        LocalDraftEntry {
+            draft_key: draft_key.to_string(),
+            account_username: account_username.map(ToOwned::to_owned),
+            mode: "reply".to_string(),
+            topic_id: Some(42),
+            reply_to_post_number: Some(3),
+            title: "Draft Title".to_string(),
+            raw: raw.to_string(),
+            category_id: Some(4),
+            tags: vec!["rust".to_string()],
+            recipients: vec![],
+            updated_at_epoch,
+            cloud_sequence: Some(1),
+        }
+    }
+
+    #[test]
+    fn local_drafts_backward_compatible_deserialization_and_roundtrip() {
+        let legacy_json = r#"{
+            "history": [],
+            "read_later": [],
+            "accounts": [],
+            "active_account": "Neo",
+            "layout": {
+                "window_mode": "Windowed",
+                "window_width": 1440,
+                "window_height": 900
+            }
+        }"#;
+        let parsed: LocalAppState = serde_json::from_str(legacy_json)
+            .expect("缺少 local_drafts 字段的旧版 local_state.json 必须兼容反序列化");
+        assert!(parsed.local_drafts.is_empty());
+        assert_eq!(parsed.active_account.as_deref(), Some("Neo"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "linuxdo_local_drafts_compat_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("local_state.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, legacy_json).unwrap();
+        let mut loaded = load_local_state_from(&path).unwrap();
+        assert!(loaded.local_drafts.is_empty());
+
+        let mut entry = sample_draft("topic_99", Some("Neo"), "草稿正文", 1_700_000_123);
+        entry.mode = "new_private_message".to_string();
+        entry.recipients = vec!["alice".to_string(), "bob".to_string()];
+        entry.cloud_sequence = Some(7);
+        loaded.upsert_local_draft(entry.clone());
+        save_local_state_to(&path, &loaded).unwrap();
+
+        let reloaded = load_local_state_from(&path).unwrap();
+        assert_eq!(reloaded.local_drafts, vec![entry]);
+
+        let partial_entry_json = r#"{"local_drafts":[{"draft_key":"k1","raw":"hi"}]}"#;
+        let partial_state: LocalAppState = serde_json::from_str(partial_entry_json)
+            .expect("缺少可选字段的 LocalDraftEntry 也应兼容反序列化");
+        assert_eq!(partial_state.local_drafts.len(), 1);
+        assert_eq!(partial_state.local_drafts[0].draft_key, "k1");
+        assert_eq!(partial_state.local_drafts[0].raw, "hi");
+        assert_eq!(partial_state.local_drafts[0].account_username, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_drafts_crud_account_isolation_and_promotion() {
+        let mut st = LocalAppState::default();
+
+        // 空白 draft_key 忽略
+        st.upsert_local_draft(sample_draft("   ", Some("Alice"), "ignored", 100));
+        assert!(st.local_drafts.is_empty());
+
+        // 同一 key 在不同账号以及匿名槽位之间相互隔离
+        st.upsert_local_draft(sample_draft("topic_10", Some("Alice"), "alice v1", 100));
+        st.upsert_local_draft(sample_draft("topic_10", Some("Bob"), "bob v1", 110));
+        st.upsert_local_draft(sample_draft("topic_10", None, "anon v1", 120));
+        st.upsert_local_draft(sample_draft("new_topic", Some("alice"), "alice new", 130));
+
+        assert_eq!(st.local_drafts.len(), 4);
+        assert_eq!(
+            st.get_local_draft("topic_10", Some(" ALICE "))
+                .map(|d| d.raw.as_str()),
+            Some("alice v1")
+        );
+        assert_eq!(
+            st.get_local_draft("topic_10", Some("bob"))
+                .map(|d| d.raw.as_str()),
+            Some("bob v1")
+        );
+        assert_eq!(
+            st.get_local_draft("topic_10", None).map(|d| d.raw.as_str()),
+            Some("anon v1")
+        );
+        // 空白用户名视同 None
+        assert_eq!(
+            st.get_local_draft("topic_10", Some("   "))
+                .map(|d| d.raw.as_str()),
+            Some("anon v1")
+        );
+
+        // 按 (draft_key, normalized account_username) 更新并置顶
+        st.upsert_local_draft(sample_draft("topic_10", Some(" alice "), "alice v2", 140));
+        assert_eq!(st.local_drafts.len(), 4);
+        assert_eq!(st.local_drafts[0].draft_key, "topic_10");
+        assert_eq!(st.local_drafts[0].raw, "alice v2");
+        assert_eq!(st.local_drafts[0].updated_at_epoch, 140);
+
+        let alice_list = st.list_local_drafts_for_account(Some("ALICE"));
+        assert_eq!(
+            alice_list
+                .iter()
+                .map(|d| d.draft_key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["topic_10", "new_topic"]
+        );
+        let anon_list = st.list_local_drafts_for_account(None);
+        assert_eq!(anon_list.len(), 1);
+        assert_eq!(anon_list[0].raw, "anon v1");
+
+        // 自动填充 updated_at_epoch（传入 <= 0 时）
+        st.upsert_local_draft(LocalDraftEntry {
+            draft_key: "auto_ts".to_string(),
+            account_username: Some("   ".to_string()),
+            raw: "auto timestamp".to_string(),
+            updated_at_epoch: 0,
+            ..Default::default()
+        });
+        let auto_entry = st.get_local_draft("auto_ts", None).unwrap();
+        assert_eq!(auto_entry.account_username, None);
+        assert!(auto_entry.updated_at_epoch > 0);
+
+        // 删除仅作用于对应账号
+        assert!(st.remove_local_draft("topic_10", Some("ALICE")));
+        assert!(!st.remove_local_draft("topic_10", Some("ALICE")));
+        assert!(st.get_local_draft("topic_10", Some("bob")).is_some());
+        assert!(st.get_local_draft("topic_10", None).is_some());
+        assert!(st.remove_local_draft("topic_10", Some("  ")));
+        assert!(st.get_local_draft("topic_10", None).is_none());
+    }
+
+    #[test]
+    fn local_drafts_cap_at_100_and_keep_updated_item_pinned() {
+        let mut st = LocalAppState::default();
+        for idx in 0..105u64 {
+            st.upsert_local_draft(sample_draft(
+                &format!("key_{idx}"),
+                Some("user"),
+                &format!("raw_{idx}"),
+                1000 + idx as i64,
+            ));
+        }
+        assert_eq!(st.local_drafts.len(), MAX_LOCAL_DRAFTS);
+        assert_eq!(st.local_drafts.first().unwrap().draft_key, "key_104");
+        assert_eq!(st.local_drafts.last().unwrap().draft_key, "key_5");
+        assert!(st.get_local_draft("key_4", Some("user")).is_none());
+
+        // 再次更新末尾条目（key_5），应置顶且不丢失
+        st.upsert_local_draft(sample_draft("key_5", Some("user"), "raw_5_updated", 2000));
+        assert_eq!(st.local_drafts.len(), MAX_LOCAL_DRAFTS);
+        assert_eq!(st.local_drafts.first().unwrap().draft_key, "key_5");
+        assert_eq!(st.local_drafts.first().unwrap().raw, "raw_5_updated");
+        assert_eq!(st.local_drafts.last().unwrap().draft_key, "key_6");
+    }
+
+    #[test]
+    fn local_drafts_prune_expired_respects_boundary_and_clock_rollback() {
+        let mut st = LocalAppState::default();
+        let now = 1_700_000_000i64;
+        let cutoff = now - DEFAULT_LOCAL_DRAFT_MAX_AGE_SECS;
+
+        st.upsert_local_draft(sample_draft("expired", Some("u1"), "old", cutoff - 1));
+        st.upsert_local_draft(sample_draft("exact_boundary", Some("u1"), "edge", cutoff));
+        st.upsert_local_draft(sample_draft("fresh", Some("u1"), "new", now - 60));
+        st.upsert_local_draft(sample_draft(
+            "future_clock",
+            Some("u1"),
+            "future",
+            now + 3600,
+        ));
+
+        // 非正数 max_age_secs 不做误删
+        assert_eq!(st.prune_expired_local_drafts_at(now, 0), 0);
+        assert_eq!(st.prune_expired_local_drafts_at(now, -100), 0);
+        assert_eq!(st.local_drafts.len(), 4);
+
+        let pruned = st.prune_expired_local_drafts_at(now, DEFAULT_LOCAL_DRAFT_MAX_AGE_SECS);
+        assert_eq!(pruned, 1);
+        assert!(st.get_local_draft("expired", Some("u1")).is_none());
+        assert!(st.get_local_draft("exact_boundary", Some("u1")).is_some());
+        assert!(st.get_local_draft("fresh", Some("u1")).is_some());
+        assert!(st.get_local_draft("future_clock", Some("u1")).is_some());
+
+        // 验证 prune_expired_local_drafts 使用当前时钟可正常保留刚写入草稿
+        assert_eq!(
+            st.prune_expired_local_drafts(DEFAULT_LOCAL_DRAFT_MAX_AGE_SECS),
+            3
+        );
+        st.upsert_local_draft(sample_draft("live_now", Some("u1"), "live", 0));
+        assert_eq!(
+            st.prune_expired_local_drafts(DEFAULT_LOCAL_DRAFT_MAX_AGE_SECS),
+            0
+        );
+        assert_eq!(st.local_drafts.len(), 1);
     }
 }

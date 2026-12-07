@@ -14,5 +14,6 @@ pub mod time;
 pub mod tray;
 pub mod updater;
 
+pub use local_state::LocalDraftEntry;
 pub use storage_lease::{sha256_digest, sha256_hex};
 pub use site::ForumSite;
