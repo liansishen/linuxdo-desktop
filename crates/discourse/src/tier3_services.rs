@@ -34,8 +34,8 @@ use uuid::Uuid;
 use wreq::{
     Method, Uri,
     header::{
-        ACCEPT, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, LOCATION, ORIGIN, REFERER,
-        USER_AGENT,
+        ACCEPT, ACCEPT_ENCODING, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, LOCATION, ORIGIN,
+        REFERER, USER_AGENT,
     },
 };
 
@@ -1098,9 +1098,10 @@ impl DiscourseClient {
         }
 
         let client = self.build_external_client_for_tier3(90)?;
+        let (ua, _) = self.current_ua_and_lang_for_tier3();
         let temperature = f64::from(req.temperature_x100.min(200)) / 100.0;
 
-        let resp = match req.provider {
+        let req_builder = match req.provider {
             AiProviderKind::OpenAiCompatible => {
                 let endpoint = if base.ends_with("/chat/completions") {
                     base.to_string()
@@ -1130,11 +1131,7 @@ impl DiscourseClient {
                 client
                     .post(&endpoint)
                     .header("Authorization", format!("Bearer {key}"))
-                    .header(CONTENT_TYPE, "application/json")
                     .json(&body)
-                    .send()
-                    .await
-                    .map_err(|e| DiscourseError::Network(e.to_string()))?
             }
             AiProviderKind::Anthropic => {
                 let endpoint = if base.ends_with("/messages") {
@@ -1174,11 +1171,7 @@ impl DiscourseClient {
                     .post(&endpoint)
                     .header("x-api-key", key)
                     .header("anthropic-version", "2023-06-01")
-                    .header(CONTENT_TYPE, "application/json")
                     .json(&body)
-                    .send()
-                    .await
-                    .map_err(|e| DiscourseError::Network(e.to_string()))?
             }
             AiProviderKind::Gemini => {
                 let root = if base.ends_with("/v1beta") || base.ends_with("/v1") {
@@ -1219,15 +1212,17 @@ impl DiscourseClient {
                         json!({ "parts": [{ "text": req.system_prompt.trim() }] }),
                     );
                 }
-                client
-                    .post(url.as_str())
-                    .header(CONTENT_TYPE, "application/json")
-                    .json(&body)
-                    .send()
-                    .await
-                    .map_err(|e| DiscourseError::Network(e.to_string()))?
+                client.post(url.as_str()).json(&body)
             }
         };
+        let resp = req_builder
+            .header(USER_AGENT, ua.as_str())
+            .header(ACCEPT, "application/json")
+            .header(ACCEPT_ENCODING, "gzip, deflate, br, zstd")
+            .header(CONTENT_TYPE, "application/json")
+            .send()
+            .await
+            .map_err(|e| DiscourseError::Network(e.to_string()))?;
 
         let status = resp.status().as_u16();
         let text = resp
@@ -1988,11 +1983,25 @@ impl DiscourseClient {
         parse_cdk_project_json(&text)
     }
 
+    /// 构建 LD 士多无 Cookie 外部 JSON 请求头。
+    fn build_ld_store_headers(&self) -> HeaderMap {
+        let (ua, _) = self.current_ua_and_lang_for_tier3();
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        headers.insert(
+            ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip, deflate, br, zstd"),
+        );
+        if let Ok(hv) = HeaderValue::from_str(&ua) {
+            headers.insert(USER_AGENT, hv);
+        }
+        headers
+    }
+
     /// 浏览 LD 士多公开分类目录（独立无 Cookie 请求）。
     pub async fn fetch_ld_store_categories(&self) -> Result<Vec<LdStoreCategory>, DiscourseError> {
         let client = self.build_external_client_for_tier3(20)?;
-        let mut headers = HeaderMap::new();
-        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        let headers = self.build_ld_store_headers();
         let (status, text) = send_external_get_with_redirects(
             &client,
             "https://api2.ldspro.qzz.io/api/shop/categories",
@@ -2039,8 +2048,7 @@ impl DiscourseClient {
             }
         }
         let client = self.build_external_client_for_tier3(20)?;
-        let mut headers = HeaderMap::new();
-        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        let headers = self.build_ld_store_headers();
         let (status, text) =
             send_external_get_with_redirects(&client, url.as_str(), &headers).await?;
         if !(200..300).contains(&status) {
@@ -2075,6 +2083,10 @@ impl DiscourseClient {
         headers.insert(
             ACCEPT,
             HeaderValue::from_static("application/vnd.github+json"),
+        );
+        headers.insert(
+            ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip, deflate, br, zstd"),
         );
         let (status, text) = send_external_get_with_redirects(&client, &api_url, &headers).await?;
         if status == 404 {
@@ -2121,7 +2133,10 @@ impl DiscourseClient {
         let mut curr_url = parsed;
         let mut final_resp = None;
         for hop in 0..=MAX_EXTERNAL_REDIRECTS {
-            let mut req = client.get(curr_url.as_str()).header(USER_AGENT, ua.as_str());
+            let mut req = client
+                .get(curr_url.as_str())
+                .header(USER_AGENT, ua.as_str())
+                .header(ACCEPT, "*/*");
             if is_strict_main_origin_for_auth(curr_url.as_str(), &main_origin)
                 && let Ok(uri) = curr_url.as_str().parse::<Uri>()
                 && let Some(cookie_hdr) = ro_store.format_cookie_header_for_uri_at(&uri, now_unix)

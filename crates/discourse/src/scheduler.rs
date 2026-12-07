@@ -536,6 +536,37 @@ impl RequestScheduler {
         }
     }
 
+    /// 清除指定作用域的 Cloudflare 429 与普通 429 冷却状态并唤醒等待队列（不推进 `reset_epoch`、不清空 `cdn_media_hosts`、不影响其他独立作用域）。
+    pub fn clear_cf_rate_challenge_cooldown_for_scope(
+        self: &Arc<Self>,
+        scope: &RateLimitScope,
+    ) {
+        let cd_scope = Self::cooldown_scope(scope).clone();
+        let touched = {
+            let mut guard = self.inner.lock().expect("调度器锁被污染");
+            if let Some(state) = guard.scopes.get_mut(&cd_scope) {
+                state.cf_rate_until = None;
+                state.bg_backoff_until = None;
+                state.bg_backoff_has_retry_after = false;
+                state.cf_rate_streak = 0;
+                state.cf_rate_last_at = None;
+                state.cf_rate_recovery_until = None;
+                state.next_recovery_slot = None;
+                state.next_wake_at = None;
+                state.next_wake_gen = state.next_wake_gen.wrapping_add(1);
+                true
+            } else {
+                false
+            }
+        };
+        if touched {
+            self.pump_scope(&cd_scope);
+            if cd_scope == RateLimitScope::Main {
+                self.pump_scope(&RateLimitScope::MainAvatar);
+            }
+        }
+    }
+
     /// 记录一次主站 429 普通限流响应。
     pub fn report_rate_limited(&self, retry_after_secs: Option<u64>) {
         let _ = self.report_rate_limited_for_scope(&RateLimitScope::Main, retry_after_secs);
@@ -2087,6 +2118,70 @@ mod tests {
                 .map(|s| s.cf_rate_streak)
                 .unwrap_or(0);
             assert_eq!(streak, 1, "同一活跃窗口内跨 MainAvatar/Main 不得重复递增 streak");
+        });
+    }
+
+    #[test]
+    fn clear_cf_rate_challenge_cooldown_only_resets_target_scope_and_shared_avatar() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let sched = RequestScheduler::new(RateLimitConfig::default());
+            sched.set_cdn_media_hosts(["cdn.ldstatic.com"]);
+            let epoch_before = sched.reset_epoch();
+            let credit = RateLimitScope::Host("credit.linux.do".to_string());
+
+            let _ = sched.report_cf_rate_challenge_for_scope(&RateLimitScope::Main, Some(60));
+            let _ = sched.report_cf_rate_challenge_for_scope(&credit, Some(60));
+
+            assert!(sched.is_cf_or_rate_limited_for_scope(&RateLimitScope::Main));
+            assert!(sched.is_cf_or_rate_limited_for_scope(&RateLimitScope::MainAvatar));
+            assert!(sched.is_cf_or_rate_limited_for_scope(&credit));
+
+            sched.clear_cf_rate_challenge_cooldown_for_scope(&RateLimitScope::Main);
+
+            assert_eq!(sched.reset_epoch(), epoch_before);
+            assert_eq!(
+                sched.effective_config_for_scope(&RateLimitScope::Host(
+                    "cdn.ldstatic.com".to_string()
+                )),
+                RateLimitConfig::cdn_media_default()
+            );
+            assert!(!sched.is_cf_or_rate_limited_for_scope(&RateLimitScope::Main));
+            assert!(!sched.is_cf_or_rate_limited_for_scope(&RateLimitScope::MainAvatar));
+            assert_eq!(
+                sched.cf_rate_challenge_remaining_for_scope(&RateLimitScope::Main),
+                Duration::ZERO
+            );
+            assert_eq!(
+                sched.cf_rate_challenge_remaining_for_scope(&RateLimitScope::MainAvatar),
+                Duration::ZERO
+            );
+            let streak = sched
+                .inner
+                .lock()
+                .unwrap()
+                .scopes
+                .get(&RateLimitScope::Main)
+                .map(|s| s.cf_rate_streak)
+                .unwrap_or(99);
+            assert_eq!(streak, 0);
+
+            let p_main = sched
+                .acquire(RequestPriority::Normal)
+                .await
+                .expect("清理冷却后 Main 应立即恢复放行");
+            let p_avatar = sched
+                .acquire_media_permit_for_scope(RateLimitScope::MainAvatar)
+                .await
+                .expect("清理冷却后 MainAvatar 应立即恢复放行");
+            drop(p_main);
+            drop(p_avatar);
+
+            assert!(
+                sched.is_cf_or_rate_limited_for_scope(&credit),
+                "其他独立 Host 作用域的冷却状态必须完整保留"
+            );
+            assert!(sched.cf_rate_challenge_remaining_for_scope(&credit) > Duration::ZERO);
         });
     }
 }

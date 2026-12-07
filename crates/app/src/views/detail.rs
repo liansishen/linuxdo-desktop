@@ -1330,9 +1330,12 @@ impl WorkspaceView {
                                         })),
                                 )
                             })
-                            .when(err_state.kind == TopicFailureKind::CfChallenge, |row| {
-                                row.child(
-                                    Button::new("topic-error-cf-btn")
+                            .when(
+                                err_state.kind == TopicFailureKind::CfChallenge
+                                    || err_state.offer_manual_cf,
+                                |row| {
+                                    row.child(
+                                        Button::new("topic-error-cf-btn")
                                         .ghost()
                                         .small()
                                         .disabled(self.auth_in_flight)

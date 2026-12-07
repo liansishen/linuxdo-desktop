@@ -385,12 +385,21 @@ impl EcoIsolatedClient {
             .as_ref()
             .is_some_and(|h| h.contains_key("x-requested-with"))
             || json_body.is_some();
-        let default_prio = if is_xhr { Some("u=1, i") } else { None };
+        let is_html_nav = !is_xhr && is_html_navigation_headers(extra_headers.as_ref());
+        let default_prio = infer_eco_or_nav_priority(extra_headers.as_ref(), is_xhr, is_html_nav);
         let mut builder = apply_browser_identity_headers(
             self.http.request(method.clone(), url),
             &self.user_agent,
             &self.accept_language,
             default_prio,
+        );
+        builder = apply_xhr_or_html_nav_fallback_headers(
+            builder,
+            url,
+            extra_headers.as_ref(),
+            is_xhr,
+            is_html_nav,
+            Some("application/json, text/plain, */*"),
         );
         if let Some(headers) = extra_headers {
             builder = builder.headers(headers);
@@ -743,6 +752,81 @@ fn apply_browser_identity_headers(
     builder
 }
 
+fn is_html_navigation_headers(extra_headers: Option<&HeaderMap>) -> bool {
+    extra_headers
+        .and_then(|h| h.get(ACCEPT))
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.to_ascii_lowercase().contains("text/html"))
+}
+
+fn infer_eco_or_nav_priority(
+    extra_headers: Option<&HeaderMap>,
+    is_xhr: bool,
+    is_html_nav: bool,
+) -> Option<&'static str> {
+    if extra_headers.is_some_and(|h| h.contains_key("priority")) {
+        None
+    } else if is_xhr {
+        Some("u=1, i")
+    } else if is_html_nav {
+        Some("u=0, i")
+    } else {
+        None
+    }
+}
+
+/// 统一为生态/重定向请求按类型（XHR 或 HTML 文档导航）补齐未显式传入的 `Sec-Fetch-*` 及导航头。
+fn apply_xhr_or_html_nav_fallback_headers(
+    mut builder: wreq::RequestBuilder,
+    target_url: &str,
+    extra_headers: Option<&HeaderMap>,
+    is_xhr: bool,
+    is_html_nav: bool,
+    default_xhr_accept: Option<&'static str>,
+) -> wreq::RequestBuilder {
+    let has = |name: &str| extra_headers.is_some_and(|h| h.contains_key(name));
+    if is_xhr {
+        if let Some(xhr_accept) = default_xhr_accept
+            && !extra_headers.is_some_and(|h| h.contains_key(ACCEPT))
+        {
+            builder = builder.header(ACCEPT, xhr_accept);
+        }
+        if !has("sec-fetch-site") {
+            builder = builder.header("Sec-Fetch-Site", "same-origin");
+        }
+        if !has("sec-fetch-mode") {
+            builder = builder.header("Sec-Fetch-Mode", "cors");
+        }
+        if !has("sec-fetch-dest") {
+            builder = builder.header("Sec-Fetch-Dest", "empty");
+        }
+    } else if is_html_nav {
+        if !has("sec-fetch-dest") {
+            builder = builder.header("Sec-Fetch-Dest", "document");
+        }
+        if !has("sec-fetch-mode") {
+            builder = builder.header("Sec-Fetch-Mode", "navigate");
+        }
+        if !has("sec-fetch-site") {
+            let inferred_site = extra_headers
+                .and_then(|h| h.get(REFERER))
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|r| compute_sec_fetch_site(target_url, r))
+                .unwrap_or("none");
+            builder = builder.header("Sec-Fetch-Site", inferred_site);
+        }
+        if !has("sec-fetch-user") {
+            builder = builder.header("Sec-Fetch-User", "?1");
+        }
+        if !has("upgrade-insecure-requests") {
+            builder = builder.header("Upgrade-Insecure-Requests", "1");
+        }
+    }
+    builder
+}
+
 fn registrable_domain_key(host: &str) -> Option<String> {
     let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
     if clean.is_empty() || clean.parse::<std::net::IpAddr>().is_ok() {
@@ -885,6 +969,7 @@ fn build_emulation_for_profile(profile: Profile) -> Emulation {
     Emulation::builder()
         .profile(profile)
         .platform(platform)
+        .headers(false)
         .build()
 }
 
@@ -1086,6 +1171,13 @@ impl DiscourseClient {
         self.inner
             .scheduler
             .cf_rate_challenge_remaining_for_scope(&self.scope_for_url(url))
+    }
+
+    /// 在用户手动完成 WebView2 过盾并验证通过后，清除当前主站作用域残留的 Cloudflare 429 冷却状态。
+    pub fn clear_main_cf_rate_challenge_cooldown(&self) {
+        self.inner
+            .scheduler
+            .clear_cf_rate_challenge_cooldown_for_scope(&RateLimitScope::Main);
     }
 
     pub fn cookie_store(&self) -> &Arc<SharedCookieStore> {
@@ -7270,10 +7362,19 @@ impl DiscourseClient {
             .as_ref()
             .is_some_and(|h| h.contains_key("x-requested-with"))
             || json_body.is_some();
-        let default_prio = if is_xhr { Some("u=1, i") } else { None };
+        let is_html_nav = !is_xhr && is_html_navigation_headers(extra_headers.as_ref());
+        let default_prio = infer_eco_or_nav_priority(extra_headers.as_ref(), is_xhr, is_html_nav);
 
         let mut builder =
             apply_browser_identity_headers(client.request(method.clone(), url), &ua, &lang, default_prio);
+        builder = apply_xhr_or_html_nav_fallback_headers(
+            builder,
+            url,
+            extra_headers.as_ref(),
+            is_xhr,
+            is_html_nav,
+            Some("application/json, text/plain, */*"),
+        );
         if let Some(headers) = extra_headers {
             builder = builder.headers(headers);
         }
@@ -7442,6 +7543,7 @@ impl DiscourseClient {
             .as_ref()
             .is_some_and(|h| h.contains_key("x-requested-with"))
             || json_body.is_some();
+        let is_html_nav = !is_xhr && is_html_navigation_headers(extra_headers.as_ref());
         let has_extra_priority = extra_headers
             .as_ref()
             .is_some_and(|h| h.contains_key("priority"));
@@ -7459,67 +7561,14 @@ impl DiscourseClient {
             &lang,
             default_prio,
         );
-        if is_xhr {
-            let has_site = extra_headers
-                .as_ref()
-                .is_some_and(|h| h.contains_key("sec-fetch-site"));
-            let has_mode = extra_headers
-                .as_ref()
-                .is_some_and(|h| h.contains_key("sec-fetch-mode"));
-            let has_dest = extra_headers
-                .as_ref()
-                .is_some_and(|h| h.contains_key("sec-fetch-dest"));
-            if !has_site {
-                builder = builder.header("Sec-Fetch-Site", "same-origin");
-            }
-            if !has_mode {
-                builder = builder.header("Sec-Fetch-Mode", "cors");
-            }
-            if !has_dest {
-                builder = builder.header("Sec-Fetch-Dest", "empty");
-            }
-        } else {
-            // 对显式请求 text/html 的文档导航请求做防御性兜底，补全未提供的 Sec-Fetch-* 与 Upgrade-Insecure-Requests 头
-            let is_html_nav = extra_headers
-                .as_ref()
-                .and_then(|h| h.get(ACCEPT))
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|s| s.to_ascii_lowercase().contains("text/html"));
-            if is_html_nav {
-                let has_dest = extra_headers
-                    .as_ref()
-                    .is_some_and(|h| h.contains_key("sec-fetch-dest"));
-                let has_mode = extra_headers
-                    .as_ref()
-                    .is_some_and(|h| h.contains_key("sec-fetch-mode"));
-                let has_site = extra_headers
-                    .as_ref()
-                    .is_some_and(|h| h.contains_key("sec-fetch-site"));
-                let has_upgrade = extra_headers
-                    .as_ref()
-                    .is_some_and(|h| h.contains_key("upgrade-insecure-requests"));
-                if !has_dest {
-                    builder = builder.header("Sec-Fetch-Dest", "document");
-                }
-                if !has_mode {
-                    builder = builder.header("Sec-Fetch-Mode", "navigate");
-                }
-                if !has_site {
-                    let inferred_site = extra_headers
-                        .as_ref()
-                        .and_then(|h| h.get(REFERER))
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(|r| compute_sec_fetch_site(raw_url, r))
-                        .unwrap_or("none");
-                    builder = builder.header("Sec-Fetch-Site", inferred_site);
-                }
-                if !has_upgrade {
-                    builder = builder.header("Upgrade-Insecure-Requests", "1");
-                }
-            }
-        }
+        builder = apply_xhr_or_html_nav_fallback_headers(
+            builder,
+            raw_url,
+            extra_headers.as_ref(),
+            is_xhr,
+            is_html_nav,
+            None,
+        );
         if let Some(headers) = extra_headers {
             builder = builder.headers(headers);
         }
@@ -8528,6 +8577,10 @@ mod tests {
         assert!(!anchors.is_empty());
         assert!(
             build_single_client(20, &NetworkTransportConfig::default(), Profile::Chrome157).is_ok()
+        );
+        assert!(
+            emu.headers.is_empty(),
+            "必须禁用默认导航头以免泄漏到 XHR/API 请求"
         );
     }
 
@@ -13384,6 +13437,201 @@ mod tests {
         assert_eq!(
             u_top_paged.as_str(),
             "https://linux.do/tags/c/dev/4/7-tag/7/l/top.json?page=1&period=monthly"
+        );
+    }
+
+    #[test]
+    fn non_html_requests_do_not_leak_navigation_headers_while_home_html_keeps_them() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let base = format!("http://127.0.0.1:{port}");
+            let captured: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+            let captured_c = Arc::clone(&captured);
+
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let cap = Arc::clone(&captured_c);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::with_capacity(4096);
+                        let mut tmp = [0u8; 2048];
+                        loop {
+                            let n = stream.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        let raw_req = String::from_utf8_lossy(&buf).to_string();
+                        let req_line = raw_req.lines().next().unwrap_or("").to_string();
+                        let target_path = req_line
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("/")
+                            .to_string();
+                        cap.lock()
+                            .unwrap()
+                            .push((target_path.clone(), raw_req.to_ascii_lowercase()));
+
+                        let (content_type, body): (&str, Vec<u8>) = if target_path == "/" {
+                            (
+                                "text/html; charset=utf-8",
+                                br#"<html><head><meta name="csrf-token" content="csrf-nav"><meta id="data-discourse-setup"></head><body><script id="data-preloaded" type="application/json">{"siteSettings":"{\"min_post_length\":5}"}</script></body></html>"#.to_vec(),
+                            )
+                        } else if target_path.starts_with("/u/") {
+                            (
+                                "application/json; charset=utf-8",
+                                br#"{"user":{"id":1,"username":"alice","avatar_template":"/a/{size}.png","trust_level":2}}"#.to_vec(),
+                            )
+                        } else if target_path.starts_with("/t/") {
+                            (
+                                "application/json; charset=utf-8",
+                                br#"{"id":123,"title":"T","slug":"t","category_id":1,"posts_count":1,"highest_post_number":1,"created_at":"2026-01-01T00:00:00Z","post_stream":{"stream":[1001],"posts":[{"id":1001,"username":"alice","post_number":1,"cooked":"<p>hi</p>","created_at":"2026-01-01T00:00:00Z"}]}}"#.to_vec(),
+                            )
+                        } else if target_path.ends_with(".png") {
+                            ("image/png", vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+                        } else {
+                            ("application/json; charset=utf-8", br#"{"ok":true}"#.to_vec())
+                        };
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        let _ = stream.write_all(&body).await;
+                    });
+                }
+            });
+
+            let client = DiscourseClient::new(&base).unwrap();
+            client.set_rate_limit(RateLimitConfig {
+                max_concurrent: 8,
+                max_per_window: 30,
+                window_seconds: 1,
+            });
+
+            let _home = client.fetch_preloaded_home_snapshot().await.unwrap();
+            let _card = client
+                .fetch_user_card_with_priority("alice", None, RequestPriority::Low)
+                .await
+                .unwrap();
+            let _topic = client.fetch_topic_detail(123, None).await.unwrap();
+            let _img = client
+                .fetch_public_anonymous_resource_hop_by_hop(&format!("{base}/img.png"))
+                .await
+                .unwrap();
+
+            let mut eco_xhr_headers = HeaderMap::new();
+            eco_xhr_headers.insert(ACCEPT, HeaderValue::from_static("application/json, text/plain, */*"));
+            eco_xhr_headers.insert("X-Requested-With", HeaderValue::from_static("XMLHttpRequest"));
+            let _eco_ro = client
+                .send_eco_single_shot_readonly(
+                    Method::GET,
+                    &format!("{base}/api/v1/oauth/user-info?src=ro"),
+                    Vec::new(),
+                    Some(eco_xhr_headers.clone()),
+                    None,
+                    RequestPriority::Normal,
+                )
+                .await
+                .unwrap();
+
+            let eco_iso = EcoIsolatedClient::from_main_client(&client, &base, Vec::new()).unwrap();
+            let _eco_iso_resp = eco_iso
+                .send_single_shot(
+                    Method::GET,
+                    &format!("{base}/api/v1/oauth/user-info?src=iso"),
+                    Some(eco_xhr_headers),
+                    None,
+                    RequestPriority::Normal,
+                )
+                .await
+                .unwrap();
+
+            let recorded = captured.lock().unwrap().clone();
+            let find_req = |prefix: &str| -> String {
+                recorded
+                    .iter()
+                    .find(|(path, _)| path == prefix || path.starts_with(prefix))
+                    .map(|(_, raw)| raw.clone())
+                    .unwrap_or_else(|| panic!("未捕获到 {prefix} 请求，已捕获: {recorded:?}"))
+            };
+
+            let home_req = find_req("/");
+            assert!(home_req.contains("sec-fetch-mode: navigate"));
+            assert!(home_req.contains("sec-fetch-dest: document"));
+            assert!(home_req.contains("sec-fetch-user: ?1"));
+            assert!(home_req.contains("upgrade-insecure-requests: 1"));
+
+            for non_html_prefix in [
+                "/u/alice/card.json",
+                "/t/123.json",
+                "/img.png",
+                "/api/v1/oauth/user-info?src=ro",
+                "/api/v1/oauth/user-info?src=iso",
+            ] {
+                let raw = find_req(non_html_prefix);
+                assert!(
+                    !raw.contains("sec-fetch-user:"),
+                    "{non_html_prefix} 不得泄漏 sec-fetch-user 头: {raw}"
+                );
+                assert!(
+                    !raw.contains("upgrade-insecure-requests:"),
+                    "{non_html_prefix} 不得泄漏 upgrade-insecure-requests 头: {raw}"
+                );
+                assert!(raw.contains("user-agent:"), "{non_html_prefix} 缺少 user-agent");
+                assert!(
+                    raw.contains("accept-encoding:"),
+                    "{non_html_prefix} 缺少 accept-encoding"
+                );
+                assert!(
+                    raw.contains("sec-fetch-mode:"),
+                    "{non_html_prefix} 缺少 sec-fetch-mode"
+                );
+                assert!(
+                    raw.contains("sec-fetch-dest:"),
+                    "{non_html_prefix} 缺少 sec-fetch-dest"
+                );
+            }
+
+            srv.abort();
+        });
+    }
+
+    #[test]
+    fn clear_main_cf_rate_challenge_cooldown_resets_main_without_affecting_other_hosts() {
+        let client = DiscourseClient::new("https://linux.do").unwrap();
+        let credit_scope = RateLimitScope::Host("credit.linux.do".to_string());
+
+        let _ = client
+            .inner
+            .scheduler
+            .report_cf_rate_challenge_for_scope(&RateLimitScope::Main, Some(60));
+        let _ = client
+            .inner
+            .scheduler
+            .report_cf_rate_challenge_for_scope(&credit_scope, Some(60));
+
+        assert!(client.is_cf_or_rate_limited());
+        assert!(client.cf_rate_challenge_remaining() > Duration::ZERO);
+        assert!(client.is_cf_or_rate_limited_for_scope(&credit_scope));
+
+        client.clear_main_cf_rate_challenge_cooldown();
+
+        assert!(!client.is_cf_or_rate_limited());
+        assert_eq!(client.cf_rate_challenge_remaining(), Duration::ZERO);
+        assert!(
+            client.is_cf_or_rate_limited_for_scope(&credit_scope),
+            "清除 Main 冷却不得影响其他独立 Host 作用域"
         );
     }
 }

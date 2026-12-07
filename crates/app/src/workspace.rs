@@ -328,9 +328,44 @@ pub(crate) fn verify_ldc_account_matches_user(
 pub(crate) const STARTUP_AUTO_LOAD_TOPIC_DELAY: Duration = Duration::from_millis(1500);
 pub(crate) const STARTUP_PRELOADED_FALLBACK_DELAY: Duration = Duration::from_secs(2);
 pub(crate) const STARTUP_LDC_SILENT_DELAY: Duration = Duration::from_secs(4);
-pub(crate) const STARTUP_SELF_SCORE_DELAY: Duration = Duration::from_secs(5);
-pub(crate) const STARTUP_CHAT_UNREAD_DELAY: Duration = Duration::from_secs(8);
+pub(crate) const STARTUP_SELF_SCORE_DELAY: Duration = Duration::from_secs(15);
+pub(crate) const STARTUP_CHAT_UNREAD_DELAY: Duration = Duration::from_secs(20);
 pub(crate) const STARTUP_UPDATE_CHECK_DELAY: Duration = Duration::from_secs(12);
+
+/// 判断启动后是否应静默拉取用户积分（仅在展示顶栏积分胶囊且窗口处于前台活跃时拉取）。
+pub(crate) fn should_schedule_startup_self_score(
+    show_titlebar_score_pill: bool,
+    window_hidden_to_tray: bool,
+    window_active: bool,
+) -> bool {
+    show_titlebar_score_pill && !window_hidden_to_tray && window_active
+}
+
+/// 构造 HTTP 429 限流提示文案与是否展示「立即过盾」动作按钮。
+pub(crate) fn format_rate_limit_toast(
+    retry_after_secs: Option<u64>,
+    is_cf_rate_challenge: bool,
+) -> (String, bool) {
+    if is_cf_rate_challenge {
+        let wait = retry_after_secs
+            .map(|s| format!("，冷却约 {s} 秒"))
+            .unwrap_or_default();
+        (
+            format!(
+                "触发 Cloudflare 边缘限流质询（HTTP 429{wait}），可能与当前网络/代理出口或验证凭据过期有关；可稍候重试或点击手动过盾"
+            ),
+            true,
+        )
+    } else {
+        let wait = retry_after_secs
+            .map(|s| format!("，建议 {s} 秒后重试"))
+            .unwrap_or_default();
+        (
+            format!("请求过于频繁（HTTP 429），已自动暂停后台请求{wait}"),
+            false,
+        )
+    }
+}
 
 /// 判断 WebView 过盾/登录同步阶段是否应优先通过单次首页 HTML 快照一步恢复状态。
 pub(crate) fn should_prefer_preloaded_home_snapshot_on_webview_sync(
@@ -1579,6 +1614,7 @@ pub(crate) struct TopicTabErrorState {
     pub status_code: Option<u16>,
     pub title: String,
     pub message: String,
+    pub offer_manual_cf: bool,
     pub retry_intent: TopicRetryIntent,
 }
 
@@ -1753,29 +1789,58 @@ pub(crate) fn classify_topic_load_error(
     scope: TopicFailureScope,
     site_name: &str,
 ) -> (TopicFailureKind, Option<u16>, String, String) {
+    let (kind, status, title, message, _) =
+        classify_topic_load_error_with_cf_rate_context(err, scope, site_name, false);
+    (kind, status, title, message)
+}
+
+pub(crate) fn classify_topic_load_error_with_cf_rate_context(
+    err: &DiscourseError,
+    scope: TopicFailureScope,
+    site_name: &str,
+    is_cf_rate_challenge: bool,
+) -> (TopicFailureKind, Option<u16>, String, String, bool) {
     match err {
         DiscourseError::CfChallenge { status, .. } => (
             TopicFailureKind::CfChallenge,
             Some(*status),
             "需要完成安全验证".to_string(),
             "当前触发了 Cloudflare 安全校验，完成验证后即可继续查看。".to_string(),
+            true,
         ),
         DiscourseError::Unauthorized => (
             TopicFailureKind::Unauthorized,
             Some(401),
             "需要登录账号".to_string(),
             format!("查看该内容需要先登录 {site_name} 账号（点击左下角头像发起授权）。"),
+            false,
         ),
         DiscourseError::RateLimited { retry_after_secs } => {
-            let wait = retry_after_secs
-                .map(|s| format!("，建议 {s} 秒后重试"))
-                .unwrap_or_default();
-            (
-                TopicFailureKind::RateLimited,
-                Some(429),
-                "请求过于频繁".to_string(),
-                format!("请求过于频繁，已触发限流保护{wait}。"),
-            )
+            if is_cf_rate_challenge {
+                let wait = retry_after_secs
+                    .map(|s| format!("，冷却约 {s} 秒"))
+                    .unwrap_or_default();
+                (
+                    TopicFailureKind::RateLimited,
+                    Some(429),
+                    "触发 Cloudflare 限流质询".to_string(),
+                    format!(
+                        "Cloudflare 边缘返回了限流质询（HTTP 429{wait}），可能与当前代理出口或验证凭据过期有关；可稍后重试，或点击下方按钮手动过盾刷新凭据。"
+                    ),
+                    true,
+                )
+            } else {
+                let wait = retry_after_secs
+                    .map(|s| format!("，建议 {s} 秒后重试"))
+                    .unwrap_or_default();
+                (
+                    TopicFailureKind::RateLimited,
+                    Some(429),
+                    "请求过于频繁".to_string(),
+                    format!("请求过于频繁，已触发限流保护{wait}。"),
+                    false,
+                )
+            }
         }
         DiscourseError::HttpStatus { status: 404 | 410, .. } => match scope {
             TopicFailureScope::PostTarget(pno) => (
@@ -1786,6 +1851,7 @@ pub(crate) fn classify_topic_load_error(
                 }),
                 format!("#{pno} 楼不存在"),
                 format!("该话题的 #{pno} 楼不存在，可能已被作者或管理员删除；可尝试查看话题首楼。"),
+                false,
             ),
             TopicFailureScope::TopicRoot => (
                 TopicFailureKind::NotFound,
@@ -1795,6 +1861,7 @@ pub(crate) fn classify_topic_load_error(
                 }),
                 "话题不存在或已删除".to_string(),
                 "该话题不存在、已被删除，或已从当前站点移除。".to_string(),
+                false,
             ),
         },
         DiscourseError::HttpStatus { status: 403, .. } => match scope {
@@ -1803,12 +1870,14 @@ pub(crate) fn classify_topic_load_error(
                 Some(403),
                 format!("无权限查看 #{pno} 楼"),
                 format!("当前账号没有权限查看 #{pno} 楼，可能位于受限区域；可尝试查看话题首楼。"),
+                false,
             ),
             TopicFailureScope::TopicRoot => (
                 TopicFailureKind::Forbidden,
                 Some(403),
                 "没有访问权限".to_string(),
                 "当前账号没有权限查看该话题，可能属于受限分区或私密板块。".to_string(),
+                false,
             ),
         },
         DiscourseError::HttpStatus { status: 401, .. } => (
@@ -1816,12 +1885,14 @@ pub(crate) fn classify_topic_load_error(
             Some(401),
             "登录状态已失效".to_string(),
             format!("当前 {site_name} 登录凭据已失效或未登录，请重新授权后再试。"),
+            false,
         ),
         DiscourseError::HttpStatus { status: 429, .. } => (
             TopicFailureKind::RateLimited,
             Some(429),
             "请求过于频繁".to_string(),
             "请求过于频繁（HTTP 429），请稍后再试。".to_string(),
+            false,
         ),
         DiscourseError::HttpStatus { status, .. } => {
             if *status >= 500 {
@@ -1830,6 +1901,7 @@ pub(crate) fn classify_topic_load_error(
                     Some(*status),
                     format!("服务器暂时异常（HTTP {status}）"),
                     format!("{site_name} 服务端暂时返回异常（HTTP {status}），请稍后重试。"),
+                    false,
                 )
             } else {
                 (
@@ -1837,6 +1909,7 @@ pub(crate) fn classify_topic_load_error(
                     Some(*status),
                     format!("请求失败（HTTP {status}）"),
                     format!("服务器未能完成该请求（HTTP {status}），请稍后重试。"),
+                    false,
                 )
             }
         }
@@ -1849,6 +1922,7 @@ pub(crate) fn classify_topic_load_error(
                     None,
                     "请求超时".to_string(),
                     "网络请求超时，请检查当前网络或代理设置后重试。".to_string(),
+                    false,
                 )
             } else {
                 let stage_hint = match stage {
@@ -1860,6 +1934,7 @@ pub(crate) fn classify_topic_load_error(
                     None,
                     "网络连接失败".to_string(),
                     format!("网络通信异常（{stage_hint}），请检查网络或代理设置后重试。"),
+                    false,
                 )
             }
         }
@@ -1868,30 +1943,35 @@ pub(crate) fn classify_topic_load_error(
             Some(*status),
             "响应数据格式异常".to_string(),
             "服务端返回的数据格式异常，暂时无法解析内容，请稍后重试。".to_string(),
+            false,
         ),
         DiscourseError::Network(_) => (
             TopicFailureKind::Network,
             None,
             "网络连接异常".to_string(),
             "网络连接不可用或已被中断，请检查网络或代理设置后重试。".to_string(),
+            false,
         ),
         DiscourseError::Parse(_) => (
             TopicFailureKind::Other,
             None,
             "内容解析失败".to_string(),
             "返回内容结构解析失败，请稍后重试。".to_string(),
+            false,
         ),
         DiscourseError::DraftConflict | DiscourseError::Enqueued { .. } => (
             TopicFailureKind::Other,
             None,
             "操作未完成".to_string(),
             "请求未能正常完成，请重试。".to_string(),
+            false,
         ),
         DiscourseError::MessageBusBindingStale { .. } => (
             TopicFailureKind::Other,
             None,
             "会话绑定已过期".to_string(),
             "实时通道绑定与当前会话不再匹配，请刷新后重试。".to_string(),
+            false,
         ),
     }
 }
@@ -22583,6 +22663,8 @@ impl WorkspaceView {
                 && view.site_switch_gen == expected_switch_gen
                 && !view.account_switch_in_flight
                 && !view.auth_in_flight
+                && !view.window_hidden_to_tray
+                && view.window_active
                 && view.current_identity_key() == expected_identity
                 && view.current_user.is_some()
                 && view.cf_challenge_url.is_none()
@@ -22598,7 +22680,13 @@ impl WorkspaceView {
                 .timer(STARTUP_SELF_SCORE_DELAY)
                 .await;
             let _ = this.update(cx, |view, cx| {
-                if can_run(view) {
+                if can_run(view)
+                    && should_schedule_startup_self_score(
+                        view.app_settings.show_titlebar_score_pill,
+                        view.window_hidden_to_tray,
+                        view.window_active,
+                    )
+                {
                     view.refresh_self_gamification_score_silent(false, cx);
                 }
             });
@@ -35327,10 +35415,14 @@ impl WorkspaceView {
                     return;
                 }
                 self.last_rate_limit_toast_at = Some(Instant::now());
-                let wait = retry_after_secs
-                    .map(|s| format!("，建议 {s} 秒后重试"))
-                    .unwrap_or_default();
-                self.show_error(format!("请求过于频繁（HTTP 429），已自动暂停后台请求{wait}"), false, cx);
+                let is_cf_rate_challenge = !self.client.cf_rate_challenge_remaining().is_zero();
+                let (msg, action_cf) =
+                    format_rate_limit_toast(*retry_after_secs, is_cf_rate_challenge);
+                if action_cf {
+                    self.push_toast_with_topic(ToastLevel::Warning, msg, true, None, false, 8, cx);
+                } else {
+                    self.show_error(msg, false, cx);
+                }
             }
             _ => {
                 warn!(?err, "接口请求失败");
@@ -38056,8 +38148,14 @@ impl WorkspaceView {
                     .map(TopicFailureScope::PostTarget)
                     .unwrap_or(TopicFailureScope::TopicRoot);
                 let site_name = self.active_site.display_name();
-                let (kind, status_code, title, message) =
-                    classify_topic_load_error(&err, scope, site_name);
+                let is_cf_rate_challenge = !self.client.cf_rate_challenge_remaining().is_zero();
+                let (kind, status_code, title, message, offer_manual_cf) =
+                    classify_topic_load_error_with_cf_rate_context(
+                        &err,
+                        scope,
+                        site_name,
+                        is_cf_rate_challenge,
+                    );
                 warn!(
                     topic_id,
                     ?scope,
@@ -38080,6 +38178,7 @@ impl WorkspaceView {
                     status_code,
                     title,
                     message,
+                    offer_manual_cf,
                     retry_intent: params.retry_intent(),
                 };
                 if let Some(tab) = self.open_tabs.iter_mut().find(|t| t.kind == target_kind) {
@@ -40604,6 +40703,9 @@ impl WorkspaceView {
                 .apply_session_handoff_preserving_seq(&staged_handoff);
         } else {
             self.client.apply_session_handoff(&staged_handoff);
+        }
+        if is_cf_mode {
+            self.client.clear_main_cf_rate_challenge_cooldown();
         }
         self.ecosystem_overlay.eco_cf_cookies.clear();
         self.ecosystem_overlay.eco_cf_identity = None;
@@ -46736,6 +46838,7 @@ mod tests {
                 status_code: Some(404),
                 title: "话题不存在".to_string(),
                 message: "已删除".to_string(),
+                offer_manual_cf: false,
                 retry_intent: super::TopicRetryIntent::default(),
             }),
         }];
@@ -48839,6 +48942,66 @@ mod tests {
         assert!(!should_run_background_score_and_ldc_poll(
             false, true, false, true, false, false, false, true
         ));
+    }
+
+    #[test]
+    fn startup_self_score_only_runs_when_score_pill_visible_and_window_foreground() {
+        use super::should_schedule_startup_self_score;
+
+        assert!(should_schedule_startup_self_score(true, false, true));
+        assert!(!should_schedule_startup_self_score(false, false, true));
+        assert!(!should_schedule_startup_self_score(true, true, true));
+        assert!(!should_schedule_startup_self_score(true, false, false));
+    }
+
+    #[test]
+    fn format_rate_limit_toast_distinguishes_cf_challenge_429_from_normal_429() {
+        use super::format_rate_limit_toast;
+
+        let (cf_msg, cf_action) = format_rate_limit_toast(Some(60), true);
+        assert!(cf_action);
+        assert!(cf_msg.contains("Cloudflare"));
+        assert!(cf_msg.contains("60 秒"));
+
+        let (normal_msg, normal_action) = format_rate_limit_toast(Some(15), false);
+        assert!(!normal_action);
+        assert!(normal_msg.contains("请求过于频繁"));
+        assert!(normal_msg.contains("15 秒"));
+    }
+
+    #[test]
+    fn classify_topic_load_error_with_cf_rate_context_offers_manual_cf_only_for_cf_challenge_429() {
+        use super::{TopicFailureKind, TopicFailureScope, classify_topic_load_error_with_cf_rate_context};
+        use linuxdo_discourse::DiscourseError;
+
+        let err_429 = DiscourseError::RateLimited {
+            retry_after_secs: Some(45),
+        };
+        let (kind_cf, status_cf, title_cf, msg_cf, offer_cf) =
+            classify_topic_load_error_with_cf_rate_context(
+                &err_429,
+                TopicFailureScope::TopicRoot,
+                "LINUX DO",
+                true,
+            );
+        assert_eq!(kind_cf, TopicFailureKind::RateLimited);
+        assert_eq!(status_cf, Some(429));
+        assert!(title_cf.contains("Cloudflare"));
+        assert!(msg_cf.contains("45 秒"));
+        assert!(offer_cf);
+
+        let (kind_normal, status_normal, title_normal, msg_normal, offer_normal) =
+            classify_topic_load_error_with_cf_rate_context(
+                &err_429,
+                TopicFailureScope::TopicRoot,
+                "LINUX DO",
+                false,
+            );
+        assert_eq!(kind_normal, TopicFailureKind::RateLimited);
+        assert_eq!(status_normal, Some(429));
+        assert_eq!(title_normal, "请求过于频繁");
+        assert!(msg_normal.contains("45 秒"));
+        assert!(!offer_normal);
     }
 
     #[test]
