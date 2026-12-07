@@ -1,6 +1,11 @@
-//! 编辑器行内自动补全：支持 `@用户/群组`、`#分类/标签`、`:emoji:` 触发检测、内置表情词典与光标定位。
+//! 编辑器行内自动补全：支持 `@用户/群组`、`#分类/标签`、`:emoji:` 触发检测、同话题本地提及合并、内置表情词典与光标定位。
+
+use std::collections::HashMap;
 
 use gpui_kit::component::input::Position;
+use linuxdo_discourse::{TopicParticipant, TopicPost};
+
+use crate::workspace::RenderedPost;
 
 /// 编辑器自动补全触发类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,21 +53,46 @@ fn clamp_char_boundary(text: &str, idx: usize) -> usize {
     cur
 }
 
+fn detect_fence_open(trimmed_line: &str) -> Option<(u8, usize)> {
+    let first = trimmed_line.as_bytes().first().copied()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let count = trimmed_line.bytes().take_while(|&b| b == first).count();
+    if count < 3 {
+        return None;
+    }
+    let info = &trimmed_line[count..];
+    if first == b'`' && info.contains('`') {
+        return None;
+    }
+    Some((first, count))
+}
+
+fn is_fence_close(trimmed_line: &str, fence_char: u8, min_len: usize) -> bool {
+    let count = trimmed_line.bytes().take_while(|&b| b == fence_char).count();
+    count >= min_len && trimmed_line[count..].trim().is_empty()
+}
+
 fn is_cursor_inside_code(prefix: &str) -> bool {
-    let mut in_fence = false;
+    let mut fence: Option<(u8, usize)> = None;
     let mut current_line_start = 0usize;
 
     for raw_line in prefix.split_inclusive('\n') {
         let line_no_nl = raw_line.trim_end_matches(['\r', '\n']);
         let trimmed = line_no_nl.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
+        if let Some((f_ch, f_len)) = fence {
+            if is_fence_close(trimmed, f_ch, f_len) {
+                fence = None;
+            }
+        } else if let Some((f_ch, f_len)) = detect_fence_open(trimmed) {
+            fence = Some((f_ch, f_len));
         }
         if raw_line.ends_with('\n') {
             current_line_start += raw_line.len();
         }
     }
-    if in_fence {
+    if fence.is_some() {
         return true;
     }
 
@@ -348,6 +378,159 @@ pub(crate) fn search_builtin_emojis(query: &str, limit: usize) -> Vec<Autocomple
         .collect()
 }
 
+struct LocalMentionSource {
+    username: String,
+    username_lower: String,
+    secondary_label: Option<String>,
+    avatar_url: Option<String>,
+}
+
+fn clean_display_name(raw_name: Option<&str>, username: &str) -> Option<String> {
+    raw_name
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case(username))
+        .map(str::to_string)
+}
+
+fn clean_avatar_url(raw_avatar: Option<&str>) -> Option<String> {
+    raw_avatar
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(str::to_string)
+}
+
+/// 在同话题回复或编辑上下文中，合并话题 `participants` 与已加载 `rendered_posts` 生成本地 `@` 候选。
+///
+/// - 严格要求 `composer_topic_id` 与 `detail_topic_id` 均存在且相等，避免 `NewTopic` 或后台切换其他话题详情时污染候选；
+/// - 优先合并去重 `participants`（覆盖长贴中尚未加载到楼层的活跃参与者与题主），再补充 `rendered_posts` 中其他作者并补全缺失的显示名/头像；
+/// - 非空查询按“精确用户名 -> 用户名开头 -> 用户名包含 -> 显示名包含”分层排序，同层内保持 `participants` 优先。
+#[allow(dead_code)]
+pub(crate) fn build_topic_local_mention_candidates(
+    composer_topic_id: Option<u64>,
+    detail_topic_id: Option<u64>,
+    participants: &[TopicParticipant],
+    rendered_posts: &[RenderedPost],
+    query: &str,
+    limit: usize,
+) -> Vec<AutocompleteCandidate> {
+    build_topic_local_mention_candidates_from_posts(
+        composer_topic_id,
+        detail_topic_id,
+        participants,
+        rendered_posts.iter().map(|rp| &rp.post),
+        query,
+        limit,
+    )
+}
+
+/// 基于 `TopicParticipant` 与 `TopicPost` 迭代器构建同话题本地 `@` 候选（供无 `RenderedPost` 包装的场景及单元测试复用）。
+#[allow(dead_code)]
+pub(crate) fn build_topic_local_mention_candidates_from_posts<'a>(
+    composer_topic_id: Option<u64>,
+    detail_topic_id: Option<u64>,
+    participants: &[TopicParticipant],
+    posts: impl IntoIterator<Item = &'a TopicPost>,
+    query: &str,
+    limit: usize,
+) -> Vec<AutocompleteCandidate> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let (Some(target_tid), Some(active_tid)) = (composer_topic_id, detail_topic_id) else {
+        return Vec::new();
+    };
+    if target_tid != active_tid {
+        return Vec::new();
+    }
+
+    let mut entries: Vec<LocalMentionSource> = Vec::new();
+    let mut index_by_lower: HashMap<String, usize> = HashMap::new();
+
+    let mut push_or_enrich =
+        |raw_username: &str, raw_name: Option<&str>, raw_avatar: Option<&str>| {
+            let uname = raw_username.trim();
+            if uname.is_empty() {
+                return;
+            }
+            let lower = uname.to_ascii_lowercase();
+            let secondary = clean_display_name(raw_name, uname);
+            let avatar = clean_avatar_url(raw_avatar);
+
+            if let Some(&idx) = index_by_lower.get(&lower) {
+                if entries[idx].secondary_label.is_none() {
+                    entries[idx].secondary_label = secondary;
+                }
+                if entries[idx].avatar_url.is_none() {
+                    entries[idx].avatar_url = avatar;
+                }
+                return;
+            }
+
+            let idx = entries.len();
+            index_by_lower.insert(lower.clone(), idx);
+            entries.push(LocalMentionSource {
+                username: uname.to_string(),
+                username_lower: lower,
+                secondary_label: secondary,
+                avatar_url: avatar,
+            });
+        };
+
+    // 优先写入话题参与者概要，确保长贴仅加载尾楼层时仍能优先命中题主及前排参与者
+    for p in participants {
+        push_or_enrich(&p.username, p.name.as_deref(), p.avatar_url.as_deref());
+    }
+    for post in posts {
+        push_or_enrich(
+            &post.username,
+            post.name.as_deref(),
+            post.avatar_url.as_deref(),
+        );
+    }
+
+    let q = query.trim().to_ascii_lowercase();
+    let mut ranked: Vec<(u8, AutocompleteCandidate)> = Vec::new();
+
+    for entry in entries {
+        let tier = if q.is_empty() || entry.username_lower == q {
+            0
+        } else if entry.username_lower.starts_with(&q) {
+            1
+        } else if entry.username_lower.contains(&q) {
+            2
+        } else if entry
+            .secondary_label
+            .as_deref()
+            .is_some_and(|n| n.to_ascii_lowercase().contains(&q))
+        {
+            3
+        } else {
+            continue;
+        };
+
+        let uname = entry.username;
+        ranked.push((
+            tier,
+            AutocompleteCandidate {
+                kind: AutocompleteKind::Mention,
+                insert_text: format!("@{uname} "),
+                primary_label: format!("@{uname}"),
+                secondary_label: entry.secondary_label,
+                avatar_url: entry.avatar_url,
+                badge_color: None,
+                glyph: None,
+            },
+        ));
+    }
+
+    ranked.sort_by_key(|(tier, _)| *tier);
+    ranked
+        .into_iter()
+        .take(limit)
+        .map(|(_, cand)| cand)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,6 +584,213 @@ mod tests {
         assert_eq!(tr_after.query, "ali");
         let fenced = "```rust\nlet a = \"@bob\";\n#标签\n";
         assert!(detect_autocomplete_trigger(fenced, fenced.len()).is_none());
+
+        // 单行闭合的三反引号行内代码不应误开启代码块状态
+        let inline_triple = "看看 ```inline``` 之后的 @ali";
+        let tr_inline =
+            detect_autocomplete_trigger(inline_triple, inline_triple.len()).unwrap();
+        assert_eq!(tr_inline.kind, AutocompleteKind::Mention);
+        assert_eq!(tr_inline.query, "ali");
+    }
+
+    fn mock_topic_post(
+        id: u64,
+        post_number: u32,
+        username: &str,
+        name: Option<&str>,
+        avatar_url: Option<&str>,
+    ) -> TopicPost {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "post_number": post_number,
+            "post_type": 1,
+            "username": username,
+            "name": name,
+            "avatar_url": avatar_url,
+            "cooked": "",
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+            "like_count": 0,
+            "reply_count": 0,
+            "reply_to_post_number": null,
+            "moderator": false,
+            "admin": false,
+            "accepted_answer": false,
+            "read": true
+        }))
+        .expect("construct mock TopicPost")
+    }
+
+    fn mock_rendered_post(
+        id: u64,
+        post_number: u32,
+        username: &str,
+        name: Option<&str>,
+        avatar_url: Option<&str>,
+    ) -> RenderedPost {
+        RenderedPost {
+            post: mock_topic_post(id, post_number, username, name, avatar_url),
+            clean_html: "".into(),
+            content_blocks: Vec::new(),
+            toc_entries: Vec::new(),
+            images: Vec::new(),
+            code_blocks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn topic_local_mentions_reject_new_topic_and_cross_topic_details() {
+        let participants = vec![TopicParticipant {
+            id: 1,
+            username: "op_alice".to_string(),
+            name: Some("Alice".to_string()),
+            avatar_url: Some("https://linux.do/a.png".to_string()),
+            post_count: 10,
+        }];
+        let rendered = vec![mock_rendered_post(10, 1, "bob", Some("Bob"), None)];
+
+        // NewTopic 不允许被后台详情页污染
+        assert!(
+            build_topic_local_mention_candidates(
+                None,
+                Some(42),
+                &participants,
+                &rendered,
+                "",
+                6,
+            )
+            .is_empty()
+        );
+
+        // 后台详情页切换到其他话题（99 != 42）时禁止返回跨话题候选
+        assert!(
+            build_topic_local_mention_candidates(
+                Some(42),
+                Some(99),
+                &participants,
+                &rendered,
+                "",
+                6,
+            )
+            .is_empty()
+        );
+
+        // 无详情数据时返回空
+        assert!(
+            build_topic_local_mention_candidates(
+                Some(42),
+                None,
+                &participants,
+                &rendered,
+                "",
+                6,
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn topic_local_mentions_merge_dedup_and_prioritize_unloaded_participants() {
+        let participants = vec![
+            TopicParticipant {
+                id: 1,
+                username: "op_alice".to_string(),
+                name: None,
+                avatar_url: Some("https://linux.do/op.png".to_string()),
+                post_count: 25,
+            },
+            TopicParticipant {
+                id: 2,
+                username: "al_core".to_string(),
+                name: Some("Core Dev".to_string()),
+                avatar_url: None,
+                post_count: 12,
+            },
+        ];
+        // 长贴仅加载了尾部的 500..502 楼：op_alice 在尾部也发了一楼，补齐了 name；
+        // loaded_only 与 malcolm 仅在尾部楼层出现
+        let rendered = vec![
+            mock_rendered_post(500, 500, "loaded_only", Some("Loaded User"), None),
+            mock_rendered_post(
+                501,
+                501,
+                "OP_Alice",
+                Some("Alice Real Name"),
+                Some("https://linux.do/ignored_dup.png"),
+            ),
+            mock_rendered_post(502, 502, "malcolm", Some("Mal"), None),
+            mock_rendered_post(503, 503, "al_tail", Some("Tail Al"), None),
+        ];
+
+        // 空查询时优先列出 participants（保留原始大小写且去重，并合并补全缺失的 secondary_label）
+        let all = build_topic_local_mention_candidates(
+            Some(100),
+            Some(100),
+            &participants,
+            &rendered,
+            "",
+            6,
+        );
+        let labels: Vec<&str> = all.iter().map(|c| c.primary_label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec!["@op_alice", "@al_core", "@loaded_only", "@malcolm", "@al_tail"]
+        );
+        assert_eq!(all[0].secondary_label.as_deref(), Some("Alice Real Name"));
+        assert_eq!(all[0].avatar_url.as_deref(), Some("https://linux.do/op.png"));
+
+        // 查询 "al" 时，前缀命中 al_core（未加载楼层参与者）与 al_tail 排在子串命中 op_alice / malcolm 之前，
+        // 且同为前缀命中时 participants 中的 al_core 优先于 al_tail
+        let filtered = build_topic_local_mention_candidates(
+            Some(100),
+            Some(100),
+            &participants,
+            &rendered,
+            "al",
+            3,
+        );
+        let filtered_labels: Vec<&str> =
+            filtered.iter().map(|c| c.primary_label.as_str()).collect();
+        assert_eq!(filtered_labels, vec!["@al_core", "@al_tail", "@op_alice"]);
+
+        // 按显示名匹配也生效
+        let by_name = build_topic_local_mention_candidates(
+            Some(100),
+            Some(100),
+            &participants,
+            &rendered,
+            "core dev",
+            6,
+        );
+        assert_eq!(by_name.len(), 1);
+        assert_eq!(by_name[0].primary_label, "@al_core");
+
+        // 精确用户名命中应排在同前缀之后缀更长者之前，且 limit=0 返回空
+        let exact_posts = vec![
+            mock_rendered_post(600, 600, "alice_dev", Some("Alice Dev"), None),
+            mock_rendered_post(601, 601, "alice", Some("Alice Exact"), None),
+        ];
+        let exact_res = build_topic_local_mention_candidates(
+            Some(100),
+            Some(100),
+            &[],
+            &exact_posts,
+            "alice",
+            6,
+        );
+        assert_eq!(exact_res[0].primary_label, "@alice");
+        assert_eq!(exact_res[1].primary_label, "@alice_dev");
+        assert!(
+            build_topic_local_mention_candidates(
+                Some(100),
+                Some(100),
+                &participants,
+                &rendered,
+                "",
+                0,
+            )
+            .is_empty()
+        );
     }
 
     #[test]
