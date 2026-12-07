@@ -259,11 +259,14 @@ pub(crate) fn build_safe_discourse_quote(
                 out.push_str(raw_line);
                 continue;
             }
-            // 若截断正好落在原文本合法闭合围栏的半截（如 ``` 被截成 ``），丢弃半截行以由补齐逻辑输出完整围栏
-            if was_truncated && is_last_line && is_partial_fence_close(trimmed_start, f_ch, f_len)
+            // 仅当截断确实发生在当前行内部（!has_nl）且原文本该行是合法闭合围栏时，丢弃半截行以由补齐逻辑输出完整围栏
+            if was_truncated
+                && is_last_line
+                && !has_nl
+                && is_partial_fence_close(trimmed_start, f_ch, f_len)
             {
-                let orig_rest = &trimmed[cut_byte - line_body.len()..];
-                let orig_line = orig_rest.lines().next().unwrap_or("");
+                let line_start = cut_byte - raw_line.len();
+                let orig_line = trimmed[line_start..].lines().next().unwrap_or("");
                 if is_fence_close(orig_line.trim_start(), f_ch, f_len) {
                     break;
                 }
@@ -893,6 +896,29 @@ mod tests {
         let four_ticks = "````md\n```\ncode\n```\n";
         let q_four = build_safe_discourse_quote("alice", 3, 1, four_ticks, 100, false);
         assert!(q_four.ends_with("\n````\n[/quote]\n\n"));
+
+        // 截断恰好落在换行符后（has_nl == true）且包含全角空格缩进时绝不发生 UTF-8 边界 panic 或偏移错位
+        let fullwidth_indent = "```\n\u{3000}``\nhello";
+        let q_fw = build_safe_discourse_quote("alice", 4, 1, fullwidth_indent, 8, false);
+        assert_eq!(
+            q_fw,
+            "[quote=\"alice, post:4, topic:1\"]\n```\n\u{3000}``\n```\n[/quote]\n\n"
+        );
+
+        let ascii_nl_cut = "```\n``\nhello";
+        let q_ascii_nl = build_safe_discourse_quote("alice", 5, 1, ascii_nl_cut, 7, false);
+        assert_eq!(
+            q_ascii_nl,
+            "[quote=\"alice, post:5, topic:1\"]\n```\n``\n```\n[/quote]\n\n"
+        );
+
+        // 带全角空格缩进且确实在闭合围栏行中被截断时，仍能安全清理半截行并补齐完整围栏
+        let fw_real_close = "```\n\u{3000}```\nhello";
+        let q_fw_real = build_safe_discourse_quote("alice", 6, 1, fw_real_close, 7, false);
+        assert_eq!(
+            q_fw_real,
+            "[quote=\"alice, post:6, topic:1\"]\n```\n```\n[/quote]\n\n"
+        );
     }
 
     #[test]
