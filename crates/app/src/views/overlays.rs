@@ -2,7 +2,7 @@
 
 use gpui_kit::{
     AnyElement, Bounds, ClipboardItem, Context, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Pixels, Point, StatefulInteractiveElement as _, Styled, Window,
+    ParentElement as _, Pixels, Point, SharedString, StatefulInteractiveElement as _, Styled, Window,
     assets::IconName as LucideIcon,
     component::{
         Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
@@ -14,13 +14,16 @@ use gpui_kit::{
     },
     div, prelude::FluentBuilder as _, px, rgba,
 };
-use linuxdo_core::ForumSite;
+use linuxdo_core::{
+    ForumSite,
+    time::{format_relative_cn, timestamp_to_rfc3339_utc},
+};
 use linuxdo_discourse::{DEFAULT_FLAG_REASONS, TopicFeedFilter};
 
 use super::{
     components::{
-        build_text_tooltip, render_category_mark_or_square, render_round_avatar,
-        render_site_favicon, render_tag_initial_badge,
+        build_text_tooltip, render_category_mark_or_square, render_loading_spinner,
+        render_round_avatar, render_site_favicon, render_tag_initial_badge,
     },
     detail::{QUICK_REACTIONS, render_reaction_glyph},
 };
@@ -28,10 +31,25 @@ use crate::{
     crypto_toolbox::CryptoAlgorithmKind,
     theme::{ClaudePalette, resolve_category_color},
     workspace::{
-        BoostHoverCardState, OrderedCategory, PostContextMenuState, ToastLevel, WorkspaceTabKind,
+        BoostHoverCardState, ComposerMode, MergedDraftListItem, OrderedCategory,
+        PendingComposerSwitchAction, PostContextMenuState, ToastLevel, WorkspaceTabKind,
         WorkspaceView,
     },
 };
+
+/// 截断长文本用于弹窗与队列卡片预览，按字符数安全切片避免 UTF-8 边界截断。
+fn truncate_chars_preview(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    let mut out = String::new();
+    for (idx, ch) in trimmed.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            return out;
+        }
+        out.push(ch);
+    }
+    out
+}
 
 /// 基于当前视口宽高动态计算右键菜单/浮层的位置：
 /// 默认锚定鼠标右下侧，仅当右侧或底侧超出可视边缘时才向左侧或上方翻转。
@@ -245,6 +263,52 @@ impl WorkspaceView {
 
         if let Some(dl_overlay) = self.render_downloads_overlay(&palette, cx) {
             layers.push(dl_overlay);
+        }
+
+        if let Some(pending_panel) = self.render_pending_posts_panel_overlay(&palette, cx) {
+            layers.push(pending_panel);
+        }
+
+        if let Some(drafts_panel) = self.render_drafts_panel_overlay(&palette, cx) {
+            layers.push(drafts_panel);
+        }
+
+        if let Some(confirm) = self.render_pending_delete_post_confirm_overlay(&palette, cx) {
+            layers.push(confirm);
+        }
+
+        if let Some(confirm) = self.render_pending_withdraw_edit_confirm_overlay(&palette, cx) {
+            layers.push(confirm);
+        }
+
+        if let Some(confirm) = self.render_pending_uncertain_resend_confirm_overlay(&palette, cx) {
+            layers.push(confirm);
+        }
+
+        if let Some(confirm) = self.render_pending_draft_restore_confirm_overlay(&palette, cx) {
+            layers.push(confirm);
+        }
+
+        if let Some(confirm) = self.render_pending_draft_conflict_submit_confirm_overlay(&palette, cx)
+        {
+            layers.push(confirm);
+        }
+
+        if let Some(confirm) = self.render_pending_composer_switch_confirm_overlay(&palette, cx) {
+            layers.push(confirm);
+        }
+
+        if let Some(confirm) = self.render_pending_reply_cost_confirm_overlay(&palette, cx) {
+            layers.push(confirm);
+        }
+
+        if let Some(confirm) = self.render_pending_unmodified_template_confirm_overlay(&palette, cx)
+        {
+            layers.push(confirm);
+        }
+
+        if let Some(confirm) = self.render_pending_close_composer_confirm_overlay(&palette, cx) {
+            layers.push(confirm);
         }
 
         if let Some(toast) = self.render_floating_toast(&palette, cx) {
@@ -885,36 +949,56 @@ impl WorkspaceView {
     fn render_context_menu_item(
         id: &'static str,
         icon: Icon,
-        label: impl Into<gpui_kit::SharedString>,
+        label: impl Into<SharedString>,
         danger: bool,
         palette: &ClaudePalette,
         on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
     ) -> AnyElement {
-        let text_col = if danger {
+        Self::render_context_menu_item_with_state(id, icon, label, danger, None, palette, on_click)
+    }
+
+    fn render_context_menu_item_with_state(
+        id: &'static str,
+        icon: Icon,
+        label: impl Into<SharedString>,
+        danger: bool,
+        disabled_reason: Option<&'static str>,
+        palette: &ClaudePalette,
+        on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
+    ) -> AnyElement {
+        let is_disabled = disabled_reason.is_some();
+        let text_col = if is_disabled {
+            palette.text_muted.opacity(0.6)
+        } else if danger {
             palette.error
         } else {
             palette.text_primary
         };
-        div()
+        let mut item = div()
             .id(id)
             .w_full()
             .px_2p5()
             .py_1p5()
             .rounded(px(6.))
-            .cursor_pointer()
             .flex()
             .items_center()
             .gap_2()
-            .hover(|s| s.bg(palette.surface2))
-            .on_click(on_click)
             .child(icon.size(px(13.5)).text_color(text_col))
             .child(
                 div()
                     .text_size(px(13.))
                     .text_color(text_col)
                     .child(label.into()),
-            )
-            .into_any_element()
+            );
+        if let Some(reason) = disabled_reason {
+            item = item.tooltip(build_text_tooltip(reason));
+        } else {
+            item = item
+                .cursor_pointer()
+                .hover(|s| s.bg(palette.surface2))
+                .on_click(on_click);
+        }
+        item.into_any_element()
     }
 
     fn render_tab_context_menu_overlay(
@@ -1610,17 +1694,34 @@ impl WorkspaceView {
                     rp.images.len(),
                     rp.post.bookmark_id,
                     rp.post.version,
+                    rp.post.can_delete,
+                    rp.post.can_recover,
+                    rp.post.user_deleted,
+                    rp.post.can_view_edit_history,
                     d.data.title.clone(),
                 )
             })
         });
-        let (post_username, img_count, post_bm_id, post_version, topic_title) =
-            post_meta.unwrap_or_default();
+        let (
+            post_username,
+            img_count,
+            post_bm_id,
+            post_version,
+            can_delete,
+            can_recover,
+            user_deleted,
+            can_view_edit_history,
+            topic_title,
+        ) = post_meta.unwrap_or_default();
         let is_logged_in = self.current_user.is_some();
         let is_own_post = self
             .current_user
             .as_ref()
             .is_some_and(|u| u.username == post_username);
+        let (can_reply, reply_deny_reason) = self.can_create_post_in_active_topic();
+        let show_edit_history = can_view_edit_history && post_version > 1;
+        let show_delete = can_delete && !user_deleted;
+        let show_recover = can_recover;
         let can_flag = is_logged_in && !is_own_post;
         let imgs_expanded = self.expanded_post_images.contains(&post_id);
         let bm_existing_note = post_bm_id
@@ -1643,7 +1744,14 @@ impl WorkspaceView {
             format!("{topic_title} (#{post_no} 楼)")
         };
 
-        let est_h = if img_count > 0 { 256.0 } else { 222.0 };
+        let visible_items = 4
+            + usize::from(img_count > 0)
+            + usize::from(is_logged_in)
+            + usize::from(show_edit_history)
+            + usize::from(show_recover)
+            + usize::from(show_delete)
+            + usize::from(can_flag);
+        let est_h = (visible_items as f32) * 32.0 + 28.0;
         let (x, y) = compute_popup_position(
             f32::from(pos.x),
             f32::from(pos.y) - 34.0,
@@ -1692,11 +1800,12 @@ impl WorkspaceView {
                     .border_1()
                     .border_color(palette.border_strong)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(Self::render_context_menu_item(
+                    .child(Self::render_context_menu_item_with_state(
                         "post-more-quote",
                         Icon::new(LucideIcon::Reply),
                         format!("引用回复 #{post_no}"),
                         false,
+                        (!can_reply).then_some(reply_deny_reason),
                         palette,
                         cx.listener(move |view, _, window, cx| {
                             let uname = uname_for_quote.clone();
@@ -1784,7 +1893,7 @@ impl WorkspaceView {
                             }),
                         ))
                     })
-                    .when(post_version > 1, |menu| {
+                    .when(show_edit_history, |menu| {
                         menu.child(Self::render_context_menu_item(
                             "post-more-revisions",
                             Icon::new(LucideIcon::Pencil),
@@ -1802,7 +1911,7 @@ impl WorkspaceView {
                             }),
                         ))
                     })
-                    .when(can_flag, |menu| {
+                    .when(show_recover || show_delete || can_flag, |menu| {
                         menu.child(
                             div()
                                 .w_full()
@@ -1810,18 +1919,46 @@ impl WorkspaceView {
                                 .my(px(2.))
                                 .bg(palette.border.opacity(0.6)),
                         )
-                        .child(Self::render_context_menu_item(
-                            "post-more-flag",
-                            Icon::new(LucideIcon::Flag),
-                            "举报该楼层",
-                            true,
-                            palette,
-                            cx.listener(move |view, _, window, cx| {
-                                let uname = uname_for_flag.clone();
-                                view.close_post_more_menu(cx);
-                                view.open_flag_post_dialog(post_id, post_no, uname, window, cx);
-                            }),
-                        ))
+                        .when(show_recover, |m| {
+                            m.child(Self::render_context_menu_item(
+                                "post-more-recover",
+                                Icon::new(LucideIcon::RotateCcw),
+                                "恢复帖子",
+                                false,
+                                palette,
+                                cx.listener(move |view, _, _, cx| {
+                                    view.close_post_more_menu(cx);
+                                    view.recover_post(post_id, cx);
+                                }),
+                            ))
+                        })
+                        .when(show_delete, |m| {
+                            m.child(Self::render_context_menu_item(
+                                "post-more-delete",
+                                Icon::new(LucideIcon::Trash),
+                                "删除帖子",
+                                true,
+                                palette,
+                                cx.listener(move |view, _, _, cx| {
+                                    view.close_post_more_menu(cx);
+                                    view.request_delete_post(post_id, post_no, cx);
+                                }),
+                            ))
+                        })
+                        .when(can_flag, |m| {
+                            m.child(Self::render_context_menu_item(
+                                "post-more-flag",
+                                Icon::new(LucideIcon::Flag),
+                                "举报该楼层",
+                                true,
+                                palette,
+                                cx.listener(move |view, _, window, cx| {
+                                    let uname = uname_for_flag.clone();
+                                    view.close_post_more_menu(cx);
+                                    view.open_flag_post_dialog(post_id, post_no, uname, window, cx);
+                                }),
+                            ))
+                        })
                     }),
             )
             .into_any_element()
@@ -1840,6 +1977,7 @@ impl WorkspaceView {
         let topic_id = menu.topic_id;
         let username = menu.username;
         let selected_opt = menu.selected_text;
+        let (can_reply, reply_deny_reason) = self.can_create_post_in_active_topic();
 
         let est_h = if selected_opt.is_some() { 268.0 } else { 152.0 };
         let (x, y) = compute_popup_position(
@@ -1902,11 +2040,12 @@ impl WorkspaceView {
                                 format!("引用「{chars}」回复")
                             }
                         };
-                        card.child(Self::render_context_menu_item(
+                        card.child(Self::render_context_menu_item_with_state(
                             "post-ctx-quote-sel",
                             Icon::new(LucideIcon::Quote),
                             preview_snippet,
                             false,
+                            (!can_reply).then_some(reply_deny_reason),
                             palette,
                             cx.listener(move |view, _, window, cx| {
                                 let uname = uname_sel.clone();
@@ -1986,11 +2125,12 @@ impl WorkspaceView {
                                 .bg(palette.border.opacity(0.6)),
                         )
                     })
-                    .child(Self::render_context_menu_item(
+                    .child(Self::render_context_menu_item_with_state(
                         "post-ctx-quote-full",
                         Icon::new(LucideIcon::Reply),
                         format!("引用回复 #{post_no}"),
                         false,
+                        (!can_reply).then_some(reply_deny_reason),
                         palette,
                         cx.listener(move |view, _, window, cx| {
                             let uname = uname_full.clone();
@@ -2709,6 +2849,1524 @@ impl WorkspaceView {
         )
     }
 
+    /// 「我的待审核」面板浮层：展示待审核新话题与待审核回复，支持跳转原话题、撤回与撤回重编。
+    fn render_pending_posts_panel_overlay(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.pending_posts_panel_open {
+            return None;
+        }
+        let items = &self.my_pending_posts;
+        let loading = self.my_pending_posts_loading;
+        let error = self.my_pending_posts_error.as_deref();
+
+        Some(
+            div()
+                .id("pending-posts-panel-backdrop")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x00000072))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_6()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|view, _, _, cx| {
+                        view.close_pending_posts_panel(cx);
+                    }),
+                )
+                .child(
+                    v_flex()
+                        .id("pending-posts-panel-card")
+                        .w(px(660.))
+                        .max_w_full()
+                        .max_h(px(620.))
+                        .rounded(px(14.))
+                        .bg(palette.surface1)
+                        .border_1()
+                        .border_color(palette.border_strong)
+                        .overflow_hidden()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            h_flex()
+                                .px_5()
+                                .py_3p5()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .bg(palette.background)
+                                .border_b_1()
+                                .border_color(palette.border)
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            Icon::new(LucideIcon::Clock)
+                                                .size(px(16.))
+                                                .text_color(palette.warning),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(15.5))
+                                                .font_bold()
+                                                .text_color(palette.text_primary)
+                                                .child(format!(
+                                                    "我的待审核 ({})",
+                                                    items.len()
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            Button::new("pending-posts-refresh-btn")
+                                                .ghost()
+                                                .small()
+                                                .disabled(loading)
+                                                .icon(IconName::RefreshCw)
+                                                .loading(loading)
+                                                .loading_icon(IconName::RefreshCw)
+                                                .label("刷新")
+                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                    view.load_my_pending_posts(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("pending-posts-close-btn")
+                                                .ghost()
+                                                .small()
+                                                .icon(IconName::Close)
+                                                .tooltip("关闭待审核面板 (Esc)")
+                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                    view.close_pending_posts_panel(cx);
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("pending-posts-panel-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .overflow_y_scroll()
+                                .p_4()
+                                .child(if loading && items.is_empty() {
+                                    v_flex()
+                                        .py_12()
+                                        .items_center()
+                                        .gap_2()
+                                        .text_size(px(13.))
+                                        .text_color(palette.text_muted)
+                                        .child(render_loading_spinner(
+                                            "pending-posts-loading-spinner",
+                                            px(16.),
+                                            Some(palette.text_muted),
+                                        ))
+                                        .child("正在拉取我的待审核队列...")
+                                        .into_any_element()
+                                } else if let Some(err_msg) = error
+                                    && items.is_empty()
+                                {
+                                    v_flex()
+                                        .py_12()
+                                        .items_center()
+                                        .gap_2p5()
+                                        .text_size(px(13.))
+                                        .text_color(palette.error)
+                                        .child(format!("加载待审核列表失败：{err_msg}"))
+                                        .child(
+                                            Button::new("pending-posts-retry-btn")
+                                                .outline()
+                                                .small()
+                                                .icon(IconName::RefreshCw)
+                                                .label("重试")
+                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                    view.load_my_pending_posts(cx);
+                                                })),
+                                        )
+                                        .into_any_element()
+                                } else if items.is_empty() {
+                                    v_flex()
+                                        .py_12()
+                                        .items_center()
+                                        .gap_2()
+                                        .text_size(px(13.5))
+                                        .text_color(palette.text_muted)
+                                        .child(Icon::new(LucideIcon::Clock).size(px(26.)))
+                                        .child("当前暂无等待审核的话题或回复")
+                                        .into_any_element()
+                                } else {
+                                    v_flex()
+                                        .w_full()
+                                        .gap_2p5()
+                                        .when_some(error, |col, err_msg| {
+                                            col.child(
+                                                h_flex()
+                                                    .p_2p5()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .rounded(px(8.))
+                                                    .bg(palette.error.opacity(0.1))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .text_size(px(12.))
+                                                            .text_color(palette.error)
+                                                            .child(format!(
+                                                                "刷新列表失败：{err_msg}"
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("pending-posts-banner-retry")
+                                                            .ghost()
+                                                            .small()
+                                                            .label("重试")
+                                                            .on_click(cx.listener(
+                                                                |view, _, _, cx| {
+                                                                    view.load_my_pending_posts(cx);
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                        })
+                                        .children(items.iter().enumerate().map(|(idx, p)| {
+                                            let is_new_topic = p.is_new_topic();
+                                            let reviewable_id = p.id;
+                                            let topic_id = p.topic_id;
+                                            let cat_name = p
+                                                .category_id
+                                                .and_then(|cid| self.category_map.get(&cid))
+                                                .map(|c| c.name.clone());
+                                            let title_text = p
+                                                .title
+                                                .as_deref()
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                                .map(str::to_string)
+                                                .unwrap_or_else(|| match topic_id {
+                                                    Some(tid) => format!("话题 #{tid} 的待审回复"),
+                                                    None => "未命名待审新话题".to_string(),
+                                                });
+                                            let body_preview = truncate_chars_preview(&p.raw, 200);
+                                            let time_label = p
+                                                .created_at
+                                                .as_deref()
+                                                .filter(|s| !s.trim().is_empty())
+                                                .map(format_relative_cn);
+                                            let pending_for_edit = p.clone();
+
+                                            v_flex()
+                                                .id(("pending-post-card", idx))
+                                                .w_full()
+                                                .p_3p5()
+                                                .gap_2()
+                                                .rounded(px(10.))
+                                                .bg(palette.background)
+                                                .border_1()
+                                                .border_color(palette.border.opacity(0.75))
+                                                .child(
+                                                    h_flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap_2()
+                                                        .flex_wrap()
+                                                        .child(
+                                                            h_flex()
+                                                                .items_center()
+                                                                .gap_1p5()
+                                                                .flex_wrap()
+                                                                .child(
+                                                                    div()
+                                                                        .px_2()
+                                                                        .py(px(1.5))
+                                                                        .rounded_full()
+                                                                        .bg(if is_new_topic {
+                                                                            palette.accent_soft
+                                                                        } else {
+                                                                            palette
+                                                                                .warning
+                                                                                .opacity(0.16)
+                                                                        })
+                                                                        .text_size(px(11.))
+                                                                        .font_semibold()
+                                                                        .text_color(if is_new_topic {
+                                                                            palette.accent
+                                                                        } else {
+                                                                            palette.warning
+                                                                        })
+                                                                        .child(if is_new_topic {
+                                                                            "待审新话题"
+                                                                        } else {
+                                                                            "待审回复"
+                                                                        }),
+                                                                )
+                                                                .when_some(
+                                                                    cat_name,
+                                                                    |row, cname| {
+                                                                        row.child(
+                                                                            div()
+                                                                                .px_2()
+                                                                                .py(px(1.5))
+                                                                                .rounded(px(5.))
+                                                                                .bg(palette.surface2)
+                                                                                .text_size(px(11.))
+                                                                                .text_color(
+                                                                                    palette
+                                                                                        .text_secondary,
+                                                                                )
+                                                                                .child(cname),
+                                                                        )
+                                                                    },
+                                                                ),
+                                                        )
+                                                        .when_some(time_label, |row, tm| {
+                                                            row.child(
+                                                                div()
+                                                                    .text_size(px(11.5))
+                                                                    .text_color(palette.text_muted)
+                                                                    .child(format!("提交于 {tm}")),
+                                                            )
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(14.))
+                                                        .font_semibold()
+                                                        .text_color(palette.text_primary)
+                                                        .child(title_text),
+                                                )
+                                                .when(!body_preview.is_empty(), |card| {
+                                                    card.child(
+                                                        div()
+                                                            .text_size(px(12.5))
+                                                            .line_height(px(18.))
+                                                            .text_color(palette.text_secondary)
+                                                            .child(body_preview),
+                                                    )
+                                                })
+                                                .child(
+                                                    h_flex()
+                                                        .items_center()
+                                                        .justify_end()
+                                                        .gap_1p5()
+                                                        .flex_wrap()
+                                                        .pt_1()
+                                                        .when_some(topic_id, |row, tid| {
+                                                            row.child(
+                                                                Button::new((
+                                                                    "pending-post-topic-btn",
+                                                                    idx,
+                                                                ))
+                                                                .ghost()
+                                                                .small()
+                                                                .icon(IconName::ExternalLink)
+                                                                .label("跳转到原话题")
+                                                                .on_click(cx.listener(
+                                                                    move |view, _, _, cx| {
+                                                                        view.close_pending_posts_panel(cx);
+                                                                        view.select_topic(
+                                                                            tid, None, cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                            )
+                                                        })
+                                                        .child(
+                                                            Button::new((
+                                                                "pending-post-withdraw-edit-btn",
+                                                                idx,
+                                                            ))
+                                                            .outline()
+                                                            .small()
+                                                            .icon(LucideIcon::SquarePen)
+                                                            .label("撤回并重新编辑")
+                                                            .on_click(cx.listener(
+                                                                move |view, _, window, cx| {
+                                                                    view.request_withdraw_and_edit_pending_post(
+                                                                        pending_for_edit.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                        )
+                                                        .child(
+                                                            Button::new((
+                                                                "pending-post-withdraw-btn",
+                                                                idx,
+                                                            ))
+                                                            .danger()
+                                                            .small()
+                                                            .icon(LucideIcon::Trash)
+                                                            .label("撤回")
+                                                            .on_click(cx.listener(
+                                                                move |view, _, _, cx| {
+                                                                    view.withdraw_pending_post(
+                                                                        reviewable_id,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                        ),
+                                                )
+                                        }))
+                                        .into_any_element()
+                                }),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// 「我的草稿箱」面板浮层：合并展示云端与本地离线草稿，支持一键续写与删除。
+    fn render_drafts_panel_overlay(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.drafts_panel_open {
+            return None;
+        }
+        let items: &[MergedDraftListItem] = &self.my_drafts;
+        let loading = self.my_drafts_loading;
+        let error = self.my_drafts_error.as_deref();
+
+        Some(
+            div()
+                .id("drafts-panel-backdrop")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x00000072))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_6()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|view, _, _, cx| {
+                        view.close_drafts_panel(cx);
+                    }),
+                )
+                .child(
+                    v_flex()
+                        .id("drafts-panel-card")
+                        .w(px(660.))
+                        .max_w_full()
+                        .max_h(px(620.))
+                        .rounded(px(14.))
+                        .bg(palette.surface1)
+                        .border_1()
+                        .border_color(palette.border_strong)
+                        .overflow_hidden()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            h_flex()
+                                .px_5()
+                                .py_3p5()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .bg(palette.background)
+                                .border_b_1()
+                                .border_color(palette.border)
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            Icon::new(LucideIcon::FileText)
+                                                .size(px(16.))
+                                                .text_color(palette.accent),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(15.5))
+                                                .font_bold()
+                                                .text_color(palette.text_primary)
+                                                .child(format!(
+                                                    "我的草稿箱 ({})",
+                                                    items.len()
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            Button::new("drafts-panel-refresh-btn")
+                                                .ghost()
+                                                .small()
+                                                .disabled(loading)
+                                                .icon(IconName::RefreshCw)
+                                                .loading(loading)
+                                                .loading_icon(IconName::RefreshCw)
+                                                .label("刷新")
+                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                    view.load_my_drafts(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("drafts-panel-close-btn")
+                                                .ghost()
+                                                .small()
+                                                .icon(IconName::Close)
+                                                .tooltip("关闭草稿箱 (Esc)")
+                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                    view.close_drafts_panel(cx);
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("drafts-panel-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .overflow_y_scroll()
+                                .p_4()
+                                .child(if loading && items.is_empty() {
+                                    v_flex()
+                                        .py_12()
+                                        .items_center()
+                                        .gap_2()
+                                        .text_size(px(13.))
+                                        .text_color(palette.text_muted)
+                                        .child(render_loading_spinner(
+                                            "drafts-loading-spinner",
+                                            px(16.),
+                                            Some(palette.text_muted),
+                                        ))
+                                        .child("正在同步云端与本地草稿...")
+                                        .into_any_element()
+                                } else if let Some(err_msg) = error
+                                    && items.is_empty()
+                                {
+                                    v_flex()
+                                        .py_12()
+                                        .items_center()
+                                        .gap_2p5()
+                                        .text_size(px(13.))
+                                        .text_color(palette.error)
+                                        .child(format!("加载云端草稿失败：{err_msg}"))
+                                        .child(
+                                            Button::new("drafts-retry-btn")
+                                                .outline()
+                                                .small()
+                                                .icon(IconName::RefreshCw)
+                                                .label("重试")
+                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                    view.load_my_drafts(cx);
+                                                })),
+                                        )
+                                        .into_any_element()
+                                } else if items.is_empty() {
+                                    v_flex()
+                                        .py_12()
+                                        .items_center()
+                                        .gap_2()
+                                        .text_size(px(13.5))
+                                        .text_color(palette.text_muted)
+                                        .child(Icon::new(LucideIcon::FileText).size(px(26.)))
+                                        .child("暂无云端或本地草稿")
+                                        .into_any_element()
+                                } else {
+                                    v_flex()
+                                        .w_full()
+                                        .gap_2p5()
+                                        .when_some(error, |col, err_msg| {
+                                            col.child(
+                                                h_flex()
+                                                    .p_2p5()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .rounded(px(8.))
+                                                    .bg(palette.warning.opacity(0.12))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .text_size(px(12.))
+                                                            .text_color(palette.warning)
+                                                            .child(format!(
+                                                                "云端草稿拉取失败（仅展示本地离线草稿）：{err_msg}"
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("drafts-banner-retry")
+                                                            .ghost()
+                                                            .small()
+                                                            .label("重试")
+                                                            .on_click(cx.listener(
+                                                                |view, _, _, cx| {
+                                                                    view.load_my_drafts(cx);
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                        })
+                                        .children(items.iter().enumerate().map(|(idx, item)| {
+                                            let mode_label = match item.mode.as_str() {
+                                                "new_topic" => "新话题",
+                                                "reply" => "回复",
+                                                "private_message" => "站内私信",
+                                                _ => "草稿",
+                                            };
+                                            let (sync_label, sync_color) =
+                                                match (item.has_cloud, item.has_local) {
+                                                    (true, true) => ("云端 + 本地", palette.success),
+                                                    (true, false) => ("仅云端", palette.accent),
+                                                    (false, true) => ("仅本地", palette.warning),
+                                                    (false, false) => ("草稿", palette.text_muted),
+                                                };
+                                            let cat_name = item
+                                                .category_id
+                                                .and_then(|cid| self.category_map.get(&cid))
+                                                .map(|c| c.name.clone());
+                                            let title_text = if !item.title.trim().is_empty() {
+                                                item.title.clone()
+                                            } else if let Some(tid) = item.topic_id {
+                                                match item.reply_to_post_number {
+                                                    Some(pno) => {
+                                                        format!("回复话题 #{tid} · #{pno} 楼")
+                                                    }
+                                                    None => format!("回复话题 #{tid}"),
+                                                }
+                                            } else if !item.recipients.is_empty() {
+                                                format!("私信给 {}", item.recipients.join(", "))
+                                            } else {
+                                                format!("未命名{}草稿", mode_label)
+                                            };
+                                            let excerpt_src = if !item.excerpt.trim().is_empty() {
+                                                &item.excerpt
+                                            } else {
+                                                &item.raw
+                                            };
+                                            let preview_text =
+                                                truncate_chars_preview(excerpt_src, 180);
+                                            let time_text = item
+                                                .updated_at_text
+                                                .as_deref()
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                                .map(format_relative_cn)
+                                                .or_else(|| {
+                                                    (item.updated_at_epoch > 0).then(|| {
+                                                        format_relative_cn(
+                                                            &timestamp_to_rfc3339_utc(
+                                                                item.updated_at_epoch,
+                                                            ),
+                                                        )
+                                                    })
+                                                });
+                                            let item_for_resume = item.clone();
+                                            let key_for_delete = item.draft_key.clone();
+                                            let seq_for_delete = item.draft_sequence;
+
+                                            v_flex()
+                                                .id(("draft-item-card", idx))
+                                                .w_full()
+                                                .p_3p5()
+                                                .gap_2()
+                                                .rounded(px(10.))
+                                                .bg(palette.background)
+                                                .border_1()
+                                                .border_color(palette.border.opacity(0.75))
+                                                .child(
+                                                    h_flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap_2()
+                                                        .flex_wrap()
+                                                        .child(
+                                                            h_flex()
+                                                                .items_center()
+                                                                .gap_1p5()
+                                                                .flex_wrap()
+                                                                .child(
+                                                                    div()
+                                                                        .px_2()
+                                                                        .py(px(1.5))
+                                                                        .rounded_full()
+                                                                        .bg(palette.accent_soft)
+                                                                        .text_size(px(11.))
+                                                                        .font_semibold()
+                                                                        .text_color(palette.accent)
+                                                                        .child(mode_label),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .px_2()
+                                                                        .py(px(1.5))
+                                                                        .rounded_full()
+                                                                        .bg(sync_color.opacity(0.14))
+                                                                        .text_size(px(11.))
+                                                                        .font_semibold()
+                                                                        .text_color(sync_color)
+                                                                        .child(sync_label),
+                                                                )
+                                                                .when_some(
+                                                                    cat_name,
+                                                                    |row, cname| {
+                                                                        row.child(
+                                                                            div()
+                                                                                .px_2()
+                                                                                .py(px(1.5))
+                                                                                .rounded(px(5.))
+                                                                                .bg(palette.surface2)
+                                                                                .text_size(px(11.))
+                                                                                .text_color(
+                                                                                    palette
+                                                                                        .text_secondary,
+                                                                                )
+                                                                                .child(cname),
+                                                                        )
+                                                                    },
+                                                                )
+                                                                .when(
+                                                                    !item.tags.is_empty(),
+                                                                    |row| {
+                                                                        row.child(
+                                                                            div()
+                                                                                .px_2()
+                                                                                .py(px(1.5))
+                                                                                .rounded(px(5.))
+                                                                                .bg(palette.surface2)
+                                                                                .text_size(px(11.))
+                                                                                .text_color(
+                                                                                    palette
+                                                                                        .text_muted,
+                                                                                )
+                                                                                .child(
+                                                                                    item.tags
+                                                                                        .iter()
+                                                                                        .take(3)
+                                                                                        .map(|t| {
+                                                                                            format!(
+                                                                                                "#{t}"
+                                                                                            )
+                                                                                        })
+                                                                                        .collect::<Vec<_>>()
+                                                                                        .join(" "),
+                                                                                ),
+                                                                        )
+                                                                    },
+                                                                ),
+                                                        )
+                                                        .when_some(time_text, |row, tm| {
+                                                            row.child(
+                                                                div()
+                                                                    .text_size(px(11.5))
+                                                                    .text_color(palette.text_muted)
+                                                                    .child(format!("更新于 {tm}")),
+                                                            )
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(14.))
+                                                        .font_semibold()
+                                                        .text_color(palette.text_primary)
+                                                        .child(title_text),
+                                                )
+                                                .when(!preview_text.is_empty(), |card| {
+                                                    card.child(
+                                                        div()
+                                                            .text_size(px(12.5))
+                                                            .line_height(px(18.))
+                                                            .text_color(palette.text_secondary)
+                                                            .child(preview_text),
+                                                    )
+                                                })
+                                                .child(
+                                                    h_flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap_2()
+                                                        .pt_1()
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.))
+                                                                .text_color(palette.text_muted)
+                                                                .child(format!(
+                                                                    "草稿键：{}",
+                                                                    item.draft_key
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            h_flex()
+                                                                .items_center()
+                                                                .gap_1p5()
+                                                                .child(
+                                                                    Button::new((
+                                                                        "draft-delete-btn",
+                                                                        idx,
+                                                                    ))
+                                                                    .danger()
+                                                                    .small()
+                                                                    .icon(LucideIcon::Trash)
+                                                                    .label("删除")
+                                                                    .on_click(cx.listener(
+                                                                        move |view, _, _, cx| {
+                                                                            view.delete_draft_item(
+                                                                                key_for_delete
+                                                                                    .clone(),
+                                                                                seq_for_delete,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                                )
+                                                                .child(
+                                                                    Button::new((
+                                                                        "draft-resume-btn",
+                                                                        idx,
+                                                                    ))
+                                                                    .primary()
+                                                                    .small()
+                                                                    .icon(LucideIcon::SquarePen)
+                                                                    .label("续写")
+                                                                    .on_click(cx.listener(
+                                                                        move |view, _, window, cx| {
+                                                                            view.resume_draft_item(
+                                                                                item_for_resume
+                                                                                    .clone(),
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                                ),
+                                                        ),
+                                                )
+                                        }))
+                                        .into_any_element()
+                                }),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_confirm_modal_shell(
+        id_prefix: &'static str,
+        icon: Icon,
+        icon_color: gpui_kit::Hsla,
+        title: impl Into<SharedString>,
+        body: AnyElement,
+        buttons: Vec<AnyElement>,
+        allow_backdrop_close: bool,
+        palette: &ClaudePalette,
+        on_backdrop_close: impl Fn(&gpui_kit::MouseDownEvent, &mut Window, &mut gpui_kit::App)
+        + 'static,
+    ) -> AnyElement {
+        div()
+            .id(SharedString::from(format!("{id_prefix}-backdrop")))
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x00000072))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .when(allow_backdrop_close, |backdrop| {
+                backdrop.on_mouse_down(MouseButton::Left, on_backdrop_close)
+            })
+            .child(
+                v_flex()
+                    .id(SharedString::from(format!("{id_prefix}-card")))
+                    .w(px(470.))
+                    .max_w_full()
+                    .p_5()
+                    .gap_3p5()
+                    .rounded(px(14.))
+                    .bg(palette.surface1)
+                    .border_1()
+                    .border_color(palette.border_strong)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(icon.size(px(17.)).text_color(icon_color))
+                            .child(
+                                div()
+                                    .text_size(px(15.5))
+                                    .font_bold()
+                                    .text_color(palette.text_primary)
+                                    .child(title.into()),
+                            ),
+                    )
+                    .child(body)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .flex_wrap()
+                            .children(buttons),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_pending_delete_post_confirm_overlay(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let confirm = self.pending_delete_post_confirm.as_ref()?;
+        let submitting = confirm.submitting;
+        let post_no = confirm.post_number;
+
+        let body = div()
+            .text_size(px(13.))
+            .line_height(px(20.))
+            .text_color(palette.text_secondary)
+            .child(format!(
+                "确定要删除 #{post_no} 楼吗？删除后帖子内容将被标记为已删除并隐藏（若有恢复权限后续可恢复）。"
+            ))
+            .into_any_element();
+
+        let buttons = vec![
+            Button::new("confirm-delete-post-cancel")
+                .ghost()
+                .small()
+                .disabled(submitting)
+                .label("取消")
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.cancel_delete_post(cx);
+                }))
+                .into_any_element(),
+            Button::new("confirm-delete-post-ok")
+                .danger()
+                .small()
+                .disabled(submitting)
+                .icon(Icon::new(LucideIcon::Trash))
+                .loading(submitting)
+                .loading_icon(IconName::LoaderCircle)
+                .label(if submitting {
+                    "正在删除..."
+                } else {
+                    "确认删除"
+                })
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.confirm_delete_post(cx);
+                }))
+                .into_any_element(),
+        ];
+
+        Some(Self::render_confirm_modal_shell(
+            "confirm-delete-post",
+            Icon::new(LucideIcon::Trash),
+            palette.error,
+            format!("确认删除 #{post_no} 楼"),
+            body,
+            buttons,
+            !submitting,
+            palette,
+            cx.listener(|view, _, _, cx| {
+                view.cancel_delete_post(cx);
+            }),
+        ))
+    }
+
+    fn render_pending_reply_cost_confirm_overlay(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let confirm = self.pending_reply_cost_confirm.as_ref()?;
+        let cost = confirm.cost;
+        let topic_id = confirm.topic_id;
+
+        let body = div()
+            .text_size(px(13.))
+            .line_height(px(20.))
+            .text_color(palette.text_secondary)
+            .child(format!(
+                "话题 #{topic_id} 设置了付费回复门槛，本次发送预计消耗 {cost} 积分。确认扣除并发表回复吗？"
+            ))
+            .into_any_element();
+
+        let buttons = vec![
+            Button::new("confirm-reply-cost-cancel")
+                .ghost()
+                .small()
+                .label("取消")
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.cancel_reply_cost_submit(cx);
+                }))
+                .into_any_element(),
+            Button::new("confirm-reply-cost-ok")
+                .primary()
+                .small()
+                .icon(IconName::Check)
+                .label(format!("确认消耗 {cost} 积分并发送"))
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.confirm_reply_cost_submit(window, cx);
+                }))
+                .into_any_element(),
+        ];
+
+        Some(Self::render_confirm_modal_shell(
+            "confirm-reply-cost",
+            Icon::new(LucideIcon::ShieldAlert),
+            palette.warning,
+            "回复积分消耗确认",
+            body,
+            buttons,
+            true,
+            palette,
+            cx.listener(|view, _, _, cx| {
+                view.cancel_reply_cost_submit(cx);
+            }),
+        ))
+    }
+
+    fn render_pending_unmodified_template_confirm_overlay(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let _confirm_inst = self.pending_unmodified_template_confirm?;
+
+        let body = div()
+            .text_size(px(13.))
+            .line_height(px(20.))
+            .text_color(palette.text_secondary)
+            .child("当前正文与该板块的默认模板完全一致，尚未做任何内容修改。是否仍按原模板发布？")
+            .into_any_element();
+
+        let buttons = vec![
+            Button::new("confirm-template-cancel")
+                .ghost()
+                .small()
+                .label("返回修改")
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.cancel_unmodified_template_submit(cx);
+                }))
+                .into_any_element(),
+            Button::new("confirm-template-ok")
+                .primary()
+                .small()
+                .icon(IconName::Check)
+                .label("仍要发布")
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.confirm_unmodified_template_submit(window, cx);
+                }))
+                .into_any_element(),
+        ];
+
+        Some(Self::render_confirm_modal_shell(
+            "confirm-unmodified-template",
+            Icon::new(IconName::Info),
+            palette.warning,
+            "正文与模板相同",
+            body,
+            buttons,
+            true,
+            palette,
+            cx.listener(|view, _, _, cx| {
+                view.cancel_unmodified_template_submit(cx);
+            }),
+        ))
+    }
+
+    fn render_pending_composer_switch_confirm_overlay(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let confirm = self.pending_composer_switch_confirm.as_ref()?;
+        let can_keep_body = confirm.can_keep_body;
+        let target_desc = match &confirm.target_action {
+            PendingComposerSwitchAction::NewTopic => "新建话题".to_string(),
+            PendingComposerSwitchAction::Reply {
+                topic_id,
+                topic_title,
+                reply_to_post_number,
+                ..
+            } => match reply_to_post_number {
+                Some(no) => format!("回复 #{no} 楼 · {topic_title} (#{topic_id})"),
+                None => format!("回复话题 · {topic_title} (#{topic_id})"),
+            },
+            PendingComposerSwitchAction::EditPost { post_number, .. } => {
+                format!("编辑 #{post_number} 楼")
+            }
+            PendingComposerSwitchAction::EditTopic => "编辑话题信息".to_string(),
+            PendingComposerSwitchAction::PrivateMessage { recipients, .. } => {
+                if recipients.is_empty() {
+                    "撰写站内私信".to_string()
+                } else {
+                    format!("发送私信给 {}", recipients.join(", "))
+                }
+            }
+            PendingComposerSwitchAction::ResumeDraft(item) => {
+                let title = if item.title.trim().is_empty() {
+                    item.draft_key.clone()
+                } else {
+                    item.title.clone()
+                };
+                format!("恢复草稿：{title}")
+            }
+        };
+
+        let body = v_flex()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .line_height(px(20.))
+                    .text_color(palette.text_secondary)
+                    .child(confirm.summary.clone()),
+            )
+            .child(
+                div()
+                    .p_2p5()
+                    .rounded(px(8.))
+                    .bg(palette.background)
+                    .border_1()
+                    .border_color(palette.border.opacity(0.65))
+                    .text_size(px(12.))
+                    .text_color(palette.text_primary)
+                    .child(format!("切换目标：{target_desc}")),
+            )
+            .into_any_element();
+
+        let mut buttons = vec![
+            Button::new("confirm-switch-cancel")
+                .ghost()
+                .small()
+                .label("取消")
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.cancel_composer_switch(cx);
+                }))
+                .into_any_element(),
+            Button::new("confirm-switch-discard")
+                .danger()
+                .small()
+                .label("放弃原内容并切换")
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.confirm_composer_switch_discard(window, cx);
+                }))
+                .into_any_element(),
+        ];
+        if can_keep_body {
+            buttons.push(
+                Button::new("confirm-switch-keep-body")
+                    .primary()
+                    .small()
+                    .icon(IconName::Check)
+                    .label("保留正文切换目标")
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.confirm_composer_switch_keep_body(window, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+
+        Some(Self::render_confirm_modal_shell(
+            "confirm-composer-switch",
+            Icon::new(LucideIcon::SquarePen),
+            palette.warning,
+            "切换编辑器目标确认",
+            body,
+            buttons,
+            true,
+            palette,
+            cx.listener(|view, _, _, cx| {
+                view.cancel_composer_switch(cx);
+            }),
+        ))
+    }
+
+    fn render_pending_withdraw_edit_confirm_overlay(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let confirm = self.pending_withdraw_edit_confirm.as_ref()?;
+        let preview = truncate_chars_preview(&confirm.raw, 160);
+
+        let body = v_flex()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .line_height(px(20.))
+                    .text_color(palette.text_secondary)
+                    .child(format!(
+                        "待审回复 (#{}) 未记录原始回复目标楼层（通常发生在冷启动后从服务端同步待审队列）。撤回并重新编辑后，将转为直接回复该话题。确定继续吗？",
+                        confirm.reviewable_id
+                    )),
+            )
+            .when(!preview.is_empty(), |col| {
+                col.child(
+                    div()
+                        .p_2p5()
+                        .rounded(px(8.))
+                        .bg(palette.background)
+                        .border_1()
+                        .border_color(palette.border.opacity(0.65))
+                        .text_size(px(12.))
+                        .text_color(palette.text_primary)
+                        .child(preview),
+                )
+            })
+            .into_any_element();
+
+        let buttons = vec![
+            Button::new("confirm-withdraw-edit-cancel")
+                .ghost()
+                .small()
+                .label("取消")
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.cancel_withdraw_and_edit_pending_post(cx);
+                }))
+                .into_any_element(),
+            Button::new("confirm-withdraw-edit-ok")
+                .primary()
+                .small()
+                .icon(LucideIcon::SquarePen)
+                .label("确认撤回并转为回复话题")
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.confirm_withdraw_and_edit_pending_post(window, cx);
+                }))
+                .into_any_element(),
+        ];
+
+        Some(Self::render_confirm_modal_shell(
+            "confirm-withdraw-edit",
+            Icon::new(LucideIcon::ShieldAlert),
+            palette.warning,
+            "缺少原回复目标楼层",
+            body,
+            buttons,
+            true,
+            palette,
+            cx.listener(|view, _, _, cx| {
+                view.cancel_withdraw_and_edit_pending_post(cx);
+            }),
+        ))
+    }
+
+    fn render_pending_draft_restore_confirm_overlay(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let confirm = self.pending_draft_restore_confirm.as_ref()?;
+        let raw_preview = truncate_chars_preview(&confirm.raw, 160);
+
+        let body = v_flex()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .line_height(px(20.))
+                    .text_color(palette.text_secondary)
+                    .child(format!(
+                        "发现来自{}的草稿（{} · 序号 v{}），而你在等待加载期间已修改了当前编辑器。是否恢复该草稿并覆盖当前输入？",
+                        confirm.source_label, confirm.draft_key, confirm.draft_sequence
+                    )),
+            )
+            .when(
+                !confirm.title.trim().is_empty() || !raw_preview.is_empty(),
+                |col| {
+                    col.child(
+                        v_flex()
+                            .p_2p5()
+                            .gap_1()
+                            .rounded(px(8.))
+                            .bg(palette.background)
+                            .border_1()
+                            .border_color(palette.border.opacity(0.65))
+                            .when(!confirm.title.trim().is_empty(), |box_col| {
+                                box_col.child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_semibold()
+                                        .text_color(palette.text_primary)
+                                        .child(confirm.title.clone()),
+                                )
+                            })
+                            .when(!raw_preview.is_empty(), |box_col| {
+                                box_col.child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(palette.text_secondary)
+                                        .child(raw_preview),
+                                )
+                            }),
+                    )
+                },
+            )
+            .into_any_element();
+
+        let buttons = vec![
+            Button::new("confirm-draft-restore-ignore")
+                .ghost()
+                .small()
+                .label("忽略（保留当前内容）")
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.dismiss_pending_draft_restore(cx);
+                }))
+                .into_any_element(),
+            Button::new("confirm-draft-restore-apply")
+                .primary()
+                .small()
+                .icon(IconName::Check)
+                .label("恢复并覆盖")
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.apply_pending_draft_restore(window, cx);
+                }))
+                .into_any_element(),
+        ];
+
+        Some(Self::render_confirm_modal_shell(
+            "confirm-draft-restore",
+            Icon::new(LucideIcon::FileText),
+            palette.accent,
+            "发现更新草稿",
+            body,
+            buttons,
+            true,
+            palette,
+            cx.listener(|view, _, _, cx| {
+                view.dismiss_pending_draft_restore(cx);
+            }),
+        ))
+    }
+
+    fn render_pending_draft_conflict_submit_confirm_overlay(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let _confirm_inst = self.pending_draft_conflict_submit_confirm?;
+
+        let body = div()
+            .text_size(px(13.))
+            .line_height(px(20.))
+            .text_color(palette.text_secondary)
+            .child("当前草稿存在未解决的 409 版本冲突（云端可能已在其他端更新）。建议先拉取云端草稿同步最新序号；若确认本地内容准确无误，也可强制继续发布。")
+            .into_any_element();
+
+        let buttons = vec![
+            Button::new("confirm-draft-conflict-cancel")
+                .ghost()
+                .small()
+                .label("取消")
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.cancel_draft_conflict_submit(cx);
+                }))
+                .into_any_element(),
+            Button::new("confirm-draft-conflict-reload")
+                .outline()
+                .small()
+                .icon(IconName::RefreshCw)
+                .label("拉取云端覆盖")
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.cancel_draft_conflict_submit(cx);
+                    view.reload_cloud_draft_for_composer(window, cx);
+                }))
+                .into_any_element(),
+            Button::new("confirm-draft-conflict-force")
+                .danger()
+                .small()
+                .icon(IconName::Check)
+                .label("忽略冲突仍发布")
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.confirm_draft_conflict_submit(window, cx);
+                }))
+                .into_any_element(),
+        ];
+
+        Some(Self::render_confirm_modal_shell(
+            "confirm-draft-conflict-submit",
+            Icon::new(LucideIcon::ShieldAlert),
+            palette.warning,
+            "存在未解草稿版本冲突 (409)",
+            body,
+            buttons,
+            true,
+            palette,
+            cx.listener(|view, _, _, cx| {
+                view.cancel_draft_conflict_submit(cx);
+            }),
+        ))
+    }
+
+    fn render_pending_uncertain_resend_confirm_overlay(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let key = self.pending_uncertain_resend_confirm.as_ref()?;
+        let err_summary = self
+            .uncertain_submissions
+            .get(key)
+            .map(|s| s.error_summary.clone());
+
+        let body = v_flex()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .line_height(px(20.))
+                    .text_color(palette.text_secondary)
+                    .child("尚未通过只读核对确认上次提交结果。若服务端实际已经接收成功，直接按原快照重发可能导致重复发帖或重复回复。建议先取消并点击“只读核对状态”；仅在确认需要重发时继续。"),
+            )
+            .when_some(err_summary, |col, summary| {
+                col.child(
+                    div()
+                        .p_2p5()
+                        .rounded(px(8.))
+                        .bg(palette.background)
+                        .border_1()
+                        .border_color(palette.border.opacity(0.65))
+                        .text_size(px(12.))
+                        .text_color(palette.text_muted)
+                        .child(format!("上次异常原因：{summary}")),
+                )
+            })
+            .into_any_element();
+
+        let buttons = vec![
+            Button::new("confirm-uncertain-resend-cancel")
+                .ghost()
+                .small()
+                .label("取消（先去核对）")
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.cancel_resend_uncertain_submission(cx);
+                }))
+                .into_any_element(),
+            Button::new("confirm-uncertain-resend-ok")
+                .danger()
+                .small()
+                .icon(IconName::RefreshCw)
+                .label("确认按原快照重发")
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.confirm_resend_uncertain_submission(cx);
+                }))
+                .into_any_element(),
+        ];
+
+        Some(Self::render_confirm_modal_shell(
+            "confirm-uncertain-resend",
+            Icon::new(LucideIcon::ShieldAlert),
+            palette.error,
+            "未核对结果直接重发确认",
+            body,
+            buttons,
+            true,
+            palette,
+            cx.listener(|view, _, _, cx| {
+                view.cancel_resend_uncertain_submission(cx);
+            }),
+        ))
+    }
+
+    fn render_pending_close_composer_confirm_overlay(
+        &self,
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let confirm_inst = self.pending_close_composer_confirm?;
+        let comp = self
+            .composer
+            .as_ref()
+            .filter(|c| c.instance_id == confirm_inst);
+        let is_edit_mode = comp.is_some_and(|c| {
+            matches!(
+                c.mode,
+                ComposerMode::EditPost { .. } | ComposerMode::EditTopic { .. }
+            )
+        });
+        let is_busy = comp.is_some_and(|c| c.submitting || c.uploading_count > 0);
+
+        let msg = if is_busy {
+            "当前编辑器正在提交或上传附件，立即关闭可能中断当前界面上下文。你可以保留草稿或确认放弃后关闭。"
+        } else if is_edit_mode {
+            "当前楼层或话题的编辑尚未提交保存。关闭编辑器前可先保留本地快照或直接放弃修改。"
+        } else {
+            "当前编辑器尚有未发送的内容修改。是否将草稿保存到草稿箱后再关闭？"
+        };
+
+        let body = div()
+            .text_size(px(13.))
+            .line_height(px(20.))
+            .text_color(palette.text_secondary)
+            .child(msg)
+            .into_any_element();
+
+        let buttons = vec![
+            Button::new("confirm-close-composer-cancel")
+                .ghost()
+                .small()
+                .label("取消")
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.cancel_close_composer(cx);
+                }))
+                .into_any_element(),
+            Button::new("confirm-close-composer-discard")
+                .danger()
+                .small()
+                .icon(Icon::new(LucideIcon::Trash))
+                .label("放弃草稿并关闭")
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.confirm_close_composer_discard(cx);
+                    view.focus_workspace_root(window, cx);
+                }))
+                .into_any_element(),
+            Button::new("confirm-close-composer-save")
+                .primary()
+                .small()
+                .icon(IconName::Check)
+                .label("保存草稿并关闭")
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.confirm_close_composer_save_and_close(cx);
+                    view.focus_workspace_root(window, cx);
+                }))
+                .into_any_element(),
+        ];
+
+        Some(Self::render_confirm_modal_shell(
+            "confirm-close-composer",
+            Icon::new(LucideIcon::SquarePen),
+            palette.warning,
+            "关闭编辑器确认",
+            body,
+            buttons,
+            true,
+            palette,
+            cx.listener(|view, _, _, cx| {
+                view.cancel_close_composer(cx);
+            }),
+        ))
+    }
+
     /// 窗口顶部居中 CFluxDo 语义胶囊提示：四态徽章、可选过盾直达、不阻断下方正文滚动与输入。
     fn render_floating_toast(
         &self,
@@ -2740,7 +4398,7 @@ impl WorkspaceView {
                     h_flex()
                         .id("top-toast-capsule")
                         .occlude()
-                        .max_w(px(560.))
+                        .max_w(px(640.))
                         .px_3p5()
                         .py_2()
                         .gap_2p5()
@@ -2784,14 +4442,31 @@ impl WorkspaceView {
                             )
                         })
                         .when_some(toast.action_topic, |row, (tid, post_no)| {
+                            let label = if let Some(pno) = post_no {
+                                format!("查看 #{pno} 楼")
+                            } else {
+                                "打开话题".to_string()
+                            };
                             row.child(
                                 Button::new("toast-open-topic-btn")
                                     .primary()
                                     .small()
-                                    .label("打开话题")
+                                    .label(label)
                                     .on_click(cx.listener(move |view, _, _, cx| {
                                         view.select_topic(tid, post_no, cx);
                                         view.clear_toast(cx);
+                                    })),
+                            )
+                        })
+                        .when(toast.action_pending_posts, |row| {
+                            row.child(
+                                Button::new("toast-open-pending-posts-btn")
+                                    .primary()
+                                    .small()
+                                    .label("查看待审核")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.clear_toast(cx);
+                                        view.open_pending_posts_panel(cx);
                                     })),
                             )
                         })
@@ -2813,7 +4488,16 @@ impl WorkspaceView {
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_popup_position, compute_site_menu_popover_position};
+    use super::{
+        compute_popup_position, compute_site_menu_popover_position, truncate_chars_preview,
+    };
+
+    #[test]
+    fn truncate_chars_preview_respects_utf8_boundaries() {
+        assert_eq!(truncate_chars_preview("  你好世界abc  ", 10), "你好世界abc");
+        assert_eq!(truncate_chars_preview("你好世界abc", 4), "你好世界…");
+        assert_eq!(truncate_chars_preview("   ", 5), "");
+    }
 
     #[test]
     fn computes_dynamic_popup_position_with_edge_flip_and_clamp() {
