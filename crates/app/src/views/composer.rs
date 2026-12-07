@@ -1662,7 +1662,7 @@ impl WorkspaceView {
                                     .text_color(palette.text_muted),
                                 ),
                         )
-                        .when(allow_uncategorized && state.selected_category_id.is_some(), |row| {
+                        .when(is_new_topic && allow_uncategorized && state.selected_category_id.is_some(), |row| {
                             row.child(
                                 Button::new("composer-clear-category-btn")
                                     .ghost()

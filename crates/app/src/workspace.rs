@@ -17048,6 +17048,21 @@ impl WorkspaceView {
             self.submit_composer(window, cx);
             return true;
         }
+        if self.composer_shortcuts_allowed()
+            && !self.composer_minimized
+            && (matches_shortcut_spec("Ctrl+W", &event.keystroke)
+                || (self.active_tab == Some(WorkspaceTabKind::NewTopic)
+                    && matches_shortcut_spec(
+                        &self.app_settings.shortcut_close_tab,
+                        &event.keystroke,
+                    )))
+        {
+            self.request_close_composer(cx);
+            if self.composer.is_none() {
+                self.focus_workspace_root(window, cx);
+            }
+            return true;
+        }
 
         let has_modifier = event.keystroke.modifiers.control
             || event.keystroke.modifiers.platform
@@ -17969,162 +17984,6 @@ impl WorkspaceView {
                     }
                 }
                 cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub(crate) fn toggle_pm_composer(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.require_login("发送站内私信", cx) {
-            return;
-        }
-        let next = !self.profile_panel.pm_composer_open;
-        self.profile_panel.pm_composer_open = next;
-        self.profile_panel.pm_composer_gen = self.profile_panel.pm_composer_gen.wrapping_add(1);
-        if next {
-            let target = self.profile_panel.target_username.clone();
-            let is_self = self
-                .current_user
-                .as_ref()
-                .is_some_and(|u| u.username.eq_ignore_ascii_case(&target));
-            let initial_recipient = if is_self { String::new() } else { target };
-            self.pm_recipients_input
-                .update(cx, |s, cx| s.set_value(initial_recipient, window, cx));
-            self.pm_title_input
-                .update(cx, |s, cx| s.set_value("", window, cx));
-            self.pm_body_input
-                .update(cx, |s, cx| s.set_value("", window, cx));
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn submit_private_message(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.require_login("发送站内私信", cx) {
-            return;
-        }
-        if self.profile_panel.pm_submitting {
-            return;
-        }
-        let recipients_text = self.pm_recipients_input.read(cx).value().to_string();
-        let recipients: Vec<String> = self
-            .pm_recipients_input
-            .read(cx)
-            .value()
-            .split([',', '，', ' '])
-            .map(|s| s.trim().trim_start_matches('@'))
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
-        let title = self.pm_title_input.read(cx).value().trim().to_string();
-        let raw = self.pm_body_input.read(cx).value().to_string();
-        if recipients.is_empty() || title.is_empty() || raw.trim().is_empty() {
-            self.show_notice("请填写私信收件人、标题与正文内容", cx);
-            return;
-        }
-
-        let pm_op_id = self.profile_panel.next_write_op_id();
-        let op_epoch = self.profile_panel.write_epoch;
-        let op_target_uname = self.profile_panel.target_username.clone();
-        let composer_gen = self.profile_panel.pm_composer_gen;
-        self.profile_panel.pm_submitting = true;
-        self.profile_panel.pm_sending_op_id = Some(pm_op_id);
-        self.profile_panel.active_pm_snapshot = Some((op_epoch, composer_gen, recipients_text.clone(), title.clone(), raw.clone()));
-        cx.notify();
-
-        let (scope, client) = self.snapshot_ui_write_scope();
-        let tokio_rt = self.tokio_rt.clone();
-        let submitted_title = title.clone();
-        let submitted_raw = raw.clone();
-        let submitted_recipients = recipients_text;
-        let win_handle = window.window_handle();
-        cx.spawn(async move |this, cx| {
-            let res = spawn_tokio(&tokio_rt, async move {
-                client.create_private_message(&title, &raw, &recipients).await
-            })
-            .await
-            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
-
-            let _ = cx.update_window(win_handle, |_, window, cx| {
-                let _ = this.update(cx, |view, cx| {
-                    let is_parked = view.account_switch_in_flight
-                        && view.active_site == scope.site
-                        && view.parked_switch_state.as_ref().is_some_and(|p| {
-                            p.prev_identity == scope.identity
-                                && p.parked_profile_writes.as_ref().is_some_and(|pw| {
-                                    pw.parked_write_epoch == op_epoch
-                                        && pw.pm_sending_op_id == Some(pm_op_id)
-                                })
-                        });
-                    if is_parked {
-                        if let Some(ref mut parked) = view.parked_switch_state
-                            && let Some(ref mut pw) = parked.parked_profile_writes
-                        {
-                            pw.pm_submitting = false;
-                            pw.pm_sending_op_id = None;
-                            pw.active_pm_snapshot = None;
-                            match res {
-                                Ok(out) => {
-                                    pw.settled_pm_success = Some(ParkedPmSettlement {
-                                        op_id: pm_op_id,
-                                        write_epoch: op_epoch,
-                                        target_username: op_target_uname,
-                                        composer_gen,
-                                        sent_recipients: submitted_recipients,
-                                        sent_title: submitted_title,
-                                        sent_body: submitted_raw,
-                                        created_topic_id: out.topic_id,
-                                    });
-                                    parked.settled_notices.push("站内私信已发送成功".to_string());
-                                }
-                                Err(err) => {
-                                    parked.settled_notices.push(format!("私信发送失败: {err}"));
-                                }
-                            }
-                        }
-                        return;
-                    }
-                    let matches_op = view.profile_panel.write_epoch == op_epoch
-                        && view.profile_panel.pm_sending_op_id == Some(pm_op_id);
-                    if matches_op {
-                        view.profile_panel.pm_submitting = false;
-                        view.profile_panel.pm_sending_op_id = None;
-                        view.profile_panel.active_pm_snapshot = None;
-                    }
-                    if !view.ui_write_identity_matches(scope) || !matches_op {
-                        return;
-                    }
-                    match res {
-                        Ok(out) => {
-                            let unchanged = view.profile_panel.pm_composer_gen == composer_gen
-                                && view.pm_recipients_input.read(cx).value() == submitted_recipients
-                                && view.pm_title_input.read(cx).value().trim() == submitted_title
-                                && view.pm_body_input.read(cx).value() == submitted_raw;
-                            if unchanged {
-                                view.profile_panel.pm_composer_open = false;
-                                view.pm_title_input.update(cx, |s, cx| s.set_value("", window, cx));
-                                view.pm_body_input.update(cx, |s, cx| s.set_value("", window, cx));
-                            }
-                            view.show_notice("站内私信已发送成功", cx);
-                            if unchanged && let Some(tid) = out.topic_id {
-                                view.select_topic(tid, Some(1), cx);
-                            } else if view.profile_panel.active_tab == ProfileTab::PrivateMessages
-                                && view.profile_panel.pm_sent_mode
-                            {
-                                view.load_profile_tab_data(cx);
-                            }
-                        }
-                        Err(err) => view.handle_discourse_error(&err, cx),
-                    }
-                    cx.notify();
-                });
             });
         })
         .detach();
@@ -27676,11 +27535,6 @@ impl WorkspaceView {
             }
             cx.notify();
         }
-    }
-
-    pub(crate) fn close_composer(&mut self, cx: &mut Context<Self>) {
-        self.flush_active_composer_to_local_draft_sync(true, cx);
-        self.close_composer_immediate(cx);
     }
 
     /// 带未保存修改校验的关闭请求：若存在未保存/正在上传内容则挂起 `pending_close_composer_confirm` 二次确认。
