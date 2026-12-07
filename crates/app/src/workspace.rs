@@ -428,6 +428,10 @@ pub(crate) const POST_AUTH_SELF_SCORE_DELAY: Duration = Duration::from_secs(5);
 pub(crate) const POST_AUTH_CHAT_UNREAD_DELAY: Duration = Duration::from_secs(8);
 pub(crate) const POST_AUTH_NOTIF_PREWARM_DELAY: Duration = Duration::from_secs(11);
 pub(crate) const POST_AUTH_PRELOADED_FALLBACK_DELAY: Duration = Duration::from_secs(14);
+/// `/notification/{uid}` 与同批次 `/notification-alert/{uid}` 的合并让路窗口。
+pub(crate) const NOTIFICATION_ALERT_MERGE_WINDOW: Duration = Duration::from_millis(450);
+/// 计数增量触发 `/notifications.json` 静默回查的最大等待上限（须严格小于 3 秒抑制窗口）。
+pub(crate) const NOTIFICATION_SILENT_FETCH_WAIT_TIMEOUT: Duration = Duration::from_millis(2500);
 
 /// 紧凑格式化有符号 `i64` 积分（安全兼容超大数与负数）。
 pub(crate) fn format_signed_score_compact(score: i64) -> String {
@@ -9565,6 +9569,118 @@ pub(crate) fn match_unique_new_unread_notification<'a>(
         return None;
     }
     Some(first)
+}
+
+/// 解析增量计数触发 `/notifications.json` 静默回查后的唯一未读通知归因：
+/// - 有可信全量基线且 `delta == 1` 时：优先匹配唯一 `id > baseline_max_id` 的新增未读，
+///   若无新增 ID 则尝试匹配被 Discourse 聚合翻新为未读的既有基线已读行；
+/// - 尚无全量基线且 `delta == 1` 时：支持全局唯一未读（`total_unread == 1` 且列表仅 1 条未读），
+///   或 `recent` 唯一未读 ID 印证且为列表中最高未送达未读条目。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_unique_unread_notification_for_count_delta<'a>(
+    items: &'a [NotificationItem],
+    has_trusted_baseline: bool,
+    baseline_ids: &HashSet<u64>,
+    baseline_unread_ids: &HashSet<u64>,
+    baseline_max_id: u64,
+    delivered_ids: &HashSet<u64>,
+    recent_reads: &[(u64, bool)],
+    delta: u32,
+    total_unread: u32,
+) -> Option<&'a NotificationItem> {
+    if delta != 1 {
+        return None;
+    }
+    if has_trusted_baseline {
+        let new_unread_count = items
+            .iter()
+            .filter(|n| {
+                n.id > 0
+                    && !n.read
+                    && !baseline_ids.contains(&n.id)
+                    && n.id > baseline_max_id
+            })
+            .count();
+        if new_unread_count == 1 {
+            return match_unique_new_unread_notification(
+                items,
+                baseline_ids,
+                baseline_max_id,
+                delta,
+            );
+        }
+        if new_unread_count > 1 {
+            return None;
+        }
+        let mut reopened = items.iter().filter(|n| {
+            n.id > 0
+                && !n.read
+                && baseline_ids.contains(&n.id)
+                && !baseline_unread_ids.contains(&n.id)
+                && !delivered_ids.contains(&n.id)
+        });
+        let first = reopened.next()?;
+        if reopened.next().is_some() {
+            return None;
+        }
+        return Some(first);
+    }
+
+    if total_unread == 1 {
+        let mut single_unread = items.iter().filter(|n| n.id > 0 && !n.read);
+        if let Some(only) = single_unread.next()
+            && single_unread.next().is_none()
+        {
+            return Some(only);
+        }
+    }
+
+    let mut unique_recent_id: Option<u64> = None;
+    for &(id, read) in recent_reads {
+        if id == 0 || read || delivered_ids.contains(&id) {
+            continue;
+        }
+        match unique_recent_id {
+            None => unique_recent_id = Some(id),
+            Some(prev) if prev == id => {}
+            Some(_) => return None,
+        }
+    }
+    let rid = unique_recent_id?;
+    let max_undelivered_unread_id = items
+        .iter()
+        .filter(|n| n.id > 0 && !n.read && !delivered_ids.contains(&n.id))
+        .map(|n| n.id)
+        .max();
+    if max_undelivered_unread_id != Some(rid) {
+        return None;
+    }
+    items.iter().find(|n| n.id == rid && !n.read)
+}
+
+/// 仅提取 JSON 对象的顶层键名（按字典序最多前 12 个），不输出任何字段值，避免日志泄漏隐私。
+pub(crate) fn summarize_json_top_level_keys(val: &serde_json::Value) -> String {
+    let parsed_owned: serde_json::Value;
+    let map = if let Some(obj) = val.as_object() {
+        obj
+    } else if let Some(raw) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return "<non-object>".to_string();
+        };
+        parsed_owned = parsed;
+        let Some(obj) = parsed_owned.as_object() else {
+            return "<non-object>".to_string();
+        };
+        obj
+    } else {
+        return "<non-object>".to_string();
+    };
+    let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    if keys.len() > 12 {
+        keys.truncate(12);
+    }
+    keys.join(",")
 }
 
 /// 帖子详情已渲染楼层的真实垂直布局快照（用于精确跳楼、短时重对齐与切回楼层记忆）。
@@ -23122,6 +23238,9 @@ impl WorkspaceView {
                 self.notifications_panel.bump_dirty_push(expected_identity);
             }
             let embedded_unread = embedded_last.filter(|item| !item.read);
+            let recent_unread_count = recent_reads.iter().filter(|(_, read)| !read).count();
+            let payload_keys = (embedded_unread.is_none() && count_update.total_increased)
+                .then(|| summarize_json_top_level_keys(&ev.data));
             debug!(
                 channel = "/notification/{uid}",
                 session_gen = self.session_gen,
@@ -23133,6 +23252,8 @@ impl WorkspaceView {
                 last_notification_id = embedded_unread.as_ref().map(|i| i.id),
                 last_topic_id = embedded_unread.as_ref().and_then(|i| i.topic_id),
                 last_post_number = embedded_unread.as_ref().and_then(|i| i.post_number),
+                recent_unread_count,
+                payload_keys = payload_keys.as_deref(),
                 "收到 /notification 通道实时通知推送"
             );
 
@@ -23142,7 +23263,7 @@ impl WorkspaceView {
                 cx.spawn(async move |this, cx| {
                     // 短合并窗口：优先由同批次 `/notification-alert/{uid}` 携带 post_url/excerpt 先行弹窗
                     cx.background_executor()
-                        .timer(Duration::from_millis(450))
+                        .timer(NOTIFICATION_ALERT_MERGE_WINDOW)
                         .await;
                     let _ = this.update(cx, |view, cx| {
                         if view.active_site != expected_site
@@ -23171,6 +23292,7 @@ impl WorkspaceView {
                 .detach();
             } else if count_update.total_increased {
                 self.show_notice("收到新的社区通知，点击左侧铃铛图标查看", cx);
+                let push_received_at = Instant::now();
                 let delta = count_update.delta;
                 let total_unread = self.unread_notifications_count;
                 let can_network = self.client.has_auth_token()
@@ -23186,16 +23308,35 @@ impl WorkspaceView {
                     && self.notifications_panel.coverage == NotificationsCacheCoverage::Complete
                     && delta == 1;
 
-                let (baseline_ids, baseline_max_id) = if has_trusted_baseline {
+                let (baseline_ids, baseline_unread_ids, baseline_max_id) = if has_trusted_baseline
+                {
                     let ids: HashSet<u64> =
                         self.notifications_panel.items.iter().map(|n| n.id).collect();
+                    let unread_ids: HashSet<u64> = self
+                        .notifications_panel
+                        .items
+                        .iter()
+                        .filter(|n| !n.read)
+                        .map(|n| n.id)
+                        .collect();
                     let max_id = ids.iter().copied().max().unwrap_or(0);
-                    (ids, max_id)
+                    (ids, unread_ids, max_id)
                 } else {
-                    (HashSet::new(), 0)
+                    (HashSet::new(), HashSet::new(), 0)
                 };
+                let delivered_ids_snapshot: HashSet<u64> = self
+                    .delivered_toast_ids_by_scope
+                    .get(&expected_identity)
+                    .cloned()
+                    .unwrap_or_default();
+                let recent_reads_snapshot = recent_reads.clone();
 
-                let fetched_slot = Arc::new(std::sync::Mutex::new(None::<Vec<NotificationItem>>));
+                let (fetch_tx, fetch_rx) = if can_network && delta == 1 {
+                    let (tx, rx) = oneshot::channel::<Option<Vec<NotificationItem>>>();
+                    (Some(tx), Some(rx))
+                } else {
+                    (None, None)
+                };
                 if can_network {
                     started_delta_cache_sync = true;
                     self.last_silent_notif_refresh_at = Some(Instant::now());
@@ -23205,7 +23346,6 @@ impl WorkspaceView {
                     self.notifications_panel.in_flight_full_sync = Some(sync_seq);
                     let client = self.client.pinned_session_client_for_current_session();
                     let tokio_rt = self.tokio_rt.clone();
-                    let slot = Arc::clone(&fetched_slot);
                     cx.spawn(async move |this, cx| {
                         let res = spawn_tokio(&tokio_rt, async move {
                             client
@@ -23219,11 +23359,8 @@ impl WorkspaceView {
                         .await
                         .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
-                        if let Ok(ref data) = res
-                            && has_trusted_baseline
-                            && let Ok(mut guard) = slot.lock()
-                        {
-                            *guard = Some(data.notifications.clone());
+                        if let Some(tx) = fetch_tx {
+                            let _ = tx.send(res.as_ref().ok().map(|data| data.notifications.clone()));
                         }
                         let _ = this.update(cx, |view, cx| {
                             view.finish_notifications_full_sync_response(
@@ -23242,14 +23379,50 @@ impl WorkspaceView {
                     .detach();
                 }
 
+                enum SilentNotifFetchOutcome {
+                    NotStarted,
+                    Ready(Vec<NotificationItem>),
+                    Failed,
+                    TimedOut,
+                }
+
                 cx.spawn(async move |this, cx| {
                     cx.background_executor()
-                        .timer(Duration::from_millis(450))
+                        .timer(NOTIFICATION_ALERT_MERGE_WINDOW)
                         .await;
-                    let fetched_items = fetched_slot
-                        .lock()
-                        .ok()
-                        .and_then(|mut guard| guard.take());
+                    let outcome = match fetch_rx {
+                        None => SilentNotifFetchOutcome::NotStarted,
+                        Some(mut rx) => match rx.try_recv() {
+                            Ok(Some(items)) => SilentNotifFetchOutcome::Ready(items),
+                            Ok(None) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                                SilentNotifFetchOutcome::Failed
+                            }
+                            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                                let remain = NOTIFICATION_SILENT_FETCH_WAIT_TIMEOUT
+                                    .saturating_sub(push_received_at.elapsed());
+                                if remain.is_zero() {
+                                    SilentNotifFetchOutcome::TimedOut
+                                } else {
+                                    match futures::future::select(
+                                        std::pin::pin!(rx),
+                                        std::pin::pin!(cx.background_executor().timer(remain)),
+                                    )
+                                    .await
+                                    {
+                                        futures::future::Either::Left((Ok(Some(items)), _)) => {
+                                            SilentNotifFetchOutcome::Ready(items)
+                                        }
+                                        futures::future::Either::Left((Ok(None) | Err(_), _)) => {
+                                            SilentNotifFetchOutcome::Failed
+                                        }
+                                        futures::future::Either::Right((_, _)) => {
+                                            SilentNotifFetchOutcome::TimedOut
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    };
 
                     let _ = this.update(cx, |view, cx| {
                         if view.active_site != expected_site
@@ -23262,45 +23435,75 @@ impl WorkspaceView {
                             return;
                         }
 
-                        if has_trusted_baseline
-                            && let Some(items) = fetched_items.as_deref()
-                            && let Some(matched) = match_unique_new_unread_notification(
-                                items,
-                                &baseline_ids,
-                                baseline_max_id,
-                                delta,
-                            )
-                        {
-                            let payload = notification_item_to_alert_payload(matched);
-                            if view.dispatch_notification_alert_toast(
-                                expected_scope,
-                                expected_site,
-                                expected_uid,
-                                &payload,
-                                "silent_fetch_unique_delta",
-                                false,
-                                cx,
-                            ) {
-                                cx.notify();
+                        if let SilentNotifFetchOutcome::Ready(ref items) = outcome {
+                            let mut effective_delivered_ids = delivered_ids_snapshot;
+                            if let Some(current_delivered) =
+                                view.delivered_toast_ids_by_scope.get(&expected_identity)
+                            {
+                                effective_delivered_ids.extend(current_delivered.iter().copied());
                             }
+                            if let Some(matched) = resolve_unique_unread_notification_for_count_delta(
+                                items,
+                                has_trusted_baseline,
+                                &baseline_ids,
+                                &baseline_unread_ids,
+                                baseline_max_id,
+                                &effective_delivered_ids,
+                                &recent_reads_snapshot,
+                                delta,
+                                total_unread,
+                            ) {
+                                let payload = notification_item_to_alert_payload(matched);
+                                let source_tag = if has_trusted_baseline {
+                                    "silent_fetch_unique_delta"
+                                } else {
+                                    "silent_fetch_unique_unread_no_baseline"
+                                };
+                                if view.dispatch_notification_alert_toast(
+                                    expected_scope,
+                                    expected_site,
+                                    expected_uid,
+                                    &payload,
+                                    source_tag,
+                                    false,
+                                    cx,
+                                ) {
+                                    cx.notify();
+                                }
+                                return;
+                            }
+                        }
+
+                        if view
+                            .last_alert_toast_by_scope
+                            .get(&expected_scope)
+                            .is_some_and(|t| *t >= push_received_at)
+                            || !view.record_panel_fallback_if_allowed(&expected_scope, Instant::now())
+                        {
                             return;
                         }
 
-                        if !view.record_panel_fallback_if_allowed(&expected_scope, Instant::now()) {
-                            return;
-                        }
-
-                        let fallback_reason = if !has_trusted_baseline {
-                            "no_trusted_baseline_or_multi_delta"
-                        } else if fetched_items.is_none() {
-                            "silent_fetch_timeout_or_err"
+                        let fallback_reason = if delta != 1 {
+                            "multi_delta"
+                        } else if !can_network {
+                            "network_unavailable"
                         } else {
-                            "non_unique_delta"
+                            match outcome {
+                                SilentNotifFetchOutcome::TimedOut => "silent_fetch_timeout",
+                                SilentNotifFetchOutcome::Failed
+                                | SilentNotifFetchOutcome::NotStarted => "silent_fetch_err",
+                                SilentNotifFetchOutcome::Ready(_) => {
+                                    "non_unique_or_ambiguous_unread"
+                                }
+                            }
                         };
+                        let waited_ms = push_received_at.elapsed().as_millis() as u64;
                         debug!(
                             reason = fallback_reason,
                             delta,
                             total_unread,
+                            has_trusted_baseline,
+                            waited_ms,
                             session_gen = view.session_gen,
                             "计数通知无唯一精确目标，回落打开通知中心面板"
                         );
@@ -43704,6 +43907,268 @@ mod tests {
         // 新通知若已读或 <= baseline_max_id 均拒绝
         let read_new = vec![mk(15, true), mk(9, false)];
         assert!(super::match_unique_new_unread_notification(&read_new, &base_ids, 10, 1).is_none());
+    }
+
+    #[test]
+    fn count_delta_notification_resolver_handles_no_baseline_single_unread_reopened_and_recent() {
+        use std::collections::HashSet;
+        use linuxdo_discourse::NotificationItem;
+
+        let mk = |id: u64, read: bool| NotificationItem {
+            id,
+            notification_type: 2,
+            read,
+            created_at: "2026-12-07T15:42:19Z".into(),
+            topic_id: Some(3313275),
+            post_number: Some(3),
+            slug: None,
+            topic_title: Some("测试话题".into()),
+            acting_username: Some("alice".into()),
+            avatar_url: None,
+            excerpt: Some("测试回复".into()),
+        };
+
+        let empty = HashSet::new();
+        let base_ids = HashSet::from([10, 8]);
+        let base_unread_ids = HashSet::from([8]);
+
+        // 1. 有基线 + 唯一新增未读 ID -> 命中
+        let items_new = vec![mk(12, false), mk(10, true), mk(8, false)];
+        assert_eq!(
+            super::resolve_unique_unread_notification_for_count_delta(
+                &items_new,
+                true,
+                &base_ids,
+                &base_unread_ids,
+                10,
+                &empty,
+                &[],
+                1,
+                2,
+            )
+            .map(|n| n.id),
+            Some(12)
+        );
+
+        // 2. 有基线 + 原已读行被聚合翻新为未读（id <= baseline_max_id，在 baseline_ids 但不在 baseline_unread_ids）-> 命中
+        let items_reopened = vec![mk(10, false), mk(8, false)];
+        assert_eq!(
+            super::resolve_unique_unread_notification_for_count_delta(
+                &items_reopened,
+                true,
+                &base_ids,
+                &base_unread_ids,
+                10,
+                &empty,
+                &[],
+                1,
+                2,
+            )
+            .map(|n| n.id),
+            Some(10)
+        );
+        // 若该翻新行已在 delivered_ids 中，应拦截
+        let delivered_10 = HashSet::from([10]);
+        assert!(
+            super::resolve_unique_unread_notification_for_count_delta(
+                &items_reopened,
+                true,
+                &base_ids,
+                &base_unread_ids,
+                10,
+                &delivered_10,
+                &[],
+                1,
+                2,
+            )
+            .is_none()
+        );
+
+        // 3. 有基线 + 不在 baseline_ids 的旧未读（<= baseline_max_id）-> None
+        let items_stray_old = vec![mk(9, false), mk(10, true), mk(8, false)];
+        assert!(
+            super::resolve_unique_unread_notification_for_count_delta(
+                &items_stray_old,
+                true,
+                &base_ids,
+                &base_unread_ids,
+                10,
+                &empty,
+                &[],
+                1,
+                2,
+            )
+            .is_none()
+        );
+
+        // 4. 有基线 + 2 条新增未读 -> None
+        let items_two_new = vec![mk(13, false), mk(12, false), mk(10, true)];
+        assert!(
+            super::resolve_unique_unread_notification_for_count_delta(
+                &items_two_new,
+                true,
+                &base_ids,
+                &base_unread_ids,
+                10,
+                &empty,
+                &[],
+                1,
+                3,
+            )
+            .is_none()
+        );
+
+        // 5. 无基线 + delta == 1, total_unread == 1 + 列表唯一 1 条未读 -> 命中
+        let no_base_single = vec![mk(50, false), mk(49, true)];
+        assert_eq!(
+            super::resolve_unique_unread_notification_for_count_delta(
+                &no_base_single,
+                false,
+                &empty,
+                &empty,
+                0,
+                &empty,
+                &[],
+                1,
+                1,
+            )
+            .map(|n| n.id),
+            Some(50)
+        );
+
+        // 6. 无基线 + delta == 1, total_unread == 1 + 列表有 2 条未读（无 recent 线索）-> None
+        let no_base_two_unread = vec![mk(51, false), mk(50, false)];
+        assert!(
+            super::resolve_unique_unread_notification_for_count_delta(
+                &no_base_two_unread,
+                false,
+                &empty,
+                &empty,
+                0,
+                &empty,
+                &[],
+                1,
+                1,
+            )
+            .is_none()
+        );
+
+        // 7. 无基线 + delta == 1, total_unread == 2 + 无 recent 线索 -> None
+        assert!(
+            super::resolve_unique_unread_notification_for_count_delta(
+                &no_base_two_unread,
+                false,
+                &empty,
+                &empty,
+                0,
+                &empty,
+                &[],
+                1,
+                2,
+            )
+            .is_none()
+        );
+
+        // 8. 无基线 + delta == 1, total_unread == 2 + 旧未读在 delivered_ids + recent_reads 指向唯一剩余最高未读 ID -> 命中
+        let delivered_50 = HashSet::from([50]);
+        let recent_51 = vec![(49, true), (51, false), (51, false)];
+        assert_eq!(
+            super::resolve_unique_unread_notification_for_count_delta(
+                &no_base_two_unread,
+                false,
+                &empty,
+                &empty,
+                0,
+                &delivered_50,
+                &recent_51,
+                1,
+                2,
+            )
+            .map(|n| n.id),
+            Some(51)
+        );
+        // 若 recent_reads 指向的不是剩余最高未读 ID（如列表中还有更高未送达未读 52），必须拒绝
+        let no_base_three_unread = vec![mk(52, false), mk(51, false), mk(50, false)];
+        assert!(
+            super::resolve_unique_unread_notification_for_count_delta(
+                &no_base_three_unread,
+                false,
+                &empty,
+                &empty,
+                0,
+                &delivered_50,
+                &recent_51,
+                1,
+                3,
+            )
+            .is_none()
+        );
+
+        // 9. delta == 2 -> 一律返回 None
+        assert!(
+            super::resolve_unique_unread_notification_for_count_delta(
+                &no_base_single,
+                false,
+                &empty,
+                &empty,
+                0,
+                &empty,
+                &[(50, false)],
+                2,
+                1,
+            )
+            .is_none()
+        );
+        assert!(
+            super::resolve_unique_unread_notification_for_count_delta(
+                &items_new,
+                true,
+                &base_ids,
+                &base_unread_ids,
+                10,
+                &empty,
+                &[],
+                2,
+                2,
+            )
+            .is_none()
+        );
+
+        // 10. summarize_json_top_level_keys 对 JSON 对象、JSON 字符串对象、非对象的格式化输出
+        let obj_val = serde_json::json!({
+            "unread_notifications": 1,
+            "unread_high_priority": 0,
+            "recent": [],
+            "alpha": "secret"
+        });
+        assert_eq!(
+            super::summarize_json_top_level_keys(&obj_val),
+            "alpha,recent,unread_high_priority,unread_notifications"
+        );
+        let str_obj_val = serde_json::Value::String(
+            r#"{"z":1,"b":2,"a":3}"#.to_string(),
+        );
+        assert_eq!(super::summarize_json_top_level_keys(&str_obj_val), "a,b,z");
+        let many_keys = serde_json::json!({
+            "k01": 1, "k02": 2, "k03": 3, "k04": 4, "k05": 5, "k06": 6, "k07": 7,
+            "k08": 8, "k09": 9, "k10": 10, "k11": 11, "k12": 12, "k13": 13, "k14": 14
+        });
+        assert_eq!(
+            super::summarize_json_top_level_keys(&many_keys),
+            "k01,k02,k03,k04,k05,k06,k07,k08,k09,k10,k11,k12"
+        );
+        assert_eq!(
+            super::summarize_json_top_level_keys(&serde_json::json!([1, 2, 3])),
+            "<non-object>"
+        );
+        assert_eq!(
+            super::summarize_json_top_level_keys(&serde_json::Value::String("not json".into())),
+            "<non-object>"
+        );
+        assert_eq!(
+            super::summarize_json_top_level_keys(&serde_json::Value::Null),
+            "<non-object>"
+        );
     }
 
     #[test]
