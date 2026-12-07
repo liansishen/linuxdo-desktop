@@ -136,6 +136,73 @@ pub(crate) fn extract_revision_diff_runs(html: &str) -> Vec<(DiffRunKind, String
     runs
 }
 
+pub(crate) fn collect_revision_metadata_diffs_with(
+    detail: &PostRevisionDetail,
+    resolve_category_name: impl Fn(Option<u32>) -> String,
+) -> Vec<(&'static str, String, String)> {
+    let mut items: Vec<(&'static str, String, String)> = Vec::new();
+    if detail.title_before.is_some() || detail.title_after.is_some() {
+        items.push((
+            "标题",
+            detail
+                .title_before
+                .as_deref()
+                .unwrap_or("（无）")
+                .to_string(),
+            detail
+                .title_after
+                .as_deref()
+                .unwrap_or("（无）")
+                .to_string(),
+        ));
+    }
+    if detail.category_id_before.is_some() || detail.category_id_after.is_some() {
+        items.push((
+            "所属板块",
+            resolve_category_name(detail.category_id_before),
+            resolve_category_name(detail.category_id_after),
+        ));
+    }
+    if !detail.tags_before.is_empty() || !detail.tags_after.is_empty() {
+        let before = if detail.tags_before.is_empty() {
+            "（无）".to_string()
+        } else {
+            detail.tags_before.join(", ")
+        };
+        let after = if detail.tags_after.is_empty() {
+            "（无）".to_string()
+        } else {
+            detail.tags_after.join(", ")
+        };
+        items.push(("话题标签", before, after));
+    }
+    if detail.wiki_before.is_some() || detail.wiki_after.is_some() {
+        let fmt_wiki = |w: Option<bool>| match w {
+            Some(true) => "Wiki 协作帖",
+            Some(false) => "普通帖",
+            None => "未记录",
+        };
+        items.push((
+            "Wiki 状态",
+            fmt_wiki(detail.wiki_before).to_string(),
+            fmt_wiki(detail.wiki_after).to_string(),
+        ));
+    }
+    if detail.reply_to_post_number_before.is_some() || detail.reply_to_post_number_after.is_some()
+    {
+        let fmt_reply = |r: Option<u32>| match r {
+            Some(n) => format!("#{n} 楼"),
+            None => "话题主楼（无指定楼层）".to_string(),
+        };
+        items.push((
+            "回复目标",
+            fmt_reply(detail.reply_to_post_number_before),
+            fmt_reply(detail.reply_to_post_number_after),
+        ));
+    }
+    items
+}
+
 impl WorkspaceView {
     // =========================================================================
     // 1. 个人中心辅助：群组搜索/加入/退出、徽章星标、快捷跳转私信
@@ -552,14 +619,7 @@ impl WorkspaceView {
             return;
         }
         self.user_card_overlay = None;
-        self.open_profile_panel(Some(uname.clone()), cx);
-        self.profile_panel.pm_composer_open = true;
-        self.pm_recipients_input
-            .update(cx, |s, cx| s.set_value(uname, window, cx));
-        self.pm_title_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.pm_body_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.open_private_message_composer(vec![uname], None, None, window, cx);
         cx.notify();
     }
 
@@ -1704,7 +1764,7 @@ impl WorkspaceView {
                                         .child(format!("无法读取修订记录：{err}"))
                                         .into_any_element()
                                 } else if let Some(detail) = &dialog.detail {
-                                    Self::render_post_revision_detail_body(
+                                    self.render_post_revision_detail_body(
                                         detail,
                                         dialog.side_by_side,
                                         palette,
@@ -1819,7 +1879,26 @@ impl WorkspaceView {
         )
     }
 
+    fn format_revision_category_name(&self, category_id: Option<u32>) -> String {
+        match category_id {
+            Some(cid) => self
+                .category_map
+                .get(&cid)
+                .map(|c| format!("{} (#{cid})", c.name))
+                .unwrap_or_else(|| format!("板块 #{cid}")),
+            None => "无分类".to_string(),
+        }
+    }
+
+    fn collect_revision_metadata_diffs(
+        &self,
+        detail: &PostRevisionDetail,
+    ) -> Vec<(&'static str, String, String)> {
+        collect_revision_metadata_diffs_with(detail, |cid| self.format_revision_category_name(cid))
+    }
+
     fn render_post_revision_detail_body(
+        &self,
         detail: &PostRevisionDetail,
         side_by_side: bool,
         palette: &ClaudePalette,
@@ -1829,6 +1908,13 @@ impl WorkspaceView {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&detail.username);
+        let acting_user = detail
+            .acting_user_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let meta_diffs = self.collect_revision_metadata_diffs(detail);
         let raw_html = if side_by_side {
             detail
                 .side_by_side_html
@@ -1856,6 +1942,7 @@ impl WorkspaceView {
                         h_flex()
                             .items_center()
                             .gap_2()
+                            .flex_wrap()
                             .child(render_round_avatar(
                                 detail.avatar_url.as_deref(),
                                 editor_name,
@@ -1881,6 +1968,18 @@ impl WorkspaceView {
                                             format_relative_cn(&detail.created_at)
                                         )),
                                 )
+                            })
+                            .when_some(acting_user, |row, actor| {
+                                row.child(
+                                    div()
+                                        .px_2()
+                                        .py(px(1.5))
+                                        .rounded(px(5.))
+                                        .bg(palette.surface2)
+                                        .text_size(px(11.5))
+                                        .text_color(palette.text_secondary)
+                                        .child(format!("操作人：{actor}")),
+                                )
                             }),
                     )
                     .when_some(detail.edit_reason.as_ref(), |row, reason| {
@@ -1896,64 +1995,50 @@ impl WorkspaceView {
                         )
                     }),
             )
-            .when(
-                detail.title_before.is_some() || detail.title_after.is_some(),
-                |col| {
-                    col.child(
-                        v_flex()
-                            .p_3()
-                            .gap_1()
-                            .rounded(px(8.))
-                            .bg(palette.background)
-                            .border_1()
-                            .border_color(palette.border.opacity(0.65))
-                            .when_some(detail.title_before.as_ref(), |box_col, tb| {
-                                box_col.child(
+            .when(!meta_diffs.is_empty(), |col| {
+                col.child(
+                    v_flex()
+                        .p_3()
+                        .gap_1p5()
+                        .rounded(px(8.))
+                        .bg(palette.background)
+                        .border_1()
+                        .border_color(palette.border.opacity(0.65))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_semibold()
+                                .text_color(palette.text_muted)
+                                .child("元数据变更 Diff"),
+                        )
+                        .children(meta_diffs.into_iter().map(|(label, before, after)| {
+                            v_flex()
+                                .gap_0p5()
+                                .pt_1()
+                                .border_t_1()
+                                .border_color(palette.border.opacity(0.4))
+                                .child(
                                     div()
-                                        .text_size(px(12.5))
+                                        .text_size(px(11.5))
+                                        .font_medium()
+                                        .text_color(palette.text_secondary)
+                                        .child(label),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
                                         .text_color(palette.error)
-                                        .child(format!("- 原标题：{tb}")),
+                                        .child(format!("- {before}")),
                                 )
-                            })
-                            .when_some(detail.title_after.as_ref(), |box_col, ta| {
-                                box_col.child(
+                                .child(
                                     div()
-                                        .text_size(px(12.5))
+                                        .text_size(px(12.))
                                         .text_color(palette.success)
-                                        .child(format!("+ 新标题：{ta}")),
+                                        .child(format!("+ {after}")),
                                 )
-                            }),
-                    )
-                },
-            )
-            .when(
-                !detail.tags_before.is_empty() || !detail.tags_after.is_empty(),
-                |col| {
-                    col.child(
-                        h_flex()
-                            .px_3()
-                            .py_2()
-                            .gap_3()
-                            .flex_wrap()
-                            .rounded(px(8.))
-                            .bg(palette.background)
-                            .border_1()
-                            .border_color(palette.border.opacity(0.65))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(palette.error)
-                                    .child(format!("旧标签：[{}]", detail.tags_before.join(", "))),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(palette.success)
-                                    .child(format!("新标签：[{}]", detail.tags_after.join(", "))),
-                            ),
-                    )
-                },
-            )
+                        })),
+                )
+            })
             .child(if detail.diff_error {
                 div()
                     .p_3()
@@ -2082,7 +2167,56 @@ impl WorkspaceView {
 
 #[cfg(test)]
 mod tests {
-    use super::{DiffRunKind, extract_revision_diff_runs};
+    use linuxdo_discourse::PostRevisionDetail;
+
+    use super::{
+        DiffRunKind, collect_revision_metadata_diffs_with, extract_revision_diff_runs,
+    };
+
+    #[test]
+    fn collect_revision_metadata_diffs_includes_category_wiki_and_reply_target() {
+        let detail = PostRevisionDetail {
+            title_before: Some("旧标题".to_string()),
+            title_after: Some("新标题".to_string()),
+            category_id_before: Some(4),
+            category_id_after: Some(11),
+            tags_before: vec![],
+            tags_after: vec!["rust".to_string(), "gpui".to_string()],
+            wiki_before: Some(false),
+            wiki_after: Some(true),
+            reply_to_post_number_before: None,
+            reply_to_post_number_after: Some(3),
+            ..PostRevisionDetail::default()
+        };
+        let diffs = collect_revision_metadata_diffs_with(&detail, |cid| match cid {
+            Some(4) => "开发调优 (#4)".to_string(),
+            Some(11) => "搞七捻三 (#11)".to_string(),
+            Some(other) => format!("板块 #{other}"),
+            None => "无分类".to_string(),
+        });
+        assert_eq!(
+            diffs,
+            vec![
+                ("标题", "旧标题".to_string(), "新标题".to_string()),
+                (
+                    "所属板块",
+                    "开发调优 (#4)".to_string(),
+                    "搞七捻三 (#11)".to_string()
+                ),
+                ("话题标签", "（无）".to_string(), "rust, gpui".to_string()),
+                (
+                    "Wiki 状态",
+                    "普通帖".to_string(),
+                    "Wiki 协作帖".to_string()
+                ),
+                (
+                    "回复目标",
+                    "话题主楼（无指定楼层）".to_string(),
+                    "#3 楼".to_string()
+                ),
+            ]
+        );
+    }
 
     #[test]
     fn extract_revision_diff_runs_splits_ins_and_del_tags() {

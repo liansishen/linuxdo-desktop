@@ -8,7 +8,7 @@ use gpui_kit::{
         Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
         button::{Button, ButtonVariants as _},
         h_flex,
-        input::{Input, Textarea},
+        input::Input,
         v_flex,
     },
     Hsla, Bounds, PathBuilder, Pixels, SharedString, canvas, div, img, point,
@@ -58,6 +58,13 @@ impl WorkspaceView {
             .map(str::to_string)
             .or_else(|| self.current_user.as_ref().map(|u| u.username.clone()))
             .unwrap_or_else(|| st.target_username.clone());
+        let pending_posts_count = if is_self {
+            self.current_user
+                .as_ref()
+                .map_or(0, |u| u.pending_posts_count)
+        } else {
+            0
+        };
 
         let display_name = st
             .profile
@@ -428,6 +435,7 @@ impl WorkspaceView {
                                                                     )),
                                                             )
                                                             .when(!is_self, |row| {
+                                                                let recipient = active_uname.clone();
                                                                 row.child(
                                                                     Button::new("profile-contact-ta-btn")
                                                                         .primary()
@@ -435,13 +443,45 @@ impl WorkspaceView {
                                                                         .icon(LucideIcon::MessageSquare)
                                                                         .label("联系 TA")
                                                                         .on_click(cx.listener(
-                                                                            |view, _, window, cx| {
-                                                                                view.toggle_pm_composer(
+                                                                            move |view, _, window, cx| {
+                                                                                view.open_private_message_composer(
+                                                                                    vec![recipient.clone()],
+                                                                                    None,
+                                                                                    None,
                                                                                     window,
                                                                                     cx,
                                                                                 );
                                                                             },
                                                                         )),
+                                                                )
+                                                            })
+                                                            .when(is_self, |row| {
+                                                                row.child(
+                                                                    Button::new("profile-header-pending-posts-btn")
+                                                                        .when(pending_posts_count > 0, |b| b.primary())
+                                                                        .when(pending_posts_count == 0, |b| b.outline())
+                                                                        .small()
+                                                                        .icon(LucideIcon::Clock)
+                                                                        .label(if pending_posts_count > 0 {
+                                                                            format!("我的待审核 ({pending_posts_count})")
+                                                                        } else {
+                                                                            "我的待审核".to_string()
+                                                                        })
+                                                                        .tooltip("查看正在等待版主审核的话题与回复")
+                                                                        .on_click(cx.listener(|view, _, _, cx| {
+                                                                            view.open_pending_posts_panel(cx);
+                                                                        })),
+                                                                )
+                                                                .child(
+                                                                    Button::new("profile-header-drafts-btn")
+                                                                        .outline()
+                                                                        .small()
+                                                                        .icon(LucideIcon::SquarePen)
+                                                                        .label("我的草稿箱")
+                                                                        .tooltip("管理本地离线与云端同步草稿")
+                                                                        .on_click(cx.listener(|view, _, _, cx| {
+                                                                            view.open_drafts_panel(cx);
+                                                                        })),
                                                                 )
                                                             }),
                                                     )
@@ -685,12 +725,6 @@ impl WorkspaceView {
                                 col.child(self.render_profile_eco_banner(palette, cx))
                             }),
                     )
-                    // 他人主页或非私信页签触发写私信时展开表单
-                    .when(
-                        st.pm_composer_open
-                            && (!is_self || st.active_tab != ProfileTab::PrivateMessages),
-                        |col| col.child(self.render_profile_pm_composer_card(palette, cx)),
-                    )
                     // 2. 下部双栏结构：左侧分组栏 + 右侧主内容区
                     .child(
                         h_flex()
@@ -807,7 +841,112 @@ impl WorkspaceView {
                                                             },
                                                         ))
                                                 },
-                                            )),
+                                            ))
+                                            .when(is_self, |col| {
+                                                col.child(
+                                                    v_flex()
+                                                        .w_full()
+                                                        .gap_0p5()
+                                                        .pt_2()
+                                                        .mt_1()
+                                                        .border_t_1()
+                                                        .border_color(palette.border.opacity(0.45))
+                                                        .child(
+                                                            div()
+                                                                .px_2()
+                                                                .py_0p5()
+                                                                .text_size(px(10.5))
+                                                                .font_semibold()
+                                                                .text_color(
+                                                                    palette.text_muted.opacity(0.8),
+                                                                )
+                                                                .child("创作与队列"),
+                                                        )
+                                                        .child(
+                                                            h_flex()
+                                                                .id("profile-nav-pending-posts")
+                                                                .w_full()
+                                                                .pl_2()
+                                                                .pr_2p5()
+                                                                .py_1p5()
+                                                                .gap_2()
+                                                                .rounded(px(8.))
+                                                                .cursor_pointer()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .bg(palette.surface1)
+                                                                .hover(|s| s.bg(palette.surface2))
+                                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                                    view.open_pending_posts_panel(cx);
+                                                                }))
+                                                                .child(
+                                                                    h_flex()
+                                                                        .items_center()
+                                                                        .gap_2()
+                                                                        .child(div().w(px(3.)).h(px(14.)))
+                                                                        .child(
+                                                                            Icon::new(LucideIcon::Clock)
+                                                                                .size(px(13.5))
+                                                                                .text_color(palette.text_muted),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .text_size(px(13.))
+                                                                                .text_color(palette.text_secondary)
+                                                                                .child("我的待审核"),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .px_1p5()
+                                                                        .py(px(1.))
+                                                                        .rounded_full()
+                                                                        .bg(if pending_posts_count > 0 {
+                                                                            palette.warning.opacity(0.18)
+                                                                        } else {
+                                                                            palette.surface2
+                                                                        })
+                                                                        .text_size(px(10.5))
+                                                                        .font_semibold()
+                                                                        .text_color(if pending_posts_count > 0 {
+                                                                            palette.warning
+                                                                        } else {
+                                                                            palette.text_muted
+                                                                        })
+                                                                        .child(pending_posts_count.to_string()),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            h_flex()
+                                                                .id("profile-nav-drafts")
+                                                                .w_full()
+                                                                .pl_2()
+                                                                .pr_2p5()
+                                                                .py_1p5()
+                                                                .gap_2()
+                                                                .rounded(px(8.))
+                                                                .cursor_pointer()
+                                                                .items_center()
+                                                                .bg(palette.surface1)
+                                                                .hover(|s| s.bg(palette.surface2))
+                                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                                    view.open_drafts_panel(cx);
+                                                                }))
+                                                                .child(div().w(px(3.)).h(px(14.)))
+                                                                .child(
+                                                                    Icon::new(LucideIcon::SquarePen)
+                                                                        .size(px(13.5))
+                                                                        .text_color(palette.text_muted),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(13.))
+                                                                        .text_color(palette.text_secondary)
+                                                                        .child("我的草稿箱"),
+                                                                ),
+                                                        ),
+                                                )
+                                            }),
                                     ),
                             )
                             .child(
@@ -1341,63 +1480,7 @@ impl WorkspaceView {
             .into_any_element()
     }
 
-    /// 内嵌发私信表单卡。
-    fn render_profile_pm_composer_card(
-        &self,
-        palette: &ClaudePalette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        v_flex()
-            .p_4()
-            .gap_2p5()
-            .rounded(px(12.))
-            .bg(palette.background)
-            .border_1()
-            .border_color(palette.border)
-            .child(
-                div()
-                    .text_size(px(13.5))
-                    .font_semibold()
-                    .text_color(palette.text_primary)
-                    .child("新建站内私信（Direct / Private Message）"),
-            )
-            .child(Input::new(&self.pm_recipients_input).small())
-            .child(Input::new(&self.pm_title_input).small())
-            .child(Textarea::new(&self.pm_body_input))
-            .child(
-                h_flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("pm-cancel-btn")
-                            .ghost()
-                            .small()
-                            .label("收起")
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.profile_panel.pm_composer_open = false;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("pm-send-btn")
-                            .primary()
-                            .small()
-                            .disabled(self.profile_panel.pm_submitting)
-                            .icon(IconName::Check)
-                            .label(if self.profile_panel.pm_submitting {
-                                "发送中..."
-                            } else {
-                                "发送私信"
-                            })
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.submit_private_message(window, cx);
-                            })),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    /// 合并后的站内私信面板：支持收件箱 / 已发送切换与内嵌撰写。
+    /// 合并后的站内私信面板：支持收件箱 / 已发送切换与唤起主编辑器撰写私信。
     fn render_profile_private_messages_tab(
         &self,
         palette: &ClaudePalette,
@@ -1445,19 +1528,18 @@ impl WorkspaceView {
                             .primary()
                             .small()
                             .icon(IconName::Plus)
-                            .label(if st.pm_composer_open {
-                                "收起撰写"
-                            } else {
-                                "写私信"
-                            })
+                            .label("写私信")
                             .on_click(cx.listener(|view, _, window, cx| {
-                                view.toggle_pm_composer(window, cx);
+                                view.open_private_message_composer(
+                                    Vec::new(),
+                                    None,
+                                    None,
+                                    window,
+                                    cx,
+                                );
                             })),
                     ),
             )
-            .when(st.pm_composer_open, |col| {
-                col.child(self.render_profile_pm_composer_card(palette, cx))
-            })
             .child(if st.topics.is_empty() {
                 div()
                     .py_8()
