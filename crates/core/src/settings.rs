@@ -1,8 +1,8 @@
 //! 桌面偏好设置持久化（主题、字体预设、字号缩放、阅读轨、日志等级与托盘偏好）。
 
-use std::{collections::BTreeMap, fs, net::IpAddr, path::Path};
+use std::{collections::BTreeMap, fs, net::IpAddr, path::Path, sync::Mutex};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -10,7 +10,7 @@ use crate::{
     paths::settings_file_path,
     shell::atomic_write_file_same_dir,
     site::ForumSite,
-    storage_lease::WritePermit,
+    storage_lease::{StorageWriteMode, WritePermit},
 };
 
 /// 界面字体预设选项。
@@ -698,6 +698,16 @@ pub struct RailShortcutItemConfig {
     pub visible: bool,
 }
 
+/// 左侧快捷标签可选服务端规范身份元数据（兼容仅含纯名称的旧配置）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedQuickTagMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    pub name: String,
+}
+
 impl Default for RailShortcutItemConfig {
     fn default() -> Self {
         Self {
@@ -744,6 +754,8 @@ pub struct RailSettings {
     pub max_quick_tags: u8,
     pub show_all_drawer_button: bool,
     pub site_pinned_quick_tags: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub site_pinned_quick_tag_meta: BTreeMap<String, Vec<PinnedQuickTagMeta>>,
 }
 
 impl Default for RailSettings {
@@ -756,6 +768,7 @@ impl Default for RailSettings {
             max_quick_tags: DEFAULT_RAIL_MAX_QUICK_TAGS,
             show_all_drawer_button: true,
             site_pinned_quick_tags: BTreeMap::new(),
+            site_pinned_quick_tag_meta: BTreeMap::new(),
         }
     }
 }
@@ -814,6 +827,59 @@ impl RailSettings {
             }
         }
 
+        let mut site_pinned_quick_tag_meta = BTreeMap::new();
+        for (site_key, metas) in &self.site_pinned_quick_tag_meta {
+            let key = site_key.trim();
+            if key.is_empty() {
+                continue;
+            }
+            let Some(pinned_keys) = site_pinned_quick_tags.get(key) else {
+                continue;
+            };
+            let mut deduped_meta: Vec<PinnedQuickTagMeta> = Vec::with_capacity(metas.len());
+            for raw_meta in metas {
+                let Some(clean_name) = normalize_quick_tag_name(&raw_meta.name).or_else(|| {
+                    raw_meta
+                        .slug
+                        .as_deref()
+                        .and_then(normalize_quick_tag_name)
+                }) else {
+                    continue;
+                };
+                let clean_slug = raw_meta
+                    .slug
+                    .as_deref()
+                    .and_then(normalize_quick_tag_name);
+                let still_pinned = pinned_keys.iter().any(|k| {
+                    k.eq_ignore_ascii_case(&clean_name)
+                        || clean_slug.as_deref().is_some_and(|s| k.eq_ignore_ascii_case(s))
+                });
+                if !still_pinned {
+                    continue;
+                }
+                let is_dup = deduped_meta.iter().any(|existing| {
+                    (raw_meta.id.is_some() && existing.id == raw_meta.id)
+                        || clean_slug.as_deref().is_some_and(|s| {
+                            existing
+                                .slug
+                                .as_deref()
+                                .is_some_and(|es| es.eq_ignore_ascii_case(s))
+                        })
+                        || existing.name.eq_ignore_ascii_case(&clean_name)
+                });
+                if !is_dup {
+                    deduped_meta.push(PinnedQuickTagMeta {
+                        id: raw_meta.id,
+                        slug: clean_slug,
+                        name: clean_name,
+                    });
+                }
+            }
+            if !deduped_meta.is_empty() {
+                site_pinned_quick_tag_meta.insert(key.to_string(), deduped_meta);
+            }
+        }
+
         Self {
             feature_shortcuts,
             show_quick_categories: self.show_quick_categories,
@@ -822,6 +888,7 @@ impl RailSettings {
             max_quick_tags,
             show_all_drawer_button: self.show_all_drawer_button,
             site_pinned_quick_tags,
+            site_pinned_quick_tag_meta,
         }
     }
 }
@@ -1168,11 +1235,84 @@ impl AppSettings {
         }
         if deduped.is_empty() {
             self.rail.site_pinned_quick_tags.remove(site.id());
+            self.rail.site_pinned_quick_tag_meta.remove(site.id());
         } else {
             self.rail
                 .site_pinned_quick_tags
                 .insert(site.id().to_string(), deduped);
         }
+    }
+
+    /// 读取指定站点的左侧快捷标签规范身份元数据。
+    pub fn pinned_quick_tag_meta_for_site(&self, site: ForumSite) -> Vec<PinnedQuickTagMeta> {
+        self.rail
+            .site_pinned_quick_tag_meta
+            .get(site.id())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// 新增或更新指定站点的某个快捷标签规范身份元数据。
+    pub fn upsert_pinned_quick_tag_meta_for_site(
+        &mut self,
+        site: ForumSite,
+        meta: PinnedQuickTagMeta,
+    ) {
+        let Some(clean_name) = normalize_quick_tag_name(&meta.name)
+            .or_else(|| meta.slug.as_deref().and_then(normalize_quick_tag_name))
+        else {
+            return;
+        };
+        let clean_slug = meta.slug.as_deref().and_then(normalize_quick_tag_name);
+        let entry = self
+            .rail
+            .site_pinned_quick_tag_meta
+            .entry(site.id().to_string())
+            .or_default();
+        entry.retain(|existing| {
+            !(meta.id.is_some() && existing.id == meta.id)
+                && !clean_slug.as_deref().is_some_and(|s| {
+                    existing
+                        .slug
+                        .as_deref()
+                        .is_some_and(|es| es.eq_ignore_ascii_case(s))
+                        || existing.name.eq_ignore_ascii_case(s)
+                })
+                && !existing.name.eq_ignore_ascii_case(&clean_name)
+                && !existing
+                    .slug
+                    .as_deref()
+                    .is_some_and(|es| es.eq_ignore_ascii_case(&clean_name))
+        });
+        entry.push(PinnedQuickTagMeta {
+            id: meta.id,
+            slug: clean_slug,
+            name: clean_name,
+        });
+    }
+
+    /// 按存储键、slug 或名称移除指定站点的单个快捷标签规范身份元数据。
+    pub fn remove_pinned_quick_tag_meta_for_site(&mut self, site: ForumSite, key: &str) {
+        let Some(clean_key) = normalize_quick_tag_name(key) else {
+            return;
+        };
+        if let Some(list) = self.rail.site_pinned_quick_tag_meta.get_mut(site.id()) {
+            list.retain(|existing| {
+                !existing.name.eq_ignore_ascii_case(&clean_key)
+                    && !existing
+                        .slug
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(&clean_key))
+            });
+            if list.is_empty() {
+                self.rail.site_pinned_quick_tag_meta.remove(site.id());
+            }
+        }
+    }
+
+    /// 清空指定站点的全部快捷标签规范身份元数据。
+    pub fn clear_pinned_quick_tag_meta_for_site(&mut self, site: ForumSite) {
+        self.rail.site_pinned_quick_tag_meta.remove(site.id());
     }
 }
 
@@ -1189,7 +1329,16 @@ pub fn export_settings_backup_json(settings: &AppSettings) -> Result<String> {
 /// 从备份 JSON 导入设置（同时兼容带 `SettingsBackupEnvelope` 信封格式和裸 `AppSettings` JSON）。
 pub fn import_settings_backup_json(raw: &str) -> Result<AppSettings> {
     let trimmed = raw.trim();
-    if let Ok(envelope) = serde_json::from_str::<SettingsBackupEnvelope>(trimmed) {
+    let val: serde_json::Value = serde_json::from_str(trimmed)?;
+    let Some(obj) = val.as_object() else {
+        bail!("配置备份 JSON 顶层必须是对象");
+    };
+    let is_envelope = obj.contains_key("settings")
+        || obj.contains_key("exported_at_utc")
+        || obj.contains_key("version");
+    drop(val);
+    if is_envelope {
+        let envelope: SettingsBackupEnvelope = serde_json::from_str(trimmed)?;
         return Ok(envelope.settings.normalized());
     }
     let direct: AppSettings = serde_json::from_str(trimmed)?;
@@ -1415,6 +1564,137 @@ pub fn save_settings(settings: &AppSettings) -> Result<()> {
     save_settings_to(&settings_file_path(), settings)
 }
 
+#[derive(Default)]
+struct SettingsWriteState {
+    next_seq: u64,
+    latest: Option<(u64, AppSettings)>,
+    persisted_seq: u64,
+}
+
+/// 单次偏好设置写入协调结果及当前已确认/最新序号水位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingsCommitOutcome {
+    pub persisted: bool,
+    pub persisted_seq: u64,
+    pub latest_seq: u64,
+}
+
+/// 偏好设置串行写入协调器：按 UI 递增序号入队并合并最新快照，杜绝并发乱序覆盖。
+#[derive(Default)]
+pub struct SettingsWriteCoordinator {
+    state: Mutex<SettingsWriteState>,
+    io_mutex: Mutex<()>,
+}
+
+impl SettingsWriteCoordinator {
+    /// 创建设置写入协调器。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 返回当前已确认写入磁盘的最高设置序号。
+    pub fn persisted_seq(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .persisted_seq
+    }
+
+    /// 返回当前已入队的最新设置序号。
+    pub fn latest_seq(&self) -> u64 {
+        let st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.latest
+            .as_ref()
+            .map_or(st.persisted_seq, |(seq, _)| *seq)
+    }
+
+    /// 记录当前 UI 线程的最新设置快照，返回单调递增序号。
+    pub fn enqueue(&self, settings: AppSettings) -> u64 {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.next_seq = st.next_seq.wrapping_add(1).max(1);
+        let seq = st.next_seq;
+        st.latest = Some((seq, settings));
+        seq
+    }
+
+    /// 确保至少包含 `target_seq` 的最新设置快照已原子写入磁盘，并返回持久化水位。
+    pub fn commit_through(
+        &self,
+        target_seq: u64,
+        write_mode: &StorageWriteMode,
+    ) -> Result<SettingsCommitOutcome> {
+        self.commit_through_with(target_seq, |snapshot| {
+            let Some(permit) = write_mode.try_begin_write() else {
+                return Ok(false);
+            };
+            save_settings_with_permit(snapshot, &permit)?;
+            Ok(true)
+        })
+    }
+
+    /// 供测试或底层复用：持 `io_mutex` 串行写出当前最新快照，并在成功后推进 `persisted_seq`。
+    pub fn commit_through_with(
+        &self,
+        target_seq: u64,
+        save_fn: impl FnOnce(&AppSettings) -> Result<bool>,
+    ) -> Result<SettingsCommitOutcome> {
+        let _io_guard = self
+            .io_mutex
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (write_seq, snapshot) = {
+            let st = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let cur_latest = st
+                .latest
+                .as_ref()
+                .map_or(st.persisted_seq, |(seq, _)| *seq);
+            if st.persisted_seq >= target_seq {
+                return Ok(SettingsCommitOutcome {
+                    persisted: true,
+                    persisted_seq: st.persisted_seq,
+                    latest_seq: cur_latest,
+                });
+            }
+            match &st.latest {
+                Some((seq, settings)) if *seq >= target_seq => (*seq, settings.clone()),
+                _ => {
+                    return Ok(SettingsCommitOutcome {
+                        persisted: false,
+                        persisted_seq: st.persisted_seq,
+                        latest_seq: cur_latest,
+                    });
+                }
+            }
+        };
+        let persisted = save_fn(&snapshot)?;
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if persisted {
+            st.persisted_seq = st.persisted_seq.max(write_seq);
+        }
+        let cur_latest = st
+            .latest
+            .as_ref()
+            .map_or(st.persisted_seq, |(seq, _)| *seq);
+        Ok(SettingsCommitOutcome {
+            persisted,
+            persisted_seq: st.persisted_seq,
+            latest_seq: cur_latest,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1571,5 +1851,127 @@ mod tests {
         let exported = export_settings_backup_json(&norm).unwrap();
         let imported = import_settings_backup_json(&exported).unwrap();
         assert_eq!(imported.rail, norm.rail);
+    }
+
+    #[test]
+    fn r1_p1_15_invalid_rail_field_in_envelope_returns_err_instead_of_defaults() {
+        let mut envelope = SettingsBackupEnvelope {
+            version: SETTINGS_BACKUP_VERSION,
+            exported_at_utc: "2026-01-01T00:00:00Z".to_string(),
+            settings: AppSettings::default(),
+        };
+        envelope.settings.rail.show_quick_tags = false;
+        let mut val = serde_json::to_value(&envelope).unwrap();
+        val["settings"]["rail"]["max_quick_categories"] = serde_json::json!(256);
+        let raw = serde_json::to_string(&val).unwrap();
+        assert!(
+            import_settings_backup_json(&raw).is_err(),
+            "信封内部字段非法时必须返回错误，严禁静默回退为默认裸配置"
+        );
+    }
+
+    #[test]
+    fn r1_p1_15_bare_legacy_settings_without_rail_still_imports() {
+        let raw = r#"{"dark_mode":true,"font_scale_percent":120,"pinned_quick_category_ids":[4,8]}"#;
+        let imported = import_settings_backup_json(raw).expect("省略 rail 的合法旧配置应能兼容导入");
+        assert!(imported.dark_mode);
+        assert_eq!(imported.font_scale_percent, 120);
+        assert_eq!(imported.pinned_quick_category_ids, Some(vec![4, 8]));
+        assert_eq!(imported.rail, RailSettings::default());
+    }
+
+    #[test]
+    fn r1_p1_14_settings_write_coordinator_prevents_out_of_order_overwrite() {
+        let coord = SettingsWriteCoordinator::new();
+        let mut s1 = AppSettings::default();
+        s1.rail.max_quick_tags = 4;
+        let mut s2 = AppSettings::default();
+        s2.rail.max_quick_tags = 9;
+
+        let seq1 = coord.enqueue(s1);
+        let seq2 = coord.enqueue(s2.clone());
+        assert!(seq2 > seq1);
+
+        let mut disk: Option<AppSettings> = None;
+        // 即使先提交 seq1 事务，协调器也应直接写入最新入队的 s2
+        let outcome1 = coord
+            .commit_through_with(seq1, |snap| {
+                disk = Some(snap.clone());
+                Ok(true)
+            })
+            .unwrap();
+        assert!(outcome1.persisted);
+        assert_eq!(outcome1.persisted_seq, seq2);
+        assert_eq!(outcome1.latest_seq, seq2);
+        assert_eq!(disk.as_ref().map(|s| s.rail.max_quick_tags), Some(9));
+
+        // 若后续迟到的 seq2 尝试提交，也绝不会降级且视为已持久化
+        let mut called = false;
+        let outcome2 = coord
+            .commit_through_with(seq2, |_| {
+                called = true;
+                Ok(true)
+            })
+            .unwrap();
+        assert!(outcome2.persisted);
+        assert_eq!(outcome2.persisted_seq, seq2);
+        assert!(!called);
+
+        // 写入失败时不推进 persisted_seq，下次重试仍能写出最新快照
+        let mut s3 = AppSettings::default();
+        s3.rail.max_quick_tags = 12;
+        let seq3 = coord.enqueue(s3);
+        let err = coord
+            .commit_through_with(seq3, |_| anyhow::bail!("disk full"))
+            .unwrap_err();
+        assert!(err.to_string().contains("disk full"));
+        assert_eq!(coord.persisted_seq(), seq2);
+        assert_eq!(coord.latest_seq(), seq3);
+        let outcome3 = coord
+            .commit_through_with(seq3, |snap| {
+                disk = Some(snap.clone());
+                Ok(true)
+            })
+            .unwrap();
+        assert!(outcome3.persisted);
+        assert_eq!(outcome3.persisted_seq, seq3);
+        assert_eq!(disk.as_ref().map(|s| s.rail.max_quick_tags), Some(12));
+    }
+
+    #[test]
+    fn r2_p1_14_readonly_skip_does_not_advance_persisted_seq() {
+        let coord = SettingsWriteCoordinator::new();
+        let seq1 = coord.enqueue(AppSettings::default());
+        let outcome1 = coord.commit_through_with(seq1, |_| Ok(true)).unwrap();
+        assert!(outcome1.persisted);
+        assert_eq!(outcome1.persisted_seq, seq1);
+
+        let mut s2 = AppSettings::default();
+        s2.dark_mode = true;
+        let seq2 = coord.enqueue(s2);
+        let outcome2 = coord.commit_through_with(seq2, |_| Ok(false)).unwrap();
+        assert!(!outcome2.persisted);
+        assert_eq!(outcome2.persisted_seq, seq1);
+        assert_eq!(outcome2.latest_seq, seq2);
+        assert_eq!(coord.persisted_seq(), seq1);
+    }
+
+    #[test]
+    fn r2_p2_01_import_settings_backup_rejects_duplicate_keys() {
+        let dup_bare = r#"{"dark_mode":true,"dark_mode":false}"#;
+        assert!(
+            import_settings_backup_json(dup_bare).is_err(),
+            "裸配置存在重复字段时应沿用强类型解析错误拒绝"
+        );
+
+        let dup_envelope = r#"{
+            "version": 1,
+            "exported_at_utc": "2026-01-01T00:00:00Z",
+            "settings": { "dark_mode": true, "dark_mode": false }
+        }"#;
+        assert!(
+            import_settings_backup_json(dup_envelope).is_err(),
+            "信封内部存在重复字段时同样不应被 Value 折叠"
+        );
     }
 }

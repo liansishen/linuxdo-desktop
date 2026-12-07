@@ -42,13 +42,6 @@ where
     Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_else(default_cat_color))
 }
 
-fn deserialize_null_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(true))
-}
-
 fn deserialize_null_required_tag_min<'de, D>(deserializer: D) -> Result<u32, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -160,22 +153,129 @@ impl TopPeriod {
     }
 }
 
+fn deserialize_optional_tag_id<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(val.and_then(|v| v.as_u64()))
+}
+
 /// 兼容新旧 Discourse 标签格式的联合反序列化结构。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
 pub enum RawTag {
     Name(String),
     Object {
+        #[serde(default, deserialize_with = "deserialize_optional_tag_id")]
+        id: Option<u64>,
+        #[serde(default)]
+        slug: Option<String>,
         #[serde(default)]
         name: String,
     },
+}
+
+/// 站点热门标签及分类标签白名单条目的结构化身份（保留稳定数字 ID、规范 slug 与展示名称）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiteTopTag {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    pub name: String,
+}
+
+impl SiteTopTag {
+    pub fn from_name(name: impl Into<String>) -> Self {
+        Self {
+            id: None,
+            slug: None,
+            name: name.into(),
+        }
+    }
+
+    pub fn display_name(&self) -> &str {
+        let trimmed = self.name.trim();
+        if !trimmed.is_empty() {
+            trimmed
+        } else {
+            self.canonical_slug().unwrap_or("")
+        }
+    }
+
+    pub fn canonical_slug(&self) -> Option<&str> {
+        self.slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn storage_key(&self) -> &str {
+        self.canonical_slug().unwrap_or_else(|| self.display_name())
+    }
+
+    pub fn matches_tag(&self, other: &Self) -> bool {
+        if let (Some(a), Some(b)) = (self.id, other.id) {
+            return a == b;
+        }
+        if let (Some(sa), Some(sb)) = (self.canonical_slug(), other.canonical_slug())
+            && sa.eq_ignore_ascii_case(sb)
+        {
+            return true;
+        }
+        let da = self.display_name();
+        let db = other.display_name();
+        (!da.is_empty()
+            && ((!db.is_empty() && da.eq_ignore_ascii_case(db))
+                || other
+                    .canonical_slug()
+                    .is_some_and(|sb| da.eq_ignore_ascii_case(sb))))
+            || (!db.is_empty()
+                && self
+                    .canonical_slug()
+                    .is_some_and(|sa| sa.eq_ignore_ascii_case(db)))
+    }
 }
 
 impl RawTag {
     pub fn into_name(self) -> String {
         match self {
             Self::Name(s) => s,
-            Self::Object { name } => name,
+            Self::Object { name, slug, .. } => {
+                if !name.trim().is_empty() {
+                    name
+                } else {
+                    slug.unwrap_or_default()
+                }
+            }
+        }
+    }
+
+    pub fn into_top_tag(self) -> Option<SiteTopTag> {
+        match self {
+            Self::Name(s) => {
+                let clean = s.trim().to_string();
+                (!clean.is_empty()).then(|| SiteTopTag::from_name(clean))
+            }
+            Self::Object { id, slug, name } => {
+                let clean_slug = slug
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let clean_name = name.trim().to_string();
+                let final_name = if !clean_name.is_empty() {
+                    clean_name
+                } else if let Some(ref s) = clean_slug {
+                    s.clone()
+                } else {
+                    return None;
+                };
+                Some(SiteTopTag {
+                    id,
+                    slug: clean_slug,
+                    name: final_name,
+                })
+            }
         }
     }
 }
@@ -197,6 +297,8 @@ pub struct CurrentUser {
     pub unread_high_priority_notifications: u32,
     #[serde(default)]
     pub gamification_score: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub admin: bool,
 }
 
 /// 必选标签组要求（来自 `/site.json` 分类定义或 `/tags/filter/search.json` 上下文）。
@@ -214,19 +316,206 @@ fn default_required_tag_group_min_count() -> u32 {
 /// 标签筛选候选条目（来自 `/tags/filter/search.json`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TagSearchItem {
+    #[serde(default)]
+    pub id: Option<u64>,
     pub name: String,
     pub text: String,
     #[serde(default)]
     pub count: u32,
 }
 
-/// 标签筛选接口返回结果（包含候选列表与必选标签组上下文）。
+/// 编辑器已选标签（对搜索到的已有标签保留稳定数字 ID，兼容仅返回名称的旧协议及待创建新标签）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComposerTagSelection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub name: String,
+}
+
+impl ComposerTagSelection {
+    /// 构造仅含名称的标签选择（用于待新建标签、纯名称旧协议或云端草稿恢复）。
+    pub fn from_name(name: impl Into<String>) -> Self {
+        Self {
+            id: None,
+            name: name.into(),
+        }
+    }
+
+    /// 从标签搜索结果条目构造已选标签，完整保留服务端数字 ID（若有）。
+    pub fn from_search_item(item: &TagSearchItem) -> Self {
+        let name = if item.name.trim().is_empty() {
+            item.text.trim().to_string()
+        } else {
+            item.name.trim().to_string()
+        };
+        Self { id: item.id, name }
+    }
+}
+
+/// 标签筛选接口返回结果（包含候选列表、被禁用标签名称、顶层禁止标志与必选标签组上下文）。
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TagSearchResult {
     #[serde(default)]
     pub results: Vec<TagSearchItem>,
     #[serde(default)]
+    pub disabled_names: Vec<String>,
+    #[serde(default)]
+    pub forbidden: bool,
+    #[serde(default)]
+    pub forbidden_message: Option<String>,
+    #[serde(default)]
     pub required_tag_group: Option<RequiredTagGroup>,
+}
+
+/// Discourse `max_tag_length` 未从站点配置读取到时的上游保守默认上限（20 字符）。
+pub const DISCOURSE_DEFAULT_MAX_TAG_LENGTH: u32 = 20;
+
+/// 规范化待新建标签的结果：携带与展示/判重/提交一致的可确认名称，以及规则是否已由站点明确下发。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedNewTagCandidate {
+    pub name: String,
+    pub rules_known: bool,
+}
+
+/// 新建标签规范化校验的拒绝原因。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewTagRejectReason {
+    Empty,
+    ControlChars,
+    UnsupportedChars,
+    ReservedName,
+    TooLong { limit: usize },
+}
+
+impl NewTagRejectReason {
+    pub fn user_message(&self) -> String {
+        match self {
+            Self::Empty => "请输入有效的标签名称".to_string(),
+            Self::ControlChars => "标签名称不能包含控制字符".to_string(),
+            Self::UnsupportedChars => {
+                "标签名称包含表情或不支持的符号，无法保证与服务端一致".to_string()
+            }
+            Self::ReservedName => "该名称为系统保留标签名，不能用作新建标签".to_string(),
+            Self::TooLong { limit } => {
+                format!("标签名称长度超过站点限制（最多 {limit} 个字符）")
+            }
+        }
+    }
+}
+
+fn is_discourse_reserved_tag_name(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "none" | "constructor" | "__proto__" | "prototype"
+    )
+}
+
+fn is_discourse_filtered_tag_char(c: char) -> bool {
+    matches!(
+        c,
+        '/' | '?'
+            | '#'
+            | '['
+            | ']'
+            | '@'
+            | '!'
+            | '$'
+            | '&'
+            | '\''
+            | '('
+            | ')'
+            | '*'
+            | '+'
+            | ','
+            | ';'
+            | '='
+            | '%'
+            | '\\'
+            | '^'
+            | '|'
+            | '{'
+            | '}'
+            | '"'
+            | '<'
+            | '>'
+            | '`'
+    )
+}
+
+/// 参照 Discourse 上游 `DiscourseTagging.clean_tag`、Web `tag-utils.js` 与 `Tag` 模型保留词规则校验并规范化新标签输入。
+///
+/// 对明确支持的字符集按服务端顺序规范化后返回 `Ok`；对控制符、非支持表情/符号、保留标签名和超长输入返回确定性拒绝原因，
+/// 确保客户端展示、判重与提交名称完全一致。
+pub fn validate_discourse_new_tag(
+    raw: &str,
+    max_tag_length: Option<u32>,
+    force_lowercase_tags: Option<bool>,
+) -> Result<NormalizedNewTagCandidate, NewTagRejectReason> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(NewTagRejectReason::Empty);
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(NewTagRejectReason::ControlChars);
+    }
+    let lowered = if force_lowercase_tags.unwrap_or(true) {
+        trimmed.to_lowercase()
+    } else {
+        trimmed.to_string()
+    };
+    let mut cleaned = String::with_capacity(lowered.len());
+    let mut last_dash = false;
+    for ch in lowered.chars() {
+        if ch.is_whitespace() {
+            if !cleaned.is_empty() && !last_dash {
+                cleaned.push('-');
+                last_dash = true;
+            }
+        } else if is_discourse_filtered_tag_char(ch) {
+            continue;
+        } else if ch == '-' {
+            if !cleaned.is_empty() && !last_dash {
+                cleaned.push('-');
+                last_dash = true;
+            }
+        } else if ch.is_alphanumeric() || matches!(ch, '_' | '.') {
+            cleaned.push(ch);
+            last_dash = false;
+        } else {
+            return Err(NewTagRejectReason::UnsupportedChars);
+        }
+    }
+    let final_name = cleaned
+        .trim_matches(|c: char| c == '-' || c == '.')
+        .to_string();
+    if final_name.is_empty() {
+        return Err(NewTagRejectReason::Empty);
+    }
+    if is_discourse_reserved_tag_name(&final_name.to_ascii_lowercase()) {
+        return Err(NewTagRejectReason::ReservedName);
+    }
+    let (limit, rules_known) = match max_tag_length {
+        Some(cap) => (cap.max(1) as usize, true),
+        None => (DISCOURSE_DEFAULT_MAX_TAG_LENGTH as usize, false),
+    };
+    if final_name.chars().count() > limit {
+        return Err(NewTagRejectReason::TooLong { limit });
+    }
+    Ok(NormalizedNewTagCandidate {
+        name: final_name,
+        rules_known,
+    })
+}
+
+/// 参照 Discourse 上游 `DiscourseTagging.clean_tag` 与 Web `tag-utils.js` 对新标签输入进行规范化与长度校验。
+///
+/// 当输入无效、包含不支持字符、命中保留名称或超出站点上限（未知配置时保守按默认 20 字）时返回 `None`。
+pub fn normalize_discourse_new_tag(
+    raw: &str,
+    max_tag_length: Option<u32>,
+    force_lowercase_tags: Option<bool>,
+) -> Option<NormalizedNewTagCandidate> {
+    validate_discourse_new_tag(raw, max_tag_length, force_lowercase_tags).ok()
 }
 
 /// 站点分类信息（来自 `/site.json`）。
@@ -264,9 +553,14 @@ pub struct SiteCategory {
     #[serde(default)]
     pub allowed_tags: Vec<String>,
     #[serde(default)]
+    pub allowed_tag_items: Vec<SiteTopTag>,
+    #[serde(default)]
     pub allowed_tag_groups: Vec<String>,
-    #[serde(default = "default_allow_global_tags")]
+    #[serde(default)]
     pub allow_global_tags: bool,
+    /// 服务端是否在分类元数据中同时显式下发了 `allowed_tags` 与 `allowed_tag_groups`（公共 `/site.json` 省略这两个字段时为 `false`）。
+    #[serde(default)]
+    pub tag_restrictions_known: bool,
     #[serde(default)]
     pub permission: Option<u32>,
     #[serde(default)]
@@ -286,22 +580,30 @@ impl SiteCategory {
             true
         }
     }
+
+    /// 当前分类是否明确允许全局标签（用于控制在线新建标签与降级时的全站热门标签候选）：
+    /// 仅当服务端明确下发 `allow_global_tags == true`，或明确下发了完整白名单字段且白名单全为空时返回 `true`。
+    pub fn allows_global_or_new_tags(&self) -> bool {
+        self.allow_global_tags
+            || (self.tag_restrictions_known
+                && self.allowed_tags.is_empty()
+                && self.allowed_tag_items.is_empty()
+                && self.allowed_tag_groups.is_empty())
+    }
 }
 
 fn default_cat_color() -> String {
     "8C827A".to_string()
 }
 
-fn default_allow_global_tags() -> bool {
-    true
-}
-
 /// 站点基础元数据。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SiteInfo {
     pub categories: Vec<SiteCategory>,
-    pub top_tags: Vec<String>,
+    pub top_tags: Vec<SiteTopTag>,
     pub can_tag_topics: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub can_create_tag: bool,
 }
 
 /// 真实话题列表条目（来自 `/latest.json` 等接口）。
@@ -435,6 +737,12 @@ pub struct SitePostLimits {
     pub max_post_length: u32,
     #[serde(default = "default_max_tags_per_topic")]
     pub max_tags_per_topic: u32,
+    #[serde(default)]
+    pub max_tag_search_results: Option<u32>,
+    #[serde(default)]
+    pub max_tag_length: Option<u32>,
+    #[serde(default)]
+    pub force_lowercase_tags: Option<bool>,
     pub max_attachment_size_kb: u32,
     pub max_image_size_kb: u32,
     #[serde(default)]
@@ -454,6 +762,9 @@ impl Default for SitePostLimits {
             min_personal_message_title_length: 2,
             max_post_length: 32000,
             max_tags_per_topic: default_max_tags_per_topic(),
+            max_tag_search_results: None,
+            max_tag_length: None,
+            force_lowercase_tags: None,
             max_attachment_size_kb: 4096,
             max_image_size_kb: 4096,
             authorized_extensions: Vec::new(),
@@ -818,6 +1129,8 @@ pub struct TopicDetailData {
     pub archived: bool,
     pub has_accepted_answer: bool,
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub tag_items: Vec<SiteTopTag>,
     pub stream_post_ids: Vec<u64>,
     pub posts: Vec<TopicPost>,
     /// 是否为 Discourse 大主题（服务端可省略完整 `stream` 数组，仅返回 `isMegaTopic` 与 `lastId`）。
@@ -826,6 +1139,22 @@ pub struct TopicDetailData {
     /// 权威楼层流末尾 Post ID（大主题取自 `post_stream.lastId`，常规主题在省略 `lastId` 时回落为 `stream_post_ids.last()`）。
     #[serde(default)]
     pub stream_last_id: Option<u64>,
+}
+
+impl TopicDetailData {
+    /// 返回保留服务端身份的标签列表；当仅填充兼容 `tags` 字符串字段时回退为纯名称条目。
+    pub fn resolved_tag_items(&self) -> Vec<SiteTopTag> {
+        if !self.tag_items.is_empty() {
+            self.tag_items.clone()
+        } else {
+            self.tags
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(SiteTopTag::from_name)
+                .collect()
+        }
+    }
 }
 
 /// 无副作用只读对账用的单楼层轻量快照（来自 `/posts/{post_id}.json` 或话题流附带楼层）。
@@ -1231,12 +1560,12 @@ struct RawSiteCategory {
     minimum_required_tags: u32,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     required_tag_groups: Vec<RawRequiredTagGroup>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    allowed_tags: Vec<RawTag>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    allowed_tag_groups: Vec<String>,
-    #[serde(default = "default_allow_global_tags", deserialize_with = "deserialize_null_true")]
-    allow_global_tags: bool,
+    #[serde(default)]
+    allowed_tags: Option<Vec<RawTag>>,
+    #[serde(default)]
+    allowed_tag_groups: Option<Vec<String>>,
+    #[serde(default)]
+    allow_global_tags: Option<bool>,
     #[serde(default)]
     permission: Option<u32>,
     #[serde(default)]
@@ -1255,6 +1584,8 @@ struct SiteJsonEnvelope {
     top_tags: Vec<RawTag>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     can_tag_topics: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    can_create_tag: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1700,19 +2031,26 @@ pub fn parse_site_info_json(json: &str, base_url: &str) -> Result<SiteInfo, serd
                     })
                 })
                 .collect();
-            let allowed_tags = c
+            let tag_restrictions_known = c.allowed_tags.is_some() && c.allowed_tag_groups.is_some();
+            let allowed_tag_items: Vec<SiteTopTag> = c
                 .allowed_tags
+                .unwrap_or_default()
                 .into_iter()
-                .map(RawTag::into_name)
-                .map(|s| s.trim().to_string())
+                .filter_map(RawTag::into_top_tag)
+                .collect();
+            let allowed_tags = allowed_tag_items
+                .iter()
+                .map(|t| t.display_name().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
             let allowed_tag_groups = c
                 .allowed_tag_groups
+                .unwrap_or_default()
                 .into_iter()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
+            let allow_global_tags = c.allow_global_tags.unwrap_or(false);
             SiteCategory {
                 id: c.id,
                 name: c.name,
@@ -1731,8 +2069,10 @@ pub fn parse_site_info_json(json: &str, base_url: &str) -> Result<SiteInfo, serd
                 minimum_required_tags: c.minimum_required_tags,
                 required_tag_groups,
                 allowed_tags,
+                allowed_tag_items,
                 allowed_tag_groups,
-                allow_global_tags: c.allow_global_tags,
+                allow_global_tags,
+                tag_restrictions_known,
                 permission: c.permission,
                 min_post_length,
                 min_first_post_length,
@@ -1744,13 +2084,13 @@ pub fn parse_site_info_json(json: &str, base_url: &str) -> Result<SiteInfo, serd
     let top_tags = raw
         .top_tags
         .into_iter()
-        .map(RawTag::into_name)
-        .filter(|s| !s.trim().is_empty())
+        .filter_map(RawTag::into_top_tag)
         .collect();
     Ok(SiteInfo {
         categories,
         top_tags,
         can_tag_topics: raw.can_tag_topics,
+        can_create_tag: raw.can_create_tag,
     })
 }
 
@@ -1907,11 +2247,15 @@ pub fn parse_topic_detail_json(
             post
         })
         .collect();
-    let tags = raw
+    let tag_items: Vec<SiteTopTag> = raw
         .tags
         .into_iter()
-        .map(RawTag::into_name)
-        .filter(|s| !s.trim().is_empty())
+        .filter_map(RawTag::into_top_tag)
+        .collect();
+    let tags = tag_items
+        .iter()
+        .map(|t| t.display_name().to_string())
+        .filter(|s| !s.is_empty())
         .collect();
     let last_posted_at = raw.last_posted_at.unwrap_or_else(|| raw.created_at.clone());
     let mut notification_level = 1u8;
@@ -1973,6 +2317,7 @@ pub fn parse_topic_detail_json(
         archived: raw.archived,
         has_accepted_answer: raw.has_accepted_answer,
         tags,
+        tag_items,
         stream_post_ids: stream.stream,
         posts,
         is_mega_topic,
@@ -3817,6 +4162,21 @@ fn parse_preloaded_config_from_root(
             limits.max_tags_per_topic = v;
         }
         if let Some(v) = settings
+            .get("max_tag_search_results")
+            .and_then(parse_positive_u32)
+        {
+            limits.max_tag_search_results = Some(v);
+        }
+        if let Some(v) = settings.get("max_tag_length").and_then(parse_positive_u32) {
+            limits.max_tag_length = Some(v);
+        }
+        if let Some(b) = settings
+            .get("force_lowercase_tags")
+            .and_then(|v| v.as_bool())
+        {
+            limits.force_lowercase_tags = Some(b);
+        }
+        if let Some(v) = settings
             .get("max_attachment_size_kb")
             .and_then(parse_positive_u32)
         {
@@ -4212,6 +4572,8 @@ pub fn parse_tag_search_json(json: &str) -> Result<TagSearchResult, serde_json::
         text: Option<String>,
         #[serde(default, deserialize_with = "deserialize_null_default")]
         count: u32,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        disabled: bool,
     }
     #[derive(Debug, Deserialize)]
     struct RawTagSearchEnvelope {
@@ -4219,32 +4581,85 @@ pub fn parse_tag_search_json(json: &str) -> Result<TagSearchResult, serde_json::
         results: Vec<RawTagItem>,
         #[serde(default)]
         required_tag_group: Option<RawRequiredTagGroup>,
+        #[serde(default)]
+        forbidden: Option<serde_json::Value>,
+        #[serde(default)]
+        forbidden_message: Option<String>,
     }
 
     let env: RawTagSearchEnvelope = serde_json::from_str(json)?;
     let mut seen = std::collections::HashSet::new();
+    let mut seen_disabled = std::collections::HashSet::new();
     let mut results = Vec::with_capacity(env.results.len());
+    let mut disabled_names = Vec::new();
     for item in env.results {
+        let numeric_id = item
+            .id
+            .as_ref()
+            .and_then(|v| v.as_u64())
+            .filter(|&id| id > 0);
+        let id_as_name = item
+            .id
+            .as_ref()
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let mut name = item.name.trim().to_string();
         if name.is_empty()
-            && let Some(serde_json::Value::String(id_str)) = item.id
+            && let Some(ref id_str) = id_as_name
         {
-            name = id_str.trim().to_string();
-        }
-        if name.is_empty() || !seen.insert(name.to_ascii_lowercase()) {
-            continue;
+            name = id_str.clone();
         }
         let text = item
             .text
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty())
             .unwrap_or_else(|| name.clone());
+        if item.disabled {
+            for cand in [name, text]
+                .into_iter()
+                .chain(id_as_name.into_iter())
+                .filter(|s| !s.is_empty())
+            {
+                if seen_disabled.insert(cand.to_ascii_lowercase()) {
+                    disabled_names.push(cand);
+                }
+            }
+            continue;
+        }
+        if name.is_empty() {
+            continue;
+        }
+        let dedup_key = numeric_id
+            .map(|id| format!("#{id}"))
+            .unwrap_or_else(|| name.to_ascii_lowercase());
+        if !seen.insert(dedup_key) {
+            continue;
+        }
         results.push(TagSearchItem {
+            id: numeric_id,
             name,
             text,
             count: item.count,
         });
     }
+    let forbidden_from_flag = match env.forbidden.as_ref() {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+        _ => false,
+    };
+    let forbidden_message = env
+        .forbidden_message
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| match env.forbidden.as_ref() {
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
+                Some(s.trim().to_string())
+            }
+            _ => None,
+        });
+    let forbidden = forbidden_from_flag || forbidden_message.is_some();
     let required_tag_group = env.required_tag_group.and_then(|g| {
         let name = g.name.trim().to_string();
         (!name.is_empty()).then_some(RequiredTagGroup {
@@ -4254,6 +4669,9 @@ pub fn parse_tag_search_json(json: &str) -> Result<TagSearchResult, serde_json::
     });
     Ok(TagSearchResult {
         results,
+        disabled_names,
+        forbidden,
+        forbidden_message,
         required_tag_group,
     })
 }
@@ -5762,7 +6180,7 @@ mod tests {
                     "uploaded_logo": {"url": "https://cdn.ldstatic.com/logo.png"}
                 }
             ],
-            "top_tags": ["rust", {"id": 2, "name": "gpui"}]
+            "top_tags": ["rust", {"id": 2, "name": "gpui"}, {"id": 42, "slug": "rust-lang", "name": "Rust 编程"}]
         }"####;
 
         let site = parse_site_info_json(json, "https://linux.do").unwrap();
@@ -5783,6 +6201,17 @@ mod tests {
             }]
         );
         assert_eq!(site.categories[0].allowed_tags, vec!["rust", "bug"]);
+        assert_eq!(
+            site.categories[0].allowed_tag_items,
+            vec![
+                SiteTopTag::from_name("rust"),
+                SiteTopTag {
+                    id: Some(2),
+                    slug: None,
+                    name: "bug".into(),
+                }
+            ]
+        );
         assert_eq!(site.categories[0].allowed_tag_groups, vec!["技术标签"]);
         assert!(!site.categories[0].allow_global_tags);
         assert!(site.categories[0].can_create_topic(true));
@@ -5797,7 +6226,22 @@ mod tests {
             site.categories[1].uploaded_logo_url.as_deref(),
             Some("https://cdn.ldstatic.com/logo.png")
         );
-        assert_eq!(site.top_tags, vec!["rust", "gpui"]);
+        assert_eq!(
+            site.top_tags,
+            vec![
+                SiteTopTag::from_name("rust"),
+                SiteTopTag {
+                    id: Some(2),
+                    slug: None,
+                    name: "gpui".into(),
+                },
+                SiteTopTag {
+                    id: Some(42),
+                    slug: Some("rust-lang".into()),
+                    name: "Rust 编程".into(),
+                },
+            ]
+        );
     }
 
     #[test]
@@ -6342,8 +6786,10 @@ mod tests {
             minimum_required_tags: 0,
             required_tag_groups: Vec::new(),
             allowed_tags: Vec::new(),
+            allowed_tag_items: Vec::new(),
             allowed_tag_groups: Vec::new(),
             allow_global_tags: true,
+            tag_restrictions_known: true,
             permission: None,
             min_post_length: Some(50),
             min_first_post_length: Some(80),
@@ -7560,5 +8006,266 @@ mod tests {
                 created_in_new_period: false,
             }
         );
+    }
+
+    #[test]
+    fn r1_p1_02_parse_preloaded_max_tag_search_results() {
+        let html_with_limit = r#"<html><head></head><body><script id="data-preloaded" type="application/json">{"siteSettings":{"max_tag_search_results":5,"max_tags_per_topic":3}}</script></body></html>"#;
+        let cfg = parse_preloaded_site_config_html(html_with_limit).unwrap();
+        assert_eq!(cfg.limits.max_tag_search_results, Some(5));
+        assert_eq!(cfg.limits.max_tags_per_topic, 3);
+
+        let html_without_limit = r#"<html><head></head><body><script id="data-preloaded" type="application/json">{"siteSettings":{"max_tags_per_topic":4}}</script></body></html>"#;
+        let cfg_missing = parse_preloaded_site_config_html(html_without_limit).unwrap();
+        assert_eq!(cfg_missing.limits.max_tag_search_results, None);
+    }
+
+    #[test]
+    fn r1_p1_03_parse_tag_search_filters_disabled_items() {
+        let json = r#"{
+            "results": [
+                {"id": "rust", "name": "rust", "text": "rust", "count": 10},
+                {"id": "blocked-tag", "name": "blocked-tag", "text": "blocked-tag", "count": 4, "disabled": true},
+                {"id": "go", "name": "go", "text": "go", "count": 8, "disabled": false}
+            ],
+            "required_tag_group": {"name": "语言", "min_count": 1}
+        }"#;
+        let parsed = parse_tag_search_json(json).unwrap();
+        let names: Vec<_> = parsed.results.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["rust", "go"]);
+        assert_eq!(
+            parsed.required_tag_group,
+            Some(RequiredTagGroup {
+                name: "语言".to_string(),
+                min_count: 1
+            })
+        );
+    }
+
+    #[test]
+    fn r1_p1_05_parse_current_user_admin_flag() {
+        let session_json = r#"{"current_user":{"id":1,"username":"root","admin":true}}"#;
+        let user = parse_current_session_json(session_json).unwrap().unwrap();
+        assert!(user.admin);
+
+        let html_non_admin = r#"<html><head></head><body><script id="data-preloaded" type="application/json">{"currentUser":{"id":2,"username":"alice"}}</script></body></html>"#;
+        let snap = parse_preloaded_home_html(html_non_admin, "https://linux.do").unwrap();
+        assert!(!snap.current_user.unwrap().admin);
+    }
+
+    #[test]
+    fn r1_p1_06_parse_site_info_can_create_tag() {
+        let with_perm = r#"{"categories":[],"top_tags":[],"can_tag_topics":true,"can_create_tag":true}"#;
+        let info = parse_site_info_json(with_perm, "https://linux.do").unwrap();
+        assert!(info.can_create_tag);
+
+        let without_perm = r#"{"categories":[],"top_tags":[],"can_tag_topics":true}"#;
+        let info_default = parse_site_info_json(without_perm, "https://linux.do").unwrap();
+        assert!(!info_default.can_create_tag);
+    }
+
+    #[test]
+    fn r2_p1_03_06_parse_tag_search_preserves_ids_disabled_names_and_forbidden() {
+        let json = r#"{
+            "results": [
+                {"id": 42, "name": "Rust 编程", "text": "Rust 编程", "count": 12},
+                {"id": 99, "name": "禁用标签", "text": "forbidden-slug", "count": 3, "disabled": true}
+            ],
+            "forbidden": true,
+            "forbidden_message": "当前板块不允许新增该标签"
+        }"#;
+        let parsed = parse_tag_search_json(json).unwrap();
+        assert_eq!(parsed.results.len(), 1);
+        assert_eq!(parsed.results[0].id, Some(42));
+        assert_eq!(parsed.results[0].name, "Rust 编程");
+        assert!(parsed.disabled_names.iter().any(|n| n == "禁用标签"));
+        assert!(parsed.disabled_names.iter().any(|n| n == "forbidden-slug"));
+        assert!(parsed.forbidden);
+        assert_eq!(
+            parsed.forbidden_message.as_deref(),
+            Some("当前板块不允许新增该标签")
+        );
+
+        let legacy = r#"{"results":[{"id":"rust","name":"rust","text":"rust","count":1}]}"#;
+        let parsed_legacy = parse_tag_search_json(legacy).unwrap();
+        assert_eq!(parsed_legacy.results[0].id, None);
+        assert_eq!(parsed_legacy.results[0].name, "rust");
+        assert!(!parsed_legacy.forbidden);
+    }
+
+    #[test]
+    fn r2_p1_04_preloaded_tag_rules_and_clean_tag_normalization() {
+        let html = r#"<html><head></head><body><script id="data-preloaded" type="application/json">{"siteSettings":{"max_tag_length":64,"force_lowercase_tags":false}}</script></body></html>"#;
+        let cfg = parse_preloaded_site_config_html(html).unwrap();
+        assert_eq!(cfg.limits.max_tag_length, Some(64));
+        assert_eq!(cfg.limits.force_lowercase_tags, Some(false));
+
+        // 规则未知时保守按默认 20 字限制并标注 rules_known=false
+        let too_long_default = "a".repeat(21);
+        assert!(normalize_discourse_new_tag(&too_long_default, None, None).is_none());
+        let ok_unknown = normalize_discourse_new_tag(" My New#Tag! ", None, None).unwrap();
+        assert_eq!(ok_unknown.name, "my-newtag");
+        assert!(!ok_unknown.rules_known);
+
+        // 站点放行 64 字且不强制小写
+        let long_51 = format!("CamelTag_{}", "x".repeat(42));
+        assert_eq!(long_51.chars().count(), 51);
+        let ok_site = normalize_discourse_new_tag(&long_51, Some(64), Some(false)).unwrap();
+        assert_eq!(ok_site.name, long_51);
+        assert!(ok_site.rules_known);
+        assert!(normalize_discourse_new_tag(&"z".repeat(65), Some(64), Some(true)).is_none());
+    }
+
+    #[test]
+    fn r3_p1_03_new_tag_rejects_emoji_symbols_and_reserved_names() {
+        assert_eq!(
+            validate_discourse_new_tag("rust🦀", Some(20), Some(true)),
+            Err(NewTagRejectReason::UnsupportedChars)
+        );
+        assert_eq!(
+            validate_discourse_new_tag("tag™", Some(20), Some(true)),
+            Err(NewTagRejectReason::UnsupportedChars)
+        );
+        assert!(normalize_discourse_new_tag("rust🦀", Some(20), Some(true)).is_none());
+
+        for reserved in ["none", "None", " none! ", "constructor", "CONSTRUCTOR", "__proto__", "prototype"] {
+            assert_eq!(
+                validate_discourse_new_tag(reserved, Some(20), Some(false)),
+                Err(NewTagRejectReason::ReservedName),
+                "应拒绝保留标签名: {reserved}"
+            );
+            assert!(normalize_discourse_new_tag(reserved, Some(20), Some(false)).is_none());
+        }
+
+        // 明确支持的字符集按服务端顺序规范化后满足幂等性
+        let cleaned = validate_discourse_new_tag(" My New#Tag! ", Some(20), Some(true)).unwrap();
+        assert_eq!(cleaned.name, "my-newtag");
+        let re_cleaned = validate_discourse_new_tag(&cleaned.name, Some(20), Some(true)).unwrap();
+        assert_eq!(re_cleaned.name, "my-newtag");
+    }
+
+    #[test]
+    fn r3_p1_04_site_top_tags_preserve_id_slug_and_string_id_fallback() {
+        let json = r#"{
+            "categories": [],
+            "top_tags": [
+                {"id": 42, "slug": "rust", "name": "Rust 编程"},
+                {"id": "legacy-str", "name": "旧格式对象"},
+                "plain-tag"
+            ],
+            "can_tag_topics": true
+        }"#;
+        let info = parse_site_info_json(json, "https://linux.do").unwrap();
+        assert_eq!(info.top_tags.len(), 3);
+        assert_eq!(info.top_tags[0].id, Some(42));
+        assert_eq!(info.top_tags[0].slug.as_deref(), Some("rust"));
+        assert_eq!(info.top_tags[0].name, "Rust 编程");
+        assert_eq!(info.top_tags[1].id, None);
+        assert_eq!(info.top_tags[1].name, "旧格式对象");
+        assert_eq!(info.top_tags[2], SiteTopTag::from_name("plain-tag"));
+    }
+
+    #[test]
+    fn r4_p1_01_site_category_distinguishes_missing_tag_whitelist_from_explicit_empty() {
+        let json = r####"{
+            "can_tag_topics": true,
+            "categories": [
+                {
+                    "id": 1,
+                    "name": "省略白名单且禁止全局",
+                    "slug": "restricted-hidden",
+                    "allow_global_tags": false
+                },
+                {
+                    "id": 2,
+                    "name": "省略白名单且允许全局",
+                    "slug": "open-global",
+                    "allow_global_tags": true
+                },
+                {
+                    "id": 3,
+                    "name": "显式空白名单",
+                    "slug": "explicit-empty",
+                    "allowed_tags": [],
+                    "allowed_tag_groups": [],
+                    "allow_global_tags": false
+                },
+                {
+                    "id": 4,
+                    "name": "显式非空白名单",
+                    "slug": "explicit-restricted",
+                    "allowed_tags": [{"id": 10, "slug": "rust", "name": "Rust"}],
+                    "allowed_tag_groups": [],
+                    "allow_global_tags": false
+                }
+            ],
+            "top_tags": []
+        }"####;
+
+        let site = parse_site_info_json(json, "https://linux.do").unwrap();
+        assert_eq!(site.categories.len(), 4);
+
+        let missing_restricted = &site.categories[0];
+        assert!(!missing_restricted.tag_restrictions_known);
+        assert!(!missing_restricted.allow_global_tags);
+        assert!(!missing_restricted.allows_global_or_new_tags());
+
+        let missing_open = &site.categories[1];
+        assert!(!missing_open.tag_restrictions_known);
+        assert!(missing_open.allow_global_tags);
+        assert!(missing_open.allows_global_or_new_tags());
+
+        let explicit_empty = &site.categories[2];
+        assert!(explicit_empty.tag_restrictions_known);
+        assert!(!explicit_empty.allow_global_tags);
+        assert!(explicit_empty.allows_global_or_new_tags());
+
+        let explicit_restricted = &site.categories[3];
+        assert!(explicit_restricted.tag_restrictions_known);
+        assert!(!explicit_restricted.allow_global_tags);
+        assert!(!explicit_restricted.allows_global_or_new_tags());
+    }
+
+    #[test]
+    fn r4_p1_02_topic_detail_preserves_localized_tag_identity_items() {
+        let json = r#"{
+            "id": 888,
+            "title": "本地化标签话题",
+            "slug": "localized-tags-topic",
+            "category_id": 4,
+            "posts_count": 1,
+            "highest_post_number": 1,
+            "created_at": "2026-01-01T00:00:00Z",
+            "tags": [
+                {"id": 91, "slug": "rust-lang", "name": "Rust 编程语言"},
+                "legacy-tag"
+            ],
+            "post_stream": {
+                "stream": [1001],
+                "posts": [
+                    {
+                        "id": 1001,
+                        "username": "alice",
+                        "post_number": 1,
+                        "cooked": "<p>hello</p>",
+                        "created_at": "2026-01-01T00:00:00Z"
+                    }
+                ]
+            }
+        }"#;
+        let detail = parse_topic_detail_json(json, "https://linux.do").unwrap();
+        assert_eq!(detail.tags, vec!["Rust 编程语言", "legacy-tag"]);
+        assert_eq!(
+            detail.tag_items,
+            vec![
+                SiteTopTag {
+                    id: Some(91),
+                    slug: Some("rust-lang".into()),
+                    name: "Rust 编程语言".into(),
+                },
+                SiteTopTag::from_name("legacy-tag"),
+            ]
+        );
+        assert_eq!(detail.resolved_tag_items(), detail.tag_items);
     }
 }

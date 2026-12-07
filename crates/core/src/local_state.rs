@@ -386,13 +386,17 @@ impl LocalAppState {
     }
 }
 
-/// 从指定路径读取本地状态。
+/// 从指定路径读取本地状态（仅在确认文件不存在时返回默认空值，其余 I/O 错误严格向上传递）。
 pub fn load_local_state_from(path: &Path) -> Result<LocalAppState> {
-    if !path.exists() {
-        return Ok(LocalAppState::default());
-    }
-    let raw = fs::read_to_string(path)
-        .with_context(|| format!("读取本地状态文件失败: {}", path.display()))?;
+    let raw = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LocalAppState::default());
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("读取本地状态文件失败: {}", path.display()));
+        }
+    };
     serde_json::from_str(&raw).with_context(|| format!("解析本地状态文件失败: {}", path.display()))
 }
 
@@ -613,5 +617,27 @@ mod tests {
         assert_eq!(stored.len(), MAX_DAILY_SCORE_DAYS);
         assert_eq!(stored.first().unwrap().date, "2026-12-06");
         assert_eq!(stored.last().unwrap().date, "2027-01-04");
+    }
+
+    #[test]
+    fn r2_p1_08_load_local_state_from_returns_err_on_non_not_found_io_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "linuxdo_local_state_io_err_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let err = load_local_state_from(&dir)
+            .expect_err("对目录等非 NotFound I/O 错误绝不能折叠成默认空状态");
+        assert!(
+            err.to_string().contains("读取本地状态文件失败"),
+            "错误上下文应指出读盘失败: {err:#}"
+        );
+
+        let missing = dir.join("missing.json");
+        assert_eq!(load_local_state_from(&missing).unwrap(), LocalAppState::default());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

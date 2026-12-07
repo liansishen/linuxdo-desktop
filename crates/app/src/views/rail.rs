@@ -647,14 +647,16 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let expanded = self.rail_expanded;
+        let resolved = self.resolve_quick_tag(&tag);
         let active = self
             .selected_tag
-            .as_deref()
-            .is_some_and(|sel| sel.eq_ignore_ascii_case(&tag));
+            .as_ref()
+            .is_some_and(|sel| sel.matches_tag(&resolved));
+        let display = resolved.display_name().to_string();
         let tag_for_ctx = tag.clone();
-        let tag_for_click = tag.clone();
+        let tag_for_click = resolved;
         let tag_for_remove = tag.clone();
-        let tag_tooltip = format!("#{tag}");
+        let tag_tooltip = format!("#{display}");
 
         div()
             .relative()
@@ -699,7 +701,7 @@ impl WorkspaceView {
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.drawer_open = false;
                         view.rail_tag_context_menu = None;
-                        view.toggle_tag(tag_for_click.clone(), cx);
+                        view.toggle_tag_item(tag_for_click.clone(), cx);
                     }))
                     .child(if expanded {
                         h_flex()
@@ -708,7 +710,7 @@ impl WorkspaceView {
                             .min_w_0()
                             .w_full()
                             .child(render_tag_initial_badge(
-                                &tag,
+                                &display,
                                 px(20.),
                                 px(6.),
                                 px(11.5),
@@ -748,7 +750,7 @@ impl WorkspaceView {
                             .into_any_element()
                     } else {
                         render_tag_initial_badge(
-                            &tag,
+                            &display,
                             px(34.),
                             px(10.),
                             px(15.),

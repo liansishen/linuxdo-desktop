@@ -32,17 +32,19 @@ use wreq_util::{Emulation, Platform, Profile};
 
 use crate::{
     api_models::{
-        BookmarkEntry, ChatChannelItem, ChatMessagesPage, ChatSearchPage, CreatePostOutcome,
-        CurrentUser, FollowingFeedPage, GlobalSearchResult, GroupDirectoryPage, HashtagCandidate,
-        MentionGroupCandidate, MentionUserCandidate, MessageBusEvent, MyChatChannels,
-        NotificationListData, PostBoost, PostPoll, PostRevisionDetail, PreloadedHomeSnapshot,
-        PreloadedLoginState, PreloadedSiteConfig, ReactionToggleResult, SiteInfo, TagSearchResult,
-        TopPeriod, TopicDetailData, TopicFeedFilter, TopicListPage, TopicPost, TrustLevelProgress,
-        UploadResult, UserActionItem, UserBadgeItem, UserCardInfo, UserProfile, UserSummaryStats,
-        parse_browse_chat_channels_json, parse_chat_messages_json, parse_chat_search_json,
-        parse_connect_trust_level_html, parse_create_chat_thread_json, parse_create_post_response,
-        parse_current_session_json, parse_following_feed_json, parse_global_search_json,
-        parse_groups_json, parse_hashtags_search_json, parse_mention_search_json,
+        BookmarkEntry, ChatChannelItem, ChatMessagesPage, ChatSearchPage, ComposerTagSelection,
+        CreatePostOutcome, CurrentUser, FollowingFeedPage, GlobalSearchResult, GroupDirectoryPage,
+        HashtagCandidate, MentionGroupCandidate, MentionUserCandidate, MessageBusEvent,
+        MyChatChannels, NotificationListData, PostBoost, PostPoll, PostRevisionDetail,
+        PreloadedHomeSnapshot, PreloadedLoginState, PreloadedSiteConfig, ReactionToggleResult,
+        SiteInfo, SiteTopTag, TagSearchResult, TopPeriod, TopicDetailData, TopicFeedFilter,
+        TopicListPage,
+        TopicPost, TrustLevelProgress, UploadResult, UserActionItem, UserBadgeItem, UserCardInfo,
+        UserProfile, UserSummaryStats, parse_browse_chat_channels_json, parse_chat_messages_json,
+        parse_chat_search_json, parse_connect_trust_level_html, parse_create_chat_thread_json,
+        parse_create_post_response, parse_current_session_json, parse_following_feed_json,
+        parse_global_search_json, parse_groups_json, parse_hashtags_search_json,
+        parse_mention_search_json,
         parse_message_bus_events, parse_my_chat_channels_json, parse_notifications_json,
         parse_poll_only_response_json, parse_poll_vote_response_json, parse_post_boost_json,
         parse_post_replies_json, parse_post_revision_json, parse_post_stream_json,
@@ -3216,58 +3218,139 @@ impl DiscourseClient {
             .await
     }
 
-    /// 按频道、可选榜单周期、分类或标签分页获取话题列表。
-    pub async fn fetch_topics_with_period(
-        &self,
+    /// 构造话题列表请求 URL：支持按字符串兼容路径过滤，或直接委托 `build_topic_list_url_for_tag`。
+    pub fn build_topic_list_url(
+        base_url: &str,
         filter: TopicFeedFilter,
         top_period: Option<TopPeriod>,
         category: Option<(u32, &str, Option<&str>)>,
         tag: Option<&str>,
         page: u32,
-    ) -> Result<TopicListPage, DiscourseError> {
+    ) -> Result<Url, DiscourseError> {
+        let tag_item = tag
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(SiteTopTag::from_name);
+        Self::build_topic_list_url_for_tag(
+            base_url,
+            filter,
+            top_period,
+            category,
+            tag_item.as_ref(),
+            page,
+        )
+    }
+
+    /// 按结构化标签身份构造话题列表请求 URL：优先使用稳定数字 ID（与安全 slug），本地化无 ID 站点回退 slug 或名称兼容路径。
+    pub fn build_topic_list_url_for_tag(
+        base_url: &str,
+        filter: TopicFeedFilter,
+        top_period: Option<TopPeriod>,
+        category: Option<(u32, &str, Option<&str>)>,
+        tag: Option<&SiteTopTag>,
+        page: u32,
+    ) -> Result<Url, DiscourseError> {
         let seg = filter.as_path_segment();
-        let mut url = match category {
-            Some((cat_id, cat_slug, Some(parent_slug))) => {
-                let mut u = Url::parse(&format!(
-                    "{}/c/{parent_slug}/{cat_slug}/{cat_id}/l/{seg}.json",
-                    self.base_url()
-                ))
-                .map_err(|e| DiscourseError::Parse(e.to_string()))?;
-                if let Some(tag_name) = tag.filter(|t| !t.trim().is_empty()) {
-                    u.query_pairs_mut().append_pair("tags[]", tag_name);
-                }
-                u
-            }
-            Some((cat_id, cat_slug, None)) => {
-                let mut u = Url::parse(&format!(
-                    "{}/c/{cat_slug}/{cat_id}/l/{seg}.json",
-                    self.base_url()
-                ))
-                .map_err(|e| DiscourseError::Parse(e.to_string()))?;
-                if let Some(tag_name) = tag.filter(|t| !t.trim().is_empty()) {
-                    u.query_pairs_mut().append_pair("tags[]", tag_name);
-                }
-                u
-            }
-            None => {
-                if let Some(tag_name) = tag.filter(|t| !t.trim().is_empty()) {
-                    let mut encoded = Url::parse(&format!("{}/tag/", self.base_url()))
+        let clean_tag_item = tag.filter(|t| !t.display_name().is_empty() || t.id.is_some());
+        let mut url = if let Some(tag_obj) = clean_tag_item
+            && let Some(tag_id) = tag_obj.id
+        {
+            let safe_slug = tag_obj
+                .canonical_slug()
+                .filter(|s| !s.contains('.') && !s.contains('/'));
+            match category {
+                Some((cat_id, cat_slug, parent_slug)) => {
+                    let mut encoded = Url::parse(&format!("{base_url}/tags/c"))
                         .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+                    {
+                        let mut segs = encoded
+                            .path_segments_mut()
+                            .map_err(|_| DiscourseError::Parse("构造标签路径失败".to_string()))?;
+                        if let Some(pslug) = parent_slug {
+                            segs.push(pslug);
+                        }
+                        segs.push(cat_slug);
+                        segs.push(&cat_id.to_string());
+                        let slug_seg = safe_slug
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("{tag_id}-tag"));
+                        segs.push(&slug_seg);
+                        segs.push(&tag_id.to_string());
+                        segs.push("l");
+                        segs.push(&format!("{seg}.json"));
+                    }
                     encoded
-                        .path_segments_mut()
-                        .map_err(|_| DiscourseError::Parse("构造标签路径失败".to_string()))?
-                        .push(tag_name)
-                        .push("l")
-                        .push(&format!("{seg}.json"));
+                }
+                None => {
+                    let mut encoded = Url::parse(&format!("{base_url}/tag"))
+                        .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+                    {
+                        let mut segs = encoded
+                            .path_segments_mut()
+                            .map_err(|_| DiscourseError::Parse("构造标签路径失败".to_string()))?;
+                        if let Some(slug) = safe_slug {
+                            segs.push(slug);
+                        }
+                        segs.push(&tag_id.to_string());
+                        segs.push("l");
+                        segs.push(&format!("{seg}.json"));
+                    }
                     encoded
-                } else {
-                    Url::parse(&format!("{}/{seg}.json", self.base_url()))
-                        .map_err(|e| DiscourseError::Parse(e.to_string()))?
+                }
+            }
+        } else {
+            let clean_tag = clean_tag_item
+                .map(|t| t.canonical_slug().unwrap_or_else(|| t.display_name()))
+                .filter(|s| !s.is_empty());
+            match category {
+                Some((cat_id, cat_slug, Some(parent_slug))) => {
+                    let mut u = Url::parse(&format!(
+                        "{base_url}/c/{parent_slug}/{cat_slug}/{cat_id}/l/{seg}.json"
+                    ))
+                    .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+                    if let Some(tag_name) = clean_tag {
+                        u.query_pairs_mut().append_pair("tags[]", tag_name);
+                    }
+                    u
+                }
+                Some((cat_id, cat_slug, None)) => {
+                    let mut u =
+                        Url::parse(&format!("{base_url}/c/{cat_slug}/{cat_id}/l/{seg}.json"))
+                            .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+                    if let Some(tag_name) = clean_tag {
+                        u.query_pairs_mut().append_pair("tags[]", tag_name);
+                    }
+                    u
+                }
+                None => {
+                    if let Some(tag_name) = clean_tag {
+                        if tag_name.bytes().all(|b| b.is_ascii_digit()) || tag_name.contains('.') {
+                            let mut u = Url::parse(&format!("{base_url}/{seg}.json"))
+                                .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+                            u.query_pairs_mut().append_pair("tags[]", tag_name);
+                            u
+                        } else {
+                            let mut encoded = Url::parse(&format!("{base_url}/tag"))
+                                .map_err(|e| DiscourseError::Parse(e.to_string()))?;
+                            encoded
+                                .path_segments_mut()
+                                .map_err(|_| {
+                                    DiscourseError::Parse("构造标签路径失败".to_string())
+                                })?
+                                .push(tag_name)
+                                .push("l")
+                                .push(&format!("{seg}.json"));
+                            encoded
+                        }
+                    } else {
+                        Url::parse(&format!("{base_url}/{seg}.json"))
+                            .map_err(|e| DiscourseError::Parse(e.to_string()))?
+                    }
                 }
             }
         };
 
-        {
+        if page > 0 || (filter == TopicFeedFilter::Top && top_period.is_some()) {
             let mut pairs = url.query_pairs_mut();
             if page > 0 {
                 pairs.append_pair("page", &page.to_string());
@@ -3278,6 +3361,43 @@ impl DiscourseClient {
                 pairs.append_pair("period", period.as_api_param());
             }
         }
+        Ok(url)
+    }
+
+    /// 按频道、可选榜单周期、分类或标签分页获取话题列表。
+    pub async fn fetch_topics_with_period(
+        &self,
+        filter: TopicFeedFilter,
+        top_period: Option<TopPeriod>,
+        category: Option<(u32, &str, Option<&str>)>,
+        tag: Option<&str>,
+        page: u32,
+    ) -> Result<TopicListPage, DiscourseError> {
+        let tag_item = tag
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(SiteTopTag::from_name);
+        self.fetch_topics_with_period_for_tag(filter, top_period, category, tag_item.as_ref(), page)
+            .await
+    }
+
+    /// 按频道、可选榜单周期、分类或结构化标签身份分页获取话题列表。
+    pub async fn fetch_topics_with_period_for_tag(
+        &self,
+        filter: TopicFeedFilter,
+        top_period: Option<TopPeriod>,
+        category: Option<(u32, &str, Option<&str>)>,
+        tag: Option<&SiteTopTag>,
+        page: u32,
+    ) -> Result<TopicListPage, DiscourseError> {
+        let url = Self::build_topic_list_url_for_tag(
+            &self.base_url(),
+            filter,
+            top_period,
+            category,
+            tag,
+            page,
+        )?;
 
         let (_status, text) = self
             .send_text_allow_statuses(Method::GET, url.as_str(), None, None, &[])
@@ -3518,45 +3638,92 @@ impl DiscourseClient {
         parse_create_post_outcome_checked(status, &text, &client.base_url())
     }
 
-    /// 发布新话题（使用 75s 超时且不自动跟随重定向）。
+    /// 发布新话题（使用 75s 超时且不自动跟随重定向；已有标签携带数字 ID 时以 `{id, name}` JSON 提交，旧协议纯名称回退表单）。
     pub async fn create_topic(
         &self,
         title: &str,
         raw: &str,
         category_id: u32,
-        tags: &[String],
+        tags: &[ComposerTagSelection],
         draft_key: Option<&str>,
     ) -> Result<CreatePostOutcome, DiscourseError> {
         let scope = self.begin_pinned_write_session();
         let client = scope.client();
         client.ensure_csrf_for_write().await?;
-        let mut form = vec![
-            ("title".to_string(), title.to_string()),
-            ("raw".to_string(), raw.to_string()),
-            ("category".to_string(), category_id.to_string()),
-            ("archetype".to_string(), "regular".to_string()),
-        ];
-        for tag in tags {
-            let trimmed = tag.trim();
-            if !trimmed.is_empty() {
-                form.push(("tags[]".to_string(), trimmed.to_string()));
-            }
-        }
-        if let Some(dk) = draft_key.filter(|s| !s.trim().is_empty()) {
-            form.push(("draft_key".to_string(), dk.to_string()));
-        }
+        let has_tag_ids = tags.iter().any(|t| t.id.is_some());
         let url = format!("{}/posts.json", client.base_url());
-        let (status, text) = client
-            .send_text_with_priority_and_timeout(
-                Method::POST,
-                &url,
-                None,
-                Some(form),
-                &[],
-                Some(RequestPriority::High),
-                Some(WRITE_REQUEST_TIMEOUT),
-            )
-            .await?;
+        let (status, text) = if has_tag_ids {
+            let tag_values: Vec<serde_json::Value> = tags
+                .iter()
+                .filter_map(|t| {
+                    let clean = t.name.trim();
+                    if let Some(id) = t.id {
+                        Some(serde_json::json!({ "id": id, "name": clean }))
+                    } else if !clean.is_empty() {
+                        Some(serde_json::json!({ "name": clean }))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let mut body = serde_json::Map::new();
+            body.insert(
+                "title".to_string(),
+                serde_json::Value::String(title.to_string()),
+            );
+            body.insert("raw".to_string(), serde_json::Value::String(raw.to_string()));
+            body.insert("category".to_string(), serde_json::Value::from(category_id));
+            body.insert(
+                "archetype".to_string(),
+                serde_json::Value::String("regular".to_string()),
+            );
+            body.insert("tags".to_string(), serde_json::Value::Array(tag_values));
+            if let Some(dk) = draft_key.filter(|s| !s.trim().is_empty()) {
+                body.insert(
+                    "draft_key".to_string(),
+                    serde_json::Value::String(dk.to_string()),
+                );
+            }
+            client
+                .send_request_with_client(
+                    &client.http_no_redirect(),
+                    Method::POST,
+                    &url,
+                    None,
+                    Some(RequestPayload::Json(serde_json::Value::Object(body))),
+                    &[],
+                    Some(RequestPriority::High),
+                    Some(WRITE_REQUEST_TIMEOUT),
+                )
+                .await?
+        } else {
+            let mut form = vec![
+                ("title".to_string(), title.to_string()),
+                ("raw".to_string(), raw.to_string()),
+                ("category".to_string(), category_id.to_string()),
+                ("archetype".to_string(), "regular".to_string()),
+            ];
+            for tag in tags {
+                let trimmed = tag.name.trim();
+                if !trimmed.is_empty() {
+                    form.push(("tags[]".to_string(), trimmed.to_string()));
+                }
+            }
+            if let Some(dk) = draft_key.filter(|s| !s.trim().is_empty()) {
+                form.push(("draft_key".to_string(), dk.to_string()));
+            }
+            client
+                .send_text_with_priority_and_timeout(
+                    Method::POST,
+                    &url,
+                    None,
+                    Some(form),
+                    &[],
+                    Some(RequestPriority::High),
+                    Some(WRITE_REQUEST_TIMEOUT),
+                )
+                .await?
+        };
         parse_create_post_outcome_checked(status, &text, &client.base_url())
     }
 
@@ -5020,13 +5187,13 @@ impl DiscourseClient {
         parse_hashtags_search_json(&text).map_err(|e| DiscourseError::Parse(e.to_string()))
     }
 
-    /// 发帖/筛选标签检索（`GET /tags/filter/search.json`），支持按分类、已选标签与输入模式过滤。
+    /// 发帖/筛选标签检索（`GET /tags/filter/search.json`），支持按分类、已选标签 ID/名称与输入模式过滤。
     pub async fn search_tags(
         &self,
         query: &str,
         category_id: Option<u32>,
-        selected_tags: &[String],
-        limit: u32,
+        selected_tags: &[ComposerTagSelection],
+        limit: Option<u32>,
         filter_for_input: bool,
     ) -> Result<TagSearchResult, DiscourseError> {
         let mut url = Url::parse(&format!("{}/tags/filter/search.json", self.base_url()))
@@ -5034,17 +5201,26 @@ impl DiscourseClient {
         {
             let mut pairs = url.query_pairs_mut();
             pairs.append_pair("q", query.trim());
-            pairs.append_pair("limit", &limit.clamp(1, 30).to_string());
+            if let Some(lim) = limit {
+                pairs.append_pair("limit", &lim.clamp(1, 30).to_string());
+            }
             if filter_for_input {
                 pairs.append_pair("filterForInput", "true");
             }
             if let Some(cid) = category_id.filter(|&id| id > 0) {
                 pairs.append_pair("categoryId", &cid.to_string());
             }
-            for tag in selected_tags {
-                let clean = tag.trim();
-                if !clean.is_empty() {
-                    pairs.append_pair("selected_tags[]", clean);
+            let selected_ids: Vec<u64> = selected_tags.iter().filter_map(|t| t.id).collect();
+            if !selected_ids.is_empty() {
+                for id in selected_ids {
+                    pairs.append_pair("selected_tag_ids[]", &id.to_string());
+                }
+            } else {
+                for tag in selected_tags {
+                    let clean = tag.name.trim();
+                    if !clean.is_empty() {
+                        pairs.append_pair("selected_tags[]", clean);
+                    }
                 }
             }
         }
@@ -12785,5 +12961,429 @@ mod tests {
 
             server.abort();
         });
+    }
+
+    #[test]
+    fn r1_p1_02_search_tags_omits_limit_when_none_and_respects_site_cap() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let seen_reqs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let seen_reqs_c = Arc::clone(&seen_reqs);
+            let (port, _hits, server) = spawn_mock_http_server("127.0.0.1", move |_idx, req_line| {
+                let log = Arc::clone(&seen_reqs_c);
+                Box::pin(async move {
+                    log.lock().unwrap().push(req_line);
+                    (
+                        200,
+                        vec![("Content-Type", "application/json".to_string())],
+                        r#"{"results":[{"id":"rust","name":"rust","text":"rust","count":1}]}"#.to_string(),
+                    )
+                })
+            })
+            .await;
+
+            let client = DiscourseClient::new(&format!("http://127.0.0.1:{port}")).unwrap();
+            client
+                .search_tags("ru", Some(4), &[], None, true)
+                .await
+                .unwrap();
+            client
+                .search_tags("ru", Some(4), &[], Some(5), true)
+                .await
+                .unwrap();
+
+            let reqs = seen_reqs.lock().unwrap().clone();
+            assert_eq!(reqs.len(), 2);
+            assert!(
+                !reqs[0].contains("limit="),
+                "站点限制未知时应省略 limit 参数: {}",
+                reqs[0]
+            );
+            assert!(
+                reqs[1].contains("limit=5"),
+                "已知站点限制时应按上限发送 limit=5: {}",
+                reqs[1]
+            );
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn r1_p1_08_numeric_tag_uses_name_query_and_normal_tag_has_no_empty_segment() {
+        let normal = DiscourseClient::build_topic_list_url(
+            "https://linux.do",
+            TopicFeedFilter::Latest,
+            None,
+            None,
+            Some("rust"),
+            0,
+        )
+        .unwrap();
+        assert_eq!(normal.as_str(), "https://linux.do/tag/rust/l/latest.json");
+
+        let numeric_top = DiscourseClient::build_topic_list_url(
+            "https://linux.do",
+            TopicFeedFilter::Top,
+            Some(TopPeriod::Weekly),
+            None,
+            Some("123"),
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            numeric_top.as_str(),
+            "https://linux.do/top.json?tags%5B%5D=123&page=2&period=weekly"
+        );
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (port, _hits, server) = spawn_mock_http_server("127.0.0.1", |_idx, req_line| {
+                Box::pin(async move {
+                    if req_line.starts_with("GET /tag/123/") {
+                        return (
+                            200,
+                            vec![("Content-Type", "application/json".to_string())],
+                            r#"{"topic_list":{"topics":[{"id":999,"title":"wrong-id-123-tag","slug":"wrong","category_id":1,"posts_count":1,"reply_count":0,"views":1,"like_count":0,"created_at":"2026-01-01T00:00:00Z","last_posted_at":"2026-01-01T00:00:00Z","posters":[]}]},"users":[]}"#.to_string(),
+                        );
+                    }
+                    if req_line.starts_with("GET /latest.json?tags%5B%5D=123") {
+                        return (
+                            200,
+                            vec![("Content-Type", "application/json".to_string())],
+                            r#"{"topic_list":{"topics":[{"id":777,"title":"right-name-123-tag","slug":"right","category_id":1,"posts_count":1,"reply_count":0,"views":1,"like_count":0,"created_at":"2026-01-01T00:00:00Z","last_posted_at":"2026-01-01T00:00:00Z","posters":[]}]},"users":[]}"#.to_string(),
+                        );
+                    }
+                    (404, vec![], "not found".to_string())
+                })
+            })
+            .await;
+
+            let client = DiscourseClient::new(&format!("http://127.0.0.1:{port}")).unwrap();
+            let page = client
+                .fetch_topics_with_period(TopicFeedFilter::Latest, None, None, Some("123"), 0)
+                .await
+                .unwrap();
+            assert_eq!(page.topics.len(), 1);
+            assert_eq!(page.topics[0].id, 777);
+            assert_eq!(page.topics[0].title, "right-name-123-tag");
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn r2_p1_07_dotted_tag_uses_name_query_to_avoid_rails_dot_constraint() {
+        let dotted = DiscourseClient::build_topic_list_url(
+            "https://linux.do",
+            TopicFeedFilter::Latest,
+            None,
+            None,
+            Some("node.js"),
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            dotted.as_str(),
+            "https://linux.do/latest.json?tags%5B%5D=node.js"
+        );
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (port, _hits, server) = spawn_mock_http_server("127.0.0.1", |_idx, req_line| {
+                Box::pin(async move {
+                    if req_line.starts_with("GET /latest.json?tags%5B%5D=node.js") {
+                        return (
+                            200,
+                            vec![("Content-Type", "application/json".to_string())],
+                            r#"{"topic_list":{"topics":[{"id":888,"title":"node-js-topic","slug":"node-js-topic","category_id":1,"posts_count":1,"reply_count":0,"views":1,"like_count":0,"created_at":"2026-01-01T00:00:00Z","last_posted_at":"2026-01-01T00:00:00Z","posters":[]}]},"users":[]}"#.to_string(),
+                        );
+                    }
+                    (404, vec![], "not found".to_string())
+                })
+            })
+            .await;
+
+            let client = DiscourseClient::new(&format!("http://127.0.0.1:{port}")).unwrap();
+            let page = client
+                .fetch_topics_with_period(TopicFeedFilter::Latest, None, None, Some("node.js"), 0)
+                .await
+                .unwrap();
+            assert_eq!(page.topics.len(), 1);
+            assert_eq!(page.topics[0].id, 888);
+            assert_eq!(page.topics[0].title, "node-js-topic");
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn r2_p1_06_search_and_create_topic_preserve_tag_ids_for_localized_tags() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let seen_reqs = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+            let seen_reqs_c = Arc::clone(&seen_reqs);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let log = Arc::clone(&seen_reqs_c);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let mut expected_total: Option<usize> = None;
+                        loop {
+                            let n = stream.read(&mut chunk).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                            if expected_total.is_none()
+                                && let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]);
+                                let cl = hdr_str
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        k.trim()
+                                            .eq_ignore_ascii_case("Content-Length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                expected_total = Some(hdr_end + 4 + cl);
+                            }
+                            if let Some(tot) = expected_total
+                                && buf.len() >= tot
+                            {
+                                break;
+                            }
+                        }
+                        let full = String::from_utf8_lossy(&buf).to_string();
+                        let (head, body) = full
+                            .split_once("\r\n\r\n")
+                            .map(|(h, b)| (h.to_string(), b.to_string()))
+                            .unwrap_or((full, String::new()));
+                        let req_line = head.lines().next().unwrap_or("").to_string();
+                        log.lock().unwrap().push((req_line.clone(), body));
+                        let resp_body = if req_line.starts_with("GET /tags/filter/search.json") {
+                            r#"{"results":[{"id":42,"name":"Rust 编程","text":"Rust 编程","count":10}]}"#
+                        } else {
+                            r#"{"id":101,"topic_id":555,"topic_slug":"localized-tags","post_number":1}"#
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let base = format!("http://127.0.0.1:{port}");
+            let client = DiscourseClient::new(&base).unwrap();
+            client.apply_session_with_test_csrf(&PersistedSession {
+                site_origin: base.clone(),
+                username: Some("neo".to_string()),
+                user_agent: DEFAULT_USER_AGENT.to_string(),
+                csrf_token: Some("csrf-ok".to_string()),
+                ..Default::default()
+            });
+
+            let localized = ComposerTagSelection {
+                id: Some(42),
+                name: "Rust 编程".to_string(),
+            };
+            let new_tag = ComposerTagSelection::from_name("brand-new-tag");
+            let legacy = ComposerTagSelection::from_name("legacy-tag");
+
+            client
+                .search_tags("go", Some(4), std::slice::from_ref(&localized), None, true)
+                .await
+                .unwrap();
+            client
+                .search_tags("go", Some(4), std::slice::from_ref(&legacy), None, true)
+                .await
+                .unwrap();
+            client
+                .create_topic(
+                    "Localized Tag Topic",
+                    "Body content with localized tag",
+                    4,
+                    &[localized, new_tag],
+                    None,
+                )
+                .await
+                .unwrap();
+            client
+                .create_topic("Legacy Tag Topic", "Legacy body", 4, &[legacy], None)
+                .await
+                .unwrap();
+
+            let reqs = seen_reqs.lock().unwrap().clone();
+            assert_eq!(reqs.len(), 4);
+            assert!(
+                reqs[0].0.contains("selected_tag_ids%5B%5D=42"),
+                "带 ID 标签检索应传 selected_tag_ids[]: {}",
+                reqs[0].0
+            );
+            assert!(
+                reqs[1].0.contains("selected_tags%5B%5D=legacy-tag"),
+                "旧协议无 ID 标签检索应回退 selected_tags[]: {}",
+                reqs[1].0
+            );
+            let json_body: serde_json::Value = serde_json::from_str(&reqs[2].1).unwrap();
+            assert_eq!(
+                json_body["tags"],
+                serde_json::json!([
+                    {"id": 42, "name": "Rust 编程"},
+                    {"name": "brand-new-tag"}
+                ])
+            );
+            assert!(
+                reqs[3].1.contains("tags%5B%5D=legacy-tag"),
+                "全无 ID 标签发帖应兼容发送 tags[] 表单: {}",
+                reqs[3].1
+            );
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn r3_p1_04_topic_list_url_uses_canonical_tag_id_and_slug_over_localized_name() {
+        let localized = SiteTopTag {
+            id: Some(42),
+            slug: Some("rust".into()),
+            name: "Rust 编程".into(),
+        };
+        let u_global = DiscourseClient::build_topic_list_url_for_tag(
+            "https://linux.do",
+            TopicFeedFilter::Latest,
+            None,
+            None,
+            Some(&localized),
+            0,
+        )
+        .unwrap();
+        assert_eq!(u_global.as_str(), "https://linux.do/tag/rust/42/l/latest.json");
+
+        let u_cat = DiscourseClient::build_topic_list_url_for_tag(
+            "https://linux.do",
+            TopicFeedFilter::Latest,
+            None,
+            Some((4, "dev", None)),
+            Some(&localized),
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            u_cat.as_str(),
+            "https://linux.do/tags/c/dev/4/rust/42/l/latest.json"
+        );
+
+        let dotted_with_id = SiteTopTag {
+            id: Some(7),
+            slug: Some("node.js".into()),
+            name: "NodeJS".into(),
+        };
+        let u_dotted = DiscourseClient::build_topic_list_url_for_tag(
+            "https://linux.do",
+            TopicFeedFilter::Latest,
+            None,
+            None,
+            Some(&dotted_with_id),
+            0,
+        )
+        .unwrap();
+        assert_eq!(u_dotted.as_str(), "https://linux.do/tag/7/l/latest.json");
+
+        let legacy_slug_only = SiteTopTag {
+            id: None,
+            slug: Some("rust".into()),
+            name: "Rust 编程".into(),
+        };
+        let u_slug = DiscourseClient::build_topic_list_url_for_tag(
+            "https://linux.do",
+            TopicFeedFilter::Latest,
+            None,
+            None,
+            Some(&legacy_slug_only),
+            0,
+        )
+        .unwrap();
+        assert_eq!(u_slug.as_str(), "https://linux.do/tag/rust/l/latest.json");
+    }
+
+    #[test]
+    fn r4_p1_03_category_tag_id_route_always_keeps_slug_placeholder_and_pagination() {
+        let missing_slug = SiteTopTag {
+            id: Some(42),
+            slug: None,
+            name: "Rust 编程".into(),
+        };
+        let u_cat_missing = DiscourseClient::build_topic_list_url_for_tag(
+            "https://linux.do",
+            TopicFeedFilter::Latest,
+            None,
+            Some((4, "dev", None)),
+            Some(&missing_slug),
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            u_cat_missing.as_str(),
+            "https://linux.do/tags/c/dev/4/42-tag/42/l/latest.json"
+        );
+
+        let dotted_slug = SiteTopTag {
+            id: Some(7),
+            slug: Some("node.js".into()),
+            name: "NodeJS".into(),
+        };
+        let u_cat_dotted = DiscourseClient::build_topic_list_url_for_tag(
+            "https://linux.do",
+            TopicFeedFilter::Latest,
+            None,
+            Some((4, "dev", None)),
+            Some(&dotted_slug),
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            u_cat_dotted.as_str(),
+            "https://linux.do/tags/c/dev/4/7-tag/7/l/latest.json"
+        );
+
+        let u_child_paged = DiscourseClient::build_topic_list_url_for_tag(
+            "https://linux.do",
+            TopicFeedFilter::Latest,
+            None,
+            Some((12, "rust", Some("dev"))),
+            Some(&missing_slug),
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            u_child_paged.as_str(),
+            "https://linux.do/tags/c/dev/rust/12/42-tag/42/l/latest.json?page=2"
+        );
+
+        let u_top_paged = DiscourseClient::build_topic_list_url_for_tag(
+            "https://linux.do",
+            TopicFeedFilter::Top,
+            Some(TopPeriod::Monthly),
+            Some((4, "dev", None)),
+            Some(&dotted_slug),
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            u_top_paged.as_str(),
+            "https://linux.do/tags/c/dev/4/7-tag/7/l/top.json?page=1&period=monthly"
+        );
     }
 }

@@ -251,7 +251,8 @@ fn main() {
         let _ = linuxdo_core::logging::apply_log_level(initial_settings.log_level);
     }
     let initial_site = initial_settings.active_site;
-    let initial_local_state = load_local_state_for_site(initial_site).unwrap_or_default();
+    let initial_local_state_res =
+        load_local_state_for_site(initial_site).map_err(|err| format!("{err:#}"));
 
     let tokio_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -357,11 +358,12 @@ fn main() {
                 cx,
             );
 
+            let initial_layout = initial_local_state_res
+                .as_ref()
+                .map(|s| s.layout.clone())
+                .unwrap_or_default();
             let mut options: WindowOptions = TitleBar::window_options();
-            options.window_bounds = Some(resolve_initial_window_bounds(
-                &initial_local_state.layout,
-                cx,
-            ));
+            options.window_bounds = Some(resolve_initial_window_bounds(&initial_layout, cx));
             options.window_min_size = Some(size(px(960.), px(640.)));
 
             let initial_rx = rx_slot.borrow_mut().take();
@@ -373,7 +375,7 @@ fn main() {
             let inbox_for_view = Arc::clone(&deeplink_inbox);
             let cache_for_view = media_cache.clone();
             let settings_for_view = initial_settings.clone();
-            let state_for_view = initial_local_state.clone();
+            let state_for_view = initial_local_state_res.clone();
             let shutdown_handoff_for_view = Arc::clone(&handoff_for_view);
             match gpui_kit::open_window(options, cx, move |window, cx| {
                 cx.new(|cx| {

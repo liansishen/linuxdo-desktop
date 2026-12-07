@@ -1960,6 +1960,14 @@ impl WorkspaceView {
         suggested_name: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        if !self.is_local_state_ready_for_active_site() {
+            let msg = self
+                .local_state_load_error
+                .clone()
+                .unwrap_or_else(|| "正在加载当前站点本地状态，请稍候后再开始下载".to_string());
+            self.show_error(msg, false, cx);
+            return;
+        }
         let Some(clean_url) = sanitize_media_url(&url) else {
             self.show_error("仅支持下载 http:// 或 https:// 协议文件", false, cx);
             return;
@@ -2002,12 +2010,21 @@ impl WorkspaceView {
         self.show_notice(format!("开始下载：{}", record.filename), cx);
         cx.notify();
 
+        let expected_site = self.active_site;
+        let expected_switch_gen = self.site_switch_gen;
         let (prog_tx, mut prog_rx) = mpsc::unbounded::<(u64, Option<u64>)>();
         let prog_id = id.clone();
         cx.spawn(async move |this, cx| {
             while let Some((downloaded, total)) = prog_rx.next().await {
                 let mut should_stop = false;
                 let _ = this.update(cx, |view, cx| {
+                    if view.active_site != expected_site
+                        || view.site_switch_gen != expected_switch_gen
+                        || !view.is_local_state_ready_for_active_site()
+                    {
+                        should_stop = true;
+                        return;
+                    }
                     if let Some(rec) = view
                         .local_state
                         .downloads
@@ -2033,6 +2050,7 @@ impl WorkspaceView {
         })
         .detach();
 
+        let cancel_for_cb = cancel.clone();
         let client = self.client.clone();
         let tokio_rt = self.tokio_rt.clone();
         let dl_cancel = cancel.clone();
@@ -2078,11 +2096,18 @@ impl WorkspaceView {
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
-                let was_cancelled = view
+                if view.active_site != expected_site
+                    || view.site_switch_gen != expected_switch_gen
+                    || !view.is_local_state_ready_for_active_site()
+                {
+                    return;
+                }
+                let removed_cancelled = view
                     .downloads_overlay
                     .active_cancels
                     .remove(&dl_id)
                     .is_some_and(|sig| sig.is_cancelled());
+                let was_cancelled = cancel_for_cb.is_cancelled() || removed_cancelled;
                 if let Some(mut rec) = view
                     .local_state
                     .downloads
@@ -2153,6 +2178,14 @@ impl WorkspaceView {
     }
 
     pub(crate) fn clear_finished_downloads_now(&mut self, cx: &mut Context<Self>) {
+        if !self.is_local_state_ready_for_active_site() {
+            let msg = self
+                .local_state_load_error
+                .clone()
+                .unwrap_or_else(|| "正在加载当前站点本地状态，请稍候...".to_string());
+            self.show_notice(msg, cx);
+            return;
+        }
         self.local_state.clear_finished_downloads();
         self.persist_local_state_async();
         self.show_notice("已清理已完成的下载记录", cx);

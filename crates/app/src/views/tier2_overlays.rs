@@ -904,6 +904,7 @@ impl WorkspaceView {
         &mut self,
         bookmarkable_type: &'static str,
         bookmarkable_id: u64,
+        topic_id: Option<u64>,
         existing_bookmark_id: Option<u64>,
         initial_name: Option<String>,
         initial_reminder_at: Option<String>,
@@ -917,9 +918,15 @@ impl WorkspaceView {
         let note_text = initial_name.unwrap_or_default();
         self.bookmark_note_input
             .update(cx, |s, cx| s.set_value(note_text, window, cx));
+        if let Some(comp) = self.composer.as_mut() {
+            comp.category_picker_open = false;
+            comp.tag_picker_open = false;
+            comp.emoji_picker_open = false;
+        }
         self.bookmark_dialog = Some(BookmarkDialogState {
             bookmarkable_type,
             bookmarkable_id,
+            topic_id,
             existing_bookmark_id,
             target_label,
             reminder_preset: BookmarkReminderPreset::KeepOrNone,
@@ -942,6 +949,9 @@ impl WorkspaceView {
         } else {
             "Post"
         };
+        let topic_id = entry
+            .topic_id
+            .or_else(|| (bm_type == "Topic").then_some(entry.bookmarkable_id));
         let label = match entry.post_number {
             Some(pno) => format!("{} (#{} 楼)", entry.title, pno),
             None => entry.title.clone(),
@@ -949,6 +959,7 @@ impl WorkspaceView {
         self.open_bookmark_dialog(
             bm_type,
             entry.bookmarkable_id,
+            topic_id,
             Some(entry.id),
             entry.name.clone(),
             entry.reminder_at.clone(),
@@ -983,7 +994,6 @@ impl WorkspaceView {
         if !self.require_login("保存书签备注", cx) {
             return;
         }
-        let detail_topic_id = self.detail.as_ref().map(|d| d.data.id);
         let Some(dialog) = self.bookmark_dialog.as_mut() else {
             return;
         };
@@ -992,6 +1002,7 @@ impl WorkspaceView {
         }
         let bm_type = dialog.bookmarkable_type;
         let bm_target_id = dialog.bookmarkable_id;
+        let dialog_topic_id = dialog.topic_id;
         let existing_id = dialog.existing_bookmark_id;
         let (reminder_at, clear_reminder) = match dialog.reminder_preset {
             BookmarkReminderPreset::KeepOrNone => (dialog.current_reminder_at.clone(), false),
@@ -1004,6 +1015,7 @@ impl WorkspaceView {
         let note_opt = (!note_raw.is_empty()).then_some(note_raw);
 
         dialog.submitting = true;
+        self.in_flight_bookmark_writes = self.in_flight_bookmark_writes.saturating_add(1);
         cx.notify();
 
         let (scope, client) = self.snapshot_ui_write_scope();
@@ -1037,47 +1049,77 @@ impl WorkspaceView {
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
+                view.in_flight_bookmark_writes = view.in_flight_bookmark_writes.saturating_sub(1);
                 if !view.ui_write_identity_matches(scope) {
                     return;
                 }
                 match res {
                     Ok(saved_id) => {
+                        view.bump_bookmarks_data_version();
+                        let bm_ver = view.bookmarks_data_version;
                         if view.bookmark_dialog.as_ref().is_some_and(|d| {
                             d.bookmarkable_type == bm_type && d.bookmarkable_id == bm_target_id
                         }) {
                             view.bookmark_dialog = None;
                         }
                         if bm_type == "Topic" {
-                            view.update_detail_or_cache_for_scope(scope, bm_target_id, |active| {
+                            let tid = dialog_topic_id.unwrap_or(bm_target_id);
+                            view.record_confirmed_topic_bookmark_override(
+                                scope.identity,
+                                tid,
+                                bm_ver,
+                                true,
+                                Some(saved_id),
+                            );
+                            view.apply_bookmark_mutation_by_identity(scope, Some(tid), |active| {
                                 active.data.bookmarked = true;
                                 active.data.bookmark_id = Some(saved_id);
                             });
-                        } else if bm_type == "Post"
-                            && let Some(tid) = detail_topic_id
-                        {
-                            view.update_detail_or_cache_for_scope(scope, tid, |active| {
-                                active.update_post_in_place(bm_target_id, |p| {
-                                    p.bookmarked = true;
-                                    p.bookmark_id = Some(saved_id);
-                                });
-                            });
+                        } else if bm_type == "Post" {
+                            if let Some(tid) = dialog_topic_id {
+                                view.record_confirmed_post_bookmark_override(
+                                    scope.identity,
+                                    tid,
+                                    bm_target_id,
+                                    bm_ver,
+                                    true,
+                                    Some(saved_id),
+                                );
+                            }
+                            view.apply_bookmark_mutation_by_identity(
+                                scope,
+                                dialog_topic_id,
+                                |active| {
+                                    active.bump_post_bookmark_version(bm_target_id);
+                                    active.update_post_in_place(bm_target_id, |p| {
+                                        p.bookmarked = true;
+                                        p.bookmark_id = Some(saved_id);
+                                    });
+                                },
+                            );
                         }
-                        if let Some(entry) = view
-                            .profile_panel
-                            .bookmarks
-                            .iter_mut()
-                            .find(|b| b.id == saved_id)
-                        {
-                            entry.name = note_opt.clone();
-                            entry.reminder_at = if clear_reminder {
-                                None
+                        let is_self_profile = view.is_profile_target_self();
+                        let profile_hit = if is_self_profile {
+                            if let Some(entry) = view
+                                .profile_panel
+                                .bookmarks
+                                .iter_mut()
+                                .find(|b| b.id == saved_id)
+                            {
+                                entry.name = note_opt.clone();
+                                entry.reminder_at = if clear_reminder {
+                                    None
+                                } else {
+                                    reminder_at.clone()
+                                };
+                                true
                             } else {
-                                reminder_at.clone()
-                            };
-                        } else if view.profile_panel.active_tab == ProfileTab::Bookmarks {
-                            view.load_profile_tab_data(cx);
-                        }
-                        if let Some(entry) = view
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        let panel_hit = if let Some(entry) = view
                             .bookmarks_panel
                             .items
                             .iter_mut()
@@ -1085,11 +1127,12 @@ impl WorkspaceView {
                         {
                             entry.name = note_opt;
                             entry.reminder_at = if clear_reminder { None } else { reminder_at };
+                            true
                         } else {
-                            view.bookmarks_panel.dirty = true;
-                            if view.bookmarks_panel.open {
-                                view.load_bookmarks_panel(cx);
-                            }
+                            false
+                        };
+                        if !panel_hit || (is_self_profile && !profile_hit) {
+                            view.invalidate_and_refresh_bookmarks_lists_after_write(cx);
                         }
                         view.show_notice("书签备注与提醒已保存", cx);
                         cx.notify();
@@ -1114,7 +1157,6 @@ impl WorkspaceView {
         if !self.require_login("移除书签", cx) {
             return;
         }
-        let detail_topic_id = self.detail.as_ref().map(|d| d.data.id);
         let Some(dialog) = self.bookmark_dialog.as_mut() else {
             return;
         };
@@ -1126,7 +1168,9 @@ impl WorkspaceView {
         };
         let bm_type = dialog.bookmarkable_type;
         let bm_target_id = dialog.bookmarkable_id;
+        let dialog_topic_id = dialog.topic_id;
         dialog.submitting = true;
+        self.in_flight_bookmark_writes = self.in_flight_bookmark_writes.saturating_add(1);
         cx.notify();
 
         let (scope, client) = self.snapshot_ui_write_scope();
@@ -1137,30 +1181,55 @@ impl WorkspaceView {
                 .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
+                view.in_flight_bookmark_writes = view.in_flight_bookmark_writes.saturating_sub(1);
                 if !view.ui_write_identity_matches(scope) {
                     return;
                 }
                 match res {
                     Ok(()) => {
+                        view.bump_bookmarks_data_version();
+                        let bm_ver = view.bookmarks_data_version;
+                        view.record_confirmed_deleted_bookmark_id(scope.identity, bm_id, bm_ver);
                         if view.bookmark_dialog.as_ref().is_some_and(|d| {
                             d.bookmarkable_type == bm_type && d.bookmarkable_id == bm_target_id
                         }) {
                             view.bookmark_dialog = None;
                         }
                         if bm_type == "Topic" {
-                            view.update_detail_or_cache_for_scope(scope, bm_target_id, |active| {
+                            let tid = dialog_topic_id.unwrap_or(bm_target_id);
+                            view.record_confirmed_topic_bookmark_override(
+                                scope.identity,
+                                tid,
+                                bm_ver,
+                                false,
+                                None,
+                            );
+                            view.apply_bookmark_mutation_by_identity(scope, Some(tid), |active| {
                                 active.data.bookmarked = false;
                                 active.data.bookmark_id = None;
                             });
-                        } else if bm_type == "Post"
-                            && let Some(tid) = detail_topic_id
-                        {
-                            view.update_detail_or_cache_for_scope(scope, tid, |active| {
-                                active.update_post_in_place(bm_target_id, |p| {
-                                    p.bookmarked = false;
-                                    p.bookmark_id = None;
-                                });
-                            });
+                        } else if bm_type == "Post" {
+                            if let Some(tid) = dialog_topic_id {
+                                view.record_confirmed_post_bookmark_override(
+                                    scope.identity,
+                                    tid,
+                                    bm_target_id,
+                                    bm_ver,
+                                    false,
+                                    None,
+                                );
+                            }
+                            view.apply_bookmark_mutation_by_identity(
+                                scope,
+                                dialog_topic_id,
+                                |active| {
+                                    active.bump_post_bookmark_version(bm_target_id);
+                                    active.update_post_in_place(bm_target_id, |p| {
+                                        p.bookmarked = false;
+                                        p.bookmark_id = None;
+                                    });
+                                },
+                            );
                         }
                         view.profile_panel.bookmarks.retain(|b| b.id != bm_id);
                         view.bookmarks_panel.items.retain(|b| b.id != bm_id);

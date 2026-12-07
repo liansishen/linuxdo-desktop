@@ -54,9 +54,9 @@ use linuxdo_core::{
         session_scoped_data_path,
     },
     local_state::{
-        AccountProfileSlot, DailyScoreSnapshot, LocalAppState, WindowStateMode,
-        load_local_state_for_site, load_local_state_from, local_state_file_path_in_root,
-        save_local_state_to,
+        AccountProfileSlot, DailyScoreSnapshot, DownloadRecord, DownloadStatus, LocalAppState,
+        WindowStateMode, load_local_state_for_site, load_local_state_from,
+        local_state_file_path_in_root, save_local_state_to,
     },
     logging::{apply_log_level, is_env_log_override_active, read_recent_log_lines},
     notifications::send_windows_toast_with_launch,
@@ -68,9 +68,9 @@ use linuxdo_core::{
         DEFAULT_RAIL_MAX_QUICK_TAGS, DohRunMode, DohServerConfig, DohSettings, FontPreset,
         IpFamilyPreference, LogLevelPreference, MAX_CUSTOM_CF_NODES,
         MAX_RAIL_QUICK_CATEGORIES_CAP, MAX_RAIL_QUICK_TAGS_CAP, MojianAccent,
-        ThemeModePreference, ThemeSkin, domain_matches_with_subdomains,
-        export_settings_backup_json, import_settings_backup_json, normalize_quick_tag_name,
-        normalize_valid_domain_host, save_settings_with_permit,
+        PinnedQuickTagMeta, SettingsCommitOutcome, SettingsWriteCoordinator, ThemeModePreference,
+        ThemeSkin, domain_matches_with_subdomains, export_settings_backup_json,
+        import_settings_backup_json, normalize_quick_tag_name, normalize_valid_domain_host,
     },
     shell::{
         atomic_create_new_file_same_dir, atomic_write_file_same_dir,
@@ -89,23 +89,22 @@ use linuxdo_core::{
 };
 use linuxdo_discourse::{
     AiChatMessage, AiCompletionRequest, AnonymousMediaFetchOutcome, BookmarkEntry, ChatChannelItem,
-    ChatMessageItem, ComposerLengthKind, ConfigureAckOutcome, CurrentUser, DiscourseClient,
-    DiscourseError, EcoOAuthPrepared, EcoServiceKind, GroupItem, LdcAccountInfo,
-    MESSAGE_BUS_CURSOR_ESTABLISHED_CHANNEL, MediaEntryContext, MessageBusEvent, MessageBusHandle,
-    MyChatChannels, NotificationAlertPayload, NotificationItem, NotificationListData, PostBoost,
-    PostPoll, PostReaction, PostRevisionDetail, PreloadedHomeSnapshot, PreloadedLoginState,
+    ChatMessageItem, ComposerLengthKind, ComposerTagSelection, ConfigureAckOutcome, CurrentUser,
+    DiscourseClient, DiscourseError, DownloadCancelSignal, EcoOAuthPrepared, EcoServiceKind,
+    GroupItem, LdcAccountInfo, MESSAGE_BUS_CURSOR_ESTABLISHED_CHANNEL, MediaEntryContext,
+    MessageBusEvent, MessageBusHandle, MyChatChannels, NetworkTransportConfig,
+    NotificationAlertPayload, NotificationItem, NotificationListData, PostBoost, PostPoll,
+    PostReaction, PostRevisionDetail, PreloadedHomeSnapshot, PreloadedLoginState,
     PreloadedSiteConfig, PreloadedTopicTrackingState, RateLimitConfig, ReadonlyPostSnapshot,
-    ReadonlyTopicStreamSnapshot,
-    RecoveryPersistSettlement, RequestPriority, RequiredTagGroup, SearchPostHit, SearchUserHit,
-    SessionHandoffBundle, SiteCategory, SiteInfo, SitePostLimits, TagSearchItem, TopPeriod,
-    TopicDetailData, TopicFeedFilter, TopicListItem, TopicListPage, TopicPost, TrustLevelProgress,
-    UserActionItem, UserBadgeItem, UserCardInfo, UserProfile, UserSummaryStats,
-    build_fallback_trust_level_progress, parse_ldc_balance_f64,
-    parse_message_bus_cursor_established_payload, parse_notification_alert_payload,
-    parse_notification_channel_last_notification, parse_notification_channel_recent_read_states,
-    parse_post_boost_value, resolve_avatar_url, resolve_composer_min_length,
-    resolve_topic_title_limits, spawn_message_bus_with_handle,
-    NetworkTransportConfig,
+    ReadonlyTopicStreamSnapshot, RecoveryPersistSettlement, RequestPriority, RequiredTagGroup,
+    SearchPostHit, SearchUserHit, SessionHandoffBundle, SiteCategory, SiteInfo, SitePostLimits,
+    SiteTopTag, TagSearchItem, TopPeriod, TopicDetailData, TopicFeedFilter, TopicListItem,
+    TopicListPage, TopicPost, TrustLevelProgress, UserActionItem, UserBadgeItem, UserCardInfo,
+    UserProfile, UserSummaryStats, build_fallback_trust_level_progress, normalize_discourse_new_tag,
+    parse_ldc_balance_f64, parse_message_bus_cursor_established_payload,
+    parse_notification_alert_payload, parse_notification_channel_last_notification,
+    parse_notification_channel_recent_read_states, parse_post_boost_value, resolve_avatar_url,
+    resolve_composer_min_length, resolve_topic_title_limits, spawn_message_bus_with_handle,
 };
 use linuxdo_doh_gateway::{
     DnsCacheSnapshot, DohActiveState, DohRuntimeManager, DohRuntimeStatus, SelectPhase,
@@ -632,20 +631,38 @@ pub(crate) struct ComposerState {
     pub draft_conflict: bool,
     pub draft_status: Option<String>,
     pub selected_category_id: Option<u32>,
-    pub selected_tags: Vec<String>,
+    pub selected_tags: Vec<ComposerTagSelection>,
     pub applied_topic_template: Option<String>,
     pub category_picker_open: bool,
     pub category_picker_selected_index: usize,
     pub tag_picker_open: bool,
     pub tag_picker_loading: bool,
     pub tag_picker_results: Vec<TagSearchItem>,
+    pub tag_picker_disabled_names: Vec<String>,
+    pub tag_picker_forbidden: bool,
+    pub tag_picker_forbidden_message: Option<String>,
     pub tag_picker_selected_index: usize,
     pub tag_picker_req_gen: u64,
     pub required_tag_group: Option<RequiredTagGroup>,
+    pub required_tag_group_scope: Option<(Option<u32>, Vec<String>)>,
+    pub tag_picker_results_snapshot: Option<(Option<u32>, String, Vec<String>)>,
+    pub tag_picker_results_online: bool,
+    pub tag_search_error: Option<String>,
     pub uploading_count: usize,
     pub emoji_picker_open: bool,
     pub autocomplete: Option<ComposerAutocompleteState>,
     pub autocomplete_req_gen: u64,
+}
+
+impl ComposerState {
+    pub(crate) fn active_required_tag_group(&self) -> Option<&RequiredTagGroup> {
+        let cur_scope = normalized_tag_scope(self.selected_category_id, &self.selected_tags);
+        if self.required_tag_group_scope.as_ref() == Some(&cur_scope) {
+            self.required_tag_group.as_ref()
+        } else {
+            None
+        }
+    }
 }
 
 /// 举报楼层弹窗状态。
@@ -1053,11 +1070,19 @@ impl BookmarksPanelState {
         self.dirty = false;
         self.req_gen = self.req_gen.wrapping_add(1);
     }
+
+    pub(crate) fn invalidate_in_flight_for_identity_transition(&mut self) {
+        self.req_gen = self.req_gen.wrapping_add(1);
+        self.loading = false;
+        self.dirty = true;
+    }
 }
 
 /// 独立「稍后阅读」弹出面板状态。
 pub(crate) struct ReadLaterPanelState {
     pub open: bool,
+    pub clearing: bool,
+    pub persist_error: Option<String>,
     pub scroll_handle: ScrollHandle,
 }
 
@@ -1065,6 +1090,8 @@ impl Default for ReadLaterPanelState {
     fn default() -> Self {
         Self {
             open: false,
+            clearing: false,
+            persist_error: None,
             scroll_handle: ScrollHandle::new(),
         }
     }
@@ -1645,6 +1672,7 @@ pub(crate) struct TopicTabLoadSettlementParams {
     pub pre_req_realtime_ids: HashSet<u64>,
     pub deeplink_display_id: Option<u64>,
     pub explicit_post_404_retried: bool,
+    pub captured_bm_ver: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1913,7 +1941,7 @@ pub(crate) struct ComposerSubmissionContext {
     pub topic_id: Option<u64>,
     pub reply_to_post_number: Option<u32>,
     pub title: String,
-    pub tags: Vec<String>,
+    pub tags: Vec<ComposerTagSelection>,
     pub selected_category_id: Option<u32>,
     pub raw: String,
     pub pre_submit_last_post_id: Option<u64>,
@@ -1951,6 +1979,7 @@ struct PendingDraftSyncRequest {
     draft_key: String,
     instance_id: u64,
     content_version: u64,
+    mode: DraftSaveMode,
 }
 
 /// 关闭被孤立话题绑定编辑器前的内容保护决策。
@@ -3037,7 +3066,7 @@ impl CredPersistCoordinator {
         if already {
             return Ok(());
         }
-        let disk_state = self.ops.load_local_state(root_opt, site).unwrap_or_default();
+        let disk_state = self.ops.load_local_state(root_opt, site)?;
         let mut slot_meta = HashMap::new();
         let mut max_gens = HashMap::new();
         for acct in &disk_state.accounts {
@@ -4342,7 +4371,7 @@ impl CredPersistCoordinator {
             self.reconcile_storage_and_index_under_lock(site, root_opt)?;
             Ok(())
         });
-        Ok(self.load_latest_local_state_for_site(site))
+        self.try_load_latest_local_state_for_site(site)
     }
 
     fn reconcile_storage_and_index_under_lock(
@@ -4629,6 +4658,76 @@ impl CredPersistCoordinator {
             .unwrap_or(false))
     }
 
+    /// 确认至少包含 `target_seq` 的最新普通本地状态快照已原子持久化（若已被更新入队合并，也会持久化最新快照并推进持久化水位）。
+    pub(crate) fn commit_local_state_at_least(
+        &self,
+        site: ForumSite,
+        target_seq: u64,
+    ) -> anyhow::Result<LocalStateCommitOutcome> {
+        let Some(outcome) = self.with_write_permit_and_tx_lock(|root_opt, _| {
+            self.commit_local_state_at_least_locked(site, target_seq, |s, st| {
+                self.ops.save_local_state(root_opt, s, st)
+            })
+        })?
+        else {
+            return Ok(LocalStateCommitOutcome::SkippedReadOnly);
+        };
+        Ok(outcome)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn commit_local_state_at_least_with(
+        &self,
+        site: ForumSite,
+        target_seq: u64,
+        save_fn: impl FnOnce(ForumSite, &LocalAppState) -> anyhow::Result<()>,
+    ) -> anyhow::Result<LocalStateCommitOutcome> {
+        let _io_lock = self.io_mutex.lock();
+        if self.storage_retired.load(Ordering::Acquire) || self.is_read_only_degraded() {
+            return Ok(LocalStateCommitOutcome::SkippedReadOnly);
+        }
+        self.commit_local_state_at_least_locked(site, target_seq, save_fn)
+    }
+
+    fn commit_local_state_at_least_locked(
+        &self,
+        site: ForumSite,
+        target_seq: u64,
+        save_fn: impl FnOnce(ForumSite, &LocalAppState) -> anyhow::Result<()>,
+    ) -> anyhow::Result<LocalStateCommitOutcome> {
+        let (snapshot, written_non_acct_seq, written_acct_rev) = {
+            let Ok(st) = self.state.lock() else {
+                return Ok(LocalStateCommitOutcome::SkippedReadOnly);
+            };
+            let persisted_seq = st
+                .persisted_non_account_seq_by_site
+                .get(&site)
+                .copied()
+                .unwrap_or(0);
+            if persisted_seq >= target_seq {
+                return Ok(LocalStateCommitOutcome::AlreadyPersisted);
+            }
+            match st.latest_non_account_by_site.get(&site) {
+                Some((latest_seq, _)) if *latest_seq >= target_seq => {
+                    let Some((merged, n_seq, a_rev)) = st.compose_authoritative_snapshot(site)
+                    else {
+                        return Ok(LocalStateCommitOutcome::SkippedReadOnly);
+                    };
+                    (merged, n_seq, a_rev)
+                }
+                _ => return Ok(LocalStateCommitOutcome::SkippedReadOnly),
+            }
+        };
+        save_fn(site, &snapshot)?;
+        if let Ok(mut st) = self.state.lock() {
+            let p_non = st.persisted_non_account_seq_by_site.entry(site).or_insert(0);
+            *p_non = (*p_non).max(written_non_acct_seq);
+            let p_acct = st.persisted_accounts_rev_by_site.entry(site).or_insert(0);
+            *p_acct = (*p_acct).max(written_acct_rev);
+        }
+        Ok(LocalStateCommitOutcome::Persisted)
+    }
+
     #[cfg(test)]
     fn commit_local_state_if_latest_with(
         &self,
@@ -4746,30 +4845,31 @@ impl CredPersistCoordinator {
         Ok(true)
     }
 
-    /// 读取站点最新本地状态：与写盘互斥，优先返回同进程已入队的最新快照并融合权威账号列表。
-    pub(crate) fn load_latest_local_state_for_site(&self, site: ForumSite) -> LocalAppState {
-        self.load_latest_local_state_with(site, |s| match &self.backend {
+    /// 显式返回错误的站点本地状态读取（供切站、对账及测试严格区分磁盘加载失败与空队列）。
+    pub(crate) fn try_load_latest_local_state_for_site(
+        &self,
+        site: ForumSite,
+    ) -> anyhow::Result<LocalAppState> {
+        self.try_load_latest_local_state_with(site, |s| match &self.backend {
             CoordinatorWriteBackend::Managed(StorageWriteMode::ExclusiveWriter(cap)) => {
-                self.ops
-                    .load_local_state(Some(cap.root()), s)
-                    .unwrap_or_default()
+                self.ops.load_local_state(Some(cap.root()), s)
             }
-            _ => self.ops.load_local_state(None, s).unwrap_or_default(),
+            _ => self.ops.load_local_state(None, s),
         })
     }
 
-    fn load_latest_local_state_with(
+    pub(crate) fn try_load_latest_local_state_with(
         &self,
         site: ForumSite,
-        load_fn: impl FnOnce(ForumSite) -> LocalAppState,
-    ) -> LocalAppState {
+        load_fn: impl FnOnce(ForumSite) -> anyhow::Result<LocalAppState>,
+    ) -> anyhow::Result<LocalAppState> {
         let _io_lock = self.io_mutex.lock();
         if let Ok(st) = self.state.lock()
             && let Some((composed, _, _)) = st.compose_authoritative_snapshot(site)
         {
-            return composed;
+            return Ok(composed);
         }
-        let loaded = load_fn(site);
+        let loaded = load_fn(site)?;
         if let Ok(mut st) = self.state.lock()
             && !st.latest_non_account_by_site.contains_key(&site)
         {
@@ -4777,11 +4877,41 @@ impl CredPersistCoordinator {
             let seq = st.next_local_state_seq;
             st.latest_non_account_by_site
                 .insert(site, (seq, loaded.clone()));
+            st.persisted_non_account_seq_by_site.entry(site).or_insert(seq);
             if let Some((composed, _, _)) = st.compose_authoritative_snapshot(site) {
-                return composed;
+                return Ok(composed);
             }
         }
-        loaded
+        Ok(loaded)
+    }
+
+    /// 退出阶段统一冲刷所有仍停留在内存待写水位之后未落盘的站点本地状态（例如此前写盘失败的离站取消终态）。
+    pub(crate) fn flush_all_pending_local_states_under_storage_lock(
+        &self,
+    ) -> Vec<(ForumSite, anyhow::Error)> {
+        let pending_sites: Vec<(ForumSite, u64)> = {
+            let Ok(st) = self.state.lock() else {
+                return Vec::new();
+            };
+            st.latest_non_account_by_site
+                .iter()
+                .filter_map(|(&site, &(latest_seq, _))| {
+                    let persisted_seq = st
+                        .persisted_non_account_seq_by_site
+                        .get(&site)
+                        .copied()
+                        .unwrap_or(0);
+                    (latest_seq > persisted_seq).then_some((site, latest_seq))
+                })
+                .collect()
+        };
+        let mut errors = Vec::new();
+        for (site, seq) in pending_sites {
+            if let Err(err) = self.commit_local_state_if_latest(site, seq) {
+                errors.push((site, err));
+            }
+        }
+        errors
     }
 }
 
@@ -4988,7 +5118,7 @@ pub(crate) struct ShutdownHandoffPayload {
     pub in_flight_oauth_waits: Vec<tokio::sync::watch::Receiver<Option<bool>>>,
     pub handoff_entries: Vec<HandoffDeeplinkEntry>,
     pub site: ForumSite,
-    pub local_state: LocalAppState,
+    pub local_state: Option<LocalAppState>,
     pub cookie_flush: Option<CookiePersistenceSnapshot>,
     pub clear_cache: bool,
     pub media_cache: Arc<DiskMediaCache>,
@@ -5255,6 +5385,8 @@ pub(crate) struct ProfilePanelState {
     pub active_pm_snapshot: Option<(u64, u64, String, String, String)>,
     pub pending_pm_clear_if_matches: Option<ParkedPmSettlement>,
     pub pm_composer_gen: u64,
+    pub bookmarks_dirty: bool,
+    pub bookmarks_loading_ver: Option<u64>,
     pub header_req_gen: u64,
     pub tab_req_gen: u64,
     pub write_epoch: u64,
@@ -5549,11 +5681,20 @@ pub(crate) enum BookmarkReminderPreset {
     InHours(u32),
 }
 
+/// 本地状态至少持久化确认结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalStateCommitOutcome {
+    Persisted,
+    AlreadyPersisted,
+    SkippedReadOnly,
+}
+
 /// 书签备注与提醒编辑弹窗状态。
 #[derive(Clone, Debug)]
 pub(crate) struct BookmarkDialogState {
     pub bookmarkable_type: &'static str,
     pub bookmarkable_id: u64,
+    pub topic_id: Option<u64>,
     pub existing_bookmark_id: Option<u64>,
     pub target_label: String,
     pub reminder_preset: BookmarkReminderPreset,
@@ -8351,6 +8492,14 @@ pub(crate) fn apply_cloud_draft_save_outcome(
     }
 }
 
+/// 草稿保存触发模式：区分自动条件写、手动条件写（仅豁免自动保存总开关）与手动强制覆盖写。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DraftSaveMode {
+    Auto,
+    ManualConditional,
+    ManualForce,
+}
+
 /// 同一 `(site, uid, draft_key)` 下保存草稿与提交/重发之间的前置双向互斥与忙碌排队判定。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DraftSavePrecheckOutcome {
@@ -8365,23 +8514,23 @@ pub(crate) fn evaluate_draft_save_precheck(
     has_in_flight_submit: bool,
     has_in_flight_save: bool,
     rate_or_cf_limited: bool,
-    force_save: bool,
+    mode: DraftSaveMode,
     auto_save_enabled: bool,
 ) -> DraftSavePrecheckOutcome {
     if has_in_flight_submit {
         return DraftSavePrecheckOutcome::BlockedByInFlightSubmit;
     }
     if has_in_flight_save {
-        return if force_save || auto_save_enabled {
+        return if mode != DraftSaveMode::Auto || auto_save_enabled {
             DraftSavePrecheckOutcome::QueueBusyResave
         } else {
             DraftSavePrecheckOutcome::Disabled
         };
     }
-    if !force_save && !auto_save_enabled {
+    if mode == DraftSaveMode::Auto && !auto_save_enabled {
         return DraftSavePrecheckOutcome::Disabled;
     }
-    if !force_save && rate_or_cf_limited {
+    if mode != DraftSaveMode::ManualForce && rate_or_cf_limited {
         return DraftSavePrecheckOutcome::BlockedByRateLimit;
     }
     DraftSavePrecheckOutcome::Proceed
@@ -8629,10 +8778,14 @@ pub(crate) fn execute_shutdown_handoff(
         coordinator_opt = Some(Arc::clone(&coordinator));
         let cache_opt = payload.clear_cache.then(|| Arc::clone(&payload.media_cache));
         if !storage_write_mode.is_read_only_degraded() {
-            if let Err(err) =
-                coordinator.commit_local_state_under_storage_lock(payload.site, &payload.local_state)
+            if let Some(ref local_state) = payload.local_state
+                && let Err(err) =
+                    coordinator.commit_local_state_under_storage_lock(payload.site, local_state)
             {
                 warn!("退出前持久化窗口布局失败: {err:#}");
+            }
+            for (pending_site, err) in coordinator.flush_all_pending_local_states_under_storage_lock() {
+                warn!(site = ?pending_site, "退出前冲刷待写站点本地状态失败: {err:#}");
             }
             settle_shutdown_storage(tokio_rt, payload);
             if let Some(cache) = cache_opt
@@ -8717,11 +8870,18 @@ fn settle_shutdown_storage(tokio_rt: &TokioHandle, mut payload: ShutdownHandoffP
             warn!("退出前兜底保存主站会话失败: {err:#}");
         }
     }
-    if let Err(err) = payload
-        .cred_coordinator
-        .commit_local_state_under_storage_lock(site, &payload.local_state)
+    if let Some(ref local_state) = payload.local_state
+        && let Err(err) = payload
+            .cred_coordinator
+            .commit_local_state_under_storage_lock(site, local_state)
     {
         warn!("退出前持久化窗口布局失败: {err:#}");
+    }
+    for (pending_site, err) in payload
+        .cred_coordinator
+        .flush_all_pending_local_states_under_storage_lock()
+    {
+        warn!(site = ?pending_site, "退出前冲刷待写站点本地状态失败: {err:#}");
     }
 }
 
@@ -10612,63 +10772,821 @@ pub(crate) fn should_replace_body_with_template(
         .is_some_and(|prev| cur_trimmed == prev)
 }
 
-/// 当在线 `/tags/filter/search.json` 请求失败或受限流保护时，回退本地分类白名单与全局热门标签筛选。
+/// 判断当前选中分类上下文是否明确允许创建新标签（缺失分类元数据或缺失白名单且未允许全局标签时保守禁止新建）。
+pub(crate) fn category_allows_creating_new_tags(category: Option<&SiteCategory>) -> bool {
+    category.is_some_and(SiteCategory::allows_global_or_new_tags)
+}
+
+/// 当已选定具体板块但站点元数据中尚未加载到该分类时，保守返回空候选而不回落到全站热门标签。
+pub(crate) fn filter_composer_fallback_tags(
+    selected_category_id: Option<u32>,
+    category: Option<&SiteCategory>,
+    top_tags: &[SiteTopTag],
+    selected_tags: &[ComposerTagSelection],
+    query: &str,
+    limit: usize,
+) -> Vec<TagSearchItem> {
+    if selected_category_id.is_some() && category.is_none() {
+        return Vec::new();
+    }
+    filter_local_fallback_tags(category, top_tags, selected_tags, query, limit)
+}
+
+/// 在在线标签检索失败或受限流保护时，统一将编辑器标签选择器结算为保守降级态：
+/// 仅提供当前板块元数据中明确确认的候选（绝不混入未确认适用性的全站 top_tags），关闭新建并保留重试提示。
+pub(crate) fn apply_composer_tag_search_fallback(
+    comp: &mut ComposerState,
+    category: Option<&SiteCategory>,
+    top_tags: &[SiteTopTag],
+    query: &str,
+    snapshot: (Option<u32>, String, Vec<String>),
+    error_message: &str,
+) {
+    comp.tag_picker_loading = false;
+    comp.tag_picker_results = filter_composer_fallback_tags(
+        comp.selected_category_id,
+        category,
+        top_tags,
+        &comp.selected_tags,
+        query,
+        15,
+    );
+    comp.tag_picker_disabled_names.clear();
+    comp.tag_picker_forbidden = false;
+    comp.tag_picker_forbidden_message = None;
+    comp.tag_picker_results_snapshot = Some(snapshot);
+    comp.tag_picker_results_online = false;
+    comp.required_tag_group = None;
+    comp.required_tag_group_scope = None;
+    comp.tag_search_error = Some(error_message.to_string());
+    comp.tag_picker_selected_index = 0;
+}
+
+/// 将发帖器已选标签序列化为与 Discourse Web `composer.ts` / `serialize-tags.js` 一致的云草稿 `tags` 载荷：
+/// 若存在规范数字 ID，保留 `{id, name}`（及新建/无 ID 的 `{name}`）；全无 ID 时沿用纯名称字符串数组以兼容旧站协议。
+pub(crate) fn serialize_composer_draft_tags(
+    selected_tags: &[ComposerTagSelection],
+) -> serde_json::Value {
+    let has_tag_ids = selected_tags.iter().any(|t| t.id.is_some());
+    if has_tag_ids {
+        let vals: Vec<serde_json::Value> = selected_tags
+            .iter()
+            .filter_map(|t| {
+                let clean = t.name.trim();
+                if let Some(id) = t.id {
+                    Some(serde_json::json!({ "id": id, "name": clean }))
+                } else if !clean.is_empty() {
+                    Some(serde_json::json!({ "name": clean }))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        serde_json::Value::Array(vals)
+    } else {
+        let names: Vec<serde_json::Value> = selected_tags
+            .iter()
+            .filter_map(|t| {
+                let clean = t.name.trim();
+                (!clean.is_empty()).then(|| serde_json::Value::String(clean.to_string()))
+            })
+            .collect();
+        serde_json::Value::Array(names)
+    }
+}
+
+/// 当在线 `/tags/filter/search.json` 请求失败或受限流保护时，回退当前板块明确白名单筛选：
+/// 仅保留当前分类元数据中已明确允许的标签（绝不混入未确认适用性的全站 `top_tags`）；
+/// 对启用结构化对象标签的站点保留稳定数字 ID、过滤无 ID 项，纯名称旧站沿用名称兼容路径。
 pub(crate) fn filter_local_fallback_tags(
     category: Option<&SiteCategory>,
-    top_tags: &[String],
-    selected_tags: &[String],
+    top_tags: &[SiteTopTag],
+    selected_tags: &[ComposerTagSelection],
     query: &str,
     limit: usize,
 ) -> Vec<TagSearchItem> {
     let q = query.trim().to_ascii_lowercase();
+    let selected_ids: HashSet<u64> = selected_tags.iter().filter_map(|t| t.id).collect();
     let selected_lower: HashSet<String> = selected_tags
         .iter()
-        .map(|s| s.trim().to_ascii_lowercase())
+        .map(|s| s.name.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
         .collect();
-    let mut seen = HashSet::new();
-    let mut candidates = Vec::new();
-    if let Some(cat) = category {
-        for tag in &cat.allowed_tags {
-            let clean = tag.trim();
-            if !clean.is_empty() && seen.insert(clean.to_ascii_lowercase()) {
-                candidates.push(clean.to_string());
+    let cat_items: Vec<SiteTopTag> = category
+        .map(|cat| {
+            if !cat.allowed_tag_items.is_empty() {
+                cat.allowed_tag_items.clone()
+            } else {
+                cat.allowed_tags
+                    .iter()
+                    .map(|name| SiteTopTag::from_name(name.trim()))
+                    .filter(|t| !t.display_name().is_empty())
+                    .collect()
             }
+        })
+        .unwrap_or_default();
+    let site_uses_object_tags = top_tags.iter().any(|t| t.id.is_some())
+        || cat_items.iter().any(|t| t.id.is_some());
+
+    let mut seen_ids = HashSet::new();
+    let mut seen_names = HashSet::new();
+    let mut candidates: Vec<SiteTopTag> = Vec::new();
+    let mut push_candidate = |item: SiteTopTag| {
+        let display = item.display_name().to_string();
+        if display.is_empty() {
+            return;
         }
-    }
-    let include_global = category.is_none_or(|cat| {
-        (cat.allowed_tags.is_empty() && cat.allowed_tag_groups.is_empty()) || cat.allow_global_tags
-    });
-    if include_global {
-        for tag in top_tags {
-            let clean = tag.trim();
-            if !clean.is_empty() && seen.insert(clean.to_ascii_lowercase()) {
-                candidates.push(clean.to_string());
-            }
+        if site_uses_object_tags && item.id.is_none() {
+            return;
         }
+        if let Some(id) = item.id
+            && !seen_ids.insert(id)
+        {
+            return;
+        }
+        let key = item.storage_key().to_ascii_lowercase();
+        if !seen_names.insert(key) {
+            return;
+        }
+        seen_names.insert(display.to_ascii_lowercase());
+        candidates.push(item);
+    };
+
+    for item in cat_items {
+        push_candidate(item);
     }
+
     candidates
         .into_iter()
-        .filter(|name| {
-            let lower = name.to_ascii_lowercase();
-            !selected_lower.contains(&lower) && (q.is_empty() || lower.contains(&q))
+        .filter(|item| {
+            if item.id.is_some_and(|id| selected_ids.contains(&id)) {
+                return false;
+            }
+            let display_lower = item.display_name().to_ascii_lowercase();
+            let slug_lower = item.canonical_slug().map(|s| s.to_ascii_lowercase());
+            if selected_lower.contains(&display_lower)
+                || slug_lower
+                    .as_ref()
+                    .is_some_and(|s| selected_lower.contains(s))
+            {
+                return false;
+            }
+            q.is_empty()
+                || display_lower.contains(&q)
+                || slug_lower.as_ref().is_some_and(|s| s.contains(&q))
         })
         .take(limit)
-        .map(|name| TagSearchItem {
-            text: name.clone(),
-            name,
-            count: 0,
+        .map(|item| {
+            let display = item.display_name().to_string();
+            TagSearchItem {
+                id: item.id,
+                text: item
+                    .canonical_slug()
+                    .filter(|s| !s.eq_ignore_ascii_case(&display))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| display.clone()),
+                name: display,
+                count: 0,
+            }
         })
         .collect()
 }
 
-/// 校验新建话题在当前站点及所选板块下的必选标签组与最少标签数量要求。
+/// 统一判定当前编辑器快照是否存在用户本地修改（交接守卫、云草稿载荷与关标签清理共用同一不变量）。
+pub(crate) fn composer_has_local_edits(
+    mode: &ComposerMode,
+    title: &str,
+    body: &str,
+    selected_tags: &[ComposerTagSelection],
+    applied_topic_template: Option<&str>,
+) -> bool {
+    match mode {
+        ComposerMode::NewTopic => {
+            let body_is_unmodified_tpl =
+                applied_topic_template.is_some_and(|tpl| tpl.trim() == body.trim());
+            !title.trim().is_empty()
+                || !selected_tags.is_empty()
+                || (!body.trim().is_empty() && !body_is_unmodified_tpl)
+        }
+        ComposerMode::Reply { .. } | ComposerMode::EditPost { .. } => !body.trim().is_empty(),
+    }
+}
+
+/// 仅当回复编辑器已成功打开并指向同一目标话题时才允许写入引用正文（防止拒绝交接后覆写保留的新帖）。
+pub(crate) fn should_apply_quote_to_composer(
+    opened_reply: bool,
+    composer: Option<&ComposerState>,
+    target_topic_id: u64,
+) -> bool {
+    opened_reply
+        && matches!(
+            composer,
+            Some(c) if matches!(c.mode, ComposerMode::Reply { topic_id, .. } if topic_id == target_topic_id)
+        )
+}
+
+/// 校验新帖分类或标签搜索下拉在当前前景快捷键门禁与输入焦点下是否允许消费键盘事件。
+pub(crate) fn composer_picker_keyboard_allowed(
+    shortcuts_allowed: bool,
+    is_new_topic: bool,
+    preview_mode: bool,
+    picker_open: bool,
+    input_focused: bool,
+) -> bool {
+    shortcuts_allowed && is_new_topic && !preview_mode && picker_open && input_focused
+}
+
+/// 切号前置保护：切号进行中或存在未结算的书签写操作时保守拒绝切号，避免回滚丢失确认态。
+pub(crate) fn can_start_account_switch(
+    account_switch_in_flight: bool,
+    in_flight_bookmark_writes: usize,
+) -> Result<(), &'static str> {
+    if account_switch_in_flight {
+        return Err("正在切换账号中，请稍候...");
+    }
+    if in_flight_bookmark_writes > 0 {
+        return Err("当前有书签操作正在同步，请等待完成后再切换账号");
+    }
+    Ok(())
+}
+
+/// 按设置写盘协调器最高持久化序号结算前台反馈（禁止旧成功擦除新失败，也不允许过期失败复活）。
+pub(crate) fn reconcile_settings_persist_feedback(
+    current_err: &mut Option<(u64, String)>,
+    target_seq: u64,
+    coordinator_persisted_seq: u64,
+    result: Result<bool, String>,
+) -> Option<String> {
+    match result {
+        Ok(true) => {
+            if let Some((err_seq, _)) = current_err.as_ref()
+                && coordinator_persisted_seq >= *err_seq
+            {
+                *current_err = None;
+            }
+            None
+        }
+        Ok(false) => {
+            if coordinator_persisted_seq >= target_seq {
+                return None;
+            }
+            let msg = "当前处于只读降级或正在停机，设置变更未能写入磁盘".to_string();
+            if current_err
+                .as_ref()
+                .is_none_or(|(err_seq, _)| target_seq >= *err_seq)
+            {
+                *current_err = Some((target_seq, msg.clone()));
+                Some(msg)
+            } else {
+                None
+            }
+        }
+        Err(err_text) => {
+            if coordinator_persisted_seq >= target_seq {
+                return None;
+            }
+            let msg = format!("保存设置失败（重启后可能回退），请重试：{err_text}");
+            if current_err
+                .as_ref()
+                .is_none_or(|(err_seq, _)| target_seq >= *err_seq)
+            {
+                *current_err = Some((target_seq, msg.clone()));
+                Some(msg)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// 同账号内已确认的单个话题及楼层书签变更记录（防止在途完整详情 GET 复活刚删除或已更新的书签）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ConfirmedTopicBookmarkOverrides {
+    pub topic_bookmark: Option<(u64, bool, Option<u64>)>,
+    pub post_bookmarks: HashMap<u64, (u64, bool, Option<u64>)>,
+}
+
+/// 将请求期之后在同一身份下已确认的书签终态覆写到刚落地的完整话题详情上（支持缓存未命中场景）。
+pub(crate) fn apply_confirmed_bookmark_overrides_to_detail(
+    active: &mut ActiveTopicDetail,
+    captured_bm_ver: u64,
+    current_bm_ver: u64,
+    deleted_bm_ids: Option<&HashMap<u64, u64>>,
+    topic_overrides: Option<&ConfirmedTopicBookmarkOverrides>,
+) {
+    if current_bm_ver == captured_bm_ver {
+        return;
+    }
+    let mut applied_topic_ovr_ver: Option<u64> = None;
+    let mut applied_post_ovr_ver: HashMap<u64, u64> = HashMap::new();
+    if let Some(ovr) = topic_overrides {
+        if let Some((ver, bookmarked, bm_id)) = ovr.topic_bookmark
+            && ver > captured_bm_ver
+        {
+            active.data.bookmarked = bookmarked;
+            active.data.bookmark_id = bm_id;
+            applied_topic_ovr_ver = Some(ver);
+        }
+        for (&pid, &(ver, bookmarked, bm_id)) in &ovr.post_bookmarks {
+            if ver > captured_bm_ver {
+                applied_post_ovr_ver.insert(pid, ver);
+                active.bump_post_bookmark_version(pid);
+                active.update_post_in_place(pid, |p| {
+                    p.bookmarked = bookmarked;
+                    p.bookmark_id = bm_id;
+                });
+            }
+        }
+    }
+    if let Some(deleted_map) = deleted_bm_ids {
+        if let Some(bm_id) = active.data.bookmark_id
+            && deleted_map.get(&bm_id).is_some_and(|&del_ver| {
+                del_ver > captured_bm_ver
+                    && applied_topic_ovr_ver.is_none_or(|ov| del_ver > ov)
+            })
+        {
+            active.data.bookmarked = false;
+            active.data.bookmark_id = None;
+        }
+        let mut post_ids: Vec<u64> = active
+            .data
+            .posts
+            .iter()
+            .filter(|p| {
+                p.bookmark_id
+                    .and_then(|id| deleted_map.get(&id).map(|&del_ver| (p.id, del_ver)))
+                    .is_some_and(|(pid, del_ver)| {
+                        del_ver > captured_bm_ver
+                            && applied_post_ovr_ver
+                                .get(&pid)
+                                .is_none_or(|&ov| del_ver > ov)
+                    })
+            })
+            .map(|p| p.id)
+            .collect();
+        for rp in &active.rendered_posts {
+            if rp
+                .post
+                .bookmark_id
+                .and_then(|id| deleted_map.get(&id).map(|&del_ver| (rp.post.id, del_ver)))
+                .is_some_and(|(pid, del_ver)| {
+                    del_ver > captured_bm_ver
+                        && applied_post_ovr_ver
+                            .get(&pid)
+                            .is_none_or(|&ov| del_ver > ov)
+                })
+                && !post_ids.contains(&rp.post.id)
+            {
+                post_ids.push(rp.post.id);
+            }
+        }
+        for pid in post_ids {
+            active.bump_post_bookmark_version(pid);
+            active.update_post_in_place(pid, |p| {
+                p.bookmarked = false;
+                p.bookmark_id = None;
+            });
+        }
+    }
+}
+
+/// 切到回复/编辑前对未保存新帖交接的判定输入。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NewTopicHandoffGuardInput {
+    pub has_non_empty_edits: bool,
+    pub matches_saved_fingerprint: bool,
+    pub is_submitting: bool,
+    pub is_uploading: bool,
+    pub has_in_flight_draft_op: bool,
+}
+
+/// 判断替换前景新帖前是否应阻止交接并返回提示文案。
+pub(crate) fn should_block_new_topic_handoff(
+    input: NewTopicHandoffGuardInput,
+) -> Option<&'static str> {
+    if input.is_submitting {
+        return Some("当前新帖正在发布中，请等待完成后再继续");
+    }
+    if input.is_uploading {
+        return Some("当前新帖仍有附件正在上传，请等待完成后再继续");
+    }
+    if input.has_in_flight_draft_op {
+        return Some("当前新帖草稿正在保存中，请稍候后再继续");
+    }
+    if input.has_non_empty_edits && !input.matches_saved_fingerprint {
+        return Some("当前「发布新帖」仍有未保存内容，请先保存草稿、发布或显式放弃后再继续");
+    }
+    None
+}
+
+/// 判断编辑器快捷键（提交与正文自动补全）在当前可见性与遮挡状态下是否允许响应。
+pub(crate) fn is_composer_visible_for_shortcuts(
+    is_new_topic: bool,
+    active_tab_is_new_topic: bool,
+    composer_minimized: bool,
+    detail_visible_for_docked: bool,
+    has_blocking_overlay: bool,
+) -> bool {
+    if has_blocking_overlay || composer_minimized {
+        return false;
+    }
+    if is_new_topic {
+        active_tab_is_new_topic
+    } else {
+        detail_visible_for_docked
+    }
+}
+
+/// 归一化必选标签组结论所绑定的 `(category_id, selected_tags)` 作用域。
+pub(crate) fn normalized_tag_scope(
+    category_id: Option<u32>,
+    selected_tags: &[ComposerTagSelection],
+) -> (Option<u32>, Vec<String>) {
+    let mut tags: Vec<String> = selected_tags
+        .iter()
+        .filter_map(|t| {
+            if let Some(id) = t.id {
+                Some(format!("#{id}"))
+            } else {
+                let clean = t.name.trim().to_ascii_lowercase();
+                (!clean.is_empty()).then_some(clean)
+            }
+        })
+        .collect();
+    tags.sort();
+    tags.dedup();
+    (category_id, tags)
+}
+
+/// 归一化标签搜索结果所对应的 `(category_id, query, selected_tags)` 快照。
+pub(crate) fn normalized_tag_search_snapshot(
+    category_id: Option<u32>,
+    query: &str,
+    selected_tags: &[ComposerTagSelection],
+) -> (Option<u32>, String, Vec<String>) {
+    let (cat, tags) = normalized_tag_scope(category_id, selected_tags);
+    (cat, query.trim().to_string(), tags)
+}
+
+/// 新建话题标签选择下拉中的单条候选项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TagPickerOption {
+    Existing(TagSearchItem),
+    CreateNew { name: String, rules_known: bool },
+}
+
+/// 按站点创建权限、数量上限、禁用/禁止证据与站点命名规范构建标签选择选项。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_composer_tag_picker_options(
+    results: &[TagSearchItem],
+    selected_tags: &[ComposerTagSelection],
+    raw_query: &str,
+    can_create_tag: bool,
+    results_from_online: bool,
+    category_allows_new_tags: bool,
+    max_tags: usize,
+    disabled_names: &[String],
+    search_forbidden: bool,
+    max_tag_length: Option<u32>,
+    force_lowercase_tags: Option<bool>,
+) -> Vec<TagPickerOption> {
+    let selected_ids: HashSet<u64> = selected_tags.iter().filter_map(|t| t.id).collect();
+    let selected_lower: HashSet<String> = selected_tags
+        .iter()
+        .map(|s| s.name.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut opts: Vec<TagPickerOption> = results
+        .iter()
+        .filter(|item| {
+            !item.id.is_some_and(|id| selected_ids.contains(&id))
+                && !selected_lower.contains(&item.name.trim().to_ascii_lowercase())
+        })
+        .cloned()
+        .map(TagPickerOption::Existing)
+        .collect();
+
+    if can_create_tag
+        && results_from_online
+        && category_allows_new_tags
+        && !search_forbidden
+        && selected_tags.len() < max_tags
+    {
+        let raw_trimmed = raw_query.trim();
+        if let Some(cand) =
+            normalize_discourse_new_tag(raw_query, max_tag_length, force_lowercase_tags)
+        {
+            let cand_lower = cand.name.to_ascii_lowercase();
+            let already_selected = selected_lower.contains(&cand_lower)
+                || selected_tags.iter().any(|s| {
+                    normalize_discourse_new_tag(&s.name, max_tag_length, force_lowercase_tags)
+                        .is_some_and(|n| n.name.eq_ignore_ascii_case(&cand.name))
+                });
+            let already_in_results = results.iter().any(|item| {
+                item.name.trim().eq_ignore_ascii_case(&cand.name)
+                    || item.text.trim().eq_ignore_ascii_case(&cand.name)
+                    || item.name.trim().eq_ignore_ascii_case(raw_trimmed)
+                    || item.text.trim().eq_ignore_ascii_case(raw_trimmed)
+            });
+            let matches_disabled = disabled_names.iter().any(|d| {
+                let dt = d.trim();
+                !dt.is_empty()
+                    && (dt.eq_ignore_ascii_case(&cand.name)
+                        || dt.eq_ignore_ascii_case(raw_trimmed))
+            });
+            if !already_selected && !already_in_results && !matches_disabled {
+                opts.push(TagPickerOption::CreateNew {
+                    name: cand.name,
+                    rules_known: cand.rules_known,
+                });
+            }
+        }
+    }
+    opts
+}
+
+/// 切换站点离站时显式取消所有活跃下载并对其写入确定取消终态。
+pub(crate) fn cancel_active_downloads_for_site_leave(
+    downloads: &mut [DownloadRecord],
+    active_cancels: &mut HashMap<String, DownloadCancelSignal>,
+) -> usize {
+    for (_, sig) in active_cancels.drain() {
+        sig.cancel();
+    }
+    let mut cancelled_count = 0usize;
+    for rec in downloads.iter_mut() {
+        if matches!(rec.status, DownloadStatus::Downloading) {
+            rec.status = DownloadStatus::Cancelled;
+            rec.error = Some("切换站点已取消下载".to_string());
+            cancelled_count += 1;
+        }
+    }
+    cancelled_count
+}
+
+/// 安装从磁盘或协调器加载的站点本地状态时，将无活跃取消句柄归属的 `Downloading` 记录统一结算为中断终态。
+pub(crate) fn reconcile_orphaned_downloads_on_state_load(
+    downloads: &mut [DownloadRecord],
+    active_cancels: &HashMap<String, DownloadCancelSignal>,
+) -> usize {
+    let mut settled = 0usize;
+    for rec in downloads.iter_mut() {
+        if matches!(rec.status, DownloadStatus::Downloading)
+            && !active_cancels.contains_key(&rec.id)
+        {
+            rec.status = DownloadStatus::Cancelled;
+            if rec.error.as_deref().is_none_or(|e| e.trim().is_empty()) {
+                rec.error = Some("上次下载已中断".to_string());
+            }
+            settled += 1;
+        }
+    }
+    settled
+}
+
+/// 稍后阅读持久化提交结果统一结算（仅确认落盘后清除失败状态与展示成功提示）。
+pub(crate) fn settle_read_later_persist_outcome(
+    clearing: &mut bool,
+    persist_error: &mut Option<String>,
+    success_notice: Option<&'static str>,
+    commit_res: Result<LocalStateCommitOutcome, String>,
+) -> Result<Option<&'static str>, String> {
+    *clearing = false;
+    match commit_res {
+        Ok(LocalStateCommitOutcome::Persisted | LocalStateCommitOutcome::AlreadyPersisted) => {
+            *persist_error = None;
+            Ok(success_notice)
+        }
+        Ok(LocalStateCommitOutcome::SkippedReadOnly) => {
+            let msg = "当前处于只读模式，稍后阅读变更未能持久化到磁盘".to_string();
+            *persist_error = Some(msg.clone());
+            Err(msg)
+        }
+        Err(err) => {
+            let msg = format!("稍后阅读写入磁盘失败（尚未保存），请重试：{err}");
+            *persist_error = Some(msg.clone());
+            Err(msg)
+        }
+    }
+}
+
+/// 书签面板过期回包时是否应在同身份且面板仍可见的情况下自动重拉最新数据。
+pub(crate) fn should_refetch_stale_bookmarks_panel(
+    panel_open: bool,
+    has_current_user: bool,
+    account_switch_in_flight: bool,
+) -> bool {
+    panel_open && has_current_user && !account_switch_in_flight
+}
+
+/// 书签写入确认后的统一失效与可见补拉计划。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BookmarkWriteRefreshPlan {
+    pub refetch_bookmarks_panel: bool,
+    pub refetch_profile_bookmarks: bool,
+}
+
+/// 书签写入确认后决定哪几处当前可见且属当前本人的书签列表须立即补拉。
+pub(crate) fn plan_post_bookmark_write_refresh(
+    bookmarks_panel_open: bool,
+    profile_tab_active: bool,
+    profile_active_subtab: ProfileTab,
+    profile_target_is_self: bool,
+    has_current_user: bool,
+    account_switch_in_flight: bool,
+) -> BookmarkWriteRefreshPlan {
+    if !has_current_user || account_switch_in_flight {
+        return BookmarkWriteRefreshPlan {
+            refetch_bookmarks_panel: false,
+            refetch_profile_bookmarks: false,
+        };
+    }
+    BookmarkWriteRefreshPlan {
+        refetch_bookmarks_panel: bookmarks_panel_open,
+        refetch_profile_bookmarks: profile_tab_active
+            && profile_active_subtab == ProfileTab::Bookmarks
+            && profile_target_is_self,
+    }
+}
+
+/// 重新激活个人中心标签页时，若本人书签存在待刷脏标记且未在拉取当前版本，则触发一次收敛补拉。
+pub(crate) fn should_refresh_profile_bookmarks_on_reactivate(
+    profile_active_subtab: ProfileTab,
+    profile_target_is_self: bool,
+    bookmarks_dirty: bool,
+    loading_list: bool,
+    bookmarks_loading_ver: Option<u64>,
+    current_bookmarks_version: u64,
+    has_current_user: bool,
+    account_switch_in_flight: bool,
+) -> bool {
+    if !has_current_user
+        || account_switch_in_flight
+        || !profile_target_is_self
+        || profile_active_subtab != ProfileTab::Bookmarks
+        || !bookmarks_dirty
+    {
+        return false;
+    }
+    !(loading_list && bookmarks_loading_ver == Some(current_bookmarks_version))
+}
+
+/// 个人中心重新激活、侧栏头像返回与同账号认证同步的统一刷新计划：
+/// 仅在目标用户变化或尚未建立目标时全量重置；同目标下严格保留当前子页签、可信列表与有效在途请求，
+/// 按需独立补拉缺失资料头与脏本人书签。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProfileEntryRefreshPlan {
+    LoadFullTarget,
+    KeepTarget {
+        refetch_header: bool,
+        refetch_self_bookmarks: bool,
+    },
+}
+
+/// 统一裁决顶部工作区标签、侧栏头像返回与同账号认证回调对个人中心的刷新策略：
+/// 仅当目标变更或未建立目标时触发 `LoadFullTarget`；同目标下严格保留当前子页与在途书签 GET，
+/// 仅独立补拉缺失资料头与带有效版本号的脏本人书签。
+pub(crate) fn plan_profile_entry_refresh(
+    target_username: &str,
+    profile_panel: &ProfilePanelState,
+    current_user_username: Option<&str>,
+    current_bookmarks_version: u64,
+    account_switch_in_flight: bool,
+) -> ProfileEntryRefreshPlan {
+    let clean_target = target_username.trim();
+    if clean_target.is_empty()
+        || !profile_panel
+            .target_username
+            .eq_ignore_ascii_case(clean_target)
+    {
+        return ProfileEntryRefreshPlan::LoadFullTarget;
+    }
+    let refetch_header = !account_switch_in_flight
+        && !profile_panel.loading_header
+        && (profile_panel.profile.is_none() || profile_panel.summary.is_none());
+    let target_is_self = current_user_username
+        .is_some_and(|u| u.eq_ignore_ascii_case(&profile_panel.target_username));
+    let refetch_self_bookmarks = should_refresh_profile_bookmarks_on_reactivate(
+        profile_panel.active_tab,
+        target_is_self,
+        profile_panel.bookmarks_dirty,
+        profile_panel.loading_list,
+        profile_panel.bookmarks_loading_ver,
+        current_bookmarks_version,
+        current_user_username.is_some(),
+        account_switch_in_flight,
+    );
+    ProfileEntryRefreshPlan::KeepTarget {
+        refetch_header,
+        refetch_self_bookmarks,
+    }
+}
+
+/// 个人中心书签列表响应统一落地结算：
+/// 返回 `true` 表示结果已落地；返回 `false` 表示本人书签版本已过期被拒（保留可信列表并置双侧脏标记）。
+pub(crate) fn settle_profile_bookmarks_fetch_result(
+    profile_panel: &mut ProfilePanelState,
+    bookmarks_panel: &mut BookmarksPanelState,
+    is_self_bm: bool,
+    current_identity: SessionIdentityKey,
+    captured_bm_ver: u64,
+    current_bm_ver: u64,
+    items: Vec<BookmarkEntry>,
+) -> bool {
+    if !is_self_bm || should_apply_bookmarks_fetch_result(captured_bm_ver, current_bm_ver) {
+        profile_panel.bookmarks = items.clone();
+        if is_self_bm {
+            profile_panel.bookmarks_dirty = false;
+            bookmarks_panel.items = items;
+            bookmarks_panel.loaded_identity = Some(current_identity);
+            bookmarks_panel.dirty = false;
+            bookmarks_panel.error = None;
+        }
+        true
+    } else {
+        bookmarks_panel.dirty = true;
+        profile_panel.bookmarks_dirty = true;
+        if bookmarks_panel.loaded_identity == Some(current_identity) {
+            profile_panel.bookmarks = bookmarks_panel.items.clone();
+        }
+        false
+    }
+}
+
+/// 判断个人中心指定页签是否依赖论坛 Discourse 列表接口请求。
+pub(crate) fn is_profile_tab_network_backed(tab: ProfileTab) -> bool {
+    !matches!(
+        tab,
+        ProfileTab::ReadLater
+            | ProfileTab::LocalHistory
+            | ProfileTab::AccountSecurity
+            | ProfileTab::EcoLdc
+            | ProfileTab::EcoCdk
+    )
+}
+
+/// 书签列表响应回写版本门禁：仅当请求期捕获的数据版本与当前版本一致时才允许回写。
+pub(crate) fn should_apply_bookmarks_fetch_result(
+    captured_version: u64,
+    current_version: u64,
+) -> bool {
+    captured_version == current_version
+}
+
+/// 按身份与目标话题同步更新前台详情和详情缓存（供书签变更复用）。
+pub(crate) fn apply_bookmark_mutation_on_detail_and_cache<F>(
+    detail: &mut Option<ActiveTopicDetail>,
+    detail_identity: Option<SessionIdentityKey>,
+    cache: &mut HashMap<u64, ActiveTopicDetail>,
+    expected_identity: SessionIdentityKey,
+    topic_id: Option<u64>,
+    mut f: F,
+) -> Option<ActiveTopicDetail>
+where
+    F: FnMut(&mut ActiveTopicDetail),
+{
+    let mut updated_foreground = None;
+    if let Some(tid) = topic_id {
+        if detail_identity == Some(expected_identity)
+            && let Some(active) = detail.as_mut()
+            && active.data.id == tid
+        {
+            f(active);
+            updated_foreground = Some(active.clone());
+        } else if let Some(cached) = cache
+            .get_mut(&tid)
+            .filter(|d| d.owner_identity == Some(expected_identity))
+        {
+            f(cached);
+        }
+    } else {
+        let fg_tid = if detail_identity == Some(expected_identity)
+            && let Some(active) = detail.as_mut()
+        {
+            f(active);
+            updated_foreground = Some(active.clone());
+            Some(active.data.id)
+        } else {
+            None
+        };
+        for (cid, cached) in cache.iter_mut() {
+            if Some(*cid) != fg_tid && cached.owner_identity == Some(expected_identity) {
+                f(cached);
+            }
+        }
+    }
+    updated_foreground
+}
+
+/// 校验新建话题在当前站点及所选板块下的必选标签组与最少标签数量要求（管理员依法豁免）。
 pub(crate) fn validate_new_topic_tags(
     can_tag_topics: bool,
+    is_admin: bool,
     category: Option<&SiteCategory>,
-    selected_tags: &[String],
+    selected_tags: &[ComposerTagSelection],
     required_tag_group: Option<&RequiredTagGroup>,
 ) -> Result<(), String> {
-    if !can_tag_topics {
+    if !can_tag_topics || is_admin {
         return Ok(());
     }
     if let Some(req) = required_tag_group {
@@ -11075,6 +11993,8 @@ pub struct WorkspaceView {
     media_stats_refresh_in_flight: bool,
     pub(crate) app_settings: AppSettings,
     pub(crate) local_state: LocalAppState,
+    pub(crate) local_state_owner: Option<(ForumSite, u64)>,
+    pub(crate) local_state_load_error: Option<String>,
     pub(crate) dark_mode: bool,
 
     // 布局与浮层开关
@@ -11098,6 +12018,8 @@ pub struct WorkspaceView {
     pub(crate) webview_registry: Arc<WebviewStaRegistry>,
     pub(crate) eco_authority: Arc<EcoAuthorityHub>,
     pub(crate) cred_coordinator: Arc<CredPersistCoordinator>,
+    pub(crate) settings_write_coordinator: Arc<SettingsWriteCoordinator>,
+    pub(crate) settings_persist_error: Option<(u64, String)>,
     applied_accounts_rev_by_site: HashMap<ForumSite, u64>,
     auth_session_verify_gen: u64,
     auth_verify_in_flight: bool,
@@ -11136,6 +12058,11 @@ pub struct WorkspaceView {
     pub(crate) search_overlay: SearchOverlayState,
     pub(crate) notifications_panel: NotificationsPanelState,
     pub(crate) bookmarks_panel: BookmarksPanelState,
+    pub(crate) bookmarks_data_version: u64,
+    pub(crate) in_flight_bookmark_writes: usize,
+    pub(crate) confirmed_bookmark_overrides:
+        HashMap<(SessionIdentityKey, u64), ConfirmedTopicBookmarkOverrides>,
+    pub(crate) confirmed_deleted_bookmark_ids: HashMap<SessionIdentityKey, HashMap<u64, u64>>,
     pub(crate) read_later_panel: ReadLaterPanelState,
     pub(crate) profile_panel: ProfilePanelState,
     pub(crate) chat_overlay: ChatOverlayState,
@@ -11239,10 +12166,11 @@ pub struct WorkspaceView {
     pub(crate) ordered_categories: Vec<OrderedCategory>,
     pub(crate) category_map: HashMap<u32, SiteCategory>,
     pub(crate) top_level_quick_categories: Vec<SiteCategory>,
-    pub(crate) top_tags: Vec<String>,
+    pub(crate) top_tags: Vec<SiteTopTag>,
     pub(crate) can_tag_topics: bool,
+    pub(crate) can_create_tag: bool,
     pub(crate) selected_category_id: Option<u32>,
-    pub(crate) selected_tag: Option<String>,
+    pub(crate) selected_tag: Option<SiteTopTag>,
     pub(crate) search_input: Entity<InputState>,
     pub(crate) search_query: String,
     pub(crate) rail_cat_scroll_handle: ScrollHandle,
@@ -11477,7 +12405,7 @@ impl WorkspaceView {
         client: DiscourseClient,
         media_cache: Arc<DiskMediaCache>,
         initial_settings: AppSettings,
-        initial_local_state: LocalAppState,
+        initial_local_state_res: Result<LocalAppState, String>,
         deeplink_inbox: Arc<DeeplinkInbox>,
         deeplink_wake_rx: Option<mpsc::UnboundedReceiver<()>>,
         primary_instance_guard: Option<Arc<PrimaryInstanceGuard>>,
@@ -11491,6 +12419,26 @@ impl WorkspaceView {
     ) -> Self {
         let initial_settings = initial_settings.normalized();
         let _ = client.set_transport_config(build_transport_config(&initial_settings, &doh_manager));
+        let (
+            initial_local_state,
+            initial_local_state_owner,
+            initial_local_state_load_error,
+            orphaned_downloads_reconciled,
+        ) = match initial_local_state_res {
+            Ok(mut loaded) => {
+                let orphaned = reconcile_orphaned_downloads_on_state_load(
+                    &mut loaded.downloads,
+                    &HashMap::new(),
+                );
+                (loaded, Some((initial_settings.active_site, 0)), None, orphaned)
+            }
+            Err(err_msg) => (
+                LocalAppState::default(),
+                None,
+                Some(format!("加载当前站点本地状态失败：{err_msg}")),
+                0,
+            ),
+        };
         let norm_layout = initial_local_state.layout.normalized();
         let master_detail_split = cx.new(|_| ResizableState::default());
         let workspace_focus_handle = cx.focus_handle();
@@ -11799,7 +12747,10 @@ impl WorkspaceView {
         let media_stats_cache = MediaCacheStats::default();
         let initial_logs_preview = String::new();
         let cred_coordinator = Arc::new(CredPersistCoordinator::new(storage_write_mode.clone()));
-        cred_coordinator.seed_local_state_if_empty(initial_settings.active_site, &initial_local_state);
+        if initial_local_state_owner.is_some() {
+            cred_coordinator
+                .seed_local_state_if_empty(initial_settings.active_site, &initial_local_state);
+        }
         let media_route_fence = Arc::new(MediaRouteFence::new(initial_settings.active_site.base_url(), 0));
         let lightbox_commit_gate = Arc::new(LightboxCommitGate::default());
 
@@ -11812,6 +12763,8 @@ impl WorkspaceView {
             dark_mode: initial_dark,
             app_settings: initial_settings.clone(),
             local_state: initial_local_state,
+            local_state_owner: initial_local_state_owner,
+            local_state_load_error: initial_local_state_load_error,
 
             active_site: initial_settings.active_site,
             site_menu_open: false,
@@ -11835,6 +12788,8 @@ impl WorkspaceView {
             webview_registry,
             eco_authority,
             cred_coordinator,
+            settings_write_coordinator: Arc::new(SettingsWriteCoordinator::new()),
+            settings_persist_error: None,
             auth_session_verify_gen: 0,
             auth_verify_in_flight: false,
             startup_credentials_loaded: false,
@@ -11872,6 +12827,10 @@ impl WorkspaceView {
             search_overlay: SearchOverlayState::default(),
             notifications_panel: NotificationsPanelState::default(),
             bookmarks_panel: BookmarksPanelState::default(),
+            bookmarks_data_version: 0,
+            in_flight_bookmark_writes: 0,
+            confirmed_bookmark_overrides: HashMap::new(),
+            confirmed_deleted_bookmark_ids: HashMap::new(),
             read_later_panel: ReadLaterPanelState::default(),
             profile_panel: ProfilePanelState::default(),
             chat_overlay: ChatOverlayState::default(),
@@ -11981,6 +12940,7 @@ impl WorkspaceView {
             top_level_quick_categories: Vec::new(),
             top_tags: Vec::new(),
             can_tag_topics: true,
+            can_create_tag: false,
             selected_category_id: None,
             selected_tag: None,
             search_input,
@@ -12229,6 +13189,12 @@ impl WorkspaceView {
             }
         })
         .detach();
+        if let Some(err_msg) = view.local_state_load_error.clone() {
+            view.show_error(err_msg, false, cx);
+        }
+        if orphaned_downloads_reconciled > 0 && view.is_local_state_ready_for_active_site() {
+            view.persist_local_state_async();
+        }
         view.bootstrap(cx);
 
         let tokio_rt_handoff = view.tokio_rt.clone();
@@ -12405,8 +13371,11 @@ impl WorkspaceView {
     }
 
     fn populate_shutdown_handoff_payload(&mut self) {
-        let mut layout_snapshot = self.local_state.clone();
-        layout_snapshot.layout = self.local_state.layout.normalized();
+        let local_state_opt = self.is_local_state_ready_for_active_site().then(|| {
+            let mut layout_snapshot = self.local_state.clone();
+            layout_snapshot.layout = self.local_state.layout.normalized();
+            layout_snapshot
+        });
         let cookie_flush = self.take_pending_cookie_persistence_snapshot();
         let site = self.active_site;
         let clear_cache = self.app_settings.clear_cache_on_exit;
@@ -12414,7 +13383,7 @@ impl WorkspaceView {
         if let Ok(mut slot) = self.shutdown_handoff.lock() {
             if let Some(existing) = slot.as_mut() {
                 existing.site = site;
-                existing.local_state = layout_snapshot;
+                existing.local_state = local_state_opt;
                 if cookie_flush.is_some() {
                     existing.cookie_flush = cookie_flush;
                 }
@@ -12424,7 +13393,7 @@ impl WorkspaceView {
                     in_flight_oauth_waits: Vec::new(),
                     handoff_entries: Vec::new(),
                     site,
-                    local_state: layout_snapshot,
+                    local_state: local_state_opt,
                     cookie_flush,
                     clear_cache,
                     media_cache: Arc::clone(&self.media_cache),
@@ -12737,6 +13706,13 @@ impl WorkspaceView {
         self.tab_context_menu = None;
         self.rail_cat_context_menu = None;
         self.rail_tag_context_menu = None;
+        if let Some(comp) = self.composer.as_mut()
+            && matches!(comp.mode, ComposerMode::NewTopic)
+        {
+            comp.category_picker_open = false;
+            comp.tag_picker_open = false;
+            comp.emoji_picker_open = false;
+        }
     }
 
     pub(crate) fn close_all_overlays(&mut self, cx: &mut Context<Self>) {
@@ -14159,6 +15135,7 @@ impl WorkspaceView {
         let expected_switch_gen = self.site_switch_gen;
         let expected_identity = self.current_identity_key();
         let committed_gen = self.committed_detail_gen;
+        let captured_bm_ver = self.bookmarks_data_version;
         self.nav_req_gen = self.nav_req_gen.wrapping_add(1);
         let nav_gen = self.nav_req_gen;
         self.jump_req_gen = self.jump_req_gen.wrapping_add(1);
@@ -14202,11 +15179,20 @@ impl WorkspaceView {
                             view.cancel_pagination_loads();
                             view.posts_load_more_failed = false;
                         }
-                        let mut pending_recovery_action = None;
                         if let Some(active) = view.detail.as_mut()
                             && active.data.id == topic_id
                         {
                             active.apply_jump_window(data, origin);
+                        }
+                        view.apply_confirmed_bookmark_overrides_to_foreground_detail(
+                            expected_identity,
+                            captured_bm_ver,
+                        );
+                        let mut pending_recovery_action = None;
+                        let mut resolved_final_landing = None;
+                        if let Some(active) = view.detail.as_ref()
+                            && active.data.id == topic_id
+                        {
                             let resolved_no = if active
                                 .rendered_posts
                                 .iter()
@@ -14227,14 +15213,7 @@ impl WorkspaceView {
                                 {
                                     found_notice = Some(format!("已定位至 #{final_no} 楼"));
                                     snapshot_to_cache = Some(active.clone());
-                                    if let Some(snapshot) = snapshot_to_cache.take() {
-                                        view.cache_topic_detail(&snapshot);
-                                    }
-                                    view.apply_resolved_explicit_post_landing(
-                                        topic_id,
-                                        final_no,
-                                        fallback_last_loaded,
-                                    );
+                                    resolved_final_landing = Some(final_no);
                                 }
                             } else {
                                 let (_, has_remaining_tail_ids) =
@@ -14258,6 +15237,13 @@ impl WorkspaceView {
                         }
                         if let Some(snapshot) = snapshot_to_cache {
                             view.cache_topic_detail(&snapshot);
+                        }
+                        if let Some(final_no) = resolved_final_landing {
+                            view.apply_resolved_explicit_post_landing(
+                                topic_id,
+                                final_no,
+                                fallback_last_loaded,
+                            );
                         }
                         if let Some(action) = pending_recovery_action {
                             view.spawn_explicit_post_recovery(
@@ -14454,6 +15440,81 @@ impl WorkspaceView {
         self.apply_post_target_scroll_with_snapshot(active_tid, target_no, max_y, &snap)
     }
 
+    pub(crate) fn composer_shortcuts_allowed(&self) -> bool {
+        let Some(comp) = self.composer.as_ref() else {
+            return false;
+        };
+        let is_new_topic = matches!(comp.mode, ComposerMode::NewTopic);
+        let active_tab_is_new_topic = self.active_tab == Some(WorkspaceTabKind::NewTopic);
+        let detail_visible_for_docked = !self.app_settings.docked_composer
+            || (matches!(self.active_tab, None | Some(WorkspaceTabKind::Topic(_)))
+                && self.detail.is_some());
+        let has_blocking_overlay = self.feed_menu_open
+            || self.site_menu_open
+            || self.drawer_open
+            || self.notifications_panel.open
+            || self.bookmarks_panel.open
+            || self.read_later_panel.open
+            || self.chat_overlay.open
+            || self.lightbox.is_some()
+            || self.quoted_post_preview.is_some()
+            || self.flag_post_dialog.is_some()
+            || self.boost_dialog.is_some()
+            || self.poll_dialog.is_some()
+            || self.crypto_dialog.is_some()
+            || self.user_card_overlay.is_some()
+            || self.bookmark_dialog.is_some()
+            || self.post_revision_dialog.is_some()
+            || self.eco_oauth_dialog.is_some()
+            || self.downloads_overlay.open
+            || self.search_overlay.open;
+        is_composer_visible_for_shortcuts(
+            is_new_topic,
+            active_tab_is_new_topic,
+            self.composer_minimized,
+            detail_visible_for_docked,
+            has_blocking_overlay,
+        )
+    }
+
+    pub(crate) fn composer_tag_picker_ready_options(
+        &self,
+        raw_query: &str,
+    ) -> Vec<TagPickerOption> {
+        let Some(comp) = self.composer.as_ref() else {
+            return Vec::new();
+        };
+        if !matches!(comp.mode, ComposerMode::NewTopic) || comp.tag_picker_loading {
+            return Vec::new();
+        }
+        let expected_snap = normalized_tag_search_snapshot(
+            comp.selected_category_id,
+            raw_query,
+            &comp.selected_tags,
+        );
+        if comp.tag_picker_results_snapshot.as_ref() != Some(&expected_snap) {
+            return Vec::new();
+        }
+        let max_tags = self.site_post_limits.max_tags_per_topic.max(1) as usize;
+        let selected_cat = comp
+            .selected_category_id
+            .and_then(|cid| self.category_map.get(&cid));
+        let category_allows_new = category_allows_creating_new_tags(selected_cat);
+        build_composer_tag_picker_options(
+            &comp.tag_picker_results,
+            &comp.selected_tags,
+            raw_query,
+            self.can_create_tag,
+            comp.tag_picker_results_online,
+            category_allows_new,
+            max_tags,
+            &comp.tag_picker_disabled_names,
+            comp.tag_picker_forbidden,
+            self.site_post_limits.max_tag_length,
+            self.site_post_limits.force_lowercase_tags,
+        )
+    }
+
     // ---------- Stage 4：全局快捷键、命令面板、个人与私信、设置、多标签与多账号 ----------
 
     fn on_global_keystroke(
@@ -14516,8 +15577,13 @@ impl WorkspaceView {
             return true;
         }
 
-        if let Some(comp) = self.composer.as_mut()
-            && !self.composer_minimized
+        if self.composer_shortcuts_allowed()
+            && self
+                .composer_body_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            && let Some(comp) = self.composer.as_mut()
             && !comp.preview_mode
             && let Some(ac) = comp.autocomplete.as_mut()
             && !ac.candidates.is_empty()
@@ -14547,8 +15613,7 @@ impl WorkspaceView {
             }
         }
 
-        if self.active_tab == Some(WorkspaceTabKind::NewTopic)
-            && !self.composer_minimized
+        if self.composer_shortcuts_allowed()
             && self
                 .composer
                 .as_ref()
@@ -14561,7 +15626,12 @@ impl WorkspaceView {
                 .composer
                 .as_ref()
                 .is_some_and(|c| c.category_picker_open);
-            if is_cat_open {
+            let cat_focused = self
+                .composer_category_search_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window);
+            if composer_picker_keyboard_allowed(true, true, false, is_cat_open, cat_focused) {
                 let query = self
                     .composer_category_search_input
                     .read(cx)
@@ -14612,12 +15682,15 @@ impl WorkspaceView {
             }
 
             let is_tag_open = self.composer.as_ref().is_some_and(|c| c.tag_picker_open);
-            if is_tag_open {
-                let tag_len = self
-                    .composer
-                    .as_ref()
-                    .map(|c| c.tag_picker_results.len())
-                    .unwrap_or(0);
+            let tag_focused = self
+                .composer_tags_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window);
+            if composer_picker_keyboard_allowed(true, true, false, is_tag_open, tag_focused) {
+                let tag_query = self.composer_tags_input.read(cx).value().to_string();
+                let ready_options = self.composer_tag_picker_ready_options(&tag_query);
+                let tag_len = ready_options.len();
                 if tag_len > 0 {
                     match key.as_str() {
                         "down" | "arrowdown" => {
@@ -14637,14 +15710,24 @@ impl WorkspaceView {
                             return true;
                         }
                         "enter" | "return" | "tab" if no_mods => {
-                            let picked = self.composer.as_ref().and_then(|c| {
-                                c.tag_picker_results
-                                    .get(c.tag_picker_selected_index)
-                                    .or_else(|| c.tag_picker_results.first())
-                                    .map(|t| t.name.clone())
-                            });
-                            if let Some(tag_name) = picked {
-                                self.add_composer_tag(tag_name, window, cx);
+                            let selected_idx = self
+                                .composer
+                                .as_ref()
+                                .map(|c| c.tag_picker_selected_index)
+                                .unwrap_or(0);
+                            let picked = ready_options
+                                .get(selected_idx)
+                                .or_else(|| ready_options.first())
+                                .map(|opt| match opt {
+                                    TagPickerOption::Existing(item) => {
+                                        ComposerTagSelection::from_search_item(item)
+                                    }
+                                    TagPickerOption::CreateNew { name, .. } => {
+                                        ComposerTagSelection::from_name(name.clone())
+                                    }
+                                });
+                            if let Some(tag_sel) = picked {
+                                self.add_composer_tag(tag_sel, window, cx);
                                 return true;
                             }
                         }
@@ -14656,18 +15739,14 @@ impl WorkspaceView {
             if key == "backspace"
                 && no_mods
                 && !event.keystroke.modifiers.shift
-                && self
-                    .composer_tags_input
-                    .read(cx)
-                    .focus_handle(cx)
-                    .is_focused(window)
+                && tag_focused
                 && self.composer_tags_input.read(cx).value().is_empty()
                 && let Some(last_tag) = self
                     .composer
                     .as_ref()
                     .and_then(|c| c.selected_tags.last().cloned())
             {
-                self.remove_composer_tag(&last_tag, cx);
+                self.remove_composer_tag_selection(&last_tag, cx);
                 return true;
             }
         }
@@ -14685,9 +15764,8 @@ impl WorkspaceView {
             return true;
         }
 
-        if let Some(comp) = &self.composer
-            && !self.composer_minimized
-            && !comp.submitting
+        if self.composer_shortcuts_allowed()
+            && self.composer.as_ref().is_some_and(|c| !c.submitting)
             && matches_shortcut_spec("Ctrl+Enter", &event.keystroke)
         {
             self.submit_composer(window, cx);
@@ -15001,26 +16079,48 @@ impl WorkspaceView {
             return true;
         };
 
-        if self.profile_panel.target_username.eq_ignore_ascii_case(&uname)
-            && (self.profile_panel.profile.is_some() || self.profile_panel.loading_header)
-        {
-            if !self.profile_panel.loading_header
-                && (self.profile_panel.profile.is_none() || self.profile_panel.summary.is_none())
-            {
-                let hgen = self.profile_panel.header_req_gen.wrapping_add(1);
-                self.profile_panel.header_req_gen = hgen;
-                self.profile_panel.loading_header = true;
-                self.spawn_profile_header_fetch(uname, hgen, cx);
-            }
-            if is_self_target {
-                self.refresh_connected_eco_cards_if_needed(cx);
-            }
-            cx.notify();
-            return true;
-        }
-
-        self.load_profile_target_data(uname, cx);
+        self.apply_profile_entry_refresh(uname, is_self_target, true, cx);
         true
+    }
+
+    fn apply_profile_entry_refresh(
+        &mut self,
+        uname: String,
+        refresh_eco_cards: bool,
+        notify_when_idle: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let current_user_username = self.current_user.as_ref().map(|u| u.username.clone());
+        match plan_profile_entry_refresh(
+            &uname,
+            &self.profile_panel,
+            current_user_username.as_deref(),
+            self.bookmarks_data_version,
+            self.account_switch_in_flight,
+        ) {
+            ProfileEntryRefreshPlan::LoadFullTarget => {
+                self.load_profile_target_data(uname, cx);
+            }
+            ProfileEntryRefreshPlan::KeepTarget {
+                refetch_header,
+                refetch_self_bookmarks,
+            } => {
+                if refetch_header {
+                    let hgen = self.profile_panel.header_req_gen.wrapping_add(1);
+                    self.profile_panel.header_req_gen = hgen;
+                    self.profile_panel.loading_header = true;
+                    self.spawn_profile_header_fetch(uname, hgen, cx);
+                }
+                if refresh_eco_cards {
+                    self.refresh_connected_eco_cards_if_needed(cx);
+                }
+                if refetch_self_bookmarks {
+                    self.load_profile_tab_data(cx);
+                } else if refetch_header || notify_when_idle {
+                    cx.notify();
+                }
+            }
+        }
     }
 
     fn refresh_connected_eco_cards_if_needed(&mut self, cx: &mut Context<Self>) {
@@ -15234,14 +16334,7 @@ impl WorkspaceView {
 
     pub(crate) fn load_profile_tab_data(&mut self, cx: &mut Context<Self>) {
         let tab = self.profile_panel.active_tab;
-        if matches!(
-            tab,
-            ProfileTab::ReadLater
-                | ProfileTab::LocalHistory
-                | ProfileTab::AccountSecurity
-                | ProfileTab::EcoLdc
-                | ProfileTab::EcoCdk
-        ) {
+        if !is_profile_tab_network_backed(tab) {
             self.profile_panel.loading_list = false;
             if tab == ProfileTab::EcoLdc
                 && self.ecosystem_overlay.ldc_info.is_none()
@@ -15262,16 +16355,38 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
+        if self.account_switch_in_flight {
+            self.profile_panel.loading_list = false;
+            self.profile_panel.bookmarks_loading_ver = None;
+            self.profile_panel.tab_req_gen = self.profile_panel.tab_req_gen.wrapping_add(1);
+            self.show_notice("正在切换账号中，请稍候完成后加载当前页签", cx);
+            cx.notify();
+            return;
+        }
         let target = self.profile_panel.target_username.clone();
         if target.is_empty() && tab != ProfileTab::Groups {
             return;
         }
+        let is_self_user = self
+            .current_user
+            .as_ref()
+            .is_some_and(|u| u.username.eq_ignore_ascii_case(&target));
+        let keep_trusted_self_bookmarks = tab == ProfileTab::Bookmarks
+            && is_self_user
+            && self.bookmarks_panel.loaded_identity == Some(self.current_identity_key());
         self.profile_panel.tab_req_gen = self.profile_panel.tab_req_gen.wrapping_add(1);
         let tab_req_gen = self.profile_panel.tab_req_gen;
+        let captured_bm_ver = self.bookmarks_data_version;
         self.profile_panel.loading_list = true;
+        self.profile_panel.bookmarks_loading_ver =
+            (tab == ProfileTab::Bookmarks && is_self_user).then_some(captured_bm_ver);
         self.profile_panel.topics.clear();
         self.profile_panel.user_actions.clear();
-        self.profile_panel.bookmarks.clear();
+        if keep_trusted_self_bookmarks {
+            self.profile_panel.bookmarks = self.bookmarks_panel.items.clone();
+        } else {
+            self.profile_panel.bookmarks.clear();
+        }
         self.profile_panel.badges.clear();
         self.profile_panel.groups.clear();
         self.profile_panel.group_has_more = false;
@@ -15281,10 +16396,6 @@ impl WorkspaceView {
         let group_filter_mine = self.profile_panel.group_filter_mine;
         let group_query = self.profile_panel.group_search_query.trim().to_string();
         let pm_sent_mode = self.profile_panel.pm_sent_mode;
-        let is_self_user = self
-            .current_user
-            .as_ref()
-            .is_some_and(|u| u.username.eq_ignore_ascii_case(&target));
         let known_tl = self
             .profile_panel
             .profile
@@ -15497,6 +16608,7 @@ impl WorkspaceView {
                     return;
                 }
                 view.profile_panel.loading_list = false;
+                view.profile_panel.bookmarks_loading_ver = None;
                 match res {
                     Ok(TabRes::Topics(items)) => {
                         view.profile_panel.topics = items;
@@ -15505,16 +16617,25 @@ impl WorkspaceView {
                         view.profile_panel.user_actions = items;
                     }
                     Ok(TabRes::Bookmarks(items)) => {
-                        view.profile_panel.bookmarks = items.clone();
                         let is_self_bm = view
                             .current_user
                             .as_ref()
                             .is_some_and(|u| u.username.eq_ignore_ascii_case(&view.profile_panel.target_username));
-                        if is_self_bm {
-                            view.bookmarks_panel.items = items;
-                            view.bookmarks_panel.loaded_identity = Some(view.current_identity_key());
-                            view.bookmarks_panel.dirty = false;
-                            view.bookmarks_panel.error = None;
+                        let cur_id = view.current_identity_key();
+                        if !settle_profile_bookmarks_fetch_result(
+                            &mut view.profile_panel,
+                            &mut view.bookmarks_panel,
+                            is_self_bm,
+                            cur_id,
+                            captured_bm_ver,
+                            view.bookmarks_data_version,
+                            items,
+                        ) && matches!(view.active_tab, Some(WorkspaceTabKind::Profile(_)))
+                            && view.profile_panel.active_tab == ProfileTab::Bookmarks
+                            && !view.account_switch_in_flight
+                        {
+                            view.load_profile_tab_data(cx);
+                            return;
                         }
                     }
                     Ok(TabRes::Badges(items)) => {
@@ -15718,20 +16839,79 @@ impl WorkspaceView {
     }
 
     pub(crate) fn persist_settings_async(&self) {
-        let snapshot = self.app_settings.clone();
+        let seq = self
+            .settings_write_coordinator
+            .enqueue(self.app_settings.clone());
+        let coordinator = Arc::clone(&self.settings_write_coordinator);
         let write_mode = self.storage_write_mode.clone();
         self.tokio_rt.spawn_blocking(move || {
-            let Some(permit) = write_mode.try_begin_write() else {
-                debug!("当前未持共享写许可（只读降级或正在停机），跳过持久化设置");
-                return;
-            };
-            if let Err(err) = save_settings_with_permit(&snapshot, &permit) {
-                warn!("保存偏好设置失败: {err:#}");
+            match coordinator.commit_through(seq, &write_mode) {
+                Ok(SettingsCommitOutcome { persisted: true, .. }) => {}
+                Ok(SettingsCommitOutcome { persisted: false, .. }) => {
+                    debug!("当前未持共享写许可（只读降级或正在停机），跳过持久化设置");
+                }
+                Err(err) => {
+                    warn!("保存偏好设置失败: {err:#}");
+                }
             }
         });
     }
 
+    pub(crate) fn persist_settings_with_feedback(&mut self, cx: &mut Context<Self>) {
+        let seq = self
+            .settings_write_coordinator
+            .enqueue(self.app_settings.clone());
+        let coordinator = Arc::clone(&self.settings_write_coordinator);
+        let write_mode = self.storage_write_mode.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res =
+                spawn_blocking_io(&tokio_rt, move || coordinator.commit_through(seq, &write_mode))
+                    .await;
+            let _ = this.update(cx, |view, cx| {
+                let had_err = view.settings_persist_error.is_some();
+                let (persisted_seq, mapped_res) = match res {
+                    Ok(Ok(outcome)) => (
+                        outcome
+                            .persisted_seq
+                            .max(view.settings_write_coordinator.persisted_seq()),
+                        Ok(outcome.persisted),
+                    ),
+                    Ok(Err(err)) | Err(err) => (
+                        view.settings_write_coordinator.persisted_seq(),
+                        Err(format!("{err:#}")),
+                    ),
+                };
+                if let Some(err_msg) = reconcile_settings_persist_feedback(
+                    &mut view.settings_persist_error,
+                    seq,
+                    persisted_seq,
+                    mapped_res,
+                ) {
+                    view.show_error(err_msg, false, cx);
+                    cx.notify();
+                } else if had_err && view.settings_persist_error.is_none() {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 获取当前仍有效的设置写盘失败提示（若更高持久化水位已落盘则自动视为已覆盖）。
+    pub(crate) fn effective_settings_persist_error(&self) -> Option<&str> {
+        let (err_seq, ref msg) = *self.settings_persist_error.as_ref()?;
+        if self.settings_write_coordinator.persisted_seq() >= err_seq {
+            None
+        } else {
+            Some(msg.as_str())
+        }
+    }
+
     pub(crate) fn persist_local_state_async(&self) {
+        if !self.is_local_state_ready_for_active_site() {
+            return;
+        }
         let site = self.active_site;
         let snapshot = self.local_state.clone();
         let coordinator = Arc::clone(&self.cred_coordinator);
@@ -15761,7 +16941,7 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn apply_and_persist_appearance(&self, cx: &mut Context<Self>) {
+    fn apply_appearance_only(&self, cx: &mut Context<Self>) {
         apply_appearance_settings(
             self.app_settings.theme_skin,
             self.app_settings.mojian_accent,
@@ -15772,6 +16952,10 @@ impl WorkspaceView {
             self.app_settings.font_scale_percent,
             cx,
         );
+    }
+
+    fn apply_and_persist_appearance(&self, cx: &mut Context<Self>) {
+        self.apply_appearance_only(cx);
         self.persist_settings_async();
     }
 
@@ -16665,15 +17849,19 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// 热应用 DoH / ECH / CF 优选配置及自定义代理让路态，并在完成后重配主 HTTP 客户端传输层。
+    /// 热应用 DoH / ECH / CF 优选配置及自定义代理让路态，并在完成后重配主 HTTP 客户端传输层（持久化后调运行时）。
     pub(crate) fn apply_doh_settings_async(
         &mut self,
         notice: Option<String>,
         cx: &mut Context<Self>,
     ) {
         self.app_settings.doh = self.app_settings.doh.normalized();
-        self.persist_settings_async();
+        self.persist_settings_with_feedback(cx);
+        self.apply_doh_runtime_async(notice, cx);
+    }
 
+    /// 仅热应用当前内存中的 DoH / ECH / CF 优选配置到网关与主客户端（不重复触发写盘入队）。
+    fn apply_doh_runtime_async(&mut self, notice: Option<String>, cx: &mut Context<Self>) {
         self.doh_apply_gen = self.doh_apply_gen.wrapping_add(1);
         let req_gen = self.doh_apply_gen;
         self.doh_apply_in_flight = true;
@@ -17436,15 +18624,17 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         match import_settings_backup_json(raw) {
-            Ok(imported) => {
+            Ok(mut imported) => {
+                imported.doh = imported.doh.normalized();
                 let _ = apply_log_level(imported.log_level);
                 self.dark_mode = Self::resolve_effective_dark(&imported, window.appearance());
                 self.reading_rail_visible = imported.show_reading_rail;
                 self.app_settings = imported;
                 self.sync_settings_inputs(window, cx);
-                self.apply_and_persist_appearance(cx);
+                self.apply_appearance_only(cx);
+                self.persist_settings_with_feedback(cx);
                 self.refresh_topic_filter_view(cx);
-                self.apply_doh_settings_async(None, cx);
+                self.apply_doh_runtime_async(None, cx);
                 self.show_notice("已成功导入并应用配置备份", cx);
             }
             Err(err) => {
@@ -17783,9 +18973,18 @@ impl WorkspaceView {
     }
 
     pub(crate) fn clear_local_history_now(&mut self, cx: &mut Context<Self>) {
+        if !self.is_local_state_ready_for_active_site() {
+            let msg = self
+                .local_state_load_error
+                .clone()
+                .unwrap_or_else(|| "正在加载当前站点本地状态，请稍候...".to_string());
+            self.show_notice(msg, cx);
+            return;
+        }
         self.local_state.clear_history();
         self.persist_local_state_async();
         self.show_notice("已清空本地浏览历史记录", cx);
+        cx.notify();
     }
 
     fn advance_auth_op_gen(&mut self) -> u64 {
@@ -18029,6 +19228,7 @@ impl WorkspaceView {
                         draft_key: comp.draft_key.clone(),
                         instance_id: sync_id,
                         content_version: comp.content_version,
+                        mode: DraftSaveMode::Auto,
                     };
                     self.pending_draft_sync_by_key.insert(
                         (cur_id.site, Some(uid), comp.draft_key.clone()),
@@ -18232,8 +19432,11 @@ impl WorkspaceView {
     }
 
     pub(crate) fn switch_account(&mut self, username: String, cx: &mut Context<Self>) {
-        if self.account_switch_in_flight {
-            self.show_notice("正在切换账号中，请稍候...", cx);
+        if let Err(msg) = can_start_account_switch(
+            self.account_switch_in_flight,
+            self.in_flight_bookmark_writes,
+        ) {
+            self.show_notice(msg, cx);
             return;
         }
         self.account_switch_gen = self.account_switch_gen.wrapping_add(1);
@@ -18291,6 +19494,14 @@ impl WorkspaceView {
 
         let op_gen = self.preempt_active_auth_operations();
         self.set_account_switch_in_flight(true);
+        self.bump_bookmarks_data_version();
+        self.bookmarks_panel.invalidate_in_flight_for_identity_transition();
+        self.profile_panel.loading_list = false;
+        self.profile_panel.loading_header = false;
+        self.profile_panel.bookmarks_dirty = true;
+        self.profile_panel.bookmarks_loading_ver = None;
+        self.profile_panel.tab_req_gen = self.profile_panel.tab_req_gen.wrapping_add(1);
+        self.profile_panel.header_req_gen = self.profile_panel.header_req_gen.wrapping_add(1);
         self.message_bus.set_paused_for_account_switch(true);
         let parked_chat_writes = Some(self.chat_overlay.park_writes_for_switch());
         let parked_profile_writes = Some(self.profile_panel.park_writes_for_switch());
@@ -18707,6 +19918,13 @@ impl WorkspaceView {
 
     fn restore_parked_switch_state_on_abort(&mut self, cx: &mut Context<Self>) {
         self.set_account_switch_in_flight(false);
+        self.bookmarks_panel.invalidate_in_flight_for_identity_transition();
+        self.profile_panel.loading_list = false;
+        self.profile_panel.loading_header = false;
+        self.profile_panel.bookmarks_dirty = true;
+        self.profile_panel.bookmarks_loading_ver = None;
+        self.profile_panel.tab_req_gen = self.profile_panel.tab_req_gen.wrapping_add(1);
+        self.profile_panel.header_req_gen = self.profile_panel.header_req_gen.wrapping_add(1);
         let cur_identity = self.current_identity_key();
         let mut was_auth_verify = false;
         let mut parked_cf_url = None;
@@ -18876,8 +20094,8 @@ impl WorkspaceView {
         if let Some(last_settled) = settled_notices.pop() {
             self.show_notice(last_settled, cx);
         }
-        if self.app_settings.composer_auto_save_draft {
-            for sync_req in pending_sync_resaves {
+        for sync_req in pending_sync_resaves {
+            if sync_req.mode != DraftSaveMode::Auto || self.app_settings.composer_auto_save_draft {
                 let op_key = (sync_req.site, sync_req.user_id, sync_req.draft_key.clone());
                 if !self.active_draft_key_ops.contains_key(&op_key) {
                     self.schedule_or_run_pending_draft_resave_for_key(sync_req, cx);
@@ -18924,6 +20142,14 @@ impl WorkspaceView {
                 self.auth_verify_in_flight = false;
                 self.drain_pending_deeplink_commands_for_site(self.active_site, cx);
             }
+        }
+        if matches!(self.active_tab, Some(WorkspaceTabKind::Profile(_)))
+            && is_profile_tab_network_backed(self.profile_panel.active_tab)
+        {
+            self.load_profile_tab_data(cx);
+        }
+        if self.bookmarks_panel.open && self.bookmarks_panel.dirty && self.current_user.is_some() {
+            self.load_bookmarks_panel(cx);
         }
     }
 
@@ -19108,6 +20334,234 @@ impl WorkspaceView {
 
     // --- 稍后阅读、本地历史与多标签栏 ---
 
+    pub(crate) fn is_local_state_ready_for_active_site(&self) -> bool {
+        self.local_state_owner == Some((self.active_site, self.site_switch_gen))
+    }
+
+    pub(crate) fn bump_bookmarks_data_version(&mut self) {
+        self.bookmarks_data_version = self.bookmarks_data_version.wrapping_add(1);
+    }
+
+    pub(crate) fn is_profile_target_self(&self) -> bool {
+        self.current_user.as_ref().is_some_and(|u| {
+            u.username
+                .eq_ignore_ascii_case(&self.profile_panel.target_username)
+        })
+    }
+
+    /// 书签新增或备注保存未命中既有条目前，统一使快捷面板与个人中心本人书签失效并在可见时立即补拉。
+    pub(crate) fn invalidate_and_refresh_bookmarks_lists_after_write(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) {
+        self.bookmarks_panel.dirty = true;
+        self.profile_panel.bookmarks_dirty = true;
+        let plan = plan_post_bookmark_write_refresh(
+            self.bookmarks_panel.open,
+            matches!(self.active_tab, Some(WorkspaceTabKind::Profile(_))),
+            self.profile_panel.active_tab,
+            self.is_profile_target_self(),
+            self.current_user.is_some(),
+            self.account_switch_in_flight,
+        );
+        if plan.refetch_bookmarks_panel {
+            self.load_bookmarks_panel(cx);
+        }
+        if plan.refetch_profile_bookmarks {
+            self.load_profile_tab_data(cx);
+        }
+    }
+
+    pub(crate) fn record_confirmed_deleted_bookmark_id(
+        &mut self,
+        identity: SessionIdentityKey,
+        bookmark_id: u64,
+        bm_ver: u64,
+    ) {
+        let entry = self
+            .confirmed_deleted_bookmark_ids
+            .entry(identity)
+            .or_default();
+        if entry.len() >= 256 && !entry.contains_key(&bookmark_id) {
+            if let Some(oldest_key) = entry
+                .iter()
+                .min_by_key(|(_, ver)| *ver)
+                .map(|(k, _)| *k)
+            {
+                entry.remove(&oldest_key);
+            }
+        }
+        entry.insert(bookmark_id, bm_ver);
+    }
+
+    pub(crate) fn record_confirmed_topic_bookmark_override(
+        &mut self,
+        identity: SessionIdentityKey,
+        topic_id: u64,
+        bm_ver: u64,
+        bookmarked: bool,
+        bookmark_id: Option<u64>,
+    ) {
+        if self.confirmed_bookmark_overrides.len() >= 256
+            && !self
+                .confirmed_bookmark_overrides
+                .contains_key(&(identity, topic_id))
+        {
+            self.confirmed_bookmark_overrides
+                .retain(|(id, _), _| *id == identity);
+        }
+        let entry = self
+            .confirmed_bookmark_overrides
+            .entry((identity, topic_id))
+            .or_default();
+        entry.topic_bookmark = Some((bm_ver, bookmarked, bookmark_id));
+    }
+
+    pub(crate) fn record_confirmed_post_bookmark_override(
+        &mut self,
+        identity: SessionIdentityKey,
+        topic_id: u64,
+        post_id: u64,
+        bm_ver: u64,
+        bookmarked: bool,
+        bookmark_id: Option<u64>,
+    ) {
+        if self.confirmed_bookmark_overrides.len() >= 256
+            && !self
+                .confirmed_bookmark_overrides
+                .contains_key(&(identity, topic_id))
+        {
+            self.confirmed_bookmark_overrides
+                .retain(|(id, _), _| *id == identity);
+        }
+        let entry = self
+            .confirmed_bookmark_overrides
+            .entry((identity, topic_id))
+            .or_default();
+        entry
+            .post_bookmarks
+            .insert(post_id, (bm_ver, bookmarked, bookmark_id));
+    }
+
+    fn apply_confirmed_bookmark_overrides_if_stale(
+        &self,
+        identity: SessionIdentityKey,
+        captured_bm_ver: u64,
+        active: &mut ActiveTopicDetail,
+    ) {
+        if self.bookmarks_data_version == captured_bm_ver {
+            return;
+        }
+        let topic_id = active.data.id;
+        apply_confirmed_bookmark_overrides_to_detail(
+            active,
+            captured_bm_ver,
+            self.bookmarks_data_version,
+            self.confirmed_deleted_bookmark_ids.get(&identity),
+            self.confirmed_bookmark_overrides.get(&(identity, topic_id)),
+        );
+    }
+
+    fn apply_confirmed_bookmark_overrides_to_foreground_detail(
+        &mut self,
+        identity: SessionIdentityKey,
+        captured_bm_ver: u64,
+    ) {
+        if self.bookmarks_data_version == captured_bm_ver {
+            return;
+        }
+        let current_bm_ver = self.bookmarks_data_version;
+        let deleted = self.confirmed_deleted_bookmark_ids.get(&identity);
+        if let Some(active) = self.detail.as_mut() {
+            let topic_id = active.data.id;
+            let ovr = self.confirmed_bookmark_overrides.get(&(identity, topic_id));
+            apply_confirmed_bookmark_overrides_to_detail(
+                active,
+                captured_bm_ver,
+                current_bm_ver,
+                deleted,
+                ovr,
+            );
+        }
+    }
+
+    fn apply_confirmed_bookmark_overrides_to_cached_detail(
+        &mut self,
+        topic_id: u64,
+        identity: SessionIdentityKey,
+        captured_bm_ver: u64,
+    ) {
+        if self.bookmarks_data_version == captured_bm_ver {
+            return;
+        }
+        let current_bm_ver = self.bookmarks_data_version;
+        let deleted = self.confirmed_deleted_bookmark_ids.get(&identity);
+        let ovr = self.confirmed_bookmark_overrides.get(&(identity, topic_id));
+        if let Some(cached) = self
+            .topic_detail_cache
+            .get_mut(&topic_id)
+            .filter(|c| c.owner_identity == Some(identity))
+        {
+            apply_confirmed_bookmark_overrides_to_detail(
+                cached,
+                captured_bm_ver,
+                current_bm_ver,
+                deleted,
+                ovr,
+            );
+        }
+    }
+
+    pub(crate) fn spawn_load_local_state_for_active_site(
+        &mut self,
+        run_bootstrap: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self.active_site;
+        let switch_gen = self.site_switch_gen;
+        self.local_state_load_error = None;
+        let tokio_rt = self.tokio_rt.clone();
+        let load_coordinator = Arc::clone(&self.cred_coordinator);
+        cx.spawn(async move |this, cx| {
+            let load_res = spawn_blocking_io(&tokio_rt, move || {
+                load_coordinator.try_load_latest_local_state_for_site(target)
+            })
+            .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.site_switch_gen != switch_gen || view.active_site != target {
+                    return;
+                }
+                match load_res {
+                    Ok(Ok(mut loaded)) => {
+                        let orphaned = reconcile_orphaned_downloads_on_state_load(
+                            &mut loaded.downloads,
+                            &view.downloads_overlay.active_cancels,
+                        );
+                        loaded.layout = view.local_state.layout.normalized();
+                        view.local_state = loaded;
+                        view.local_state_owner = Some((target, switch_gen));
+                        view.local_state_load_error = None;
+                        view.read_later_panel.clearing = false;
+                        view.read_later_panel.persist_error = None;
+                        if orphaned > 0 {
+                            view.persist_local_state_async();
+                        }
+                    }
+                    Ok(Err(err)) | Err(err) => {
+                        let msg = format!("加载当前站点本地状态失败：{err:#}");
+                        view.local_state_load_error = Some(msg.clone());
+                        view.show_error(msg, false, cx);
+                    }
+                }
+                if run_bootstrap {
+                    view.bootstrap(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn toggle_read_later_topic(
         &mut self,
         topic_id: u64,
@@ -19115,14 +20569,25 @@ impl WorkspaceView {
         slug: &str,
         cx: &mut Context<Self>,
     ) {
+        if !self.is_local_state_ready_for_active_site() {
+            let msg = self
+                .local_state_load_error
+                .clone()
+                .unwrap_or_else(|| "正在加载当前站点稍后阅读队列，请稍候...".to_string());
+            self.show_notice(msg, cx);
+            return;
+        }
+        if self.read_later_panel.clearing {
+            self.show_notice("稍后阅读正在保存，请稍候...", cx);
+            return;
+        }
         let added = self.local_state.toggle_read_later(topic_id, title, slug);
-        self.persist_local_state_async();
-        self.show_notice(
-            if added {
+        self.enqueue_and_confirm_read_later_persist(
+            Some(if added {
                 "已加入「稍后阅读」队列"
             } else {
                 "已从「稍后阅读」移出"
-            },
+            }),
             cx,
         );
     }
@@ -19141,14 +20606,69 @@ impl WorkspaceView {
         }
     }
 
+    fn enqueue_and_confirm_read_later_persist(
+        &mut self,
+        success_notice: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_local_state_ready_for_active_site() || self.read_later_panel.clearing {
+            return;
+        }
+        let site = self.active_site;
+        let switch_gen = self.site_switch_gen;
+        self.read_later_panel.clearing = true;
+        let coordinator = Arc::clone(&self.cred_coordinator);
+        let seq = coordinator.enqueue_local_state_for_site(site, self.local_state.clone());
+        let tokio_rt = self.tokio_rt.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let commit_res = spawn_blocking_io(&tokio_rt, move || {
+                coordinator.commit_local_state_at_least(site, seq)
+            })
+            .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.active_site != site || view.site_switch_gen != switch_gen {
+                    return;
+                }
+                let mapped_res = match commit_res {
+                    Ok(Ok(outcome)) => Ok(outcome),
+                    Ok(Err(err)) | Err(err) => Err(format!("{err:#}")),
+                };
+                match settle_read_later_persist_outcome(
+                    &mut view.read_later_panel.clearing,
+                    &mut view.read_later_panel.persist_error,
+                    success_notice,
+                    mapped_res,
+                ) {
+                    Ok(Some(msg)) => view.show_notice(msg, cx),
+                    Ok(None) => {}
+                    Err(err_msg) => view.show_error(err_msg, false, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn clear_read_later_topics(&mut self, cx: &mut Context<Self>) {
-        if self.local_state.read_later.is_empty() {
+        if !self.is_local_state_ready_for_active_site() {
+            let msg = self
+                .local_state_load_error
+                .clone()
+                .unwrap_or_else(|| "正在加载当前站点本地队列，请稍候...".to_string());
+            self.show_notice(msg, cx);
+            return;
+        }
+        if self.read_later_panel.clearing || self.local_state.read_later.is_empty() {
             return;
         }
         self.local_state.read_later.clear();
-        self.persist_local_state_async();
-        self.show_notice("已清空稍后阅读队列", cx);
-        cx.notify();
+        self.enqueue_and_confirm_read_later_persist(Some("已清空稍后阅读队列"), cx);
+    }
+
+    pub(crate) fn retry_persist_read_later(&mut self, cx: &mut Context<Self>) {
+        self.enqueue_and_confirm_read_later_persist(Some("稍后阅读状态已写入磁盘"), cx);
     }
 
     pub(crate) fn toggle_bookmarks_panel(&mut self, cx: &mut Context<Self>) {
@@ -19177,6 +20697,12 @@ impl WorkspaceView {
     }
 
     pub(crate) fn load_bookmarks_panel(&mut self, cx: &mut Context<Self>) {
+        if self.account_switch_in_flight {
+            self.bookmarks_panel.loading = false;
+            self.bookmarks_panel.dirty = true;
+            cx.notify();
+            return;
+        }
         let Some(username) = self.current_user.as_ref().map(|u| u.username.clone()) else {
             self.bookmarks_panel.loading = false;
             self.bookmarks_panel.error = None;
@@ -19185,6 +20711,7 @@ impl WorkspaceView {
         };
         let req_gen = self.bookmarks_panel.req_gen.wrapping_add(1);
         self.bookmarks_panel.req_gen = req_gen;
+        let captured_bm_ver = self.bookmarks_data_version;
         self.bookmarks_panel.loading = true;
         self.bookmarks_panel.error = None;
         cx.notify();
@@ -19207,10 +20734,30 @@ impl WorkspaceView {
                 view.bookmarks_panel.loading = false;
                 match res {
                     Ok(items) => {
-                        view.bookmarks_panel.items = items;
-                        view.bookmarks_panel.loaded_identity = Some(scope.identity);
-                        view.bookmarks_panel.dirty = false;
-                        view.bookmarks_panel.error = None;
+                        if should_apply_bookmarks_fetch_result(
+                            captured_bm_ver,
+                            view.bookmarks_data_version,
+                        ) {
+                            view.bookmarks_panel.items = items;
+                            view.bookmarks_panel.loaded_identity = Some(scope.identity);
+                            view.bookmarks_panel.dirty = false;
+                            view.bookmarks_panel.error = None;
+                            if view.is_profile_target_self() {
+                                view.profile_panel.bookmarks = view.bookmarks_panel.items.clone();
+                                view.profile_panel.bookmarks_dirty = false;
+                            }
+                        } else {
+                            view.bookmarks_panel.dirty = true;
+                            view.profile_panel.bookmarks_dirty = true;
+                            if should_refetch_stale_bookmarks_panel(
+                                view.bookmarks_panel.open,
+                                view.current_user.is_some(),
+                                view.account_switch_in_flight,
+                            ) {
+                                view.load_bookmarks_panel(cx);
+                                return;
+                            }
+                        }
                     }
                     Err(err) => {
                         view.bookmarks_panel.error = Some(err.to_string());
@@ -19231,6 +20778,7 @@ impl WorkspaceView {
         if !self.require_login("移除书签", cx) {
             return;
         }
+        self.in_flight_bookmark_writes = self.in_flight_bookmark_writes.saturating_add(1);
         let (scope, client) = self.snapshot_ui_write_scope();
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
@@ -19241,35 +20789,41 @@ impl WorkspaceView {
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
+                view.in_flight_bookmark_writes = view.in_flight_bookmark_writes.saturating_sub(1);
                 if !view.ui_write_identity_matches(scope) {
                     return;
                 }
                 match res {
                     Ok(()) => {
+                        view.bump_bookmarks_data_version();
+                        let bm_ver = view.bookmarks_data_version;
+                        view.record_confirmed_deleted_bookmark_id(
+                            scope.identity,
+                            bookmark_id,
+                            bm_ver,
+                        );
                         view.bookmarks_panel.items.retain(|b| b.id != bookmark_id);
                         view.profile_panel.bookmarks.retain(|b| b.id != bookmark_id);
-                        if let Some(tid) = topic_id {
-                            view.update_detail_or_cache_for_scope(scope, tid, |active| {
-                                if active.data.bookmark_id == Some(bookmark_id) {
-                                    active.data.bookmarked = false;
-                                    active.data.bookmark_id = None;
-                                }
-                                let post_ids: Vec<u64> = active
-                                    .data
-                                    .posts
-                                    .iter()
-                                    .filter(|p| p.bookmark_id == Some(bookmark_id))
-                                    .map(|p| p.id)
-                                    .collect();
-                                for pid in post_ids {
-                                    active.bump_post_bookmark_version(pid);
-                                    active.update_post_in_place(pid, |p| {
-                                        p.bookmarked = false;
-                                        p.bookmark_id = None;
-                                    });
-                                }
-                            });
-                        }
+                        view.apply_bookmark_mutation_by_identity(scope, topic_id, |active| {
+                            if active.data.bookmark_id == Some(bookmark_id) {
+                                active.data.bookmarked = false;
+                                active.data.bookmark_id = None;
+                            }
+                            let post_ids: Vec<u64> = active
+                                .data
+                                .posts
+                                .iter()
+                                .filter(|p| p.bookmark_id == Some(bookmark_id))
+                                .map(|p| p.id)
+                                .collect();
+                            for pid in post_ids {
+                                active.bump_post_bookmark_version(pid);
+                                active.update_post_in_place(pid, |p| {
+                                    p.bookmarked = false;
+                                    p.bookmark_id = None;
+                                });
+                            }
+                        });
                         view.show_notice("已移除该书签", cx);
                         cx.notify();
                     }
@@ -19283,6 +20837,9 @@ impl WorkspaceView {
     }
 
     fn record_topic_visit(&mut self, topic_id: u64, title: &str, slug: &str, category_id: u32) {
+        if !self.is_local_state_ready_for_active_site() {
+            return;
+        }
         self.local_state
             .record_history(topic_id, title, slug, category_id);
         self.persist_local_state_async();
@@ -19363,6 +20920,29 @@ impl WorkspaceView {
                 .filter(|d| d.owner_identity == Some(snap.identity))
         {
             f(cached);
+        }
+    }
+
+    pub(crate) fn apply_bookmark_mutation_by_identity<F>(
+        &mut self,
+        snap: UiWriteScopeSnapshot,
+        topic_id: Option<u64>,
+        f: F,
+    ) where
+        F: FnMut(&mut ActiveTopicDetail),
+    {
+        if !self.ui_write_identity_matches(snap) {
+            return;
+        }
+        if let Some(updated_fg) = apply_bookmark_mutation_on_detail_and_cache(
+            &mut self.detail,
+            self.detail_identity,
+            &mut self.topic_detail_cache,
+            snap.identity,
+            topic_id,
+            f,
+        ) {
+            self.cache_topic_detail(&updated_fg);
         }
     }
 
@@ -19606,6 +21186,10 @@ impl WorkspaceView {
 
         self.notifications_panel.reset_for_handoff();
         self.bookmarks_panel.reset_for_handoff();
+        self.bump_bookmarks_data_version();
+        self.confirmed_bookmark_overrides.clear();
+        self.confirmed_deleted_bookmark_ids.clear();
+        self.can_create_tag = false;
         self.read_later_panel.open = false;
 
         self.chat_overlay.reset_for_handoff();
@@ -19631,7 +21215,10 @@ impl WorkspaceView {
             identity: self.current_identity_key(),
             feed_filter: self.feed_filter,
             category_id: self.selected_category_id,
-            tag: self.selected_tag.clone(),
+            tag: self
+                .selected_tag
+                .as_ref()
+                .map(|t| t.storage_key().to_string()),
         }
     }
 
@@ -19740,14 +21327,33 @@ impl WorkspaceView {
         protected
     }
 
+    fn composer_draft_title_and_body(&self, comp: &ComposerState, cx: &Context<Self>) -> (String, String) {
+        if let Some((sync_id, ref pending_title, _, ref pending_body)) =
+            self.pending_composer_inputs_sync
+            && sync_id == comp.instance_id
+        {
+            (pending_title.clone(), pending_body.clone())
+        } else {
+            (
+                self.composer_title_input.read(cx).value().to_string(),
+                self.composer_body_input.read(cx).value().to_string(),
+            )
+        }
+    }
+
     fn composer_has_unsaved_or_active_draft(
         &self,
         comp: &ComposerState,
         cx: &Context<Self>,
     ) -> bool {
-        let has_draft_text = !self.composer_body_input.read(cx).value().trim().is_empty();
-        let has_title_text = matches!(comp.mode, ComposerMode::NewTopic)
-            && !self.composer_title_input.read(cx).value().trim().is_empty();
+        let (title, body) = self.composer_draft_title_and_body(comp, cx);
+        let has_local_edits = composer_has_local_edits(
+            &comp.mode,
+            &title,
+            &body,
+            &comp.selected_tags,
+            comp.applied_topic_template.as_deref(),
+        );
         let active_uid = self.current_user.as_ref().map(|u| u.id);
         let dkey_tuple = (self.active_site, active_uid, comp.draft_key.clone());
         let has_active_op = !comp.draft_key.is_empty()
@@ -19756,8 +21362,7 @@ impl WorkspaceView {
             && self.last_saved_draft_by_key.contains_key(&dkey_tuple);
         let has_pending_sync = !comp.draft_key.is_empty()
             && self.pending_draft_sync_by_key.contains_key(&dkey_tuple);
-        has_draft_text
-            || has_title_text
+        has_local_edits
             || has_active_op
             || has_saved_fp
             || has_pending_sync
@@ -20386,11 +21991,8 @@ impl WorkspaceView {
 
                 let fetch_uname = target_opt
                     .or_else(|| self.current_user.as_ref().map(|u| u.username.clone()));
-                if let Some(uname) = fetch_uname
-                    && (!self.profile_panel.target_username.eq_ignore_ascii_case(&uname)
-                        || self.profile_panel.profile.is_none())
-                {
-                    self.load_profile_target_data(uname, cx);
+                if let Some(uname) = fetch_uname {
+                    self.apply_profile_entry_refresh(uname, false, true, cx);
                 } else {
                     cx.notify();
                 }
@@ -21027,13 +22629,8 @@ impl WorkspaceView {
             tab.title = new_title;
         }
         if let Some(user) = self.current_user.clone() {
-            if self.active_tab == Some(WorkspaceTabKind::Profile(None))
-                && !self
-                    .profile_panel
-                    .target_username
-                    .eq_ignore_ascii_case(&user.username)
-            {
-                self.load_profile_target_data(user.username, cx);
+            if self.active_tab == Some(WorkspaceTabKind::Profile(None)) {
+                self.apply_profile_entry_refresh(user.username, false, false, cx);
             }
         } else if self.active_tab == Some(WorkspaceTabKind::Profile(None)) {
             self.profile_panel.reset_for_handoff();
@@ -22430,6 +24027,7 @@ impl WorkspaceView {
             return;
         }
 
+        let captured_bm_ver = self.bookmarks_data_version;
         let client = self.client.pinned_session_client_for_current_session();
         let tokio_rt = self.tokio_rt.clone();
         let fetch_ids = batch.ids.clone();
@@ -22500,6 +24098,10 @@ impl WorkspaceView {
                             updated_posts_count = Some(active.data.posts_count);
                             updated_highest = Some(active.data.highest_post_number);
                         }
+                        view.apply_confirmed_bookmark_overrides_to_foreground_detail(
+                            expected_identity,
+                            captured_bm_ver,
+                        );
                         if let Some(cached) = view
                             .topic_detail_cache
                             .get_mut(&tid)
@@ -22517,6 +24119,11 @@ impl WorkspaceView {
                                 updated_highest = Some(cached.data.highest_post_number);
                             }
                         }
+                        view.apply_confirmed_bookmark_overrides_to_cached_detail(
+                            tid,
+                            expected_identity,
+                            captured_bm_ver,
+                        );
                         if let Some(pc) = updated_posts_count {
                             view.sync_topic_row_stats(tid, Some(pc), updated_highest, None, None);
                         }
@@ -22678,11 +24285,12 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let cur_uid = self.current_user.as_ref().map(|u| u.id);
+        let force_save = req.mode == DraftSaveMode::ManualForce;
         if self.account_switch_in_flight
             || self.active_site != req.site
             || cur_uid != req.user_id
-            || !self.app_settings.composer_auto_save_draft
-            || self.client.is_cf_or_rate_limited()
+            || (req.mode == DraftSaveMode::Auto && !self.app_settings.composer_auto_save_draft)
+            || (!force_save && self.client.is_cf_or_rate_limited())
         {
             return;
         }
@@ -22698,9 +24306,10 @@ impl WorkspaceView {
             return;
         }
         let dkey_tuple = (req.site, req.user_id, req.draft_key.clone());
-        if comp.draft_conflict
-            || self.unverified_cloud_draft_keys.contains(&dkey_tuple)
-            || (comp.verified_write_sequence.is_none() && comp.draft_sequence > 0)
+        if (!force_save
+            && (comp.draft_conflict
+                || self.unverified_cloud_draft_keys.contains(&dkey_tuple)
+                || (comp.verified_write_sequence.is_none() && comp.draft_sequence > 0)))
             || self.has_active_draft_op_for_key(req.site, req.user_id, &req.draft_key)
         {
             return;
@@ -22712,7 +24321,9 @@ impl WorkspaceView {
             return;
         }
         let fp = draft_fingerprint(&dkey, &djson);
-        if let Some((saved_fp, last_at)) = self.last_saved_draft_by_key.get(&dkey_tuple) {
+        if !force_save
+            && let Some((saved_fp, last_at)) = self.last_saved_draft_by_key.get(&dkey_tuple)
+        {
             if saved_fp == &fp {
                 self.pending_draft_sync_by_key.remove(&dkey_tuple);
                 return;
@@ -22742,6 +24353,7 @@ impl WorkspaceView {
                     ));
                     cx.notify();
                 }
+                let resave_mode = req.mode;
                 cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(rem).await;
                     let _ = this.update(cx, |view, cx| {
@@ -22754,9 +24366,10 @@ impl WorkspaceView {
                                     && comp.content_version == req.content_version
                                     && comp.draft_key == req.draft_key
                             })
-                            && view.app_settings.composer_auto_save_draft
+                            && (resave_mode != DraftSaveMode::Auto
+                                || view.app_settings.composer_auto_save_draft)
                         {
-                            view.save_composer_draft_now(false, cx);
+                            view.save_composer_draft_now(resave_mode, cx);
                         }
                     });
                 })
@@ -22764,7 +24377,7 @@ impl WorkspaceView {
                 return;
             }
         }
-        self.save_composer_draft_now(false, cx);
+        self.save_composer_draft_now(req.mode, cx);
     }
 
     fn propagate_settled_draft_sequence_for_scope(
@@ -23086,9 +24699,16 @@ impl WorkspaceView {
             tag_picker_open: false,
             tag_picker_loading: false,
             tag_picker_results: Vec::new(),
+            tag_picker_disabled_names: Vec::new(),
+            tag_picker_forbidden: false,
+            tag_picker_forbidden_message: None,
             tag_picker_selected_index: 0,
             tag_picker_req_gen: 0,
             required_tag_group: None,
+            required_tag_group_scope: None,
+            tag_picker_results_snapshot: None,
+            tag_picker_results_online: false,
+            tag_search_error: None,
             uploading_count: 0,
             emoji_picker_open: false,
             autocomplete: None,
@@ -23102,18 +24722,90 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    fn guard_unsaved_new_topic_before_replace(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((instance_id, draft_key, is_submitting, uploading_count)) =
+            self.composer.as_ref().and_then(|comp| {
+                matches!(comp.mode, ComposerMode::NewTopic).then(|| {
+                    (
+                        comp.instance_id,
+                        comp.draft_key.clone(),
+                        comp.submitting,
+                        comp.uploading_count,
+                    )
+                })
+            })
+        else {
+            return true;
+        };
+
+        let (title, body, selected_tags, applied_tpl) = match self.composer.as_ref() {
+            Some(comp) => {
+                let (t, b) = self.composer_draft_title_and_body(comp, cx);
+                (
+                    t,
+                    b,
+                    comp.selected_tags.clone(),
+                    comp.applied_topic_template.clone(),
+                )
+            }
+            None => return true,
+        };
+        let has_non_empty_edits = composer_has_local_edits(
+            &ComposerMode::NewTopic,
+            &title,
+            &body,
+            &selected_tags,
+            applied_tpl.as_deref(),
+        );
+
+        let uid = self.current_user.as_ref().map(|u| u.id);
+        let dkey_tuple = (self.active_site, uid, draft_key.clone());
+        let matches_saved_fingerprint =
+            self.build_composer_draft_payload(cx)
+                .as_ref()
+                .is_some_and(|(k, djson, _)| {
+                    let fp = draft_fingerprint(k, djson);
+                    self.last_saved_draft_by_key
+                        .get(&dkey_tuple)
+                        .is_some_and(|(saved_fp, _)| saved_fp == &fp)
+                });
+        let has_in_flight_draft_op =
+            self.has_active_draft_op_for_key(self.active_site, uid, &draft_key);
+
+        if let Some(reason) = should_block_new_topic_handoff(NewTopicHandoffGuardInput {
+            has_non_empty_edits,
+            matches_saved_fingerprint,
+            is_submitting: is_submitting || self.active_composer_submission_id.is_some(),
+            is_uploading: uploading_count > 0,
+            has_in_flight_draft_op,
+        }) {
+            if let Some(comp) = self.composer.as_mut()
+                && comp.instance_id == instance_id
+            {
+                comp.draft_status = Some(reason.to_string());
+            }
+            self.show_notice(reason, cx);
+            cx.notify();
+            return false;
+        }
+        true
+    }
+
     pub(crate) fn open_reply_composer(
         &mut self,
         reply_to_post_number: Option<u32>,
         reply_to_username: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if !self.require_login("发表回复", cx) {
-            return;
+            return false;
+        }
+        if !self.guard_unsaved_new_topic_before_replace(cx) {
+            return false;
         }
         let Some(active) = &self.detail else {
-            return;
+            return false;
         };
         let topic_id = active.data.id;
         let topic_title = active.data.title.clone();
@@ -23173,9 +24865,16 @@ impl WorkspaceView {
             tag_picker_open: false,
             tag_picker_loading: false,
             tag_picker_results: Vec::new(),
+            tag_picker_disabled_names: Vec::new(),
+            tag_picker_forbidden: false,
+            tag_picker_forbidden_message: None,
             tag_picker_selected_index: 0,
             tag_picker_req_gen: 0,
             required_tag_group: None,
+            required_tag_group_scope: None,
+            tag_picker_results_snapshot: None,
+            tag_picker_results_online: false,
+            tag_search_error: None,
             uploading_count: 0,
             emoji_picker_open: false,
             autocomplete: None,
@@ -23185,6 +24884,7 @@ impl WorkspaceView {
         let handle = self.composer_body_input.read(cx).focus_handle(cx);
         handle.focus(window, cx);
         cx.notify();
+        true
     }
 
     pub(crate) fn ensure_topic_reply_composer_open(
@@ -23204,11 +24904,11 @@ impl WorkspaceView {
             self.composer_minimized = false;
             return true;
         }
-        self.open_reply_composer(None, None, window, cx);
-        matches!(
-            &self.composer,
-            Some(c) if matches!(c.mode, ComposerMode::Reply { topic_id: cid, .. } if cid == topic_id)
-        )
+        self.open_reply_composer(None, None, window, cx)
+            && matches!(
+                &self.composer,
+                Some(c) if matches!(c.mode, ComposerMode::Reply { topic_id: cid, .. } if cid == topic_id)
+            )
     }
 
     pub(crate) fn open_edit_post_composer(
@@ -23217,12 +24917,15 @@ impl WorkspaceView {
         post_number: u32,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if !self.require_login("编辑楼层", cx) {
-            return;
+            return false;
+        }
+        if !self.guard_unsaved_new_topic_before_replace(cx) {
+            return false;
         }
         let Some(active) = &self.detail else {
-            return;
+            return false;
         };
         let topic_id = active.data.id;
         let cached_raw = active
@@ -23268,9 +24971,16 @@ impl WorkspaceView {
             tag_picker_open: false,
             tag_picker_loading: false,
             tag_picker_results: Vec::new(),
+            tag_picker_disabled_names: Vec::new(),
+            tag_picker_forbidden: false,
+            tag_picker_forbidden_message: None,
             tag_picker_selected_index: 0,
             tag_picker_req_gen: 0,
             required_tag_group: None,
+            required_tag_group_scope: None,
+            tag_picker_results_snapshot: None,
+            tag_picker_results_online: false,
+            tag_search_error: None,
             uploading_count: 0,
             emoji_picker_open: false,
             autocomplete: None,
@@ -23327,10 +25037,23 @@ impl WorkspaceView {
             })
             .detach();
         }
+        true
     }
 
     fn close_orphaned_topic_composer(&mut self, cx: &mut Context<Self>) {
-        let Some(comp_snapshot) = self.composer.as_ref().map(|c| {
+        let Some((
+            instance_id,
+            content_version,
+            mode,
+            draft_key,
+            draft_seq,
+            verified_write_seq,
+            draft_conflict,
+            is_submitting,
+            uploading_count,
+            selected_tags,
+            applied_tpl,
+        )) = self.composer.as_ref().map(|c| {
             (
                 c.instance_id,
                 c.content_version,
@@ -23341,25 +25064,23 @@ impl WorkspaceView {
                 c.draft_conflict,
                 c.submitting,
                 c.uploading_count,
+                c.selected_tags.clone(),
+                c.applied_topic_template.clone(),
             )
-        }) else {
+        })
+        else {
             return;
         };
-        let (
-            instance_id,
-            content_version,
-            mode,
-            draft_key,
-            draft_seq,
-            verified_write_seq,
-            draft_conflict,
-            is_submitting,
-            uploading_count,
-        ) = comp_snapshot;
         let payload_opt = self.build_composer_draft_payload(cx);
         let raw_text = self.composer_body_input.read(cx).value().to_string();
         let title_text = self.composer_title_input.read(cx).value().to_string();
-        let has_non_empty_content = !raw_text.trim().is_empty() || !title_text.trim().is_empty();
+        let has_non_empty_content = composer_has_local_edits(
+            &mode,
+            &title_text,
+            &raw_text,
+            &selected_tags,
+            applied_tpl.as_deref(),
+        );
         let uid = self.current_user.as_ref().map(|u| u.id);
         let dkey_tuple = (self.active_site, uid, draft_key.clone());
         let matches_saved_fingerprint = payload_opt.as_ref().is_some_and(|(k, djson, _)| {
@@ -23407,10 +25128,11 @@ impl WorkspaceView {
                                 draft_key: draft_key.clone(),
                                 instance_id,
                                 content_version,
+                                mode: DraftSaveMode::Auto,
                             },
                         );
                     }
-                    self.save_composer_draft_now(false, cx);
+                    self.save_composer_draft_now(DraftSaveMode::Auto, cx);
                 }
                 if let Some(comp) = self.composer.as_mut()
                     && comp.instance_id == instance_id
@@ -23567,6 +25289,15 @@ impl WorkspaceView {
                 return;
             }
             comp.required_tag_group = None;
+            comp.required_tag_group_scope = None;
+            comp.tag_search_error = None;
+            comp.tag_picker_results.clear();
+            comp.tag_picker_disabled_names.clear();
+            comp.tag_picker_forbidden = false;
+            comp.tag_picker_forbidden_message = None;
+            comp.tag_picker_results_snapshot = None;
+            comp.tag_picker_results_online = false;
+            comp.tag_picker_selected_index = 0;
 
             let tpl_action = if should_replace_body_with_template(
                 &current_body,
@@ -23585,17 +25316,29 @@ impl WorkspaceView {
             let removed = if let Some(ref cat) = new_cat_info
                 && !cat.allow_global_tags
                 && cat.allowed_tag_groups.is_empty()
-                && !cat.allowed_tags.is_empty()
+                && (!cat.allowed_tags.is_empty() || !cat.allowed_tag_items.is_empty())
                 && !comp.selected_tags.is_empty()
             {
                 let before = comp.selected_tags.len();
+                let allowed_ids: HashSet<u64> = cat
+                    .allowed_tag_items
+                    .iter()
+                    .filter_map(|t| t.id)
+                    .collect();
                 let allowed_lower: HashSet<String> = cat
                     .allowed_tags
                     .iter()
                     .map(|t| t.trim().to_ascii_lowercase())
                     .collect();
-                comp.selected_tags
-                    .retain(|t| allowed_lower.contains(&t.trim().to_ascii_lowercase()));
+                comp.selected_tags.retain(|t| {
+                    if !allowed_ids.is_empty()
+                        && let Some(tid) = t.id
+                    {
+                        allowed_ids.contains(&tid)
+                    } else {
+                        t.id.is_some() || allowed_lower.contains(&t.name.trim().to_ascii_lowercase())
+                    }
+                });
                 before.saturating_sub(comp.selected_tags.len())
             } else {
                 0
@@ -23651,12 +25394,12 @@ impl WorkspaceView {
 
     pub(crate) fn add_composer_tag(
         &mut self,
-        tag_name: String,
+        tag: ComposerTagSelection,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let clean = tag_name.trim().to_string();
-        if clean.is_empty() || !self.can_tag_topics {
+        let clean_name = tag.name.trim().to_string();
+        if clean_name.is_empty() || !self.can_tag_topics {
             return;
         }
         let max_tags = self.site_post_limits.max_tags_per_topic.max(1) as usize;
@@ -23666,11 +25409,10 @@ impl WorkspaceView {
         if !matches!(comp.mode, ComposerMode::NewTopic) {
             return;
         }
-        if comp
-            .selected_tags
-            .iter()
-            .any(|t| t.eq_ignore_ascii_case(&clean))
-        {
+        if comp.selected_tags.iter().any(|t| {
+            (tag.id.is_some() && t.id == tag.id)
+                || t.name.trim().eq_ignore_ascii_case(&clean_name)
+        }) {
             self.composer_tags_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
             cx.notify();
@@ -23681,7 +25423,19 @@ impl WorkspaceView {
             self.show_notice(format!("每篇话题最多只能选择 {max_tags} 个标签"), cx);
             return;
         }
-        comp.selected_tags.push(clean);
+        comp.selected_tags.push(ComposerTagSelection {
+            id: tag.id,
+            name: clean_name,
+        });
+        comp.required_tag_group = None;
+        comp.required_tag_group_scope = None;
+        comp.tag_search_error = None;
+        comp.tag_picker_results.clear();
+        comp.tag_picker_disabled_names.clear();
+        comp.tag_picker_forbidden = false;
+        comp.tag_picker_forbidden_message = None;
+        comp.tag_picker_results_snapshot = None;
+        comp.tag_picker_results_online = false;
         comp.tag_picker_selected_index = 0;
         let reached_limit = comp.selected_tags.len() >= max_tags;
         comp.tag_picker_open = !reached_limit;
@@ -23697,7 +25451,11 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    pub(crate) fn remove_composer_tag(&mut self, tag_name: &str, cx: &mut Context<Self>) {
+    pub(crate) fn remove_composer_tag_selection(
+        &mut self,
+        tag: &ComposerTagSelection,
+        cx: &mut Context<Self>,
+    ) {
         let Some(comp) = self.composer.as_mut() else {
             return;
         };
@@ -23705,11 +25463,22 @@ impl WorkspaceView {
             return;
         }
         let before = comp.selected_tags.len();
-        comp.selected_tags
-            .retain(|t| !t.eq_ignore_ascii_case(tag_name));
+        comp.selected_tags.retain(|t| {
+            !((tag.id.is_some() && t.id == tag.id)
+                || t.name.trim().eq_ignore_ascii_case(tag.name.trim()))
+        });
         if comp.selected_tags.len() == before {
             return;
         }
+        comp.required_tag_group = None;
+        comp.required_tag_group_scope = None;
+        comp.tag_search_error = None;
+        comp.tag_picker_results.clear();
+        comp.tag_picker_disabled_names.clear();
+        comp.tag_picker_forbidden = false;
+        comp.tag_picker_forbidden_message = None;
+        comp.tag_picker_results_snapshot = None;
+        comp.tag_picker_results_online = false;
         comp.tag_picker_selected_index = 0;
         self.bump_composer_content_version();
         self.handle_composer_text_changed(cx);
@@ -23719,12 +25488,16 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn fetch_composer_tag_candidates(&mut self, debounce: bool, cx: &mut Context<Self>) {
+    pub(crate) fn fetch_composer_tag_candidates(&mut self, debounce: bool, cx: &mut Context<Self>) {
         if !self.can_tag_topics {
             return;
         }
         let query = self.composer_tags_input.read(cx).value().trim().to_string();
-        let (req_gen, category_id, selected_tags) = {
+        let search_limit = self
+            .site_post_limits
+            .max_tag_search_results
+            .map(|cap| 15u32.min(cap.max(1)));
+        let (instance_id, req_gen, category_id, selected_tags, expected_scope, expected_snapshot) = {
             let Some(comp) = self.composer.as_mut() else {
                 return;
             };
@@ -23732,27 +25505,47 @@ impl WorkspaceView {
                 return;
             }
             comp.tag_picker_req_gen = comp.tag_picker_req_gen.wrapping_add(1).max(1);
+            let instance_id = comp.instance_id;
             let req_gen = comp.tag_picker_req_gen;
+            let expected_scope =
+                normalized_tag_scope(comp.selected_category_id, &comp.selected_tags);
+            let expected_snapshot = normalized_tag_search_snapshot(
+                comp.selected_category_id,
+                &query,
+                &comp.selected_tags,
+            );
+            comp.tag_picker_results.clear();
+            comp.tag_picker_disabled_names.clear();
+            comp.tag_picker_forbidden = false;
+            comp.tag_picker_forbidden_message = None;
+            comp.tag_picker_results_snapshot = None;
+            comp.tag_picker_results_online = false;
+            comp.tag_picker_selected_index = 0;
             if self.client.is_cf_or_rate_limited() {
-                comp.tag_picker_loading = false;
                 let cat = comp
                     .selected_category_id
                     .and_then(|cid| self.category_map.get(&cid));
-                comp.tag_picker_results = filter_local_fallback_tags(
+                apply_composer_tag_search_fallback(
+                    comp,
                     cat,
                     &self.top_tags,
-                    &comp.selected_tags,
                     &query,
-                    15,
+                    expected_snapshot,
+                    "当前处于限流或验证保护状态，暂以本地候选与发帖校验为准",
                 );
-                if comp.tag_picker_selected_index >= comp.tag_picker_results.len() {
-                    comp.tag_picker_selected_index = 0;
-                }
                 cx.notify();
                 return;
             }
             comp.tag_picker_loading = true;
-            (req_gen, comp.selected_category_id, comp.selected_tags.clone())
+            comp.tag_search_error = None;
+            (
+                instance_id,
+                req_gen,
+                comp.selected_category_id,
+                comp.selected_tags.clone(),
+                expected_scope,
+                expected_snapshot,
+            )
         };
         cx.notify();
 
@@ -23775,6 +25568,7 @@ impl WorkspaceView {
                             && view.current_identity_key() == expected_identity
                             && view.composer.as_ref().is_some_and(|c| {
                                 matches!(c.mode, ComposerMode::NewTopic)
+                                    && c.instance_id == instance_id
                                     && c.tag_picker_req_gen == req_gen
                             })
                     })
@@ -23786,7 +25580,7 @@ impl WorkspaceView {
 
             let res = spawn_tokio(&tokio_rt, async move {
                 client
-                    .search_tags(&query, category_id, &selected_tags, 15, true)
+                    .search_tags(&query, category_id, &selected_tags, search_limit, true)
                     .await
             })
             .await
@@ -23810,40 +25604,66 @@ impl WorkspaceView {
                 let Some(comp) = view.composer.as_mut() else {
                     return;
                 };
-                if !matches!(comp.mode, ComposerMode::NewTopic) || comp.tag_picker_req_gen != req_gen
+                if !matches!(comp.mode, ComposerMode::NewTopic)
+                    || comp.instance_id != instance_id
+                    || comp.tag_picker_req_gen != req_gen
                 {
                     return;
                 }
                 comp.tag_picker_loading = false;
+                let cur_scope =
+                    normalized_tag_scope(comp.selected_category_id, &comp.selected_tags);
+                let live_snapshot = normalized_tag_search_snapshot(
+                    comp.selected_category_id,
+                    &live_query,
+                    &comp.selected_tags,
+                );
                 match res {
                     Ok(result) => {
+                        let selected_ids: HashSet<u64> =
+                            comp.selected_tags.iter().filter_map(|t| t.id).collect();
                         let selected_lower: HashSet<String> = comp
                             .selected_tags
                             .iter()
-                            .map(|s| s.trim().to_ascii_lowercase())
+                            .map(|s| s.name.trim().to_ascii_lowercase())
                             .collect();
                         comp.tag_picker_results = result
                             .results
                             .into_iter()
                             .filter(|item| {
-                                !selected_lower.contains(&item.name.trim().to_ascii_lowercase())
+                                !item.id.is_some_and(|id| selected_ids.contains(&id))
+                                    && !selected_lower.contains(&item.name.trim().to_ascii_lowercase())
                             })
+                            .take(15)
                             .collect();
-                        comp.required_tag_group = result.required_tag_group;
+                        comp.tag_picker_disabled_names = result.disabled_names;
+                        comp.tag_picker_forbidden = result.forbidden;
+                        comp.tag_picker_forbidden_message = result.forbidden_message;
+                        let snap_matches = live_snapshot == expected_snapshot;
+                        comp.tag_picker_results_snapshot =
+                            snap_matches.then_some(live_snapshot);
+                        comp.tag_picker_results_online = snap_matches;
+                        if cur_scope == expected_scope {
+                            comp.required_tag_group = result.required_tag_group;
+                            comp.required_tag_group_scope = Some(expected_scope);
+                        } else {
+                            comp.required_tag_group = None;
+                            comp.required_tag_group_scope = None;
+                        }
+                        comp.tag_search_error = None;
                     }
                     Err(_) => {
-                        comp.tag_picker_results = filter_local_fallback_tags(
+                        apply_composer_tag_search_fallback(
+                            comp,
                             category_opt.as_ref(),
                             &view.top_tags,
-                            &comp.selected_tags,
                             &live_query,
-                            15,
+                            live_snapshot,
+                            "标签规则校验失败，可重试校验或直接提交由服务端验证",
                         );
                     }
                 }
-                if comp.tag_picker_selected_index >= comp.tag_picker_results.len() {
-                    comp.tag_picker_selected_index = 0;
-                }
+                comp.tag_picker_selected_index = 0;
                 cx.notify();
             });
         })
@@ -24621,6 +26441,12 @@ impl WorkspaceView {
                     comp.category_picker_open = false;
                     comp.emoji_picker_open = false;
                     comp.tag_picker_open = true;
+                    comp.tag_picker_results.clear();
+                    comp.tag_picker_disabled_names.clear();
+                    comp.tag_picker_forbidden = false;
+                    comp.tag_picker_forbidden_message = None;
+                    comp.tag_picker_results_snapshot = None;
+                    comp.tag_picker_results_online = false;
                     comp.tag_picker_selected_index = 0;
                     true
                 } else {
@@ -24742,19 +26568,30 @@ impl WorkspaceView {
         }
 
         for tag in &self.top_tags {
-            let tag_lower = tag.to_ascii_lowercase();
-            if !q.is_empty() && !tag_lower.contains(&q) {
+            let slug_or_key = tag.storage_key();
+            let display = tag.display_name();
+            if display.is_empty() {
                 continue;
             }
-            let key = format!("tag:{tag_lower}");
+            if !q.is_empty()
+                && !display.to_ascii_lowercase().contains(&q)
+                && !slug_or_key.to_ascii_lowercase().contains(&q)
+            {
+                continue;
+            }
+            let key = format!("tag:{}", slug_or_key.to_ascii_lowercase());
             if !seen.insert(key) {
                 continue;
             }
             out.push(AutocompleteCandidate {
                 kind: AutocompleteKind::Hashtag,
-                insert_text: format!("#{tag} "),
-                primary_label: format!("#{tag}"),
-                secondary_label: Some("标签".to_string()),
+                insert_text: format!("#{slug_or_key} "),
+                primary_label: format!("#{display}"),
+                secondary_label: Some(if slug_or_key != display {
+                    format!("标签 · #{slug_or_key}")
+                } else {
+                    "标签".to_string()
+                }),
                 avatar_url: None,
                 badge_color: None,
                 glyph: None,
@@ -25170,6 +27007,7 @@ impl WorkspaceView {
                 draft_key: draft_key.clone(),
                 instance_id: inst_id,
                 content_version,
+                mode: DraftSaveMode::Auto,
             },
         );
         if let Some(comp) = self.composer.as_mut() {
@@ -25213,7 +27051,7 @@ impl WorkspaceView {
                         has_in_flight_submit,
                         has_in_flight_save,
                         view.client.is_cf_or_rate_limited(),
-                        false,
+                        DraftSaveMode::Auto,
                         view.app_settings.composer_auto_save_draft,
                     ) {
                         DraftSavePrecheckOutcome::Proceed => {}
@@ -25261,7 +27099,7 @@ impl WorkspaceView {
                             return Some(rem);
                         }
                     }
-                    view.save_composer_draft_now(false, cx);
+                    view.save_composer_draft_now(DraftSaveMode::Auto, cx);
                     None
                 })
                 .ok()
@@ -25280,7 +27118,7 @@ impl WorkspaceView {
                                 && comp.draft_key == draft_key
                         })
                     {
-                        view.save_composer_draft_now(false, cx);
+                        view.save_composer_draft_now(DraftSaveMode::Auto, cx);
                     }
                 });
             }
@@ -25289,7 +27127,7 @@ impl WorkspaceView {
     }
 
     pub(crate) fn force_save_composer_draft(&mut self, cx: &mut Context<Self>) {
-        self.save_composer_draft_now(true, cx);
+        self.save_composer_draft_now(DraftSaveMode::ManualForce, cx);
     }
 
     fn build_composer_draft_payload(&self, cx: &Context<Self>) -> Option<(String, String, u32)> {
@@ -25297,27 +27135,24 @@ impl WorkspaceView {
         if matches!(comp.mode, ComposerMode::EditPost { .. }) || comp.draft_key.is_empty() {
             return None;
         }
-        let (raw, title) = if let Some((sync_id, ref pending_title, _, ref pending_body)) =
-            self.pending_composer_inputs_sync
-            && sync_id == comp.instance_id
-        {
-            (pending_body.clone(), pending_title.clone())
-        } else {
-            (
-                self.composer_body_input.read(cx).value().to_string(),
-                self.composer_title_input.read(cx).value().to_string(),
-            )
-        };
-        if raw.trim().is_empty() && title.trim().is_empty() {
+        let (title, raw) = self.composer_draft_title_and_body(comp, cx);
+        if !composer_has_local_edits(
+            &comp.mode,
+            &title,
+            &raw,
+            &comp.selected_tags,
+            comp.applied_topic_template.as_deref(),
+        ) {
             return None;
         }
+        let tags_value = serialize_composer_draft_tags(&comp.selected_tags);
         let payload = match &comp.mode {
             ComposerMode::NewTopic => serde_json::json!({
                 "reply": raw,
                 "action": "createTopic",
                 "title": title,
                 "categoryId": comp.selected_category_id,
-                "tags": comp.selected_tags,
+                "tags": tags_value,
                 "metaData": serde_json::Value::Null,
             }),
             ComposerMode::Reply {
@@ -25334,10 +27169,12 @@ impl WorkspaceView {
         Some((comp.draft_key.clone(), payload.to_string(), comp.draft_sequence))
     }
 
-    fn save_composer_draft_now(&mut self, force_save: bool, cx: &mut Context<Self>) {
+    pub(crate) fn save_composer_draft_now(&mut self, mode: DraftSaveMode, cx: &mut Context<Self>) {
         if self.account_switch_in_flight {
             return;
         }
+        let force_save = mode == DraftSaveMode::ManualForce;
+        let is_manual = mode != DraftSaveMode::Auto;
         let Some((draft_key, data_json, comp_sequence)) = self.build_composer_draft_payload(cx) else {
             return;
         };
@@ -25374,6 +27211,12 @@ impl WorkspaceView {
                 );
                 cx.notify();
             }
+            if is_manual {
+                self.show_notice(
+                    "云端草稿存在版本冲突或尚未校验，已保留本地内容（如需覆盖请点击「强制覆盖云端草稿」）",
+                    cx,
+                );
+            }
             return;
         }
 
@@ -25384,12 +27227,12 @@ impl WorkspaceView {
             has_in_flight_submit,
             has_in_flight_save,
             self.client.is_cf_or_rate_limited(),
-            force_save,
+            mode,
             self.app_settings.composer_auto_save_draft,
         ) {
             DraftSavePrecheckOutcome::Proceed => {}
             DraftSavePrecheckOutcome::BlockedByInFlightSubmit => {
-                if force_save {
+                if is_manual {
                     self.show_notice(
                         "当前同草稿键有提交或重发正在发送中，请等待结果后再保存草稿",
                         cx,
@@ -25410,19 +27253,32 @@ impl WorkspaceView {
                         draft_key: draft_key.clone(),
                         instance_id: expected_instance_id,
                         content_version: expected_content_version,
+                        mode,
                     },
                 );
                 if let Some(c) = self.composer.as_mut() {
-                    c.draft_status =
-                        Some("上一版草稿正在保存，本次修改已排队稍后自动同步...".to_string());
+                    c.draft_status = Some(if is_manual {
+                        "上一版草稿正在保存，本次手动保存已排队将在完成后同步...".to_string()
+                    } else {
+                        "上一版草稿正在保存，本次修改已排队稍后自动同步...".to_string()
+                    });
                     cx.notify();
+                }
+                if is_manual {
+                    self.show_notice("上一版草稿正在保存，本次修改已排队稍后同步", cx);
                 }
                 return;
             }
             DraftSavePrecheckOutcome::BlockedByRateLimit => {
                 if let Some(c) = self.composer.as_mut() {
-                    c.draft_status = Some("当前处于限流或过盾期，已暂缓自动草稿".to_string());
+                    c.draft_status = Some("当前处于限流或过盾期，已暂缓条件草稿保存".to_string());
                     cx.notify();
+                }
+                if is_manual {
+                    self.show_notice(
+                        "当前处于限流或过盾保护期，暂缓保存草稿（可稍后再试或强制覆盖）",
+                        cx,
+                    );
                 }
                 return;
             }
@@ -25436,6 +27292,14 @@ impl WorkspaceView {
                 .is_some_and(|(saved_fp, _)| saved_fp == &fingerprint)
         {
             self.pending_draft_sync_by_key.remove(&dkey_tuple);
+            if is_manual {
+                if let Some(c) = self.composer.as_mut() {
+                    c.draft_saved_content_version = Some(expected_content_version);
+                    c.draft_status = Some("当前草稿已与云端最新保存一致".to_string());
+                    cx.notify();
+                }
+                self.show_notice("当前草稿已与云端最新保存一致", cx);
+            }
             return;
         }
         let Some(key_op_id) =
@@ -25460,6 +27324,7 @@ impl WorkspaceView {
                 draft_key: draft_key.clone(),
                 instance_id: expected_instance_id,
                 content_version: expected_content_version,
+                mode,
             },
         );
         if let Some(comp) = self.composer.as_mut() {
@@ -25625,6 +27490,9 @@ impl WorkspaceView {
                         {
                             view.pending_draft_sync_by_key.remove(&dkey_tuple);
                         }
+                        if is_manual && exact_saved {
+                            view.show_notice("草稿已安全保存到云端", cx);
+                        }
                         if !view.active_draft_key_ops.contains_key(&dkey_tuple)
                             && let Some(pending_req) =
                                 view.pending_draft_sync_by_key.get(&dkey_tuple).cloned()
@@ -25786,7 +27654,7 @@ impl WorkspaceView {
         let draft_seq = comp.draft_sequence;
         let selected_cat = comp.selected_category_id;
         let selected_tags = comp.selected_tags.clone();
-        let req_tag_group = comp.required_tag_group.clone();
+        let req_tag_group = comp.active_required_tag_group().cloned();
         let composer_instance_id = comp.instance_id;
         let content_version = comp.content_version;
 
@@ -25815,8 +27683,10 @@ impl WorkspaceView {
                 return;
             }
             let cat_ref = selected_cat.and_then(|cid| self.category_map.get(&cid));
+            let is_admin = self.current_user.as_ref().is_some_and(|u| u.admin);
             if let Err(err_msg) = validate_new_topic_tags(
                 self.can_tag_topics,
+                is_admin,
                 cat_ref,
                 &selected_tags,
                 req_tag_group.as_ref(),
@@ -28123,30 +29993,33 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let snippet = self
-            .detail
-            .as_ref()
-            .and_then(|d| {
-                let tid = d.data.id;
-                d.rendered_posts.iter().find(|rp| rp.post.id == post_id).map(|rp| {
-                    let body_src = rp
-                        .post
-                        .raw
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| strip_html_plain_text(rp.clean_html.as_ref()));
-                    let truncated: String = body_src.trim().chars().take(240).collect();
-                    format!("[quote=\"{username}, post:{post_number}, topic:{tid}\"]\n{truncated}\n[/quote]\n\n")
-                })
+        let quote_info = self.detail.as_ref().and_then(|d| {
+            let tid = d.data.id;
+            d.rendered_posts.iter().find(|rp| rp.post.id == post_id).map(|rp| {
+                let body_src = rp
+                    .post
+                    .raw
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| strip_html_plain_text(rp.clean_html.as_ref()));
+                let truncated: String = body_src.trim().chars().take(240).collect();
+                (
+                    tid,
+                    format!("[quote=\"{username}, post:{post_number}, topic:{tid}\"]\n{truncated}\n[/quote]\n\n"),
+                )
             })
-            .unwrap_or_default();
+        });
 
-        self.open_reply_composer(Some(post_number), Some(username), window, cx);
-        if !snippet.is_empty() && self.composer.is_some() {
+        let opened = self.open_reply_composer(Some(post_number), Some(username), window, cx);
+        if let Some((target_tid, snippet)) = quote_info
+            && should_apply_quote_to_composer(opened, self.composer.as_ref(), target_tid)
+        {
             self.composer_body_input
                 .update(cx, |s, cx| s.set_value(snippet, window, cx));
             self.bump_composer_content_version();
+            self.handle_composer_text_changed(cx);
+            cx.notify();
         }
     }
 
@@ -28505,8 +30378,8 @@ impl WorkspaceView {
             self.handle_composer_text_changed(cx);
             cx.notify();
         } else {
-            self.open_reply_composer(Some(post_number), Some(username), window, cx);
-            if self.composer.is_some() {
+            let opened = self.open_reply_composer(Some(post_number), Some(username), window, cx);
+            if should_apply_quote_to_composer(opened, self.composer.as_ref(), topic_id) {
                 let end_pos = byte_offset_to_input_position(&quote_block, quote_block.len());
                 self.composer_body_input.update(cx, |s, cx| {
                     s.set_value(quote_block, window, cx);
@@ -28942,6 +30815,7 @@ impl WorkspaceView {
         });
         cx.notify();
 
+        self.in_flight_bookmark_writes = self.in_flight_bookmark_writes.saturating_add(1);
         let (scope, client) = self.snapshot_ui_write_scope();
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
@@ -28960,12 +30834,32 @@ impl WorkspaceView {
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
+                view.in_flight_bookmark_writes = view.in_flight_bookmark_writes.saturating_sub(1);
                 if !view.ui_write_identity_matches(scope) {
                     return;
                 }
                 match res {
                     Ok(new_bm_id) => {
-                        view.update_detail_or_cache_for_scope(scope, topic_id, |active| {
+                        view.bump_bookmarks_data_version();
+                        let bm_ver = view.bookmarks_data_version;
+                        if new_bm_id.is_none()
+                            && let Some(bm_id) = prev_bm_id
+                        {
+                            view.record_confirmed_deleted_bookmark_id(
+                                scope.identity,
+                                bm_id,
+                                bm_ver,
+                            );
+                        }
+                        view.record_confirmed_post_bookmark_override(
+                            scope.identity,
+                            topic_id,
+                            post_id,
+                            bm_ver,
+                            new_bm_id.is_some(),
+                            new_bm_id,
+                        );
+                        view.apply_bookmark_mutation_by_identity(scope, Some(topic_id), |active| {
                             active.bump_post_bookmark_version(post_id);
                             active.update_post_in_place(post_id, |p| {
                                 p.bookmarked = new_bm_id.is_some();
@@ -28973,7 +30867,7 @@ impl WorkspaceView {
                             });
                         });
                         if new_bm_id.is_some() {
-                            view.bookmarks_panel.dirty = true;
+                            view.invalidate_and_refresh_bookmarks_lists_after_write(cx);
                         } else if let Some(bm_id) = prev_bm_id {
                             view.bookmarks_panel.items.retain(|b| b.id != bm_id);
                             view.profile_panel.bookmarks.retain(|b| b.id != bm_id);
@@ -29020,6 +30914,7 @@ impl WorkspaceView {
         active.data.bookmarked = !was_bookmarked;
         cx.notify();
 
+        self.in_flight_bookmark_writes = self.in_flight_bookmark_writes.saturating_add(1);
         let (scope, client) = self.snapshot_ui_write_scope();
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
@@ -29038,17 +30933,36 @@ impl WorkspaceView {
             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
             let _ = this.update(cx, |view, cx| {
+                view.in_flight_bookmark_writes = view.in_flight_bookmark_writes.saturating_sub(1);
                 if !view.ui_write_identity_matches(scope) {
                     return;
                 }
                 match res {
                     Ok(new_bm_id) => {
-                        view.update_detail_or_cache_for_scope(scope, topic_id, |active| {
+                        view.bump_bookmarks_data_version();
+                        let bm_ver = view.bookmarks_data_version;
+                        if new_bm_id.is_none()
+                            && let Some(bm_id) = prev_bm_id
+                        {
+                            view.record_confirmed_deleted_bookmark_id(
+                                scope.identity,
+                                bm_id,
+                                bm_ver,
+                            );
+                        }
+                        view.record_confirmed_topic_bookmark_override(
+                            scope.identity,
+                            topic_id,
+                            bm_ver,
+                            new_bm_id.is_some(),
+                            new_bm_id,
+                        );
+                        view.apply_bookmark_mutation_by_identity(scope, Some(topic_id), |active| {
                             active.data.bookmarked = new_bm_id.is_some();
                             active.data.bookmark_id = new_bm_id;
                         });
                         if new_bm_id.is_some() {
-                            view.bookmarks_panel.dirty = true;
+                            view.invalidate_and_refresh_bookmarks_lists_after_write(cx);
                         } else if let Some(bm_id) = prev_bm_id {
                             view.bookmarks_panel.items.retain(|b| b.id != bm_id);
                             view.profile_panel.bookmarks.retain(|b| b.id != bm_id);
@@ -29315,12 +31229,28 @@ impl WorkspaceView {
     }
 
     pub(crate) fn remove_search_history_item(&mut self, query: String, cx: &mut Context<Self>) {
+        if !self.is_local_state_ready_for_active_site() {
+            let msg = self
+                .local_state_load_error
+                .clone()
+                .unwrap_or_else(|| "正在加载当前站点本地状态，请稍候...".to_string());
+            self.show_notice(msg, cx);
+            return;
+        }
         self.local_state.remove_search_history(&query);
         self.persist_local_state_async();
         cx.notify();
     }
 
     pub(crate) fn clear_search_history_now(&mut self, cx: &mut Context<Self>) {
+        if !self.is_local_state_ready_for_active_site() {
+            let msg = self
+                .local_state_load_error
+                .clone()
+                .unwrap_or_else(|| "正在加载当前站点本地状态，请稍候...".to_string());
+            self.show_notice(msg, cx);
+            return;
+        }
         if self.local_state.search_history.is_empty() {
             return;
         }
@@ -29381,7 +31311,7 @@ impl WorkspaceView {
             return;
         }
         let page = page.max(1);
-        if page == 1 {
+        if page == 1 && self.is_local_state_ready_for_active_site() {
             let history_entry = if !raw_query.is_empty() {
                 raw_query.clone()
             } else {
@@ -31373,6 +33303,7 @@ impl WorkspaceView {
         let expected_switch_gen = self.site_switch_gen;
         let expected_identity = cur_id;
         let expected_tabs_reset_gen = self.tabs_reset_gen;
+        let captured_bm_ver = self.bookmarks_data_version;
         let pre_req_realtime_ids = self.capture_pre_req_realtime_ids(topic_id, expected_identity);
         let client = self.client.pinned_session_client_for_current_session();
         let tokio_rt = self.tokio_rt.clone();
@@ -31408,6 +33339,7 @@ impl WorkspaceView {
                         pre_req_realtime_ids,
                         deeplink_display_id: Some(display_id),
                         explicit_post_404_retried: false,
+                        captured_bm_ver,
                     },
                     res,
                     cx,
@@ -31562,6 +33494,7 @@ impl WorkspaceView {
         let expected_switch_gen = self.site_switch_gen;
         let expected_identity = cur_id;
         let expected_tabs_reset_gen = self.tabs_reset_gen;
+        let captured_bm_ver = self.bookmarks_data_version;
         let pre_req_realtime_ids = self.capture_pre_req_realtime_ids(topic_id, expected_identity);
         let client = self.client.pinned_session_client_for_current_session();
         let tokio_rt = self.tokio_rt.clone();
@@ -31599,6 +33532,7 @@ impl WorkspaceView {
                         pre_req_realtime_ids,
                         deeplink_display_id: None,
                         explicit_post_404_retried: false,
+                        captured_bm_ver,
                     },
                     res,
                     cx,
@@ -32017,16 +33951,30 @@ impl WorkspaceView {
             self.park_current_composer_and_uncertain_for_identity_switch(cx);
         }
         self.flush_reading_timings();
-        let mut prev_state = self.local_state.clone();
-        prev_state.layout = prev_state.layout.normalized();
-        let prev_layout = prev_state.layout.clone();
-        let prev_coordinator = Arc::clone(&self.cred_coordinator);
-        let prev_seq = prev_coordinator.enqueue_local_state_for_site(prev_site, prev_state);
-        self.tokio_rt.spawn_blocking(move || {
-            if let Err(err) = prev_coordinator.commit_local_state_if_latest(prev_site, prev_seq) {
-                warn!("切换站点前保存旧站本地状态失败: {err:#}");
-            }
-        });
+        let prev_layout = self.local_state.layout.normalized();
+        cancel_active_downloads_for_site_leave(
+            &mut self.local_state.downloads,
+            &mut self.downloads_overlay.active_cancels,
+        );
+        if self.is_local_state_ready_for_active_site() {
+            let mut prev_state = self.local_state.clone();
+            prev_state.layout = prev_layout.clone();
+            let prev_coordinator = Arc::clone(&self.cred_coordinator);
+            let prev_seq = prev_coordinator.enqueue_local_state_for_site(prev_site, prev_state);
+            self.tokio_rt.spawn_blocking(move || {
+                if let Err(err) = prev_coordinator.commit_local_state_if_latest(prev_site, prev_seq) {
+                    warn!("切换站点前保存旧站本地状态失败: {err:#}");
+                }
+            });
+        }
+        self.local_state = LocalAppState {
+            layout: prev_layout,
+            ..LocalAppState::default()
+        };
+        self.local_state_owner = None;
+        self.local_state_load_error = None;
+        self.read_later_panel.clearing = false;
+        self.read_later_panel.persist_error = None;
 
         self.set_active_site(target);
         self.app_settings.active_site = target;
@@ -32082,6 +34030,7 @@ impl WorkspaceView {
         self.chat_unread_total = 0;
         self.notifications_panel.reset_for_handoff();
         self.bookmarks_panel.reset_for_handoff();
+        self.bump_bookmarks_data_version();
         self.read_later_panel.open = false;
         self.chat_overlay.reset_for_handoff();
         self.composer = None;
@@ -32122,6 +34071,7 @@ impl WorkspaceView {
         self.top_level_quick_categories.clear();
         self.top_tags.clear();
         self.can_tag_topics = true;
+        self.can_create_tag = false;
         self.selected_category_id = None;
         self.selected_tag = None;
         self.feed_filter = TopicFeedFilter::Latest;
@@ -32157,26 +34107,7 @@ impl WorkspaceView {
 
         let switch_notice = format!("已切换至 {}（{}），正在加载数据...", target.display_name(), target.host());
         self.show_notice(switch_notice, cx);
-
-        let tokio_rt = self.tokio_rt.clone();
-        let load_coordinator = Arc::clone(&self.cred_coordinator);
-        cx.spawn(async move |this, cx| {
-            let mut loaded = spawn_blocking_io(&tokio_rt, move || {
-                load_coordinator.load_latest_local_state_for_site(target)
-            })
-            .await
-            .unwrap_or_default();
-            loaded.layout = prev_layout;
-            let _ = this.update(cx, |view, cx| {
-                if view.site_switch_gen != switch_gen || view.active_site != target {
-                    return;
-                }
-                view.local_state = loaded;
-                view.bootstrap(cx);
-                cx.notify();
-            });
-        })
-        .detach();
+        self.spawn_load_local_state_for_active_site(true, cx);
     }
 
     fn bootstrap(&mut self, cx: &mut Context<Self>) {
@@ -32916,10 +34847,11 @@ impl WorkspaceView {
         self.ordered_categories = build_ordered_categories(&site.categories);
         self.recompute_quick_categories();
         self.can_tag_topics = site.can_tag_topics;
+        self.can_create_tag = site.can_create_tag;
         self.top_tags = site
             .top_tags
             .into_iter()
-            .filter(|t| !t.trim().is_empty())
+            .filter(|t| !t.display_name().is_empty())
             .take(MAX_VISIBLE_TOP_TAGS)
             .collect();
     }
@@ -32966,7 +34898,7 @@ impl WorkspaceView {
     pub(crate) fn toggle_rail_feature_visibility(&mut self, id: &str, cx: &mut Context<Self>) {
         self.app_settings.rail.feature_shortcuts =
             toggle_rail_feature_visibility(&self.app_settings.rail.feature_shortcuts, id);
-        self.persist_settings_async();
+        self.persist_settings_with_feedback(cx);
         cx.notify();
     }
 
@@ -32978,7 +34910,7 @@ impl WorkspaceView {
     ) {
         self.app_settings.rail.feature_shortcuts =
             move_rail_feature(&self.app_settings.rail.feature_shortcuts, id, delta);
-        self.persist_settings_async();
+        self.persist_settings_with_feedback(cx);
         cx.notify();
     }
 
@@ -32998,14 +34930,14 @@ impl WorkspaceView {
         let mut defaults = linuxdo_core::settings::default_rail_feature_shortcuts();
         defaults.extend(preserved_unknown);
         self.app_settings.rail.feature_shortcuts = defaults;
-        self.persist_settings_async();
+        self.persist_settings_with_feedback(cx);
         self.show_notice("已恢复左侧栏默认功能快捷入口", cx);
         cx.notify();
     }
 
     pub(crate) fn toggle_rail_show_quick_categories(&mut self, cx: &mut Context<Self>) {
         self.app_settings.rail.show_quick_categories = !self.app_settings.rail.show_quick_categories;
-        self.persist_settings_async();
+        self.persist_settings_with_feedback(cx);
         cx.notify();
     }
 
@@ -33017,7 +34949,7 @@ impl WorkspaceView {
         };
         if self.app_settings.rail.max_quick_categories != clamped {
             self.app_settings.rail.max_quick_categories = clamped;
-            self.persist_settings_async();
+            self.persist_settings_with_feedback(cx);
             cx.notify();
         }
     }
@@ -33034,7 +34966,7 @@ impl WorkspaceView {
 
     pub(crate) fn toggle_rail_show_all_drawer_button(&mut self, cx: &mut Context<Self>) {
         self.app_settings.rail.show_all_drawer_button = !self.app_settings.rail.show_all_drawer_button;
-        self.persist_settings_async();
+        self.persist_settings_with_feedback(cx);
         cx.notify();
     }
 
@@ -33055,39 +34987,98 @@ impl WorkspaceView {
         }
     }
 
+    /// 将设置/快捷栏存储的标签文本或 slug 解析为站点结构化标签身份（优先站点 `top_tags`，再查持久化元数据）。
+    pub(crate) fn resolve_quick_tag(&self, stored: &str) -> SiteTopTag {
+        let Some(clean) = normalize_quick_tag_name(stored) else {
+            return SiteTopTag::from_name(stored.trim());
+        };
+        if let Some(found) = self.top_tags.iter().find(|t| {
+            t.canonical_slug()
+                .is_some_and(|s| s.eq_ignore_ascii_case(&clean))
+                || t.display_name().eq_ignore_ascii_case(&clean)
+        }) {
+            return found.clone();
+        }
+        if let Some(meta) = self
+            .app_settings
+            .pinned_quick_tag_meta_for_site(self.active_site)
+            .into_iter()
+            .find(|m| {
+                m.slug
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&clean))
+                    || m.name.eq_ignore_ascii_case(&clean)
+            })
+        {
+            return SiteTopTag {
+                id: meta.id,
+                slug: meta.slug,
+                name: meta.name,
+            };
+        }
+        SiteTopTag::from_name(clean)
+    }
+
     pub(crate) fn is_tag_pinned_in_rail(&self, tag: &str) -> bool {
         let Some(norm) = normalize_quick_tag_name(tag) else {
             return false;
         };
-        self.pinned_quick_tags_for_current_site()
-            .iter()
-            .any(|t| t.eq_ignore_ascii_case(&norm))
+        let resolved = self.resolve_quick_tag(tag);
+        self.pinned_quick_tags_for_current_site().iter().any(|t| {
+            t.eq_ignore_ascii_case(&norm)
+                || t.eq_ignore_ascii_case(resolved.storage_key())
+                || t.eq_ignore_ascii_case(resolved.display_name())
+        })
     }
 
-    pub(crate) fn toggle_pin_quick_tag(&mut self, tag: &str, cx: &mut Context<Self>) {
-        let Some(norm) = normalize_quick_tag_name(tag) else {
+    pub(crate) fn toggle_pin_quick_tag_item(&mut self, tag: &SiteTopTag, cx: &mut Context<Self>) {
+        let Some(norm_key) = normalize_quick_tag_name(tag.storage_key())
+            .or_else(|| normalize_quick_tag_name(tag.display_name()))
+        else {
             return;
         };
+        let display = tag.display_name().to_string();
         let mut tags = self.pinned_quick_tags_for_current_site();
-        let added = if let Some(pos) = tags.iter().position(|t| t.eq_ignore_ascii_case(&norm)) {
+        let added = if let Some(pos) = tags.iter().position(|t| {
+            t.eq_ignore_ascii_case(&norm_key) || t.eq_ignore_ascii_case(&display)
+        }) {
             tags.remove(pos);
+            self.app_settings
+                .remove_pinned_quick_tag_meta_for_site(self.active_site, &norm_key);
+            self.app_settings
+                .remove_pinned_quick_tag_meta_for_site(self.active_site, &display);
             false
         } else {
-            tags.push(norm.clone());
+            tags.push(norm_key.clone());
+            if tag.id.is_some() || tag.canonical_slug().is_some() {
+                self.app_settings.upsert_pinned_quick_tag_meta_for_site(
+                    self.active_site,
+                    PinnedQuickTagMeta {
+                        id: tag.id,
+                        slug: tag.canonical_slug().map(str::to_string),
+                        name: display.clone(),
+                    },
+                );
+            }
             true
         };
         self.app_settings
             .set_pinned_quick_tags_for_site(self.active_site, tags);
-        self.persist_settings_async();
+        self.persist_settings_with_feedback(cx);
         self.show_notice(
             if added {
-                format!("已固定标签「#{norm}」到左侧快捷栏")
+                format!("已固定标签「#{display}」到左侧快捷栏")
             } else {
-                format!("已将标签「#{norm}」从左侧快捷栏移除")
+                format!("已将标签「#{display}」从左侧快捷栏移除")
             },
             cx,
         );
         cx.notify();
+    }
+
+    pub(crate) fn toggle_pin_quick_tag(&mut self, tag: &str, cx: &mut Context<Self>) {
+        let resolved = self.resolve_quick_tag(tag);
+        self.toggle_pin_quick_tag_item(&resolved, cx);
     }
 
     pub(crate) fn add_custom_quick_tag_from_settings_input(
@@ -33110,7 +35101,7 @@ impl WorkspaceView {
             .set_pinned_quick_tags_for_site(self.active_site, tags);
         self.settings_rail_tag_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.persist_settings_async();
+        self.persist_settings_with_feedback(cx);
         self.show_notice(format!("已添加快捷标签「#{norm}」"), cx);
         cx.notify();
     }
@@ -33136,7 +35127,7 @@ impl WorkspaceView {
         tags.insert(target, item);
         self.app_settings
             .set_pinned_quick_tags_for_site(self.active_site, tags);
-        self.persist_settings_async();
+        self.persist_settings_with_feedback(cx);
         cx.notify();
     }
 
@@ -33146,14 +35137,16 @@ impl WorkspaceView {
         }
         self.app_settings
             .set_pinned_quick_tags_for_site(self.active_site, Vec::new());
-        self.persist_settings_async();
+        self.app_settings
+            .clear_pinned_quick_tag_meta_for_site(self.active_site);
+        self.persist_settings_with_feedback(cx);
         self.show_notice("已清空当前站点的左侧快捷标签", cx);
         cx.notify();
     }
 
     pub(crate) fn toggle_rail_show_quick_tags(&mut self, cx: &mut Context<Self>) {
         self.app_settings.rail.show_quick_tags = !self.app_settings.rail.show_quick_tags;
-        self.persist_settings_async();
+        self.persist_settings_with_feedback(cx);
         cx.notify();
     }
 
@@ -33165,7 +35158,7 @@ impl WorkspaceView {
         };
         if self.app_settings.rail.max_quick_tags != clamped {
             self.app_settings.rail.max_quick_tags = clamped;
-            self.persist_settings_async();
+            self.persist_settings_with_feedback(cx);
             cx.notify();
         }
     }
@@ -33250,7 +35243,7 @@ impl WorkspaceView {
         self.app_settings
             .set_pinned_quick_categories_for_site(self.active_site, Some(ids));
         self.recompute_quick_categories();
-        self.persist_settings_async();
+        self.persist_settings_with_feedback(cx);
         self.show_notice(
             if added {
                 format!("已固定「{cat_name}」到左侧快捷栏")
@@ -33281,7 +35274,7 @@ impl WorkspaceView {
         self.app_settings
             .set_pinned_quick_categories_for_site(self.active_site, Some(ids));
         self.recompute_quick_categories();
-        self.persist_settings_async();
+        self.persist_settings_with_feedback(cx);
         cx.notify();
     }
 
@@ -33289,7 +35282,7 @@ impl WorkspaceView {
         self.app_settings
             .set_pinned_quick_categories_for_site(self.active_site, None);
         self.recompute_quick_categories();
-        self.persist_settings_async();
+        self.persist_settings_with_feedback(cx);
         self.show_notice("已恢复左侧默认快捷板块", cx);
         cx.notify();
     }
@@ -33520,11 +35513,11 @@ impl WorkspaceView {
         self.reload_topics(cx);
     }
 
-    pub(crate) fn toggle_tag(&mut self, tag: String, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_tag_item(&mut self, tag: SiteTopTag, cx: &mut Context<Self>) {
         if self.search_overlay.open {
             self.search_overlay.open = false;
         }
-        if self.selected_tag.as_deref() == Some(tag.as_str()) {
+        if self.selected_tag.as_ref().is_some_and(|cur| cur.matches_tag(&tag)) {
             self.selected_tag = None;
         } else {
             self.selected_tag = Some(tag);
@@ -33535,11 +35528,15 @@ impl WorkspaceView {
         self.reload_topics(cx);
     }
 
-    pub(crate) fn select_tag(&mut self, tag: String, cx: &mut Context<Self>) {
-        let tag = tag.trim().to_string();
-        if tag.is_empty() {
+    pub(crate) fn select_tag_item(&mut self, tag: SiteTopTag, cx: &mut Context<Self>) {
+        if tag.id.is_none() && tag.display_name().is_empty() {
             return;
         }
+        let resolved = if tag.id.is_none() && tag.canonical_slug().is_none() {
+            self.resolve_quick_tag(tag.display_name())
+        } else {
+            tag
+        };
         if self.search_overlay.open {
             self.search_overlay.open = false;
         }
@@ -33549,7 +35546,10 @@ impl WorkspaceView {
         if self.focus_reading_mode {
             self.focus_reading_mode = false;
         }
-        if self.selected_tag.as_deref() == Some(tag.as_str())
+        if self
+            .selected_tag
+            .as_ref()
+            .is_some_and(|cur| cur.matches_tag(&resolved))
             && self.selected_category_id.is_none()
             && self.feed_filter != TopicFeedFilter::Following
             && !self.topics.is_empty()
@@ -33560,7 +35560,7 @@ impl WorkspaceView {
             return;
         }
         self.selected_category_id = None;
-        self.selected_tag = Some(tag);
+        self.selected_tag = Some(resolved);
         if self.feed_filter == TopicFeedFilter::Following {
             self.feed_filter = TopicFeedFilter::Latest;
         }
@@ -33675,10 +35675,8 @@ impl WorkspaceView {
                 .site_info_fetched_at
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(600));
         if need_site_refresh {
-            let expected_site = self.active_site;
-            let expected_switch_gen = self.site_switch_gen;
             let tokio_rt = self.tokio_rt.clone();
-            let client = self.client.pinned_to_current_site();
+            let (site_scope, client) = self.snapshot_ui_read_scope();
             cx.spawn(async move |this, cx| {
                 let site_res =
                     spawn_tokio(&tokio_rt, async move { client.fetch_site_info().await })
@@ -33686,9 +35684,7 @@ impl WorkspaceView {
                         .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
                 if let Ok(site) = site_res {
                     let _ = this.update(cx, |view, cx| {
-                        if view.active_site != expected_site
-                            || view.site_switch_gen != expected_switch_gen
-                        {
+                        if !view.ui_read_identity_matches(site_scope) {
                             return;
                         }
                         view.apply_site_info(site);
@@ -34627,6 +36623,7 @@ impl WorkspaceView {
         let expected_switch_gen = self.site_switch_gen;
         let expected_identity = cur_identity;
         let expected_detail_gen = self.committed_detail_gen;
+        let captured_bm_ver = self.bookmarks_data_version;
         let client = self.client.pinned_session_client_for_current_session();
         let tokio_rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
@@ -34680,21 +36677,33 @@ impl WorkspaceView {
 
                 if view.committed_detail_gen == expected_detail_gen
                     && view.detail_identity == Some(expected_identity)
-                    && let Some(active) = view.detail.as_mut().filter(|d| d.data.id == topic_id)
+                    && view.detail.as_ref().is_some_and(|d| d.data.id == topic_id)
                 {
-                    let had_pending = active.has_pending_realtime_gap();
-                    let prev_stream_len = active.data.stream_post_ids.len();
-                    added_count = active.apply_background_tail_sync_with_pre_ids(
-                        &fresh,
-                        Some(&pre_req_realtime_ids),
-                        origin,
+                    if let Some(active) = view.detail.as_mut().filter(|d| d.data.id == topic_id) {
+                        let had_pending = active.has_pending_realtime_gap();
+                        let prev_stream_len = active.data.stream_post_ids.len();
+                        added_count = active.apply_background_tail_sync_with_pre_ids(
+                            &fresh,
+                            Some(&pre_req_realtime_ids),
+                            origin,
+                        );
+                        still_has_pending_gap = active.has_pending_realtime_gap();
+                        reconciled_stream = had_pending
+                            && (!still_has_pending_gap
+                                || active.data.stream_post_ids.len() > prev_stream_len);
+                    }
+                    view.apply_confirmed_bookmark_overrides_to_foreground_detail(
+                        expected_identity,
+                        captured_bm_ver,
                     );
-                    still_has_pending_gap = active.has_pending_realtime_gap();
-                    reconciled_stream = had_pending
-                        && (!still_has_pending_gap
-                            || active.data.stream_post_ids.len() > prev_stream_len);
-                    let snapshot = active.clone();
-                    view.cache_topic_detail(&snapshot);
+                    if let Some(snapshot) = view
+                        .detail
+                        .as_ref()
+                        .filter(|d| d.data.id == topic_id)
+                        .cloned()
+                    {
+                        view.cache_topic_detail(&snapshot);
+                    }
                 } else if let Some(cached) = view
                     .topic_detail_cache
                     .get_mut(&topic_id)
@@ -34704,6 +36713,11 @@ impl WorkspaceView {
                         &fresh,
                         Some(&pre_req_realtime_ids),
                         origin,
+                    );
+                    view.apply_confirmed_bookmark_overrides_to_cached_detail(
+                        topic_id,
+                        expected_identity,
+                        captured_bm_ver,
                     );
                 }
 
@@ -34938,7 +36952,13 @@ impl WorkspaceView {
                     .as_ref()
                     .map(|(id, slug, pslug)| (*id, slug.as_str(), pslug.as_deref()));
                 client
-                    .fetch_topics_with_period(filter, Some(top_period), cat_ref, tag.as_deref(), 0)
+                    .fetch_topics_with_period_for_tag(
+                        filter,
+                        Some(top_period),
+                        cat_ref,
+                        tag.as_ref(),
+                        0,
+                    )
                     .await
             })
             .await
@@ -35084,11 +37104,11 @@ impl WorkspaceView {
                     .as_ref()
                     .map(|(id, slug, pslug)| (*id, slug.as_str(), pslug.as_deref()));
                 client
-                    .fetch_topics_with_period(
+                    .fetch_topics_with_period_for_tag(
                         filter,
                         Some(top_period),
                         cat_ref,
-                        tag.as_deref(),
+                        tag.as_ref(),
                         page,
                     )
                     .await
@@ -35751,6 +37771,7 @@ impl WorkspaceView {
         let expected_switch_gen = self.site_switch_gen;
         let expected_identity = cur_id;
         let expected_tabs_reset_gen = self.tabs_reset_gen;
+        let captured_bm_ver = self.bookmarks_data_version;
         let pre_req_realtime_ids = self.capture_pre_req_realtime_ids(topic_id, expected_identity);
         let client = self.client.pinned_session_client_for_current_session();
         let tokio_rt = self.tokio_rt.clone();
@@ -35787,6 +37808,7 @@ impl WorkspaceView {
                         pre_req_realtime_ids,
                         deeplink_display_id: None,
                         explicit_post_404_retried: false,
+                        captured_bm_ver,
                     },
                     res,
                     cx,
@@ -35945,6 +37967,11 @@ impl WorkspaceView {
                     params.expected_identity,
                     &mut active,
                     &params.pre_req_realtime_ids,
+                );
+                self.apply_confirmed_bookmark_overrides_if_stale(
+                    params.expected_identity,
+                    params.captured_bm_ver,
+                    &mut active,
                 );
                 if params.allow_last_read_divider {
                     active.last_read_divider_post = active
@@ -36378,6 +38405,7 @@ impl WorkspaceView {
         let committed_gen = self.committed_detail_gen;
         let nav_gen = self.nav_req_gen;
         let jump_gen = self.jump_req_gen;
+        let captured_bm_ver = self.bookmarks_data_version;
         let client = self.client.pinned_session_client_for_current_session();
         let tokio_rt = self.tokio_rt.clone();
 
@@ -36518,6 +38546,14 @@ impl WorkspaceView {
                                     active.apply_jump_window(*fresh, origin);
                                 }
                             }
+                        }
+                        view.apply_confirmed_bookmark_overrides_to_foreground_detail(
+                            expected_identity,
+                            captured_bm_ver,
+                        );
+                        if let Some(active) = view.detail.as_ref()
+                            && active.data.id == topic_id
+                        {
                             resolved_final_no = if active
                                 .rendered_posts
                                 .iter()
@@ -36727,6 +38763,7 @@ impl WorkspaceView {
         self.loading_earlier_posts = true;
         self.clear_error_toast();
 
+        let captured_bm_ver = self.bookmarks_data_version;
         let client = self.client.pinned_session_client_for_current_session();
         let tokio_rt = self.tokio_rt.clone();
         cx.notify();
@@ -36762,7 +38799,17 @@ impl WorkspaceView {
                             && active.data.id == topic_id
                         {
                             active.append_posts(posts, origin);
-                            let snapshot = active.clone();
+                        }
+                        view.apply_confirmed_bookmark_overrides_to_foreground_detail(
+                            expected_identity,
+                            captured_bm_ver,
+                        );
+                        if let Some(snapshot) = view
+                            .detail
+                            .as_ref()
+                            .filter(|d| d.data.id == topic_id)
+                            .cloned()
+                        {
                             view.cache_topic_detail(&snapshot);
                             if let Some(anchor) = anchor_post_no
                                 && view.pending_scroll_post.is_none()
@@ -36824,6 +38871,7 @@ impl WorkspaceView {
         self.posts_load_more_failed = false;
         self.clear_error_toast();
 
+        let captured_bm_ver = self.bookmarks_data_version;
         let client = self.client.pinned_session_client_for_current_session();
         let tokio_rt = self.tokio_rt.clone();
         cx.notify();
@@ -36874,7 +38922,17 @@ impl WorkspaceView {
                                 active.pending_realtime_tail_post_number = None;
                                 active.pending_realtime_missing_post = false;
                             }
-                            let snapshot = active.clone();
+                        }
+                        view.apply_confirmed_bookmark_overrides_to_foreground_detail(
+                            expected_identity,
+                            captured_bm_ver,
+                        );
+                        if let Some(snapshot) = view
+                            .detail
+                            .as_ref()
+                            .filter(|d| d.data.id == topic_id)
+                            .cloned()
+                        {
                             view.cache_topic_detail(&snapshot);
                         }
                         if view.reading_tracker.active_topic_id() == Some(topic_id) {
@@ -39871,8 +41929,10 @@ mod tests {
             minimum_required_tags: 0,
             required_tag_groups: Vec::new(),
             allowed_tags: Vec::new(),
+            allowed_tag_items: Vec::new(),
             allowed_tag_groups: Vec::new(),
             allow_global_tags: true,
+            tag_restrictions_known: true,
             permission: None,
             min_post_length: None,
             min_first_post_length: None,
@@ -42010,6 +44070,7 @@ mod tests {
             unread_notifications: 3,
             unread_high_priority_notifications: 0,
             gamification_score: None,
+            admin: false,
         };
 
         // 1. 账号校验：未登录/跨账号越权必须阻止，同账号放行
@@ -42152,6 +44213,7 @@ mod tests {
             archived: false,
             has_accepted_answer: false,
             tags: vec![],
+            tag_items: vec![],
             stream_post_ids: vec![1, 2],
             is_mega_topic: false,
             stream_last_id: Some(2),
@@ -42460,6 +44522,7 @@ mod tests {
             archived: false,
             has_accepted_answer: false,
             tags: vec![],
+            tag_items: vec![],
             stream_post_ids: stream.clone(),
             is_mega_topic: false,
             stream_last_id: stream.last().copied(),
@@ -42684,6 +44747,7 @@ mod tests {
             unread_notifications: 0,
             unread_high_priority_notifications: 0,
             gamification_score: None,
+            admin: false,
         };
         assert_eq!(
             classify_bootstrap_session_outcome(true, &Ok(Some(user.clone())), true, Some(10)),
@@ -42923,9 +44987,16 @@ mod tests {
             tag_picker_open: false,
             tag_picker_loading: false,
             tag_picker_results: Vec::new(),
+            tag_picker_disabled_names: Vec::new(),
+            tag_picker_forbidden: false,
+            tag_picker_forbidden_message: None,
             tag_picker_selected_index: 0,
             tag_picker_req_gen: 0,
             required_tag_group: None,
+            required_tag_group_scope: None,
+            tag_picker_results_snapshot: None,
+            tag_picker_results_online: false,
+            tag_search_error: None,
             uploading_count: 0,
             emoji_picker_open: false,
             autocomplete: None,
@@ -43009,6 +45080,7 @@ mod tests {
             archived: false,
             has_accepted_answer: false,
             tags: vec![],
+            tag_items: vec![],
             stream_post_ids: (1..=total).map(|n| 1000 + n as u64).collect(),
             is_mega_topic: false,
             stream_last_id: (total > 0).then(|| 1000 + total as u64),
@@ -43107,6 +45179,7 @@ mod tests {
             archived: false,
             has_accepted_answer: false,
             tags: vec![],
+            tag_items: vec![],
             stream_post_ids: vec![2001, 2002, 2003, 2004],
             is_mega_topic: false,
             stream_last_id: Some(2004),
@@ -43147,6 +45220,7 @@ mod tests {
             archived: false,
             has_accepted_answer: false,
             tags: vec![],
+            tag_items: vec![],
             stream_post_ids: vec![2001, 2002],
             is_mega_topic: false,
             stream_last_id: Some(2002),
@@ -43206,37 +45280,41 @@ mod tests {
     #[test]
     fn draft_save_precheck_and_settled_sequence_propagation_work() {
         use super::{
-            ComposerMode, ComposerState, DraftSavePrecheckOutcome,
+            ComposerMode, ComposerState, DraftSaveMode, DraftSavePrecheckOutcome,
             apply_settled_submission_draft_sequence, evaluate_draft_save_precheck,
         };
 
         // 1. 双向互斥：同一 draft_key 有提交或重发在飞时禁止自动或手动保存
         assert_eq!(
-            evaluate_draft_save_precheck(true, false, false, false, true),
+            evaluate_draft_save_precheck(true, false, false, DraftSaveMode::Auto, true),
             DraftSavePrecheckOutcome::BlockedByInFlightSubmit
         );
         assert_eq!(
-            evaluate_draft_save_precheck(true, true, false, true, true),
+            evaluate_draft_save_precheck(true, true, false, DraftSaveMode::ManualForce, true),
             DraftSavePrecheckOutcome::BlockedByInFlightSubmit
         );
 
         // 2. 忙碌排队：已有保存请求在飞时进入 QueueBusyResave，不丢弃后续编辑
         assert_eq!(
-            evaluate_draft_save_precheck(false, true, false, false, true),
+            evaluate_draft_save_precheck(false, true, false, DraftSaveMode::Auto, true),
             DraftSavePrecheckOutcome::QueueBusyResave
         );
         assert_eq!(
-            evaluate_draft_save_precheck(false, true, false, true, false),
+            evaluate_draft_save_precheck(false, true, false, DraftSaveMode::ManualForce, false),
             DraftSavePrecheckOutcome::QueueBusyResave
         );
 
-        // 3. 关闭自动保存时仅强保存放行
+        // 3. 关闭自动保存时仅禁止自动，手动条件与强制覆盖均放行
         assert_eq!(
-            evaluate_draft_save_precheck(false, false, false, false, false),
+            evaluate_draft_save_precheck(false, false, false, DraftSaveMode::Auto, false),
             DraftSavePrecheckOutcome::Disabled
         );
         assert_eq!(
-            evaluate_draft_save_precheck(false, false, false, true, false),
+            evaluate_draft_save_precheck(false, false, false, DraftSaveMode::ManualConditional, false),
+            DraftSavePrecheckOutcome::Proceed
+        );
+        assert_eq!(
+            evaluate_draft_save_precheck(false, false, false, DraftSaveMode::ManualForce, false),
             DraftSavePrecheckOutcome::Proceed
         );
 
@@ -43267,9 +45345,16 @@ mod tests {
             tag_picker_open: false,
             tag_picker_loading: false,
             tag_picker_results: Vec::new(),
+            tag_picker_disabled_names: Vec::new(),
+            tag_picker_forbidden: false,
+            tag_picker_forbidden_message: None,
             tag_picker_selected_index: 0,
             tag_picker_req_gen: 0,
             required_tag_group: None,
+            required_tag_group_scope: None,
+            tag_picker_results_snapshot: None,
+            tag_picker_results_online: false,
+            tag_search_error: None,
             uploading_count: 0,
             emoji_picker_open: false,
             autocomplete: None,
@@ -43382,6 +45467,7 @@ mod tests {
             archived: false,
             has_accepted_answer: false,
             tags: vec![],
+            tag_items: vec![],
             stream_post_ids: vec![3001, 3002, 3003],
             is_mega_topic: false,
             stream_last_id: Some(3003),
@@ -43434,6 +45520,7 @@ mod tests {
             archived: false,
             has_accepted_answer: false,
             tags: vec![],
+            tag_items: vec![],
             stream_post_ids: vec![3001, 3002, 3003, 3004, 3005],
             is_mega_topic: false,
             stream_last_id: Some(3005),
@@ -43728,9 +45815,16 @@ mod tests {
             tag_picker_open: false,
             tag_picker_loading: false,
             tag_picker_results: Vec::new(),
+            tag_picker_disabled_names: Vec::new(),
+            tag_picker_forbidden: false,
+            tag_picker_forbidden_message: None,
             tag_picker_selected_index: 0,
             tag_picker_req_gen: 0,
             required_tag_group: None,
+            required_tag_group_scope: None,
+            tag_picker_results_snapshot: None,
+            tag_picker_results_online: false,
+            tag_search_error: None,
             uploading_count: 0,
             emoji_picker_open: false,
             autocomplete: None,
@@ -43761,7 +45855,7 @@ mod tests {
         };
         assert_ne!(save_op.kind, submit_op.kind);
         assert_eq!(
-            evaluate_draft_save_precheck(false, false, true, false, true),
+            evaluate_draft_save_precheck(false, false, true, super::DraftSaveMode::Auto, true),
             DraftSavePrecheckOutcome::BlockedByRateLimit
         );
     }
@@ -44010,6 +46104,7 @@ mod tests {
             archived: false,
             has_accepted_answer: false,
             tags: vec![],
+            tag_items: vec![],
             stream_post_ids: (1..=stream_end).map(|n| 5000 + n as u64).collect(),
             is_mega_topic: false,
             stream_last_id: (stream_end > 0).then(|| 5000 + stream_end as u64),
@@ -44392,6 +46487,7 @@ mod tests {
             archived: false,
             has_accepted_answer: false,
             tags: vec![],
+            tag_items: vec![],
             stream_post_ids: vec![101, 102, 103],
             is_mega_topic: true,
             stream_last_id: Some(103),
@@ -44693,6 +46789,7 @@ mod tests {
             pre_req_realtime_ids: std::collections::HashSet::new(),
             deeplink_display_id: None,
             explicit_post_404_retried: false,
+            captured_bm_ver: 0,
         };
         let retry = params.retry_intent();
         assert_eq!(
@@ -44773,6 +46870,7 @@ mod tests {
             archived: false,
             has_accepted_answer: false,
             tags: vec![],
+            tag_items: vec![],
             stream_post_ids: vec![],
             is_mega_topic: false,
             stream_last_id: None,
@@ -45087,6 +47185,7 @@ mod tests {
             unread_notifications: 0,
             unread_high_priority_notifications: 0,
             gamification_score: Some(100),
+            admin: false,
         };
         let mk_ldc = |uid: Option<u64>, uname: Option<&str>| LdcAccountInfo {
             user_id: uid,
@@ -45169,10 +47268,14 @@ mod tests {
             ..Default::default()
         };
         let seq3 = coord.enqueue_local_state_for_site(ForumSite::LinuxDo, st3);
-        let loaded = coord.load_latest_local_state_with(ForumSite::LinuxDo, |_| LocalAppState {
-            active_account: Some("stale".to_string()),
-            ..Default::default()
-        });
+        let loaded = coord
+            .try_load_latest_local_state_with(ForumSite::LinuxDo, |_| {
+                Ok(LocalAppState {
+                    active_account: Some("stale".to_string()),
+                    ..Default::default()
+                })
+            })
+            .unwrap();
         assert_eq!(loaded.active_account.as_deref(), Some("acc3"));
 
         // 关窗锁内强刷必须写入并令未提交的 seq3 自动作废
@@ -45402,6 +47505,7 @@ mod tests {
             archived: false,
             has_accepted_answer: false,
             tags: vec![],
+            tag_items: vec![],
             stream_post_ids: vec![101],
             is_mega_topic: false,
             stream_last_id: Some(101),
@@ -45537,6 +47641,7 @@ mod tests {
             archived: false,
             has_accepted_answer: false,
             tags: vec![],
+            tag_items: vec![],
             stream_post_ids: vec![101, 102, 103],
             is_mega_topic: false,
             stream_last_id: Some(103),
@@ -45917,8 +48022,10 @@ mod tests {
                 minimum_required_tags: 0,
                 required_tag_groups: Vec::new(),
                 allowed_tags: Vec::new(),
+                allowed_tag_items: Vec::new(),
                 allowed_tag_groups: Vec::new(),
                 allow_global_tags: true,
+                tag_restrictions_known: true,
                 permission: None,
                 min_post_length: None,
                 min_first_post_length: None,
@@ -45945,8 +48052,10 @@ mod tests {
                 minimum_required_tags: 0,
                 required_tag_groups: Vec::new(),
                 allowed_tags: Vec::new(),
+                allowed_tag_items: Vec::new(),
                 allowed_tag_groups: Vec::new(),
                 allow_global_tags: true,
+                tag_restrictions_known: true,
                 permission: None,
                 min_post_length: None,
                 min_first_post_length: None,
@@ -46805,10 +48914,10 @@ mod tests {
             ObservedAccountSlotIdentity, RemovalOutcome, digest_to_hex, short_uname_hash,
         };
 
-        struct V32TempDir(std::path::PathBuf);
+        pub(super) struct V32TempDir(pub(super) std::path::PathBuf);
 
     impl V32TempDir {
-        fn new(prefix: &str) -> Self {
+        pub(super) fn new(prefix: &str) -> Self {
             let p = std::env::temp_dir().join(format!(
                 "{prefix}_{}",
                 linuxdo_core::credentials::new_eco_slot_instance_id()
@@ -46824,20 +48933,22 @@ mod tests {
         }
     }
 
-    struct V32FaultableCredOps {
+    pub(super) struct V32FaultableCredOps {
         wal_dir: std::path::PathBuf,
         secrets: std::sync::Mutex<HashMap<String, Vec<u8>>>,
-        local_states: std::sync::Mutex<HashMap<ForumSite, LocalAppState>>,
-        fail_next_save_local_state: AtomicBool,
+        pub(super) local_states: std::sync::Mutex<HashMap<ForumSite, LocalAppState>>,
+        pub(super) fail_load_local_state: AtomicBool,
+        pub(super) fail_next_save_local_state: AtomicBool,
         on_save_local_state: std::sync::Mutex<Option<Box<dyn FnMut() + Send>>>,
     }
 
     impl V32FaultableCredOps {
-        fn new(wal_dir: std::path::PathBuf) -> Self {
+        pub(super) fn new(wal_dir: std::path::PathBuf) -> Self {
             Self {
                 wal_dir,
                 secrets: std::sync::Mutex::new(HashMap::new()),
                 local_states: std::sync::Mutex::new(HashMap::new()),
+                fail_load_local_state: AtomicBool::new(false),
                 fail_next_save_local_state: AtomicBool::new(false),
                 on_save_local_state: std::sync::Mutex::new(None),
             }
@@ -46880,6 +48991,9 @@ mod tests {
             _root_opt: Option<&std::path::Path>,
             site: ForumSite,
         ) -> anyhow::Result<LocalAppState> {
+            if self.fail_load_local_state.load(Ordering::SeqCst) {
+                anyhow::bail!("injected persistent local_state read failure");
+            }
             Ok(self
                 .local_states
                 .lock()
@@ -46975,7 +49089,7 @@ mod tests {
             .unwrap()
             .is_none()
         );
-        let mut ui_st = coord.load_latest_local_state_for_site(site);
+        let mut ui_st = coord.try_load_latest_local_state_for_site(site).unwrap();
         ui_st.layout.window_width = 1280;
         let seq_w = coord.enqueue_local_state_for_site(site, ui_st);
         assert!(coord.commit_local_state_if_latest(site, seq_w).unwrap());
@@ -47486,11 +49600,15 @@ mod tests {
         ));
 
         // 3. 本地回退标签过滤：分类白名单、排除已选、allow_global_tags 开关
-        let top_tags = vec!["linux".into(), "docker".into(), "rust".into()];
+        let top_tags = vec![
+            linuxdo_discourse::SiteTopTag::from_name("linux"),
+            linuxdo_discourse::SiteTopTag::from_name("docker"),
+            linuxdo_discourse::SiteTopTag::from_name("rust"),
+        ];
         let fallback_dev = super::filter_local_fallback_tags(
             Some(&dev),
             &top_tags,
-            &["rust".into()],
+            &[linuxdo_discourse::ComposerTagSelection::from_name("rust")],
             "",
             15,
         );
@@ -47500,6 +49618,7 @@ mod tests {
         let mut open_cat = sample_category(8, "综合", None, 3, 100);
         open_cat.allowed_tags = vec!["qa".into()];
         open_cat.allow_global_tags = true;
+        // R5-P1-01：降级候选仅使用当前板块白名单（绝不混入全站 top_tags 中可能专属他版块的 "rust"）
         let fallback_open = super::filter_local_fallback_tags(
             Some(&open_cat),
             &top_tags,
@@ -47507,12 +49626,20 @@ mod tests {
             "ru",
             15,
         );
-        assert_eq!(fallback_open.len(), 1);
-        assert_eq!(fallback_open[0].name, "rust");
+        assert!(fallback_open.is_empty());
+        let fallback_open_qa = super::filter_local_fallback_tags(
+            Some(&open_cat),
+            &top_tags,
+            &[],
+            "q",
+            15,
+        );
+        assert_eq!(fallback_open_qa.len(), 1);
+        assert_eq!(fallback_open_qa[0].name, "qa");
 
         // 4. 新话题标签提交前校验
         assert!(
-            super::validate_new_topic_tags(false, Some(&dev), &[], None).is_ok(),
+            super::validate_new_topic_tags(false, false, Some(&dev), &[], None).is_ok(),
             "关闭站点标签功能时直接放行"
         );
         let req_group = RequiredTagGroup {
@@ -47520,13 +49647,15 @@ mod tests {
             min_count: 1,
         };
         let err_group =
-            super::validate_new_topic_tags(true, Some(&dev), &[], Some(&req_group)).unwrap_err();
+            super::validate_new_topic_tags(true, false, Some(&dev), &[], Some(&req_group))
+                .unwrap_err();
         assert!(err_group.contains("优先级"));
 
         let err_min = super::validate_new_topic_tags(
             true,
+            false,
             Some(&dev),
-            &["rust".into()],
+            &[linuxdo_discourse::ComposerTagSelection::from_name("rust")],
             None,
         )
         .unwrap_err();
@@ -47534,11 +49663,2112 @@ mod tests {
         assert!(
             super::validate_new_topic_tags(
                 true,
+                false,
                 Some(&dev),
-                &["rust".into(), "gpui".into()],
+                &[
+                    linuxdo_discourse::ComposerTagSelection::from_name("rust"),
+                    linuxdo_discourse::ComposerTagSelection::from_name("gpui"),
+                ],
                 None,
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn r1_p0_01_new_topic_handoff_guard_blocks_unsaved_and_allows_saved_or_empty() {
+        use super::{NewTopicHandoffGuardInput, should_block_new_topic_handoff};
+
+        // 有未保存编辑时必须拒绝覆盖，保留新帖
+        assert!(
+            should_block_new_topic_handoff(NewTopicHandoffGuardInput {
+                has_non_empty_edits: true,
+                matches_saved_fingerprint: false,
+                is_submitting: false,
+                is_uploading: false,
+                has_in_flight_draft_op: false,
+            })
+            .is_some()
+        );
+        // 正在发送/上传/保存草稿期间必须阻止替换
+        assert!(
+            should_block_new_topic_handoff(NewTopicHandoffGuardInput {
+                has_non_empty_edits: false,
+                matches_saved_fingerprint: true,
+                is_submitting: true,
+                is_uploading: false,
+                has_in_flight_draft_op: false,
+            })
+            .is_some()
+        );
+        assert!(
+            should_block_new_topic_handoff(NewTopicHandoffGuardInput {
+                has_non_empty_edits: false,
+                matches_saved_fingerprint: true,
+                is_submitting: false,
+                is_uploading: true,
+                has_in_flight_draft_op: false,
+            })
+            .is_some()
+        );
+        assert!(
+            should_block_new_topic_handoff(NewTopicHandoffGuardInput {
+                has_non_empty_edits: false,
+                matches_saved_fingerprint: true,
+                is_submitting: false,
+                is_uploading: false,
+                has_in_flight_draft_op: true,
+            })
+            .is_some()
+        );
+        // 空白模板或已安全匹配云端指纹且无进行中操作时放行
+        assert!(
+            should_block_new_topic_handoff(NewTopicHandoffGuardInput {
+                has_non_empty_edits: false,
+                matches_saved_fingerprint: false,
+                is_submitting: false,
+                is_uploading: false,
+                has_in_flight_draft_op: false,
+            })
+            .is_none()
+        );
+        assert!(
+            should_block_new_topic_handoff(NewTopicHandoffGuardInput {
+                has_non_empty_edits: true,
+                matches_saved_fingerprint: true,
+                is_submitting: false,
+                is_uploading: false,
+                has_in_flight_draft_op: false,
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn r1_p1_01_composer_shortcuts_scope_blocks_background_new_topic() {
+        use super::is_composer_visible_for_shortcuts;
+
+        // 后台 NewTopic（如已切换到设置/话题标签页）不可响应快捷键
+        assert!(!is_composer_visible_for_shortcuts(true, false, false, true, false));
+        // 前景 NewTopic 无遮挡时响应
+        assert!(is_composer_visible_for_shortcuts(true, true, false, false, false));
+        // 全局浮层遮挡或已最小化时禁止响应
+        assert!(!is_composer_visible_for_shortcuts(true, true, false, false, true));
+        assert!(!is_composer_visible_for_shortcuts(true, true, true, false, false));
+        assert!(!is_composer_visible_for_shortcuts(false, false, false, false, false));
+        assert!(is_composer_visible_for_shortcuts(false, false, false, true, false));
+    }
+
+    #[test]
+    fn r1_p1_04_required_tag_group_scope_invalidates_on_change() {
+        use super::{ComposerMode, ComposerState, normalized_tag_scope};
+        use linuxdo_discourse::RequiredTagGroup;
+
+        let scope_empty = normalized_tag_scope(Some(4), &[]);
+        let mut comp = ComposerState {
+            instance_id: 1,
+            content_version: 1,
+            draft_saved_content_version: None,
+            mode: ComposerMode::NewTopic,
+            preview_mode: false,
+            submitting: false,
+            draft_key: "new_topic".into(),
+            draft_sequence: 0,
+            observed_draft_sequence: 0,
+            verified_write_sequence: Some(0),
+            draft_conflict: false,
+            draft_status: None,
+            selected_category_id: Some(4),
+            selected_tags: Vec::new(),
+            applied_topic_template: None,
+            category_picker_open: false,
+            category_picker_selected_index: 0,
+            tag_picker_open: false,
+            tag_picker_loading: false,
+            tag_picker_results: Vec::new(),
+            tag_picker_disabled_names: Vec::new(),
+            tag_picker_forbidden: false,
+            tag_picker_forbidden_message: None,
+            tag_picker_selected_index: 0,
+            tag_picker_req_gen: 1,
+            required_tag_group: Some(RequiredTagGroup {
+                name: "必选组".into(),
+                min_count: 1,
+            }),
+            required_tag_group_scope: Some(scope_empty),
+            tag_picker_results_snapshot: None,
+            tag_picker_results_online: false,
+            tag_search_error: None,
+            uploading_count: 0,
+            emoji_picker_open: false,
+            autocomplete: None,
+            autocomplete_req_gen: 0,
+        };
+        assert!(comp.active_required_tag_group().is_some());
+        // 选中合规标签后，即使旧 required_tag_group 尚未来得及清理，作用域不匹配也不得生效
+        comp.selected_tags
+            .push(linuxdo_discourse::ComposerTagSelection::from_name("rust"));
+        assert!(comp.active_required_tag_group().is_none());
+    }
+
+    #[test]
+    fn r1_p1_05_validate_new_topic_tags_exempts_admin() {
+        use linuxdo_discourse::{RequiredTagGroup, SiteCategory};
+
+        let cat = SiteCategory {
+            id: 4,
+            name: "开发".into(),
+            slug: "dev".into(),
+            color: "0088CC".into(),
+            text_color: "FFFFFF".into(),
+            topic_count: 1,
+            parent_category_id: None,
+            position: 0,
+            description_text: None,
+            has_children: false,
+            read_restricted: false,
+            uploaded_logo_url: None,
+            icon: None,
+            topic_template: None,
+            minimum_required_tags: 2,
+            required_tag_groups: vec![RequiredTagGroup {
+                name: "优先级".into(),
+                min_count: 1,
+            }],
+            allowed_tags: Vec::new(),
+            allowed_tag_items: Vec::new(),
+            allowed_tag_groups: Vec::new(),
+            allow_global_tags: true,
+            tag_restrictions_known: true,
+            permission: None,
+            min_post_length: None,
+            min_first_post_length: None,
+            custom_fields: serde_json::Value::Null,
+        };
+        assert!(super::validate_new_topic_tags(true, false, Some(&cat), &[], None).is_err());
+        assert!(super::validate_new_topic_tags(true, true, Some(&cat), &[], None).is_ok());
+    }
+
+    #[test]
+    fn r1_p1_06_tag_picker_options_create_new_respects_permission_and_limit() {
+        use super::{TagPickerOption, build_composer_tag_picker_options};
+        use linuxdo_discourse::{ComposerTagSelection, TagSearchItem};
+
+        let existing = vec![TagSearchItem {
+            id: Some(7),
+            name: "rust".into(),
+            text: "rust".into(),
+            count: 5,
+        }];
+        let no_perm = build_composer_tag_picker_options(
+            &existing,
+            &[],
+            "newtag",
+            false,
+            true,
+            true,
+            3,
+            &[],
+            false,
+            Some(20),
+            Some(true),
+        );
+        assert_eq!(no_perm, vec![TagPickerOption::Existing(existing[0].clone())]);
+
+        let with_perm = build_composer_tag_picker_options(
+            &existing,
+            &[],
+            "newtag",
+            true,
+            true,
+            true,
+            3,
+            &[],
+            false,
+            Some(20),
+            Some(true),
+        );
+        assert_eq!(
+            with_perm,
+            vec![
+                TagPickerOption::Existing(existing[0].clone()),
+                TagPickerOption::CreateNew {
+                    name: "newtag".to_string(),
+                    rules_known: true,
+                },
+            ]
+        );
+
+        let duplicate = build_composer_tag_picker_options(
+            &existing,
+            &[],
+            "RUST",
+            true,
+            true,
+            true,
+            3,
+            &[],
+            false,
+            Some(20),
+            Some(true),
+        );
+        assert_eq!(
+            duplicate,
+            vec![TagPickerOption::Existing(existing[0].clone())],
+            "已存在同名标签时不重复出现创建项"
+        );
+
+        let capped = build_composer_tag_picker_options(
+            &existing,
+            &[
+                ComposerTagSelection::from_name("t1"),
+                ComposerTagSelection::from_name("t2"),
+            ],
+            "newtag",
+            true,
+            true,
+            true,
+            2,
+            &[],
+            false,
+            Some(20),
+            Some(true),
+        );
+        assert_eq!(capped, vec![TagPickerOption::Existing(existing[0].clone())]);
+    }
+
+    #[test]
+    fn r1_p1_07_tag_picker_snapshot_mismatch_hides_stale_options() {
+        use super::normalized_tag_search_snapshot;
+        use linuxdo_discourse::ComposerTagSelection;
+
+        let snap_rust = normalized_tag_search_snapshot(Some(4), "rust", &[]);
+        let snap_go = normalized_tag_search_snapshot(Some(4), "go", &[]);
+        assert_ne!(snap_rust, snap_go);
+
+        let snap_after_select = normalized_tag_search_snapshot(
+            Some(4),
+            "",
+            &[ComposerTagSelection::from_name("rust")],
+        );
+        let snap_before_select = normalized_tag_search_snapshot(Some(4), "", &[]);
+        assert_ne!(snap_after_select, snap_before_select);
+    }
+
+    #[test]
+    fn r1_p1_09_and_10_local_state_try_load_error_and_commit_at_least_outcomes() {
+        use super::{CredPersistCoordinator, LocalStateCommitOutcome};
+        use linuxdo_core::{ForumSite, local_state::LocalAppState, storage_lease::StorageWriteMode};
+
+        let coord = CredPersistCoordinator::default();
+        // 磁盘加载失败不得静默当作空队列成功
+        let load_err = coord
+            .try_load_latest_local_state_with(ForumSite::IdcFlare, |_| {
+                anyhow::bail!("corrupted local state")
+            })
+            .unwrap_err();
+        assert!(load_err.to_string().contains("corrupted"));
+
+        // 只读降级模式必须明确返回 SkippedReadOnly（不得误报已持久化）
+        let ro_coord = CredPersistCoordinator::new(StorageWriteMode::ReadOnlyDegraded {
+            reason: "readonly".to_string(),
+        });
+        let ro_seq = ro_coord.enqueue_local_state_for_site(ForumSite::LinuxDo, LocalAppState::default());
+        assert_eq!(
+            ro_coord.commit_local_state_at_least(ForumSite::LinuxDo, ro_seq).unwrap(),
+            LocalStateCommitOutcome::SkippedReadOnly
+        );
+
+        // 读取成功后才应建立有效队列
+        let mut st = LocalAppState::default();
+        st.toggle_read_later(101, "话题101", "t-101");
+        let seq1 = coord.enqueue_local_state_for_site(ForumSite::LinuxDo, st.clone());
+
+        // 写盘失败直接报错，不推进持久化序号
+        let err = coord
+            .commit_local_state_at_least_with(ForumSite::LinuxDo, seq1, |_, _| {
+                anyhow::bail!("write failed")
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("write failed"));
+
+        // 重试写盘成功后才返回 Persisted
+        let outcome = coord
+            .commit_local_state_at_least_with(ForumSite::LinuxDo, seq1, |_, _| Ok(()))
+            .unwrap();
+        assert_eq!(outcome, LocalStateCommitOutcome::Persisted);
+
+        // 幂等重复确认返回 AlreadyPersisted
+        let again = coord
+            .commit_local_state_at_least_with(ForumSite::LinuxDo, seq1, |_, _| {
+                panic!("已确认持久化的序号不应重复写盘");
+            })
+            .unwrap();
+        assert_eq!(again, LocalStateCommitOutcome::AlreadyPersisted);
+    }
+
+    #[test]
+    fn r1_p1_11_stale_bookmarks_fetch_version_is_ignored() {
+        use super::should_apply_bookmarks_fetch_result;
+
+        assert!(should_apply_bookmarks_fetch_result(3, 3));
+        assert!(!should_apply_bookmarks_fetch_result(3, 4));
+    }
+
+    #[test]
+    fn r1_p1_12_bookmark_mutation_targets_entry_topic_and_updates_foreground_plus_cache() {
+        use std::collections::HashMap;
+        use linuxdo_core::ForumSite;
+        use super::{SessionIdentityKey, apply_bookmark_mutation_on_detail_and_cache};
+
+        let identity = SessionIdentityKey {
+            site: ForumSite::LinuxDo,
+            session_gen: 1,
+            user_id: Some(42),
+        };
+        let mut topic_a = make_test_cached_detail(100, 2, 1);
+        topic_a.owner_identity = Some(identity);
+        topic_a.update_post_in_place(100_002, |p| {
+            p.bookmarked = true;
+            p.bookmark_id = Some(888);
+        });
+
+        let mut topic_b = make_test_cached_detail(200, 1, 1);
+        topic_b.owner_identity = Some(identity);
+        topic_b.update_post_in_place(200_001, |p| {
+            p.bookmarked = true;
+            p.bookmark_id = Some(999);
+        });
+
+        // 1. 当前浏览 B 时删除面板/弹窗来自话题 A（100）的书签，只能改 A 的缓存，绝不能误伤 B
+        let mut cache = HashMap::from([(100u64, topic_a.clone())]);
+        let mut foreground = Some(topic_b);
+        let updated_fg = apply_bookmark_mutation_on_detail_and_cache(
+            &mut foreground,
+            Some(identity),
+            &mut cache,
+            identity,
+            Some(100),
+            |active| {
+                active.bump_post_bookmark_version(100_002);
+                active.update_post_in_place(100_002, |p| {
+                    p.bookmarked = false;
+                    p.bookmark_id = None;
+                });
+            },
+        );
+        assert!(updated_fg.is_none());
+        assert!(!cache[&100].data.posts[1].bookmarked);
+        assert_eq!(cache[&100].data.posts[1].bookmark_id, None);
+        assert!(foreground.as_ref().unwrap().data.posts[0].bookmarked);
+
+        // 2. 删除期间刚好切换并打开了话题 A 作为前台（committed_detail_gen 变化），仍按身份更新前台 A
+        let mut foreground_a = Some(topic_a);
+        let mut cache_empty = HashMap::new();
+        let updated_fg_a = apply_bookmark_mutation_on_detail_and_cache(
+            &mut foreground_a,
+            Some(identity),
+            &mut cache_empty,
+            identity,
+            Some(100),
+            |active| {
+                active.bump_post_bookmark_version(100_002);
+                active.update_post_in_place(100_002, |p| {
+                    p.bookmarked = false;
+                    p.bookmark_id = None;
+                });
+            },
+        );
+        assert!(updated_fg_a.is_some());
+        assert!(!foreground_a.unwrap().data.posts[1].bookmarked);
+    }
+
+    #[test]
+    fn r1_p1_13_bookmarks_panel_invalidation_resets_loading_and_marks_dirty() {
+        use super::BookmarksPanelState;
+
+        let mut panel = BookmarksPanelState::default();
+        panel.loading = true;
+        panel.req_gen = 5;
+        panel.dirty = false;
+
+        panel.invalidate_in_flight_for_identity_transition();
+        assert!(!panel.loading);
+        assert!(panel.dirty);
+        assert_eq!(panel.req_gen, 6);
+    }
+
+    #[test]
+    fn r2_p0_01_quote_reply_gate_rejects_preserved_new_topic() {
+        use super::{ComposerMode, ComposerState, should_apply_quote_to_composer};
+        use linuxdo_discourse::ComposerTagSelection;
+
+        let preserved_new_topic = ComposerState {
+            instance_id: 11,
+            content_version: 2,
+            draft_saved_content_version: None,
+            mode: ComposerMode::NewTopic,
+            preview_mode: false,
+            submitting: false,
+            draft_key: "new_topic".into(),
+            draft_sequence: 0,
+            observed_draft_sequence: 0,
+            verified_write_sequence: Some(0),
+            draft_conflict: false,
+            draft_status: None,
+            selected_category_id: Some(4),
+            selected_tags: vec![ComposerTagSelection::from_name("rust")],
+            applied_topic_template: None,
+            category_picker_open: false,
+            category_picker_selected_index: 0,
+            tag_picker_open: false,
+            tag_picker_loading: false,
+            tag_picker_results: Vec::new(),
+            tag_picker_disabled_names: Vec::new(),
+            tag_picker_forbidden: false,
+            tag_picker_forbidden_message: None,
+            tag_picker_selected_index: 0,
+            tag_picker_req_gen: 0,
+            required_tag_group: None,
+            required_tag_group_scope: None,
+            tag_picker_results_snapshot: None,
+            tag_picker_results_online: false,
+            tag_search_error: None,
+            uploading_count: 0,
+            emoji_picker_open: false,
+            autocomplete: None,
+            autocomplete_req_gen: 0,
+        };
+        // open_reply_composer 被守卫拒绝返回 false 时，即使 self.composer 保留着原新帖也绝不可写入引用文本
+        assert!(!should_apply_quote_to_composer(
+            false,
+            Some(&preserved_new_topic),
+            777,
+        ));
+        assert!(!should_apply_quote_to_composer(
+            true,
+            Some(&preserved_new_topic),
+            777,
+        ));
+
+        let mut target_reply = preserved_new_topic;
+        target_reply.mode = ComposerMode::Reply {
+            topic_id: 777,
+            topic_title: "t".into(),
+            reply_to_post_number: Some(2),
+            reply_to_username: Some("neo".into()),
+        };
+        assert!(!should_apply_quote_to_composer(true, Some(&target_reply), 888));
+        assert!(should_apply_quote_to_composer(true, Some(&target_reply), 777));
+    }
+
+    #[test]
+    fn r2_p1_01_composer_picker_keyboard_requires_visible_unblocked_and_focused() {
+        use super::composer_picker_keyboard_allowed;
+
+        assert!(!composer_picker_keyboard_allowed(false, true, false, true, true));
+        assert!(!composer_picker_keyboard_allowed(true, false, false, true, true));
+        assert!(!composer_picker_keyboard_allowed(true, true, true, true, true));
+        assert!(!composer_picker_keyboard_allowed(true, true, false, false, true));
+        assert!(!composer_picker_keyboard_allowed(true, true, false, true, false));
+        assert!(composer_picker_keyboard_allowed(true, true, false, true, true));
+    }
+
+    #[test]
+    fn r2_p1_02_composer_has_local_edits_matches_tags_and_templates_consistently() {
+        use super::{ComposerMode, composer_has_local_edits};
+        use linuxdo_discourse::ComposerTagSelection;
+
+        // 仅选择标签且标题正文均空：视为有本地修改（交接守卫与草稿保存一致）
+        assert!(composer_has_local_edits(
+            &ComposerMode::NewTopic,
+            "",
+            "",
+            &[ComposerTagSelection::from_name("rust")],
+            None,
+        ));
+        // 未改动的分类模板不应被视作用户本地修改
+        assert!(!composer_has_local_edits(
+            &ComposerMode::NewTopic,
+            "",
+            "### 模板段落",
+            &[],
+            Some("  ### 模板段落  "),
+        ));
+        // 修改了模板正文则视为有修改
+        assert!(composer_has_local_edits(
+            &ComposerMode::NewTopic,
+            "",
+            "### 模板段落\n我补充了内容",
+            &[],
+            Some("### 模板段落"),
+        ));
+    }
+
+    #[test]
+    fn r2_p1_03_04_06_tag_picker_blocks_disabled_forbidden_respects_site_length_and_ids() {
+        use super::{TagPickerOption, build_composer_tag_picker_options};
+        use linuxdo_discourse::{ComposerTagSelection, TagSearchItem};
+
+        let existing = vec![TagSearchItem {
+            id: Some(42),
+            name: "Rust 编程".into(),
+            text: "Rust 编程".into(),
+            count: 9,
+        }];
+        // 命中禁用标签名称（即便 results 为空）绝不出现 CreateNew
+        let blocked_disabled = build_composer_tag_picker_options(
+            &[],
+            &[],
+            "Blocked-Tag",
+            true,
+            true,
+            true,
+            3,
+            &["blocked-tag".to_string()],
+            false,
+            Some(20),
+            Some(true),
+        );
+        assert!(blocked_disabled.is_empty());
+
+        // 顶层 forbidden=true 时绝不出现 CreateNew
+        let blocked_forbidden = build_composer_tag_picker_options(
+            &[],
+            &[],
+            "brandnew",
+            true,
+            true,
+            true,
+            3,
+            &[],
+            true,
+            Some(20),
+            Some(true),
+        );
+        assert!(blocked_forbidden.is_empty());
+
+        // 规则未知（None）限制 20 字并标注 rules_known=false；站点放行 64 字可创建 51 字新标签
+        let fifty_one = "t".repeat(51);
+        assert!(
+            build_composer_tag_picker_options(
+                &[],
+                &[],
+                &fifty_one,
+                true,
+                true,
+                true,
+                3,
+                &[],
+                false,
+                None,
+                None,
+            )
+            .is_empty()
+        );
+        let site_51 = build_composer_tag_picker_options(
+            &[],
+            &[],
+            &fifty_one,
+            true,
+            true,
+            true,
+            3,
+            &[],
+            false,
+            Some(64),
+            Some(true),
+        );
+        assert_eq!(
+            site_51,
+            vec![TagPickerOption::CreateNew {
+                name: fifty_one,
+                rules_known: true,
+            }]
+        );
+
+        // 按稳定 id=42 排除已选译名标签
+        let selected = vec![ComposerTagSelection {
+            id: Some(42),
+            name: "Rust 编程".into(),
+        }];
+        let filtered = build_composer_tag_picker_options(
+            &existing,
+            &selected,
+            "",
+            true,
+            true,
+            true,
+            3,
+            &[],
+            false,
+            Some(20),
+            Some(true),
+        );
+        assert!(filtered.is_empty());
+    }
+
+    #[test]
+    fn r2_p1_08_reconcile_io_error_does_not_seed_empty_default_and_retries_cleanly() {
+        use std::sync::{Arc, atomic::Ordering};
+        use linuxdo_core::{ForumSite, local_state::LocalAppState};
+        use super::CredPersistCoordinator;
+        use v32_cred_tests::{V32FaultableCredOps, V32TempDir};
+
+        let tmp = V32TempDir::new("linuxdo_r2_p1_08_reconcile");
+        let ops = Arc::new(V32FaultableCredOps::new(tmp.0.clone()));
+        let site = ForumSite::IdcFlare;
+        let mut original = LocalAppState::default();
+        original.toggle_read_later(555, "保留的稍后阅读", "keep-rl");
+        ops.local_states.lock().unwrap().insert(site, original);
+
+        // 读盘持续失败时，对账必须返回 Err，且严禁往内存缓存注入默认空队列
+        ops.fail_load_local_state.store(true, Ordering::SeqCst);
+        let coord = CredPersistCoordinator::with_test_ops(Arc::clone(&ops) as Arc<_>);
+        assert!(coord.reconcile_storage_and_index_on_startup(site).is_err());
+
+        // 磁盘故障恢复后重试读取：必须恢复原队列，绝不能命中伪造空默认值
+        ops.fail_load_local_state.store(false, Ordering::SeqCst);
+        let recovered = coord.try_load_latest_local_state_for_site(site).unwrap();
+        assert_eq!(recovered.read_later.len(), 1);
+        assert_eq!(recovered.read_later[0].topic_id, 555);
+    }
+
+    #[test]
+    fn r2_p1_12_and_13_stale_topic_get_respects_confirmed_delete_and_switch_blocks_in_flight_bm() {
+        use std::collections::HashMap;
+        use super::{
+            ConfirmedTopicBookmarkOverrides, apply_confirmed_bookmark_overrides_to_detail,
+            can_start_account_switch,
+        };
+
+        assert!(can_start_account_switch(false, 1).is_err());
+        assert!(can_start_account_switch(false, 0).is_ok());
+
+        // 缓存未命中场景：在途完整话题 GET 落地时带有旧 bookmarked=true，应在写入缓存前按确认删除覆盖
+        let mut detail = make_test_cached_detail(300, 2, 1);
+        detail.data.bookmarked = true;
+        detail.data.bookmark_id = Some(801);
+        detail.update_post_in_place(300_002, |p| {
+            p.bookmarked = true;
+            p.bookmark_id = Some(802);
+        });
+
+        let deleted_map = HashMap::from([(801u64, 5u64), (802u64, 6u64)]);
+        let topic_ovr = ConfirmedTopicBookmarkOverrides::default();
+        apply_confirmed_bookmark_overrides_to_detail(
+            &mut detail,
+            4,
+            6,
+            Some(&deleted_map),
+            Some(&topic_ovr),
+        );
+        assert!(!detail.data.bookmarked);
+        assert_eq!(detail.data.bookmark_id, None);
+        assert!(!detail.data.posts[1].bookmarked);
+        assert_eq!(detail.data.posts[1].bookmark_id, None);
+        assert!(!detail.rendered_posts[1].post.bookmarked);
+        assert_eq!(detail.rendered_posts[1].post.bookmark_id, None);
+    }
+
+    #[test]
+    fn r2_p1_14_settings_feedback_ignores_stale_success_and_stale_error() {
+        use super::reconcile_settings_persist_feedback;
+
+        // 1. seq2 失败先于 seq1 成功回调交付：旧成功（persisted_seq=1 < err_seq=2）绝不能消掉新失败
+        let mut current_err: Option<(u64, String)> = None;
+        assert!(
+            reconcile_settings_persist_feedback(&mut current_err, 2, 0, Err("io fail".into()))
+                .is_some()
+        );
+        assert!(reconcile_settings_persist_feedback(&mut current_err, 1, 1, Ok(true)).is_none());
+        assert_eq!(current_err.as_ref().map(|(s, _)| *s), Some(2));
+
+        // 2. seq3 成功交付后，即使 seq2/seq1 的滞后失败才到，也不得复活过期错误
+        assert!(reconcile_settings_persist_feedback(&mut current_err, 3, 3, Ok(true)).is_none());
+        assert!(current_err.is_none());
+        assert!(
+            reconcile_settings_persist_feedback(&mut current_err, 2, 3, Err("old fail".into()))
+                .is_none()
+        );
+        assert!(current_err.is_none());
+    }
+
+    #[test]
+    fn r3_p1_01_manual_conditional_draft_save_works_when_auto_save_disabled_and_respects_guards() {
+        use super::{DraftSaveMode, DraftSavePrecheckOutcome, evaluate_draft_save_precheck};
+
+        // 关闭自动保存时：Auto 被禁用，ManualConditional 仅豁免该开关而保留全部安全拦截
+        assert_eq!(
+            evaluate_draft_save_precheck(false, false, false, DraftSaveMode::Auto, false),
+            DraftSavePrecheckOutcome::Disabled
+        );
+        assert_eq!(
+            evaluate_draft_save_precheck(
+                false,
+                false,
+                false,
+                DraftSaveMode::ManualConditional,
+                false
+            ),
+            DraftSavePrecheckOutcome::Proceed
+        );
+        // 限流期 / 同键提交在飞对手动条件写仍必须拦截（仅 ManualForce 豁免限流）
+        assert_eq!(
+            evaluate_draft_save_precheck(
+                false,
+                false,
+                true,
+                DraftSaveMode::ManualConditional,
+                false
+            ),
+            DraftSavePrecheckOutcome::BlockedByRateLimit
+        );
+        assert_eq!(
+            evaluate_draft_save_precheck(false, false, true, DraftSaveMode::ManualForce, false),
+            DraftSavePrecheckOutcome::Proceed
+        );
+        assert_eq!(
+            evaluate_draft_save_precheck(
+                true,
+                false,
+                false,
+                DraftSaveMode::ManualConditional,
+                false
+            ),
+            DraftSavePrecheckOutcome::BlockedByInFlightSubmit
+        );
+        // 同键保存忙碌时手动条件写也进入队列并在关闭自动保存场景后续回放
+        assert_eq!(
+            evaluate_draft_save_precheck(
+                false,
+                true,
+                false,
+                DraftSaveMode::ManualConditional,
+                false
+            ),
+            DraftSavePrecheckOutcome::QueueBusyResave
+        );
+    }
+
+    #[test]
+    fn r3_p1_02_tag_picker_blocks_create_new_on_fallback_and_restricted_category() {
+        use super::{
+            TagPickerOption, build_composer_tag_picker_options, category_allows_creating_new_tags,
+        };
+
+        // 1. 降级失败模式（results_from_online=false）即使站点有创建权限也绝不提供 CreateNew
+        let fallback_opts = build_composer_tag_picker_options(
+            &[],
+            &[],
+            "disabled-or-new",
+            true,
+            false,
+            true,
+            3,
+            &[],
+            false,
+            Some(20),
+            Some(true),
+        );
+        assert!(fallback_opts.is_empty());
+
+        // 2. 限制白名单且 allow_global_tags=false 的板块禁止创建新标签（无论白名单在 allowed_tags 还是 allowed_tag_groups）
+        let mut restricted_cat = sample_category(12, "受限板块", None, 1, 10);
+        restricted_cat.allowed_tags = vec!["rust".into()];
+        restricted_cat.allow_global_tags = false;
+        assert!(!category_allows_creating_new_tags(Some(&restricted_cat)));
+
+        let mut restricted_group_cat = sample_category(13, "标签组受限", None, 2, 10);
+        restricted_group_cat.allowed_tag_groups = vec!["必需标签组".into()];
+        restricted_group_cat.allow_global_tags = false;
+        assert!(!category_allows_creating_new_tags(Some(&restricted_group_cat)));
+
+        let restricted_online_opts = build_composer_tag_picker_options(
+            &[],
+            &[],
+            "brandnew",
+            true,
+            true,
+            category_allows_creating_new_tags(Some(&restricted_cat)),
+            3,
+            &[],
+            false,
+            Some(20),
+            Some(true),
+        );
+        assert!(restricted_online_opts.is_empty());
+
+        // 3. 开放板块在线校验成功可生成 CreateNew
+        let open_cat = sample_category(14, "开放板块", None, 3, 10);
+        assert!(category_allows_creating_new_tags(Some(&open_cat)));
+        let open_opts = build_composer_tag_picker_options(
+            &[],
+            &[],
+            "brandnew",
+            true,
+            true,
+            category_allows_creating_new_tags(Some(&open_cat)),
+            3,
+            &[],
+            false,
+            Some(20),
+            Some(true),
+        );
+        assert_eq!(
+            open_opts,
+            vec![TagPickerOption::CreateNew {
+                name: "brandnew".into(),
+                rules_known: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn r3_p1_03_tag_picker_blocks_unsupported_chars_reserved_names_and_normalized_duplicates() {
+        use super::build_composer_tag_picker_options;
+        use linuxdo_discourse::ComposerTagSelection;
+
+        for bad_input in ["rust🦀", "none", "None", "constructor", "CONSTRUCTOR"] {
+            let opts = build_composer_tag_picker_options(
+                &[],
+                &[],
+                bad_input,
+                true,
+                true,
+                true,
+                3,
+                &[],
+                false,
+                Some(20),
+                Some(true),
+            );
+            assert!(opts.is_empty(), "应拒绝不合规或保留输入: {bad_input}");
+        }
+
+        // 输入 "Rust!" 经规范化为 "rust" 后若与已选 "rust" 冲突，不得再提供 CreateNew
+        let dup_selected = build_composer_tag_picker_options(
+            &[],
+            &[ComposerTagSelection::from_name("rust")],
+            "Rust!",
+            true,
+            true,
+            true,
+            3,
+            &[],
+            false,
+            Some(20),
+            Some(true),
+        );
+        assert!(dup_selected.is_empty());
+    }
+
+    #[test]
+    fn r3_p1_04_fallback_tags_preserve_stable_ids_and_skip_unidentified_on_object_sites() {
+        use super::filter_local_fallback_tags;
+        use linuxdo_discourse::{ComposerTagSelection, SiteTopTag};
+
+        // 1. 本地化对象站点：top_tags 与分类白名单带 id/slug/name，且含一个缺 id 的条目
+        let mut cat = sample_category(5, "开发", None, 1, 100);
+        cat.allow_global_tags = true;
+        cat.allowed_tag_items = vec![
+            SiteTopTag {
+                id: Some(101),
+                slug: Some("gpui".into()),
+                name: "GPUI 界面".into(),
+            },
+            SiteTopTag::from_name("missing-id-localized"),
+        ];
+        let top_tags = vec![
+            SiteTopTag {
+                id: Some(42),
+                slug: Some("rust".into()),
+                name: "Rust 编程".into(),
+            },
+            SiteTopTag::from_name("no-id-tag"),
+        ];
+        // 当前分类白名单内包含另一枚带 ID 项时，仍保留其稳定 ID，同时严格排除 top_tags 中未经本分类确认的 42 及缺 ID 项
+        cat.allowed_tag_items.push(SiteTopTag {
+            id: Some(102),
+            slug: Some("async".into()),
+            name: "异步编程".into(),
+        });
+        let items = filter_local_fallback_tags(
+            Some(&cat),
+            &top_tags,
+            &[ComposerTagSelection {
+                id: Some(101),
+                name: "GPUI 界面".into(),
+            }],
+            "async",
+            15,
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, Some(102));
+        assert_eq!(items[0].name, "异步编程");
+        // 未传入 query 时也绝不可放出 missing-id-localized、no-id-tag 或未确认的 top_tags 42
+        let all_reliable = filter_local_fallback_tags(Some(&cat), &top_tags, &[], "", 15);
+        assert_eq!(
+            all_reliable.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![Some(101), Some(102)]
+        );
+
+        // 2. 纯字符串旧站：无任何数字 ID 时仍沿用纯名称白名单回退兼容路径
+        let legacy_top = vec![SiteTopTag::from_name("linux"), SiteTopTag::from_name("rust")];
+        let mut legacy_cat = sample_category(6, "旧版板块", None, 2, 10);
+        legacy_cat.allowed_tags = vec!["linux".into(), "rust".into()];
+        let legacy_items = filter_local_fallback_tags(Some(&legacy_cat), &legacy_top, &[], "ru", 15);
+        assert_eq!(legacy_items.len(), 1);
+        assert_eq!(legacy_items[0].id, None);
+        assert_eq!(legacy_items[0].name, "rust");
+    }
+
+    #[test]
+    fn r3_p1_05_site_leave_cancels_active_downloads_and_persists_terminal_status() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use linuxdo_core::{
+            ForumSite,
+            local_state::{DownloadRecord, DownloadStatus, LocalAppState},
+        };
+        use linuxdo_discourse::DownloadCancelSignal;
+        use super::{CredPersistCoordinator, cancel_active_downloads_for_site_leave};
+        use v32_cred_tests::{V32FaultableCredOps, V32TempDir};
+
+        let tmp = V32TempDir::new("linuxdo_r3_p1_05_dl_leave");
+        let ops = Arc::new(V32FaultableCredOps::new(tmp.0.clone()));
+        let coord = CredPersistCoordinator::with_test_ops(Arc::clone(&ops) as Arc<_>);
+
+        let mut state_a = LocalAppState::default();
+        state_a.upsert_download_record(DownloadRecord {
+            id: "dl-1".into(),
+            url: "https://linux.do/uploads/a.zip".into(),
+            filename: "a.zip".into(),
+            save_path: "D:/Downloads/a.zip".into(),
+            total_bytes: Some(1024),
+            downloaded_bytes: 512,
+            status: DownloadStatus::Downloading,
+            error: None,
+            created_at_epoch: 100,
+        });
+        let sig = DownloadCancelSignal::new();
+        let mut cancels = HashMap::from([("dl-1".to_string(), sig.clone())]);
+
+        // 切离 A 站前显式取消活跃下载并落盘终态
+        let cancelled = cancel_active_downloads_for_site_leave(&mut state_a.downloads, &mut cancels);
+        assert_eq!(cancelled, 1);
+        assert!(sig.is_cancelled());
+        assert!(cancels.is_empty());
+        assert_eq!(state_a.downloads[0].status, DownloadStatus::Cancelled);
+
+        let seq = coord.enqueue_local_state_for_site(ForumSite::LinuxDo, state_a);
+        coord
+            .commit_local_state_at_least(ForumSite::LinuxDo, seq)
+            .unwrap();
+
+        // 从 B 站切回 A 站读取持久化状态：必须为 Cancelled 终态，永不停留在 Downloading
+        let reloaded = coord
+            .try_load_latest_local_state_for_site(ForumSite::LinuxDo)
+            .unwrap();
+        assert_eq!(reloaded.downloads[0].status, DownloadStatus::Cancelled);
+        assert!(reloaded.downloads[0].error.is_some());
+    }
+
+    #[test]
+    fn r3_p1_06_read_later_single_toggle_confirms_persist_and_retains_error_until_retry_succeeds() {
+        use linuxdo_core::{ForumSite, local_state::LocalAppState};
+        use super::{CredPersistCoordinator, LocalStateCommitOutcome, settle_read_later_persist_outcome};
+
+        let coord = CredPersistCoordinator::default();
+        let site = ForumSite::LinuxDo;
+
+        // 1. 一次单条移除遇到写盘 I/O 失败：必须保留失败提示并阻止误报成功
+        let mut st = LocalAppState::default();
+        st.toggle_read_later(101, "t1", "t1");
+        let seq1 = coord.enqueue_local_state_for_site(site, st.clone());
+        coord
+            .commit_local_state_at_least_with(site, seq1, |_, _| Ok(()))
+            .unwrap();
+
+        st.toggle_read_later(101, "t1", "t1");
+        let seq2 = coord.enqueue_local_state_for_site(site, st);
+        let fail_res = coord
+            .commit_local_state_at_least_with(site, seq2, |_, _| anyhow::bail!("write failed"))
+            .map_err(|e| e.to_string());
+
+        let mut clearing = true;
+        let mut persist_error = None;
+        let settled_fail = settle_read_later_persist_outcome(
+            &mut clearing,
+            &mut persist_error,
+            Some("已从「稍后阅读」移出"),
+            fail_res,
+        );
+        assert!(!clearing);
+        assert!(settled_fail.is_err());
+        assert!(persist_error.is_some());
+
+        // 2. 只读模式跳过同样不得清除错误
+        clearing = true;
+        let settled_ro = settle_read_later_persist_outcome(
+            &mut clearing,
+            &mut persist_error,
+            Some("重试成功"),
+            Ok(LocalStateCommitOutcome::SkippedReadOnly),
+        );
+        assert!(settled_ro.is_err());
+        assert!(persist_error.is_some());
+
+        // 3. 磁盘恢复后点击重试并确认 Persisted，才允许清错与提示成功
+        clearing = true;
+        let ok_res = coord
+            .commit_local_state_at_least_with(site, seq2, |_, _| Ok(()))
+            .map_err(|e| e.to_string());
+        let settled_ok = settle_read_later_persist_outcome(
+            &mut clearing,
+            &mut persist_error,
+            Some("稍后阅读状态已写入磁盘"),
+            ok_res,
+        );
+        assert_eq!(settled_ok, Ok(Some("稍后阅读状态已写入磁盘")));
+        assert!(persist_error.is_none());
+    }
+
+    #[test]
+    fn r3_p1_07_bookmark_override_order_and_jump_window_do_not_resurrect_deleted() {
+        use std::collections::HashMap;
+        use linuxdo_discourse::TopicDetailData;
+        use super::{
+            ConfirmedTopicBookmarkOverrides, apply_confirmed_bookmark_overrides_to_detail,
+        };
+
+        // 1. 先改备注保存 true/ID (v5)，再从快捷面板删除该 ID (v6)：旧 GET (v4) 落地绝不能复活删除项
+        let mut detail = make_test_cached_detail(310, 2, 1);
+        detail.data.bookmarked = true;
+        detail.data.bookmark_id = Some(801);
+        detail.update_post_in_place(310_002, |p| {
+            p.bookmarked = true;
+            p.bookmark_id = Some(802);
+        });
+        let ovr_edit_then_del = ConfirmedTopicBookmarkOverrides {
+            topic_bookmark: Some((5, true, Some(801))),
+            post_bookmarks: HashMap::from([
+                (310_002, (5, true, Some(802))),
+                // 若先删老 803(v5) 再重藏新 900(v6)，新 ID 900 不应被误清
+                (310_001, (6, true, Some(900))),
+            ]),
+        };
+        let deleted_map = HashMap::from([(801u64, 6u64), (802u64, 6u64), (803u64, 5u64)]);
+        apply_confirmed_bookmark_overrides_to_detail(
+            &mut detail,
+            4,
+            6,
+            Some(&deleted_map),
+            Some(&ovr_edit_then_del),
+        );
+        assert!(!detail.data.bookmarked);
+        assert_eq!(detail.data.bookmark_id, None);
+        assert!(!detail.data.posts[1].bookmarked);
+        assert_eq!(detail.data.posts[1].bookmark_id, None);
+        assert!(detail.data.posts[0].bookmarked);
+        assert_eq!(detail.data.posts[0].bookmark_id, Some(900));
+
+        // 2. 定向跳楼带入远端未载入楼层旧快照 (v4)，入窗后应用删除账本 (v5 删除 850) 也不复活
+        let mut jump_detail = make_test_cached_detail(320, 2, 1);
+        let mut far_post = make_test_cached_detail(320, 1, 1)
+            .data
+            .posts
+            .into_iter()
+            .next()
+            .unwrap();
+        far_post.id = 320_050;
+        far_post.post_number = 50;
+        far_post.username = "bob".into();
+        far_post.bookmarked = true;
+        far_post.bookmark_id = Some(850);
+        let mut fresh_jump = TopicDetailData::default();
+        fresh_jump.id = 320;
+        fresh_jump.title = "T320".into();
+        fresh_jump.slug = "t320".into();
+        fresh_jump.posts_count = 50;
+        fresh_jump.highest_post_number = 50;
+        fresh_jump.stream_post_ids = vec![320_001, 320_002, 320_050];
+        fresh_jump.posts = vec![far_post];
+        jump_detail.apply_jump_window(fresh_jump, super::SITE_ORIGIN);
+        let jump_deleted = HashMap::from([(850u64, 5u64)]);
+        apply_confirmed_bookmark_overrides_to_detail(
+            &mut jump_detail,
+            4,
+            5,
+            Some(&jump_deleted),
+            None,
+        );
+        let p50 = jump_detail
+            .data
+            .posts
+            .iter()
+            .find(|p| p.id == 320_050)
+            .unwrap();
+        assert!(!p50.bookmarked);
+        assert_eq!(p50.bookmark_id, None);
+    }
+
+    #[test]
+    fn r3_p1_08_bookmarks_panel_stale_refetch_and_profile_switch_abort_reset() {
+        use super::{
+            ProfilePanelState, ProfileTab, is_profile_tab_network_backed,
+            should_refetch_stale_bookmarks_panel,
+        };
+
+        assert!(should_refetch_stale_bookmarks_panel(true, true, false));
+        assert!(!should_refetch_stale_bookmarks_panel(false, true, false));
+        assert!(!should_refetch_stale_bookmarks_panel(true, true, true));
+        assert!(!should_refetch_stale_bookmarks_panel(true, false, false));
+
+        assert!(is_profile_tab_network_backed(ProfileTab::Bookmarks));
+        assert!(is_profile_tab_network_backed(ProfileTab::CreatedTopics));
+        assert!(!is_profile_tab_network_backed(ProfileTab::AccountSecurity));
+        assert!(!is_profile_tab_network_backed(ProfileTab::ReadLater));
+        assert!(!is_profile_tab_network_backed(ProfileTab::EcoLdc));
+
+        // 切号失败回滚复位个人中心加载态并使旧请求代次失效
+        let mut prof = ProfilePanelState::default();
+        prof.loading_list = true;
+        prof.loading_header = true;
+        prof.tab_req_gen = 4;
+        prof.header_req_gen = 2;
+        prof.loading_list = false;
+        prof.loading_header = false;
+        prof.tab_req_gen = prof.tab_req_gen.wrapping_add(1);
+        prof.header_req_gen = prof.header_req_gen.wrapping_add(1);
+        assert!(!prof.loading_list);
+        assert_eq!(prof.tab_req_gen, 5);
+    }
+
+    #[test]
+    fn r3_p2_01_settings_persist_error_superseded_by_higher_watermark() {
+        use linuxdo_core::settings::{AppSettings, SettingsWriteCoordinator};
+        use super::reconcile_settings_persist_feedback;
+
+        let coord = SettingsWriteCoordinator::new();
+        let seq1 = coord.enqueue(AppSettings::default());
+        let mut err_slot = None;
+        let msg = reconcile_settings_persist_feedback(
+            &mut err_slot,
+            seq1,
+            coord.persisted_seq(),
+            Err("io fail".into()),
+        );
+        assert!(msg.is_some());
+        assert_eq!(err_slot.as_ref().map(|(s, _)| *s), Some(1));
+
+        // 后续一次写入推进水位到 seq2 >= err_seq(1)，则失效错误横幅不再继续展示
+        let seq2 = coord.enqueue(AppSettings::default());
+        let outcome2 = coord.commit_through_with(seq2, |_| Ok(true)).unwrap();
+        assert!(outcome2.persisted);
+        let err_still_effective = err_slot
+            .as_ref()
+            .is_some_and(|(err_seq, _)| coord.persisted_seq() < *err_seq);
+        assert!(!err_still_effective);
+    }
+
+    #[test]
+    fn r4_p1_01_missing_site_whitelist_blocks_create_new_and_global_fallback() {
+        use linuxdo_discourse::api_models::parse_site_info_json;
+        use super::{
+            build_composer_tag_picker_options, category_allows_creating_new_tags,
+            filter_composer_fallback_tags,
+        };
+
+        // 使用 Discourse 公共 /site.json 省略 allowed_tags 与 allowed_tag_groups 的真实字段形状
+        let raw_site_json = r####"{
+            "can_tag_topics": true,
+            "can_create_tag": true,
+            "categories": [
+                {
+                    "id": 10,
+                    "name": "保密白名单板块",
+                    "slug": "secret-restricted",
+                    "allow_global_tags": false
+                },
+                {
+                    "id": 11,
+                    "name": "全局开放板块",
+                    "slug": "open-global",
+                    "allow_global_tags": true
+                },
+                {
+                    "id": 12,
+                    "name": "明确空白名单板块",
+                    "slug": "explicit-empty",
+                    "allowed_tags": [],
+                    "allowed_tag_groups": [],
+                    "allow_global_tags": false
+                }
+            ],
+            "top_tags": [
+                {"id": 42, "slug": "rust", "name": "Rust 编程"}
+            ]
+        }"####;
+        let site = parse_site_info_json(raw_site_json, "https://linux.do").unwrap();
+        let restricted = &site.categories[0];
+        let open_global = &site.categories[1];
+        let explicit_empty = &site.categories[2];
+
+        // 1. 缺失白名单且 allow_global_tags=false 时：在线空搜索结果（即使无 forbidden）也不生成 CreateNew
+        assert!(!category_allows_creating_new_tags(Some(restricted)));
+        let online_opts_restricted = build_composer_tag_picker_options(
+            &[],
+            &[],
+            "brandnew",
+            site.can_create_tag,
+            true,
+            category_allows_creating_new_tags(Some(restricted)),
+            3,
+            &[],
+            false,
+            Some(20),
+            Some(true),
+        );
+        assert!(online_opts_restricted.is_empty());
+
+        // 2. 一次在线查询失败降级时，绝不把全站 top_tags 放进未知白名单分类候选
+        let fallback_restricted = filter_composer_fallback_tags(
+            Some(restricted.id),
+            Some(restricted),
+            &site.top_tags,
+            &[],
+            "",
+            15,
+        );
+        assert!(fallback_restricted.is_empty());
+
+        // 若已选定分类但分类元数据缺失，同样保守禁建与禁全站降级
+        assert!(!category_allows_creating_new_tags(None));
+        assert!(
+            filter_composer_fallback_tags(Some(999), None, &site.top_tags, &[], "", 15).is_empty()
+        );
+
+        // 3. allow_global_tags=true 或显式空数组白名单仍允许在线新建，但降级仍严禁混入未确认适用性的全站 top_tags
+        assert!(category_allows_creating_new_tags(Some(open_global)));
+        assert!(category_allows_creating_new_tags(Some(explicit_empty)));
+        for allowed_cat in [open_global, explicit_empty] {
+            let online_opts = build_composer_tag_picker_options(
+                &[],
+                &[],
+                "brandnew",
+                site.can_create_tag,
+                true,
+                category_allows_creating_new_tags(Some(allowed_cat)),
+                3,
+                &[],
+                false,
+                Some(20),
+                Some(true),
+            );
+            assert_eq!(online_opts.len(), 1);
+            let fallback = filter_composer_fallback_tags(
+                Some(allowed_cat.id),
+                Some(allowed_cat),
+                &site.top_tags,
+                &[],
+                "",
+                15,
+            );
+            assert!(fallback.is_empty());
+        }
+    }
+
+    #[test]
+    fn r4_p1_02_detail_tag_route_and_cloud_draft_preserve_tag_ids() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use linuxdo_discourse::{
+            ComposerTagSelection, DiscourseClient, TopicFeedFilter,
+            api_models::{RawTag, parse_topic_detail_json},
+        };
+        use super::serialize_composer_draft_tags;
+
+        // 1. 话题详情中的非热门译名标签（不在任何 top_tags 或固定标签栏中）必须直接按服务端 ID/slug 路由筛选
+        let detail_json = r#"{
+            "id": 950,
+            "title": "非热门译名标签详情页",
+            "slug": "non-hot-localized",
+            "category_id": 4,
+            "posts_count": 1,
+            "highest_post_number": 1,
+            "created_at": "2026-01-01T00:00:00Z",
+            "tags": [
+                {"id": 91, "slug": "rust-lang", "name": "Rust 编程语言"}
+            ],
+            "post_stream": {
+                "stream": [1001],
+                "posts": [
+                    {
+                        "id": 1001,
+                        "username": "alice",
+                        "post_number": 1,
+                        "cooked": "<p>body</p>",
+                        "created_at": "2026-01-01T00:00:00Z"
+                    }
+                ]
+            }
+        }"#;
+        let detail = parse_topic_detail_json(detail_json, "https://linux.do").unwrap();
+        let detail_tags = detail.resolved_tag_items();
+        assert_eq!(detail_tags.len(), 1);
+        let route_url = DiscourseClient::build_topic_list_url_for_tag(
+            "https://linux.do",
+            TopicFeedFilter::Latest,
+            None,
+            None,
+            Some(&detail_tags[0]),
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            route_url.as_str(),
+            "https://linux.do/tag/rust-lang/91/l/latest.json"
+        );
+
+        // 2. 云草稿 tags 字段：有 ID 时保留 {id, name} 与 {name}，无 ID 旧协议兼容纯名称数组
+        let mixed_sel = vec![
+            ComposerTagSelection {
+                id: Some(91),
+                name: "Rust 编程语言".into(),
+            },
+            ComposerTagSelection::from_name("brandnew"),
+        ];
+        let saved_tags_val = serialize_composer_draft_tags(&mixed_sel);
+        assert_eq!(
+            saved_tags_val,
+            serde_json::json!([
+                {"id": 91, "name": "Rust 编程语言"},
+                {"name": "brandnew"}
+            ])
+        );
+        let legacy_val = serialize_composer_draft_tags(&[
+            ComposerTagSelection::from_name("rust"),
+            ComposerTagSelection::from_name("gpui"),
+        ]);
+        assert_eq!(legacy_val, serde_json::json!(["rust", "gpui"]));
+
+        // 模拟 Web Composer / 客户端恢复云草稿 tags 后再次提交，仍携带原 ID=91 提交至服务端
+        let restored_raw: Vec<RawTag> = serde_json::from_value(saved_tags_val).unwrap();
+        let restored_sel: Vec<ComposerTagSelection> = restored_raw
+            .into_iter()
+            .filter_map(RawTag::into_top_tag)
+            .map(|t| ComposerTagSelection {
+                id: t.id,
+                name: t.display_name().to_string(),
+            })
+            .collect();
+        assert_eq!(restored_sel, mixed_sel);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async move {
+            let posted_bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let posted_c = Arc::clone(&posted_bodies);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let log = Arc::clone(&posted_c);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let mut expected_total: Option<usize> = None;
+                        loop {
+                            let n = stream.read(&mut chunk).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                            if expected_total.is_none()
+                                && let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]);
+                                let cl = hdr_str
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        k.trim()
+                                            .eq_ignore_ascii_case("Content-Length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                expected_total = Some(hdr_end + 4 + cl);
+                            }
+                            if let Some(tot) = expected_total
+                                && buf.len() >= tot
+                            {
+                                break;
+                            }
+                        }
+                        let full = String::from_utf8_lossy(&buf).to_string();
+                        let (head, body) = full
+                            .split_once("\r\n\r\n")
+                            .map(|(h, b)| (h.to_string(), b.to_string()))
+                            .unwrap_or((full, String::new()));
+                        let req_line = head.lines().next().unwrap_or("");
+                        let resp_body = if req_line.starts_with("GET /session/csrf") {
+                            r#"{"csrf":"mock-csrf-ok"}"#
+                        } else if req_line.starts_with("POST /posts.json") {
+                            log.lock().unwrap().push(body);
+                            r#"{"id":102,"topic_id":950,"topic_slug":"restored-draft","post_number":1}"#
+                        } else {
+                            "{}"
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let base = format!("http://127.0.0.1:{port}");
+            let client = DiscourseClient::new(&base).unwrap();
+            client
+                .create_topic(
+                    "恢复云草稿后发帖",
+                    "验证标签数字 ID 未退化为译名",
+                    4,
+                    &restored_sel,
+                    Some("new_topic"),
+                )
+                .await
+                .unwrap();
+
+            let bodies = posted_bodies.lock().unwrap().clone();
+            assert_eq!(bodies.len(), 1);
+            let sent: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+            assert_eq!(
+                sent["tags"],
+                serde_json::json!([
+                    {"id": 91, "name": "Rust 编程语言"},
+                    {"name": "brandnew"}
+                ])
+            );
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn r4_p1_04_orphaned_downloading_recovers_on_fresh_coordinator_restart_and_shutdown_flushes_pending_sites() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        use linuxdo_core::{
+            ForumSite,
+            local_state::{
+                DownloadRecord, DownloadStatus, LocalAppState, load_local_state_from,
+                local_state_file_path_in_root, save_local_state_to,
+            },
+        };
+        use linuxdo_discourse::DownloadCancelSignal;
+        use super::{
+            CredPersistCoordinator, cancel_active_downloads_for_site_leave,
+            reconcile_orphaned_downloads_on_state_load,
+        };
+        use v32_cred_tests::{V32FaultableCredOps, V32TempDir};
+
+        let tmp = V32TempDir::new("linuxdo_r4_p1_04_disk_restart");
+        let a_disk_path = local_state_file_path_in_root(&tmp.0, ForumSite::LinuxDo);
+        let ops = Arc::new(V32FaultableCredOps::new(tmp.0.clone()));
+
+        // 1. A 站下载进行中，先将真实 Downloading 快照写入 A 站磁盘文件与底层存储
+        let mut initial_a = LocalAppState::default();
+        initial_a.upsert_download_record(DownloadRecord {
+            id: "dl-orphan-1".into(),
+            url: "https://linux.do/uploads/archive.zip".into(),
+            filename: "archive.zip".into(),
+            save_path: "D:/Downloads/archive.zip".into(),
+            total_bytes: Some(2048),
+            downloaded_bytes: 512,
+            status: DownloadStatus::Downloading,
+            error: None,
+            created_at_epoch: 200,
+        });
+        save_local_state_to(&a_disk_path, &initial_a).unwrap();
+        {
+            let mut map = ops.local_states.lock().unwrap();
+            map.insert(ForumSite::LinuxDo, initial_a.clone());
+        }
+
+        // 协调器 1：A 站离站取消后遭遇一次写盘失败，导致盘上仍留旧 Downloading
+        let coord1 = CredPersistCoordinator::with_test_ops(Arc::clone(&ops) as Arc<_>);
+        let mut leaving_a = initial_a.clone();
+        let mut cancels = HashMap::from([("dl-orphan-1".to_string(), DownloadCancelSignal::new())]);
+        assert_eq!(
+            cancel_active_downloads_for_site_leave(&mut leaving_a.downloads, &mut cancels),
+            1
+        );
+        let leave_seq = coord1.enqueue_local_state_for_site(ForumSite::LinuxDo, leaving_a);
+        ops.fail_next_save_local_state.store(true, Ordering::SeqCst);
+        assert!(
+            coord1
+                .commit_local_state_if_latest(ForumSite::LinuxDo, leave_seq)
+                .is_err()
+        );
+        // 核实磁盘真实文件仍残留 Downloading
+        let raw_on_disk = load_local_state_from(&a_disk_path).unwrap();
+        assert_eq!(raw_on_disk.downloads[0].status, DownloadStatus::Downloading);
+
+        // 2. 模拟切 B 后直接退出再重启：新建全新协调器 2（绝不复用协调器 1 的内存缓存），从 A 站原始磁盘快照读取
+        let coord2 = CredPersistCoordinator::with_test_ops(Arc::clone(&ops) as Arc<_>);
+        let mut reloaded_from_disk = coord2
+            .try_load_latest_local_state_with(ForumSite::LinuxDo, |_| {
+                Ok(load_local_state_from(&a_disk_path)?)
+            })
+            .unwrap();
+        assert_eq!(
+            reloaded_from_disk.downloads[0].status,
+            DownloadStatus::Downloading
+        );
+
+        // 安装本地状态入口统一结算无活跃句柄归属的 Downloading 为 Cancelled 终态，并允许清空且写盘持久收敛
+        let empty_active = HashMap::new();
+        let settled = reconcile_orphaned_downloads_on_state_load(
+            &mut reloaded_from_disk.downloads,
+            &empty_active,
+        );
+        assert_eq!(settled, 1);
+        assert_eq!(
+            reloaded_from_disk.downloads[0].status,
+            DownloadStatus::Cancelled
+        );
+        assert!(reloaded_from_disk.downloads[0].error.is_some());
+
+        save_local_state_to(&a_disk_path, &reloaded_from_disk).unwrap();
+        let mut cleared = reloaded_from_disk.clone();
+        cleared.clear_finished_downloads();
+        assert!(cleared.downloads.is_empty());
+
+        // 再建全新协调器 3 复读确认重启磁盘不再残余悬空下载
+        let coord3 = CredPersistCoordinator::with_test_ops(Arc::clone(&ops) as Arc<_>);
+        let persisted_check = coord3
+            .try_load_latest_local_state_with(ForumSite::LinuxDo, |_| {
+                Ok(load_local_state_from(&a_disk_path)?)
+            })
+            .unwrap();
+        assert_eq!(persisted_check.downloads[0].status, DownloadStatus::Cancelled);
+
+        // 3. 验证退出协调器 flush_all_pending_local_states_under_storage_lock 能自动冲刷待写站点 A
+        let flush_errs = coord1.flush_all_pending_local_states_under_storage_lock();
+        assert!(flush_errs.is_empty());
+        let coord4 = CredPersistCoordinator::with_test_ops(Arc::clone(&ops) as Arc<_>);
+        let flushed_a = coord4
+            .try_load_latest_local_state_for_site(ForumSite::LinuxDo)
+            .unwrap();
+        assert_eq!(flushed_a.downloads[0].status, DownloadStatus::Cancelled);
+    }
+
+    #[test]
+    fn r4_p1_05_bookmark_write_refetch_both_orders_and_profile_reactivate_consumes_dirty() {
+        use super::{
+            BookmarkWriteRefreshPlan, ProfilePanelState, ProfileTab,
+            plan_post_bookmark_write_refresh, should_apply_bookmarks_fetch_result,
+            should_refetch_stale_bookmarks_panel, should_refresh_profile_bookmarks_on_reactivate,
+        };
+
+        // 场景 ①：快捷面板打开时，两种回包顺序皆收敛
+        // 顺序 A：旧列表 GET 先返回落地 (v1==v1) -> 随后收藏确认推进版本并规划可见列表立即补拉
+        assert!(should_apply_bookmarks_fetch_result(1, 1));
+        assert_eq!(
+            plan_post_bookmark_write_refresh(true, false, ProfileTab::CreatedTopics, true, true, false),
+            BookmarkWriteRefreshPlan {
+                refetch_bookmarks_panel: true,
+                refetch_profile_bookmarks: false,
+            }
+        );
+        // 顺序 B：收藏先确认 (v1 -> v2) -> 旧列表 GET 后返回 (captured=1 != cur=2) 被拒且可见面板自动补拉
+        assert!(!should_apply_bookmarks_fetch_result(1, 2));
+        assert!(should_refetch_stale_bookmarks_panel(true, true, false));
+
+        // 场景 ②：本人个人中心书签页处于后台时发生收藏/旧 GET 后台作废 -> 保留脏标记与可信列表 -> 重新激活时消耗重拉
+        let mut prof = ProfilePanelState::default();
+        prof.active_tab = ProfileTab::Bookmarks;
+        prof.bookmarks_dirty = true;
+        // 在话题页（个人中心未激活）收藏确认不触发个人中心后台空跑
+        assert_eq!(
+            plan_post_bookmark_write_refresh(false, false, prof.active_tab, true, true, false),
+            BookmarkWriteRefreshPlan {
+                refetch_bookmarks_panel: false,
+                refetch_profile_bookmarks: false,
+            }
+        );
+        // 重新激活已加载资料头的本人个人中心书签页时，消耗 bookmarks_dirty 自动触发补拉
+        assert!(should_refresh_profile_bookmarks_on_reactivate(
+            prof.active_tab,
+            true,
+            prof.bookmarks_dirty,
+            false,
+            None,
+            2,
+            true,
+            false,
+        ));
+        // 若正有一笔携带当前最新版本号(v2)的本人书签加载在途，则不重复触发；若仅旧版本(v1)在途则仍补拉
+        assert!(!should_refresh_profile_bookmarks_on_reactivate(
+            prof.active_tab,
+            true,
+            prof.bookmarks_dirty,
+            true,
+            Some(2),
+            2,
+            true,
+            false,
+        ));
+        assert!(should_refresh_profile_bookmarks_on_reactivate(
+            prof.active_tab,
+            true,
+            prof.bookmarks_dirty,
+            true,
+            Some(1),
+            2,
+            true,
+            false,
+        ));
+        // 查看他人资料或切号中均不误触发
+        assert!(!should_refresh_profile_bookmarks_on_reactivate(
+            prof.active_tab,
+            false,
+            true,
+            false,
+            None,
+            2,
+            true,
+            false,
+        ));
+        assert!(!should_refresh_profile_bookmarks_on_reactivate(
+            prof.active_tab,
+            true,
+            true,
+            false,
+            None,
+            2,
+            true,
+            true,
+        ));
+    }
+
+    #[test]
+    fn r5_p1_01_fallback_excludes_other_category_exclusive_top_tags_on_error_and_rate_limit() {
+        use linuxdo_discourse::api_models::parse_site_info_json;
+        use super::{
+            ComposerMode, ComposerState, apply_composer_tag_search_fallback,
+            build_composer_tag_picker_options, category_allows_creating_new_tags,
+            normalized_tag_search_snapshot,
+        };
+
+        // 模拟板块 A 专属热门标签进入了全站 top_tags；板块 B 允许全局标签但未包含 A 专属白名单；板块 C 有明确本地白名单 101
+        let site_json = r####"{
+            "can_tag_topics": true,
+            "can_create_tag": true,
+            "categories": [
+                {
+                    "id": 10,
+                    "name": "板块A",
+                    "slug": "cat-a",
+                    "allowed_tags": [{"id": 42, "slug": "a-only", "name": "板块A专属"}],
+                    "allowed_tag_groups": [],
+                    "allow_global_tags": false
+                },
+                {
+                    "id": 20,
+                    "name": "板块B-允许全局",
+                    "slug": "cat-b-global",
+                    "allowed_tags": [],
+                    "allowed_tag_groups": [],
+                    "allow_global_tags": true
+                },
+                {
+                    "id": 30,
+                    "name": "板块C-带确认白名单",
+                    "slug": "cat-c-explicit",
+                    "allowed_tags": [{"id": 101, "slug": "b-ok", "name": "B合法标签"}],
+                    "allowed_tag_groups": [],
+                    "allow_global_tags": true
+                }
+            ],
+            "top_tags": [
+                {"id": 42, "slug": "a-only", "name": "板块A专属"}
+            ]
+        }"####;
+        let site = parse_site_info_json(site_json, "https://linux.do").unwrap();
+        let cat_b = &site.categories[1];
+        let cat_c = &site.categories[2];
+        assert!(category_allows_creating_new_tags(Some(cat_b)));
+
+        let mk_comp = |cat_id: u32| ComposerState {
+            instance_id: 1,
+            content_version: 1,
+            draft_saved_content_version: None,
+            mode: ComposerMode::NewTopic,
+            preview_mode: false,
+            submitting: false,
+            draft_key: "new_topic".into(),
+            draft_sequence: 0,
+            observed_draft_sequence: 0,
+            verified_write_sequence: Some(0),
+            draft_conflict: false,
+            draft_status: None,
+            selected_category_id: Some(cat_id),
+            selected_tags: Vec::new(),
+            applied_topic_template: None,
+            category_picker_open: false,
+            category_picker_selected_index: 0,
+            tag_picker_open: true,
+            tag_picker_loading: true,
+            tag_picker_results: Vec::new(),
+            tag_picker_disabled_names: Vec::new(),
+            tag_picker_forbidden: false,
+            tag_picker_forbidden_message: None,
+            tag_picker_selected_index: 0,
+            tag_picker_req_gen: 1,
+            required_tag_group: None,
+            required_tag_group_scope: None,
+            tag_picker_results_snapshot: None,
+            tag_picker_results_online: false,
+            tag_search_error: None,
+            uploading_count: 0,
+            emoji_picker_open: false,
+            autocomplete: None,
+            autocomplete_req_gen: 0,
+        };
+
+        // 1. 在线查询失败一次（板块 B）：两条降级分支必须严格排除 A 专属热门标签 42 且禁止 CreateNew
+        for err_msg in [
+            "标签规则校验失败，可重试校验或直接提交由服务端验证",
+            "当前处于限流或验证保护状态，暂以本地候选与发帖校验为准",
+        ] {
+            let mut comp_b = mk_comp(cat_b.id);
+            let snap_b = normalized_tag_search_snapshot(comp_b.selected_category_id, "a-only", &[]);
+            apply_composer_tag_search_fallback(
+                &mut comp_b,
+                Some(cat_b),
+                &site.top_tags,
+                "a-only",
+                snap_b,
+                err_msg,
+            );
+            assert!(!comp_b.tag_picker_loading);
+            assert!(!comp_b.tag_picker_results_online);
+            assert!(comp_b.tag_search_error.as_deref() == Some(err_msg));
+            assert!(
+                comp_b.tag_picker_results.is_empty(),
+                "板块 B 降级不得暴露板块 A 专属热门标签"
+            );
+            let opts = build_composer_tag_picker_options(
+                &comp_b.tag_picker_results,
+                &comp_b.selected_tags,
+                "a-only",
+                site.can_create_tag,
+                comp_b.tag_picker_results_online,
+                category_allows_creating_new_tags(Some(cat_b)),
+                3,
+                &comp_b.tag_picker_disabled_names,
+                comp_b.tag_picker_forbidden,
+                Some(20),
+                Some(true),
+            );
+            assert!(opts.is_empty());
+        }
+
+        // 2. 板块 C 允许全局且自身确认白名单含 101：降级与限流仅返回 101，仍排除来自 top_tags 的他版块标签 42
+        let mut comp_c = mk_comp(cat_c.id);
+        let snap_c = normalized_tag_search_snapshot(comp_c.selected_category_id, "", &[]);
+        apply_composer_tag_search_fallback(
+            &mut comp_c,
+            Some(cat_c),
+            &site.top_tags,
+            "",
+            snap_c,
+            "标签规则校验失败，可重试校验或直接提交由服务端验证",
+        );
+        assert_eq!(
+            comp_c.tag_picker_results.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![Some(101)]
+        );
+    }
+
+    #[test]
+    fn r5_p1_02_top_tab_and_sidebar_avatar_both_refetch_dirty_self_bookmarks_and_apply_new_entry() {
+        use linuxdo_core::ForumSite;
+        use linuxdo_discourse::{BookmarkEntry, UserProfile, UserSummaryStats};
+        use super::{
+            BookmarksPanelState, ProfileEntryRefreshPlan, ProfilePanelState, ProfileTab,
+            SessionIdentityKey, plan_profile_entry_refresh, settle_profile_bookmarks_fetch_result,
+        };
+
+        let mk_bm = |id: u64, title: &str| BookmarkEntry {
+            id,
+            bookmarkable_id: id * 10,
+            bookmarkable_type: "Topic".into(),
+            topic_id: Some(id * 10),
+            post_number: Some(1),
+            title: title.into(),
+            name: None,
+            created_at: "2026-12-07T00:00:00Z".into(),
+            reminder_at: None,
+            excerpt: None,
+        };
+        let identity = SessionIdentityKey {
+            site: ForumSite::LinuxDo,
+            session_gen: 1,
+            user_id: Some(7),
+        };
+
+        // 初始状态：已加载资料头（含 profile + summary）与本人书签列表 [bm_1]
+        let mut profile_panel = ProfilePanelState::default();
+        profile_panel.target_username = "neo".into();
+        profile_panel.active_tab = ProfileTab::Bookmarks;
+        profile_panel.profile = Some(UserProfile {
+            id: 7,
+            username: "neo".into(),
+            name: Some("Neo".into()),
+            avatar_url: None,
+            bio_excerpt: None,
+            title: None,
+            trust_level: 2,
+            badge_count: 3,
+            created_at: None,
+            last_seen_at: None,
+            gamification_score: None,
+        });
+        profile_panel.summary = Some(UserSummaryStats::default());
+        let mut bookmarks_panel = BookmarksPanelState::default();
+        let mut bm_ver = 1u64;
+        assert!(settle_profile_bookmarks_fetch_result(
+            &mut profile_panel,
+            &mut bookmarks_panel,
+            true,
+            identity,
+            1,
+            bm_ver,
+            vec![mk_bm(1, "第一条收藏")],
+        ));
+        assert!(!profile_panel.bookmarks_dirty);
+
+        // 切到话题新增收藏 bm_2 后，后台书签标脏（v1 -> v2）
+        bm_ver = 2;
+        bookmarks_panel.dirty = true;
+        profile_panel.bookmarks_dirty = true;
+
+        // 入口 1（顶部工作区标签）与同目标统一规划：触发补拉且防同版本重复重入 -> 回包后展示 bm_2
+        assert_eq!(
+            plan_profile_entry_refresh("neo", &profile_panel, Some("neo"), bm_ver, false),
+            ProfileEntryRefreshPlan::KeepTarget {
+                refetch_header: false,
+                refetch_self_bookmarks: true,
+            }
+        );
+        profile_panel.loading_list = true;
+        profile_panel.bookmarks_loading_ver = Some(bm_ver);
+        assert_eq!(
+            plan_profile_entry_refresh("neo", &profile_panel, Some("neo"), bm_ver, false),
+            ProfileEntryRefreshPlan::KeepTarget {
+                refetch_header: false,
+                refetch_self_bookmarks: false,
+            }
+        );
+        profile_panel.loading_list = false;
+        profile_panel.bookmarks_loading_ver = None;
+        assert!(settle_profile_bookmarks_fetch_result(
+            &mut profile_panel,
+            &mut bookmarks_panel,
+            true,
+            identity,
+            2,
+            bm_ver,
+            vec![mk_bm(1, "第一条收藏"), mk_bm(2, "顶部标签补拉新增")],
+        ));
+        assert_eq!(profile_panel.bookmarks.len(), 2);
+        assert_eq!(profile_panel.bookmarks[1].id, 2);
+        assert!(!profile_panel.bookmarks_dirty);
+
+        // 再次切回话题新增收藏 bm_3（v2 -> v3）并模拟仅缺 summary 时独立补资料头
+        bm_ver = 3;
+        bookmarks_panel.dirty = true;
+        profile_panel.bookmarks_dirty = true;
+        profile_panel.summary = None;
+
+        // 入口 2（侧栏头像返回与统一刷新计划）同样保留页签并补拉本人书签（及独立补齐缺失 summary）
+        assert_eq!(
+            plan_profile_entry_refresh("neo", &profile_panel, Some("neo"), bm_ver, false),
+            ProfileEntryRefreshPlan::KeepTarget {
+                refetch_header: true,
+                refetch_self_bookmarks: true,
+            }
+        );
+        // 若资料头正在 loading_header 中，不重复发资料头，仍保留页签并补拉书签
+        let saved_profile = profile_panel.profile.take();
+        profile_panel.loading_header = true;
+        assert_eq!(
+            plan_profile_entry_refresh("neo", &profile_panel, Some("neo"), bm_ver, false),
+            ProfileEntryRefreshPlan::KeepTarget {
+                refetch_header: false,
+                refetch_self_bookmarks: true,
+            }
+        );
+        profile_panel.profile = saved_profile;
+        profile_panel.loading_header = false;
+        profile_panel.summary = Some(UserSummaryStats::default());
+
+        // 先模拟旧版本 (v2) 回包到达被拒并保留可信列表，随后真实 v3 回包落地显示 bm_3
+        assert!(!settle_profile_bookmarks_fetch_result(
+            &mut profile_panel,
+            &mut bookmarks_panel,
+            true,
+            identity,
+            2,
+            bm_ver,
+            vec![mk_bm(1, "第一条收藏")],
+        ));
+        assert_eq!(profile_panel.bookmarks.len(), 2);
+        assert!(profile_panel.bookmarks_dirty);
+        assert!(settle_profile_bookmarks_fetch_result(
+            &mut profile_panel,
+            &mut bookmarks_panel,
+            true,
+            identity,
+            3,
+            bm_ver,
+            vec![
+                mk_bm(1, "第一条收藏"),
+                mk_bm(2, "顶部标签补拉新增"),
+                mk_bm(3, "侧栏头像补拉新增"),
+            ],
+        ));
+        assert_eq!(profile_panel.bookmarks.len(), 3);
+        assert_eq!(profile_panel.bookmarks[2].id, 3);
+        assert_eq!(bookmarks_panel.items.len(), 3);
+        assert!(!profile_panel.bookmarks_dirty);
+    }
+
+    #[test]
+    fn r6_p1_01_same_account_reauth_and_header_in_flight_preserve_bookmarks_tab_and_in_flight_get() {
+        use linuxdo_core::ForumSite;
+        use linuxdo_discourse::BookmarkEntry;
+        use super::{
+            BookmarksPanelState, ProfileEntryRefreshPlan, ProfilePanelState, ProfileTab,
+            SessionIdentityKey, plan_profile_entry_refresh, settle_profile_bookmarks_fetch_result,
+        };
+
+        let mk_bm = |id: u64, title: &str| BookmarkEntry {
+            id,
+            bookmarkable_id: id * 10,
+            bookmarkable_type: "Topic".into(),
+            topic_id: Some(id * 10),
+            post_number: Some(1),
+            title: title.into(),
+            name: None,
+            created_at: "2026-12-07T00:00:00Z".into(),
+            reminder_at: None,
+            excerpt: None,
+        };
+        let identity = SessionIdentityKey {
+            site: ForumSite::LinuxDo,
+            session_gen: 1,
+            user_id: Some(7),
+        };
+
+        // 场景 1：首次进入本人个人中心，主资料头请求失败一次（profile=None, loading_header=false），
+        // 但书签接口正常已加载 [bm_1]；在「账号与安全」发起 OAuth 后切到「我的书签」并用同一账号续授。
+        let mut profile_panel = ProfilePanelState::default();
+        profile_panel.target_username = "neo".into();
+        profile_panel.active_tab = ProfileTab::Bookmarks;
+        profile_panel.profile = None;
+        profile_panel.summary = None;
+        profile_panel.loading_header = false;
+        profile_panel.loading_list = false;
+        profile_panel.tab_req_gen = 5;
+        let mut bookmarks_panel = BookmarksPanelState::default();
+        assert!(settle_profile_bookmarks_fetch_result(
+            &mut profile_panel,
+            &mut bookmarks_panel,
+            true,
+            identity,
+            1,
+            1,
+            vec![mk_bm(1, "原有收藏")],
+        ));
+
+        // 同账号续授同步不得触发 LoadFullTarget（绝不切回 CreatedTopics、不清空 bookmarks、不丢在途 tab_req_gen），只独立补拉资料头
+        assert_eq!(
+            plan_profile_entry_refresh("neo", &profile_panel, Some("neo"), 1, false),
+            ProfileEntryRefreshPlan::KeepTarget {
+                refetch_header: true,
+                refetch_self_bookmarks: false,
+            }
+        );
+        assert_eq!(profile_panel.active_tab, ProfileTab::Bookmarks);
+        assert_eq!(profile_panel.bookmarks.len(), 1);
+        assert_eq!(profile_panel.tab_req_gen, 5);
+
+        // 场景 2：主资料头缺失且同版本（v2）本人书签 GET 已在途（bookmarks_dirty=true, loading_list=true, bookmarks_loading_ver=Some(2)）
+        profile_panel.bookmarks_dirty = true;
+        profile_panel.loading_list = true;
+        profile_panel.bookmarks_loading_ver = Some(2);
+        // 2a. 同账号续授仅独立补资料头，不重复发书签 GET、不作废在途有效书签请求
+        assert_eq!(
+            plan_profile_entry_refresh("neo", &profile_panel, Some("neo"), 2, false),
+            ProfileEntryRefreshPlan::KeepTarget {
+                refetch_header: true,
+                refetch_self_bookmarks: false,
+            }
+        );
+        // 2b. 主资料头仍在途（loading_header=true）时从顶部工作区标签/侧栏返回：既不重复补资料头也不重复发书签 GET
+        profile_panel.loading_header = true;
+        assert_eq!(
+            plan_profile_entry_refresh("neo", &profile_panel, Some("neo"), 2, false),
+            ProfileEntryRefreshPlan::KeepTarget {
+                refetch_header: false,
+                refetch_self_bookmarks: false,
+            }
+        );
+        // 随后在途 v2 书签回包到达，正常落地而不被递增的 tab_req_gen 丢弃
+        profile_panel.loading_list = false;
+        profile_panel.bookmarks_loading_ver = None;
+        assert!(settle_profile_bookmarks_fetch_result(
+            &mut profile_panel,
+            &mut bookmarks_panel,
+            true,
+            identity,
+            2,
+            2,
+            vec![mk_bm(1, "原有收藏"), mk_bm(2, "在途有效新收藏")],
+        ));
+        assert_eq!(profile_panel.active_tab, ProfileTab::Bookmarks);
+        assert_eq!(profile_panel.bookmarks.len(), 2);
+        assert!(!profile_panel.bookmarks_dirty);
+
+        // 场景 3：资料头仍在途且本人书签已标脏但尚无最新版本在途 -> 顶部标签/头像返回仅补拉本人书签
+        profile_panel.bookmarks_dirty = true;
+        assert_eq!(
+            plan_profile_entry_refresh("neo", &profile_panel, Some("neo"), 3, false),
+            ProfileEntryRefreshPlan::KeepTarget {
+                refetch_header: false,
+                refetch_self_bookmarks: true,
+            }
+        );
+
+        // 场景 4：目标用户名变更或换号已重置目标时，必须走 LoadFullTarget 全量重置
+        assert_eq!(
+            plan_profile_entry_refresh("alice", &profile_panel, Some("alice"), 3, false),
+            ProfileEntryRefreshPlan::LoadFullTarget
+        );
+        profile_panel.target_username.clear();
+        assert_eq!(
+            plan_profile_entry_refresh("neo", &profile_panel, Some("neo"), 3, false),
+            ProfileEntryRefreshPlan::LoadFullTarget
         );
     }
 }

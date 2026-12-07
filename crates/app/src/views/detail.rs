@@ -1815,9 +1815,13 @@ impl WorkspaceView {
                                 .child("已关闭"),
                         )
                     })
-                    .children(detail.tags.iter().enumerate().map(|(idx, tag)| {
-                        let active = self.selected_tag.as_deref() == Some(tag.as_str());
-                        let tag_for_click = tag.clone();
+                    .children(detail.resolved_tag_items().into_iter().enumerate().map(|(idx, tag_item)| {
+                        let label = tag_item.display_name().to_string();
+                        let active = self
+                            .selected_tag
+                            .as_ref()
+                            .is_some_and(|sel| sel.matches_tag(&tag_item));
+                        let tag_for_click = tag_item.clone();
                         h_flex()
                             .id(("detail-topic-tag", idx))
                             .items_center()
@@ -1844,10 +1848,10 @@ impl WorkspaceView {
                                 })
                             })
                             .tooltip(build_text_tooltip(format!(
-                                "点击在帖子列表中筛选 #{tag} 标签"
+                                "点击在帖子列表中筛选 #{label} 标签"
                             )))
                             .on_click(cx.listener(move |view, _, _, cx| {
-                                view.select_tag(tag_for_click.clone(), cx);
+                                view.select_tag_item(tag_for_click.clone(), cx);
                             }))
                             .child(
                                 div()
@@ -1869,7 +1873,7 @@ impl WorkspaceView {
                                     } else {
                                         palette.text_secondary
                                     })
-                                    .child(tag.clone()),
+                                    .child(label),
                             )
                     })),
             )
@@ -6574,6 +6578,7 @@ mod tests {
             archived: false,
             has_accepted_answer: false,
             tags: vec![],
+            tag_items: vec![],
             stream_post_ids: vec![],
             is_mega_topic: false,
             stream_last_id: None,

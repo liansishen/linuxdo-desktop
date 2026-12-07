@@ -66,8 +66,10 @@ fn preview_sample_topic_and_category() -> (TopicListItem, SiteCategory) {
         minimum_required_tags: 0,
         required_tag_groups: Vec::new(),
         allowed_tags: Vec::new(),
+        allowed_tag_items: Vec::new(),
         allowed_tag_groups: Vec::new(),
         allow_global_tags: true,
+        tag_restrictions_known: true,
         permission: None,
         min_post_length: None,
         min_first_post_length: None,
@@ -1950,10 +1952,13 @@ impl WorkspaceView {
         };
         let pinned_tags = self.pinned_quick_tags_for_current_site();
         let tag_total = pinned_tags.len();
-        let unpinned_hot_tags: Vec<String> = self
+        let unpinned_hot_tags: Vec<_> = self
             .top_tags
             .iter()
-            .filter(|t| !self.is_tag_pinned_in_rail(t))
+            .filter(|t| {
+                !self.is_tag_pinned_in_rail(t.storage_key())
+                    && !self.is_tag_pinned_in_rail(t.display_name())
+            })
             .cloned()
             .collect();
 
@@ -2098,6 +2103,7 @@ impl WorkspaceView {
                             v_flex()
                                 .gap_1()
                                 .children(pinned_tags.into_iter().enumerate().map(|(idx, tag)| {
+                                    let display = self.resolve_quick_tag(&tag).display_name().to_string();
                                     let tag_up = tag.clone();
                                     let tag_down = tag.clone();
                                     let tag_rm = tag.clone();
@@ -2122,7 +2128,7 @@ impl WorkspaceView {
                                                 .items_center()
                                                 .gap_2()
                                                 .child(render_tag_initial_badge(
-                                                    &tag,
+                                                    &display,
                                                     px(22.),
                                                     px(6.),
                                                     px(12.),
@@ -2139,7 +2145,7 @@ impl WorkspaceView {
                                                         } else {
                                                             palette.text_primary
                                                         })
-                                                        .child(format!("#{tag}")),
+                                                        .child(format!("#{display}")),
                                                 )
                                                 .when(over_cap, |row| {
                                                     row.child(
@@ -2209,6 +2215,7 @@ impl WorkspaceView {
                                         unpinned_hot_tags.into_iter().enumerate().map(
                                             |(idx, tag)| {
                                                 let tag_add = tag.clone();
+                                                let display = tag.display_name().to_string();
                                                 h_flex()
                                                     .id(("set-rail-hot-tag-add", idx))
                                                     .px_2p5()
@@ -2225,10 +2232,10 @@ impl WorkspaceView {
                                                             .bg(palette.accent_soft)
                                                     })
                                                     .on_click(cx.listener(move |view, _, _, cx| {
-                                                        view.toggle_pin_quick_tag(&tag_add, cx);
+                                                        view.toggle_pin_quick_tag_item(&tag_add, cx);
                                                     }))
                                                     .child(render_tag_initial_badge(
-                                                        &tag,
+                                                        &display,
                                                         px(16.),
                                                         px(4.),
                                                         px(10.),
@@ -2239,7 +2246,7 @@ impl WorkspaceView {
                                                         div()
                                                             .text_size(px(12.))
                                                             .text_color(palette.text_secondary)
-                                                            .child(format!("#{tag}")),
+                                                            .child(format!("#{display}")),
                                                     )
                                             },
                                         ),
@@ -2254,6 +2261,41 @@ impl WorkspaceView {
         v_flex()
             .w_full()
             .gap_4()
+            .when_some(
+                self.effective_settings_persist_error().map(str::to_string),
+                |col, err_msg| {
+                col.child(
+                    h_flex()
+                        .w_full()
+                        .px_4()
+                        .py_2p5()
+                        .gap_3()
+                        .items_center()
+                        .justify_between()
+                        .rounded(px(10.))
+                        .bg(palette.surface1)
+                        .border_1()
+                        .border_color(palette.error.opacity(0.65))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.5))
+                                .text_color(palette.error)
+                                .child(err_msg),
+                        )
+                        .child(
+                            Button::new("set-rail-retry-persist-btn")
+                                .ghost()
+                                .small()
+                                .icon(IconName::RefreshCw)
+                                .label("重试保存")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.persist_settings_with_feedback(cx);
+                                })),
+                        ),
+                )
+            })
             .child(feature_card)
             .child(categories_card)
             .child(tags_card)

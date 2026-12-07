@@ -708,6 +708,7 @@ impl WorkspaceView {
             }))
             .when_some(self.selected_tag.as_ref(), |row, tag| {
                 let tag_clone = tag.clone();
+                let display = tag.display_name().to_string();
                 row.child(
                     div()
                         .id("chip-active-tag")
@@ -725,9 +726,9 @@ impl WorkspaceView {
                         .text_size(px(13.))
                         .text_color(palette.accent)
                         .on_click(cx.listener(move |view, _, _, cx| {
-                            view.toggle_tag(tag_clone.clone(), cx);
+                            view.toggle_tag_item(tag_clone.clone(), cx);
                         }))
-                        .child(format!("#{tag} ×")),
+                        .child(format!("#{display} ×")),
                 )
             })
             .child(

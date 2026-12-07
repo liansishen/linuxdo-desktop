@@ -15,15 +15,16 @@ use gpui_kit::{
     },
     div, prelude::FluentBuilder as _, px, rgba,
 };
-use linuxdo_discourse::SiteCategory;
+use linuxdo_discourse::{ComposerTagSelection, SiteCategory, validate_discourse_new_tag};
 
 use super::components::{render_category_icon, render_round_avatar, style_rich_text_view};
 use crate::{
     composer_autocomplete::AutocompleteKind,
     theme::{ClaudePalette, resolve_category_color},
     workspace::{
-        ComposerMode, ComposerState, WorkspaceView, filter_creatable_composer_categories,
-        validate_new_topic_tags,
+        ComposerMode, ComposerState, DraftSaveMode, TagPickerOption, WorkspaceView,
+        category_allows_creating_new_tags, composer_has_local_edits,
+        filter_creatable_composer_categories, validate_new_topic_tags,
     },
 };
 
@@ -435,6 +436,7 @@ impl WorkspaceView {
         let Some(state) = self.composer.as_ref() else {
             return div().into_any_element();
         };
+        let title_value = self.composer_title_input.read(cx).value().to_string();
         let body_value = self.composer_body_input.read(cx).value().to_string();
         let body_preview_source = if state.preview_mode {
             body_value.clone()
@@ -444,22 +446,29 @@ impl WorkspaceView {
         let (min_body_len, max_body_len, title_limits) = self.composer_length_requirements();
         let body_chars = body_value.trim().chars().count();
         let body_invalid = body_chars < min_body_len || body_chars > max_body_len;
-        let title_chars = self
-            .composer_title_input
-            .read(cx)
-            .value()
-            .trim()
-            .chars()
-            .count();
+        let title_chars = title_value.trim().chars().count();
         let title_invalid = title_limits
             .is_some_and(|(min_t, max_t)| title_chars < min_t || title_chars > max_t);
         let is_new_topic = matches!(state.mode, ComposerMode::NewTopic);
+        let is_edit_post = matches!(state.mode, ComposerMode::EditPost { .. });
         let uploading_count = state.uploading_count;
         let has_pending_uncertain = self.has_pending_uncertain_for_composer().is_some();
         let has_in_flight_submit = self.has_in_flight_submit_for_composer();
         let account_switching = self.account_switch_in_flight;
         let emoji_picker_open = state.emoji_picker_open;
         let auto_draft_enabled = self.app_settings.composer_auto_save_draft;
+        let has_local_edits = composer_has_local_edits(
+            &state.mode,
+            &title_value,
+            &body_value,
+            &state.selected_tags,
+            state.applied_topic_template.as_deref(),
+        );
+        let show_manual_save_draft = !is_edit_post
+            && !state.draft_conflict
+            && has_local_edits
+            && !state.submitting
+            && (!auto_draft_enabled || state.draft_saved_content_version != Some(state.content_version));
         let weak_view = cx.weak_entity();
         let weak_paste = cx.weak_entity();
         let weak_drop = cx.weak_entity();
@@ -1117,6 +1126,22 @@ impl WorkspaceView {
                                             view.force_save_composer_draft(cx);
                                         })),
                                 )
+                            })
+                            .when(show_manual_save_draft, |row| {
+                                row.child(
+                                    Button::new("composer-manual-save-draft-btn")
+                                        .ghost()
+                                        .small()
+                                        .disabled(account_switching)
+                                        .label("保存草稿")
+                                        .tooltip("按云端版本校验安全同步当前草稿（遇到版本冲突时会提示而非覆盖）")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.save_composer_draft_now(
+                                                DraftSaveMode::ManualConditional,
+                                                cx,
+                                            );
+                                        })),
+                                )
                             }),
                     )
                     .child(
@@ -1557,13 +1582,17 @@ impl WorkspaceView {
         let selected_count = state.selected_tags.len();
         let reached_limit = selected_count >= max_tags;
         let picker_open = state.tag_picker_open;
+        let active_req_group = state.active_required_tag_group();
+        let is_admin = self.current_user.as_ref().is_some_and(|u| u.admin);
         let tag_validation_err = validate_new_topic_tags(
             self.can_tag_topics,
+            is_admin,
             selected_cat_ref,
             &state.selected_tags,
-            state.required_tag_group.as_ref(),
+            active_req_group,
         )
         .err();
+        let tag_search_err = state.tag_search_error.clone();
 
         v_flex()
             .w_full()
@@ -1618,7 +1647,7 @@ impl WorkspaceView {
                                             .text_size(px(12.))
                                             .font_medium()
                                             .text_color(palette.accent)
-                                            .child(tag.clone()),
+                                            .child(tag.name.clone()),
                                     )
                                     .child(
                                         div()
@@ -1629,7 +1658,10 @@ impl WorkspaceView {
                                             .hover(|s| s.bg(palette.accent.opacity(0.18)))
                                             .on_click(cx.listener(move |view, _, _, cx| {
                                                 cx.stop_propagation();
-                                                view.remove_composer_tag(&tag_for_remove, cx);
+                                                view.remove_composer_tag_selection(
+                                                    &tag_for_remove,
+                                                    cx,
+                                                );
                                             }))
                                             .child(
                                                 Icon::new(IconName::Close)
@@ -1705,6 +1737,32 @@ impl WorkspaceView {
                         .child(err_msg),
                 )
             })
+            .when_some(tag_search_err, |col, err_msg| {
+                col.child(
+                    h_flex()
+                        .px_1()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(11.5))
+                                .text_color(palette.text_muted)
+                                .child(err_msg),
+                        )
+                        .child(
+                            Button::new("composer-tag-retry-validate-btn")
+                                .ghost()
+                                .xsmall()
+                                .label("重试校验")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.fetch_composer_tag_candidates(false, cx);
+                                })),
+                        ),
+                )
+            })
             .into_any_element()
     }
 
@@ -1714,9 +1772,12 @@ impl WorkspaceView {
         palette: &ClaudePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let tag_query = self.composer_tags_input.read(cx).value().to_string();
+        let ready_options = self.composer_tag_picker_ready_options(&tag_query);
+        let active_req_group = state.active_required_tag_group();
         let header_hint = if state.tag_picker_loading {
             "正在检索可选标签...".to_string()
-        } else if let Some(ref req) = state.required_tag_group {
+        } else if let Some(req) = active_req_group {
             format!(
                 "需从必选标签组「{}」至少选择 {} 个标签",
                 req.name, req.min_count
@@ -1724,7 +1785,7 @@ impl WorkspaceView {
         } else {
             format!(
                 "匹配标签（{}）· 点击或 ↑↓ Enter 选择",
-                state.tag_picker_results.len()
+                ready_options.len()
             )
         };
 
@@ -1748,7 +1809,7 @@ impl WorkspaceView {
                         div()
                             .truncate()
                             .text_size(px(11.5))
-                            .text_color(if state.required_tag_group.is_some() {
+                            .text_color(if active_req_group.is_some() {
                                 palette.warning
                             } else {
                                 palette.text_muted
@@ -1766,17 +1827,50 @@ impl WorkspaceView {
                             })),
                     ),
             )
-            .child(if state.tag_picker_results.is_empty() {
+            .child(if ready_options.is_empty() {
+                let selected_cat = state
+                    .selected_category_id
+                    .and_then(|cid| self.category_map.get(&cid));
+                let trimmed_query = tag_query.trim();
+                let empty_hint = if state.tag_picker_loading {
+                    "正在加载可选标签...".to_string()
+                } else if state.tag_picker_forbidden {
+                    state
+                        .tag_picker_forbidden_message
+                        .clone()
+                        .unwrap_or_else(|| "当前板块或上下文不允许使用或创建该标签".to_string())
+                } else if !state.tag_picker_results_online {
+                    "在线标签校验暂不可用，请点击上方「重试校验」获取当前板块可用标签"
+                        .to_string()
+                } else if self.can_create_tag
+                    && state.tag_picker_results_online
+                    && !trimmed_query.is_empty()
+                {
+                    if !category_allows_creating_new_tags(selected_cat) {
+                        if selected_cat.is_some_and(|c| c.tag_restrictions_known) {
+                            "当前板块仅允许使用白名单内的已有标签，不支持新建标签".to_string()
+                        } else {
+                            "当前板块未在站点摘要中明确开放全局新建，请从在线搜索结果中选择已有标签"
+                                .to_string()
+                        }
+                    } else if let Err(reason) = validate_discourse_new_tag(
+                        &tag_query,
+                        self.site_post_limits.max_tag_length,
+                        self.site_post_limits.force_lowercase_tags,
+                    ) {
+                        reason.user_message()
+                    } else {
+                        "未找到匹配的可用标签（可修改关键字或切换板块）".to_string()
+                    }
+                } else {
+                    "未找到匹配的可用标签（可修改关键字或切换板块）".to_string()
+                };
                 div()
                     .px_3()
                     .py_3()
                     .text_size(px(12.))
                     .text_color(palette.text_muted)
-                    .child(if state.tag_picker_loading {
-                        "正在加载可选标签..."
-                    } else {
-                        "未找到匹配的可用标签（可修改关键字或切换板块）"
-                    })
+                    .child(empty_hint)
                     .into_any_element()
             } else {
                 div()
@@ -1794,13 +1888,43 @@ impl WorkspaceView {
                                 v_flex()
                                     .p_1()
                                     .gap_0p5()
-                                    .children(state.tag_picker_results.iter().enumerate().map(
-                                        |(idx, item)| {
-                                            let tag_name = item.name.clone();
+                                    .children(ready_options.into_iter().enumerate().map(
+                                        |(idx, option)| {
                                             let highlighted =
                                                 idx == state.tag_picker_selected_index;
-                                            let show_sub_text = !item.text.trim().is_empty()
-                                                && item.text != item.name;
+                                            let (tag_sel, primary_label, sub_text, count, is_create_new) =
+                                                match option {
+                                                    TagPickerOption::Existing(item) => {
+                                                        let show_sub = !item.text.trim().is_empty()
+                                                            && item.text != item.name;
+                                                        (
+                                                            ComposerTagSelection::from_search_item(
+                                                                &item,
+                                                            ),
+                                                            item.name,
+                                                            show_sub.then_some(item.text),
+                                                            item.count,
+                                                            false,
+                                                        )
+                                                    }
+                                                    TagPickerOption::CreateNew {
+                                                        name,
+                                                        rules_known,
+                                                    } => (
+                                                        ComposerTagSelection::from_name(
+                                                            name.clone(),
+                                                        ),
+                                                        format!("创建并添加 #{name}"),
+                                                        Some(if rules_known {
+                                                            "新标签将随发帖一并创建".to_string()
+                                                        } else {
+                                                            "站点标签规则尚未加载，最终名称将按服务端规则规范化"
+                                                                .to_string()
+                                                        }),
+                                                        0,
+                                                        true,
+                                                    ),
+                                                };
 
                                             h_flex()
                                                 .id(("composer-tag-opt", idx))
@@ -1817,7 +1941,7 @@ impl WorkspaceView {
                                                 .on_click(cx.listener(move |view, _, window, cx| {
                                                     cx.stop_propagation();
                                                     view.add_composer_tag(
-                                                        tag_name.clone(),
+                                                        tag_sel.clone(),
                                                         window,
                                                         cx,
                                                     );
@@ -1829,41 +1953,49 @@ impl WorkspaceView {
                                                         .min_w_0()
                                                         .flex_1()
                                                         .child(
-                                                            Icon::new(LucideIcon::Tag)
-                                                                .size(px(12.))
-                                                                .text_color(if highlighted {
-                                                                    palette.accent
-                                                                } else {
-                                                                    palette.text_muted
-                                                                }),
+                                                            if is_create_new {
+                                                                Icon::new(IconName::Plus)
+                                                            } else {
+                                                                Icon::new(LucideIcon::Tag)
+                                                            }
+                                                            .size(px(12.))
+                                                            .text_color(if highlighted || is_create_new {
+                                                                palette.accent
+                                                            } else {
+                                                                palette.text_muted
+                                                            }),
                                                         )
                                                         .child(
                                                             div()
                                                                 .truncate()
                                                                 .text_size(px(12.5))
-                                                                .when(highlighted, |d| {
+                                                                .when(highlighted || is_create_new, |d| {
                                                                     d.font_medium()
                                                                 })
-                                                                .text_color(palette.text_primary)
-                                                                .child(item.name.clone()),
+                                                                .text_color(if is_create_new {
+                                                                    palette.accent
+                                                                } else {
+                                                                    palette.text_primary
+                                                                })
+                                                                .child(primary_label),
                                                         )
-                                                        .when(show_sub_text, |row| {
+                                                        .when_some(sub_text, |row, sub| {
                                                             row.child(
                                                                 div()
                                                                     .truncate()
                                                                     .text_size(px(11.5))
                                                                     .text_color(palette.text_muted)
-                                                                    .child(item.text.clone()),
+                                                                    .child(sub),
                                                             )
                                                         }),
                                                 )
-                                                .when(item.count > 0, |row| {
+                                                .when(count > 0, |row| {
                                                     row.child(
                                                         div()
                                                             .flex_shrink_0()
                                                             .text_size(px(11.))
                                                             .text_color(palette.text_muted)
-                                                            .child(format!("{} 篇", item.count)),
+                                                            .child(format!("{count} 篇")),
                                                     )
                                                 })
                                         },

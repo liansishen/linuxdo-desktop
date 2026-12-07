@@ -619,7 +619,7 @@ impl WorkspaceView {
                                                                                 .on_click(cx.listener(|view, _, _, cx| {
                                                                                     if let Some(tag) = view.selected_tag.clone() {
                                                                                         view.drawer_open = false;
-                                                                                        view.toggle_tag(tag, cx);
+                                                                                        view.toggle_tag_item(tag, cx);
                                                                                     }
                                                                                 }))
                                                                                 .child("清除"),
@@ -630,8 +630,13 @@ impl WorkspaceView {
                                                         .child(
                                                             h_flex().flex_wrap().gap_1p5().px_1().children(
                                                                 self.top_tags.iter().enumerate().map(|(idx, tag)| {
-                                                                    let active = self.selected_tag.as_deref() == Some(tag.as_str());
-                                                                    let pinned = self.is_tag_pinned_in_rail(tag);
+                                                                    let active = self
+                                                                        .selected_tag
+                                                                        .as_ref()
+                                                                        .is_some_and(|sel| sel.matches_tag(tag));
+                                                                    let display = tag.display_name().to_string();
+                                                                    let pinned = self.is_tag_pinned_in_rail(tag.storage_key())
+                                                                        || self.is_tag_pinned_in_rail(&display);
                                                                     let tag_for_filter = tag.clone();
                                                                     let tag_for_pin = tag.clone();
                                                                     h_flex()
@@ -664,17 +669,17 @@ impl WorkspaceView {
                                                                                 })
                                                                                 .on_click(cx.listener(move |view, _, _, cx| {
                                                                                     view.drawer_open = false;
-                                                                                    view.toggle_tag(tag_for_filter.clone(), cx);
+                                                                                    view.toggle_tag_item(tag_for_filter.clone(), cx);
                                                                                 }))
                                                                                 .child(render_tag_initial_badge(
-                                                                                    tag,
+                                                                                    &display,
                                                                                     px(16.),
                                                                                     px(4.),
                                                                                     px(10.),
                                                                                     active,
                                                                                     palette,
                                                                                 ))
-                                                                                .child(format!("#{tag}")),
+                                                                                .child(format!("#{display}")),
                                                                         )
                                                                         .child(
                                                                             div()
@@ -703,7 +708,7 @@ impl WorkspaceView {
                                                                                 })
                                                                                 .on_click(cx.listener(move |view, _, _, cx| {
                                                                                     cx.stop_propagation();
-                                                                                    view.toggle_pin_quick_tag(&tag_for_pin, cx);
+                                                                                    view.toggle_pin_quick_tag_item(&tag_for_pin, cx);
                                                                                 }))
                                                                                 .child(
                                                                                     Icon::new(if pinned {
@@ -1764,9 +1769,11 @@ impl WorkspaceView {
                             palette,
                             cx.listener(move |view, _, window, cx| {
                                 view.close_post_more_menu(cx);
+                                let tid = view.detail.as_ref().map(|d| d.data.id);
                                 view.open_bookmark_dialog(
                                     "Post",
                                     post_id,
+                                    tid,
                                     post_bm_id,
                                     bm_note_init.clone(),
                                     bm_rem_init.clone(),

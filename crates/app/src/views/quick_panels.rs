@@ -398,7 +398,15 @@ impl WorkspaceView {
         if !self.read_later_panel.open {
             return None;
         }
-        let items = &self.local_state.read_later;
+        let local_ready = self.is_local_state_ready_for_active_site();
+        let load_err = self.local_state_load_error.clone();
+        let persist_err = self.read_later_panel.persist_error.clone();
+        let is_clearing = self.read_later_panel.clearing;
+        let items: &[linuxdo_core::local_state::ReadLaterItem] = if local_ready {
+            &self.local_state.read_later
+        } else {
+            &[]
+        };
         let left_offset = self.rail_width() + px(12.);
 
         Some(
@@ -454,20 +462,25 @@ impl WorkspaceView {
                                                 .text_size(px(15.5))
                                                 .font_semibold()
                                                 .text_color(palette.text_primary)
-                                                .child(format!("稍后阅读 ({})", items.len())),
+                                                .child(if local_ready {
+                                                    format!("稍后阅读 ({})", items.len())
+                                                } else {
+                                                    "稍后阅读".to_string()
+                                                }),
                                         ),
                                 )
                                 .child(
                                     h_flex()
                                         .items_center()
                                         .gap_1()
-                                        .when(!items.is_empty(), |row| {
+                                        .when(local_ready && !items.is_empty(), |row| {
                                             row.child(
                                                 Button::new("rl-panel-clear-btn")
                                                     .ghost()
                                                     .small()
+                                                    .disabled(is_clearing)
                                                     .icon(LucideIcon::Trash)
-                                                    .label("清空")
+                                                    .label(if is_clearing { "清空中..." } else { "清空" })
                                                     .tooltip("清空全部稍后阅读队列")
                                                     .on_click(cx.listener(|view, _, _, cx| {
                                                         view.clear_read_later_topics(cx);
@@ -501,7 +514,82 @@ impl WorkspaceView {
                                         .overflow_y_scroll()
                                         .track_scroll(&self.read_later_panel.scroll_handle)
                                         .p_3()
-                                        .child(if items.is_empty() {
+                                        .when_some(
+                                            local_ready.then_some(persist_err).flatten(),
+                                            |col, err_msg| {
+                                                col.child(
+                                                    h_flex()
+                                                        .mb_2()
+                                                        .px_3()
+                                                        .py_2()
+                                                        .gap_2()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .rounded(px(8.))
+                                                        .bg(palette.background)
+                                                        .border_1()
+                                                        .border_color(palette.error.opacity(0.6))
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .text_size(px(12.))
+                                                                .text_color(palette.error)
+                                                                .child(err_msg),
+                                                        )
+                                                        .child(
+                                                            Button::new("rl-panel-retry-persist-btn")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .disabled(is_clearing)
+                                                                .icon(IconName::RefreshCw)
+                                                                .label("重试保存")
+                                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                                    view.retry_persist_read_later(cx);
+                                                                })),
+                                                        ),
+                                                )
+                                            },
+                                        )
+                                        .child(if !local_ready {
+                                            if let Some(err) = load_err {
+                                                v_flex()
+                                                    .py_10()
+                                                    .px_3()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .text_size(px(13.))
+                                                    .text_color(palette.error)
+                                                    .child(err)
+                                                    .child(
+                                                        Button::new("rl-panel-retry-load-btn")
+                                                            .ghost()
+                                                            .small()
+                                                            .icon(IconName::RefreshCw)
+                                                            .label("重试加载")
+                                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                                view.spawn_load_local_state_for_active_site(false, cx);
+                                                            })),
+                                                    )
+                                                    .into_any_element()
+                                            } else {
+                                                v_flex()
+                                                    .py_10()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .text_size(px(13.5))
+                                                    .text_color(palette.text_muted)
+                                                    .child(
+                                                        crate::views::components::render_loading_spinner(
+                                                            "rl-panel-loading-spinner",
+                                                            px(16.),
+                                                            Some(palette.text_muted),
+                                                        ),
+                                                    )
+                                                    .child("正在加载当前站点本地队列...")
+                                                    .into_any_element()
+                                            }
+                                        } else if items.is_empty() {
                                             v_flex()
                                                 .py_10()
                                                 .items_center()
@@ -590,6 +678,7 @@ impl WorkspaceView {
                                                                     ))
                                                                     .ghost()
                                                                     .xsmall()
+                                                                    .disabled(is_clearing)
                                                                     .icon(IconName::Close)
                                                                     .tooltip("从稍后阅读中移除")
                                                                     .on_click(cx.listener(
