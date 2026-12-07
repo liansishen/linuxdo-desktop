@@ -55,7 +55,7 @@ use linuxdo_core::{
     },
     local_state::{
         AccountProfileSlot, DailyScoreSnapshot, DownloadRecord, DownloadStatus, LocalAppState,
-        WindowStateMode, load_local_state_for_site, load_local_state_from,
+        LocalDraftEntry, WindowStateMode, load_local_state_for_site, load_local_state_from,
         local_state_file_path_in_root, save_local_state_to,
     },
     logging::{apply_log_level, is_env_log_override_active, read_recent_log_lines},
@@ -89,22 +89,23 @@ use linuxdo_core::{
 };
 use linuxdo_discourse::{
     AiChatMessage, AiCompletionRequest, AnonymousMediaFetchOutcome, BookmarkEntry, ChatChannelItem,
-    ChatMessageItem, ComposerLengthKind, ComposerTagSelection, ConfigureAckOutcome, CurrentUser,
-    DiscourseClient, DiscourseError, DownloadCancelSignal, EcoOAuthPrepared, EcoServiceKind,
-    GroupItem, LdcAccountInfo, MESSAGE_BUS_CURSOR_ESTABLISHED_CHANNEL, MediaEntryContext,
-    MessageBusEvent, MessageBusHandle, MyChatChannels, NetworkTransportConfig,
-    NotificationAlertPayload, NotificationItem, NotificationListData, PendingPost, PostBoost,
-    PostPoll, PostReaction, PostRevisionDetail, PreloadedHomeSnapshot, PreloadedLoginState,
-    PreloadedSiteConfig, PreloadedTopicTrackingState, RateLimitConfig, ReadonlyPostSnapshot,
-    ReadonlyTopicStreamSnapshot, RecoveryPersistSettlement, RequestPriority, RequiredTagGroup,
-    SearchPostHit, SearchUserHit, SessionHandoffBundle, SiteCategory, SiteInfo, SitePostLimits,
-    SiteTopTag, TagSearchItem, TopPeriod, TopicDetailData, TopicFeedFilter, TopicListItem,
-    TopicListPage, TopicPost, TrustLevelProgress, UserActionItem, UserBadgeItem, UserCardInfo,
-    UserProfile, UserSummaryStats, build_fallback_trust_level_progress, normalize_discourse_new_tag,
-    parse_ldc_balance_f64, parse_message_bus_cursor_established_payload,
-    parse_notification_alert_payload, parse_notification_channel_last_notification,
-    parse_notification_channel_recent_read_states, parse_post_boost_value, resolve_avatar_url,
-    resolve_composer_min_length, resolve_topic_title_limits, spawn_message_bus_with_handle,
+    ChatMessageItem, CloudDraftRecord, CloudDraftSingle, ComposerLengthKind, ComposerTagSelection,
+    ConfigureAckOutcome, CreatePostOptions, CurrentUser, DiscourseClient, DiscourseError,
+    DownloadCancelSignal, EcoOAuthPrepared, EcoServiceKind, GroupItem, LdcAccountInfo,
+    MESSAGE_BUS_CURSOR_ESTABLISHED_CHANNEL, MediaEntryContext, MessageBusEvent, MessageBusHandle,
+    MyChatChannels, NetworkTransportConfig, NotificationAlertPayload, NotificationItem,
+    NotificationListData, PendingPost, PostBoost, PostPoll, PostReaction, PostRevisionDetail,
+    PreloadedHomeSnapshot, PreloadedLoginState, PreloadedSiteConfig, PreloadedTopicTrackingState,
+    RateLimitConfig, ReadonlyPostSnapshot, ReadonlyTopicStreamSnapshot, RecoveryPersistSettlement,
+    RequestPriority, RequiredTagGroup, SearchPostHit, SearchUserHit, SessionHandoffBundle,
+    SiteCategory, SiteInfo, SitePostLimits, SiteTopTag, TagSearchItem, TopPeriod,
+    TopicDetailData, TopicFeedFilter, TopicListItem, TopicListPage, TopicPost, TrustLevelProgress,
+    UserActionItem, UserBadgeItem, UserCardInfo, UserProfile, UserSummaryStats,
+    build_fallback_trust_level_progress, normalize_discourse_new_tag, parse_ldc_balance_f64,
+    parse_message_bus_cursor_established_payload, parse_notification_alert_payload,
+    parse_notification_channel_last_notification, parse_notification_channel_recent_read_states,
+    parse_post_boost_value, resolve_avatar_url, resolve_composer_min_length,
+    resolve_topic_title_limits, spawn_message_bus_with_handle,
 };
 use linuxdo_doh_gateway::{
     DnsCacheSnapshot, DohActiveState, DohRuntimeManager, DohRuntimeStatus, SelectPhase,
@@ -121,12 +122,13 @@ use tracing::{debug, info, warn};
 use crate::{
     composer_autocomplete::{
         AutocompleteCandidate, AutocompleteKind, ComposerAutocompleteState,
-        byte_offset_to_input_position, detect_autocomplete_trigger, search_builtin_emojis,
+        build_topic_local_mention_candidates, byte_offset_to_input_position,
+        detect_autocomplete_trigger, search_builtin_emojis,
     },
     composer_helpers::{
-        build_safe_discourse_quote, extract_file_extension, has_uploading_placeholder,
-        is_unmodified_topic_template, maybe_compress_image_bytes, replace_placeholder_safely,
-        strip_uploading_placeholders,
+        build_safe_discourse_quote, effective_post_char_count, extract_file_extension,
+        has_uploading_placeholder, is_unmodified_topic_template, maybe_compress_image_bytes,
+        replace_placeholder_safely, strip_uploading_placeholders,
     },
     crypto_toolbox::{CryptoAlgorithmKind, decrypt_with_algorithm, encrypt_with_algorithm},
     eco_authority::{
@@ -638,6 +640,10 @@ pub(crate) enum ComposerMode {
         original_category_id: Option<u32>,
         original_tags: Vec<String>,
     },
+    /// 在主编辑器中发送站内私信（支持多收件人与可私信群组 Chip）。
+    PrivateMessage {
+        recipients: Vec<String>,
+    },
 }
 
 /// 写操作目标唯一键（同站同会话同账号维度下隔离重发并发，编辑按 `post_id` / `topic_id` 区分）。
@@ -647,6 +653,7 @@ pub(crate) enum SubmissionTargetKey {
     Reply { topic_id: u64 },
     EditPost { post_id: u64 },
     EditTopic { topic_id: u64 },
+    PrivateMessage,
 }
 
 pub(crate) type InFlightSubmitTargetKey = (ForumSite, u64, Option<u64>, SubmissionTargetKey);
@@ -664,6 +671,7 @@ impl ComposerMode {
             ComposerMode::EditTopic { topic_id, .. } => SubmissionTargetKey::EditTopic {
                 topic_id: *topic_id,
             },
+            ComposerMode::PrivateMessage { .. } => SubmissionTargetKey::PrivateMessage,
         }
     }
 }
@@ -719,6 +727,8 @@ pub(crate) struct ComposerState {
     pub tag_picker_req_gen: u64,
     pub required_tag_group: Option<RequiredTagGroup>,
     pub required_tag_group_scope: Option<(Option<u32>, Vec<String>)>,
+    /// 增删标签引发异步重拉候选期间，锁定沿用当前板块此前已获知的必选标签组约束，消除提交绕过窗口。
+    pub required_tag_group_locked_for_cat: Option<u32>,
     pub tag_picker_results_snapshot: Option<(Option<u32>, String, Vec<String>)>,
     pub tag_picker_results_online: bool,
     pub tag_search_error: Option<String>,
@@ -736,6 +746,16 @@ pub(crate) struct ComposerState {
     pub edit_reason: String,
     /// 当前编辑器实例关联的上传任务队列（支持取消与失败重试）。
     pub upload_tasks: Vec<ComposerUploadTask>,
+    /// 编辑器实例打开时刻，用于防反垃圾 `composer_open_duration_msecs` 上报。
+    pub opened_at: Instant,
+    /// 用户首次实际键入内容的时刻，用于防反垃圾 `typing_duration_msecs` 上报。
+    pub first_typed_at: Option<Instant>,
+    /// 新话题可选关联外链（`featured_link`）。
+    pub featured_link: String,
+    /// 回复是否作为管理员/版主悄悄话发送（`whisper`）。
+    pub is_whisper: bool,
+    /// 新话题是否创建为 Post Voting 问答帖（`create_as_post_voting`）。
+    pub create_as_post_voting: bool,
 }
 
 /// 上传任务重试所需的原始载荷缓存（仅在队列存活期间按 `task_id` 驻留内存）。
@@ -750,7 +770,10 @@ struct ComposerUploadRetryPayload {
 impl ComposerState {
     pub(crate) fn active_required_tag_group(&self) -> Option<&RequiredTagGroup> {
         let cur_scope = normalized_tag_scope(self.selected_category_id, &self.selected_tags);
-        if self.required_tag_group_scope.as_ref() == Some(&cur_scope) {
+        if self.required_tag_group_scope.as_ref() == Some(&cur_scope)
+            || (self.required_tag_group_locked_for_cat.is_some()
+                && self.required_tag_group_locked_for_cat == self.selected_category_id)
+        {
             self.required_tag_group.as_ref()
         } else {
             None
@@ -2151,6 +2174,10 @@ pub(crate) struct ComposerSubmissionContext {
     pub was_at_bottom_at_open: bool,
     /// `EditPost` 提交附带的修订原因说明。
     pub edit_reason: String,
+    /// 创建话题/回复/私信附带的拓展发帖选项（反垃圾耗时、featured_link、post_voting、whisper）。
+    pub post_options: CreatePostOptions,
+    /// `EditTopic` 提交时是否需要携带 `tags` 参数（未修改或无标签权限时为 `false`，向服务端传 `None`）。
+    pub send_tags_update: bool,
 }
 
 impl ComposerSubmissionContext {
@@ -5576,6 +5603,9 @@ pub(crate) struct PendingWithdrawEditConfirmState {
     pub category_id: Option<u32>,
 }
 
+/// 本地持久化草稿最大保留期限（30 天，单位秒）。
+const LOCAL_DRAFT_MAX_AGE_SECS: i64 = 30 * 86_400;
+
 /// 删除指定楼层前的二次确认弹窗状态。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingDeletePostConfirmState {
@@ -5583,6 +5613,106 @@ pub(crate) struct PendingDeletePostConfirmState {
     pub post_id: u64,
     pub post_number: u32,
     pub submitting: bool,
+}
+
+/// 「我的草稿」箱合并列表条目（联合本地离线草稿与云端草稿）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) struct MergedDraftListItem {
+    pub draft_key: String,
+    /// 草稿模式标识：`"new_topic"` | `"reply"` | `"private_message"`
+    pub mode: String,
+    pub topic_id: Option<u64>,
+    pub reply_to_post_number: Option<u32>,
+    pub title: String,
+    pub excerpt: String,
+    pub raw: String,
+    pub category_id: Option<u32>,
+    pub tags: Vec<String>,
+    pub recipients: Vec<String>,
+    pub updated_at_epoch: i64,
+    pub updated_at_text: Option<String>,
+    pub draft_sequence: u32,
+    pub has_local: bool,
+    pub has_cloud: bool,
+}
+
+/// 异步云端草稿拉取完成但用户在等待期间已有编辑时的待确认恢复弹窗状态（防止覆写当前输入）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) struct PendingDraftRestoreConfirmState {
+    pub instance_id: u64,
+    pub draft_key: String,
+    pub title: String,
+    pub raw: String,
+    pub category_id: Option<u32>,
+    pub tags: Vec<ComposerTagSelection>,
+    pub reply_to_post_number: Option<u32>,
+    pub recipients: Vec<String>,
+    pub draft_sequence: u32,
+    pub source_label: &'static str,
+}
+
+/// 切换编辑器模式或回复楼层时被防丢守卫拦截的目标动作描述。
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub(crate) enum PendingComposerSwitchAction {
+    NewTopic,
+    Reply {
+        topic_id: u64,
+        topic_title: String,
+        reply_to_post_number: Option<u32>,
+        reply_to_username: Option<String>,
+    },
+    EditPost {
+        post_id: u64,
+        post_number: u32,
+    },
+    EditTopic,
+    PrivateMessage {
+        recipients: Vec<String>,
+        title: Option<String>,
+        draft_key: Option<String>,
+    },
+    ResumeDraft(MergedDraftListItem),
+}
+
+/// 切换编辑器模式或回复目标时的二次防丢确认弹窗状态。
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub(crate) struct PendingComposerSwitchConfirmState {
+    pub source_instance_id: u64,
+    /// 同话题切换目标回复楼层时允许「保留正文并切换目标」，跨模式切换时为 `false`。
+    pub can_keep_body: bool,
+    pub target_action: PendingComposerSwitchAction,
+    pub summary: String,
+}
+
+/// 回复设置了积分/点数消耗（`reply_cost > 0`）话题时的提交前二次确认弹窗状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) struct PendingReplyCostConfirmState {
+    pub instance_id: u64,
+    pub topic_id: u64,
+    pub cost: u32,
+}
+
+/// 站内私信主编辑器收件人搜索候选（支持用户与可私信群组）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) struct PmRecipientCandidate {
+    pub username: String,
+    pub display_name: Option<String>,
+    pub avatar_url: Option<String>,
+    pub is_group: bool,
+}
+
+/// 内部提交重入放行标志（由二次确认弹窗确认按钮触发时放行对应单次门控）。
+#[derive(Debug, Clone, Copy, Default)]
+struct SubmitConfirmationBypass {
+    allow_draft_conflict: bool,
+    allow_unmodified_template: bool,
+    allow_reply_cost: bool,
 }
 
 /// 个人主页、书签、私信与历史面板状态（所有读取与写代次全部单调递增，切号/切目标绝不归零）。
@@ -8520,6 +8650,7 @@ fn should_close_composer_for_tabs(
         | ComposerMode::EditTopic { topic_id, .. } => !open_tabs
             .iter()
             .any(|t| t.kind == WorkspaceTabKind::Topic(*topic_id)),
+        ComposerMode::PrivateMessage { .. } => false,
     }
 }
 
@@ -8677,6 +8808,10 @@ pub(crate) fn submission_matches_composer_target(
             ComposerMode::EditTopic { topic_id: a, .. },
             ComposerMode::EditTopic { topic_id: b, .. },
         ) => a == b,
+        (
+            ComposerMode::PrivateMessage { .. },
+            ComposerMode::PrivateMessage { .. },
+        ) => true,
         _ => false,
     }
 }
@@ -11407,8 +11542,8 @@ pub(crate) fn serialize_composer_draft_tags(
 }
 
 /// 当在线 `/tags/filter/search.json` 请求失败或受限流保护时，回退当前板块明确白名单筛选：
-/// 仅保留当前分类元数据中已明确允许的标签（绝不混入未确认适用性的全站 `top_tags`）；
-/// 对启用结构化对象标签的站点保留稳定数字 ID、过滤无 ID 项，纯名称旧站沿用名称兼容路径。
+/// 若板块已有显式白名单则严格从白名单筛选；当板块 `allow_global_tags == true` 且自身白名单/限制标签组为空时，
+/// 回退允许从站点 `top_tags` 筛选；绝不越权将受限板块暴露全局标签，并维持对象站点数字 ID 约束。
 pub(crate) fn filter_local_fallback_tags(
     category: Option<&SiteCategory>,
     top_tags: &[SiteTopTag],
@@ -11436,6 +11571,8 @@ pub(crate) fn filter_local_fallback_tags(
             }
         })
         .unwrap_or_default();
+    let allow_global_top_fallback = cat_items.is_empty()
+        && category.is_none_or(|cat| cat.allow_global_tags && cat.allowed_tag_groups.is_empty());
     let site_uses_object_tags = top_tags.iter().any(|t| t.id.is_some())
         || cat_items.iter().any(|t| t.id.is_some());
 
@@ -11465,6 +11602,11 @@ pub(crate) fn filter_local_fallback_tags(
 
     for item in cat_items {
         push_candidate(item);
+    }
+    if allow_global_top_fallback {
+        for item in top_tags {
+            push_candidate(item.clone());
+        }
     }
 
     candidates
@@ -11522,6 +11664,7 @@ pub(crate) fn composer_has_local_edits(
     mode: &ComposerMode,
     title: &str,
     body: &str,
+    selected_category_id: Option<u32>,
     selected_tags: &[ComposerTagSelection],
     applied_topic_template: Option<&str>,
 ) -> bool {
@@ -11535,13 +11678,417 @@ pub(crate) fn composer_has_local_edits(
         ComposerMode::Reply { .. } | ComposerMode::EditPost { .. } => !body.trim().is_empty(),
         ComposerMode::EditTopic {
             original_title,
+            original_category_id,
             original_tags,
             ..
         } => {
             let cur_tags: Vec<&str> = selected_tags.iter().map(|t| t.name.trim()).collect();
             let orig_tags: Vec<&str> = original_tags.iter().map(String::as_str).collect();
-            title.trim() != original_title.trim() || cur_tags != orig_tags
+            title.trim() != original_title.trim()
+                || selected_category_id != *original_category_id
+                || cur_tags != orig_tags
         }
+        ComposerMode::PrivateMessage { .. } => {
+            !title.trim().is_empty() || !body.trim().is_empty()
+        }
+    }
+}
+
+/// 判定 `EditTopic` 提交时是否应把 `tags` 随 `update_topic` 一并发送（无标签权限或未改动标签时应传 `None`）。
+pub(crate) fn should_send_edit_topic_tags_update(
+    can_tag_topics: bool,
+    original_tags: &[String],
+    selected_tags: &[ComposerTagSelection],
+) -> bool {
+    if !can_tag_topics {
+        return false;
+    }
+    let cur_tags: Vec<&str> = selected_tags
+        .iter()
+        .map(|t| t.name.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let orig_tags: Vec<&str> = original_tags
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    cur_tags != orig_tags
+}
+
+/// 规范化去重私信收件人用户名列表（去除前导 `@` 与多余空白，保持首次出现顺序忽略大小写去重）。
+pub(crate) fn normalize_pm_recipients(raw: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in raw {
+        let clean = item.trim().trim_start_matches('@').trim();
+        if clean.is_empty() {
+            continue;
+        }
+        if seen.insert(clean.to_ascii_lowercase()) {
+            out.push(clean.to_string());
+        }
+    }
+    out
+}
+
+/// 解析草稿 `data_json` 中保存的标签对象或名称数组，优先保留结构化数字 ID。
+pub(crate) fn parse_draft_tags_from_value(
+    val: &serde_json::Value,
+    fallback_names: &[String],
+) -> Vec<ComposerTagSelection> {
+    if let Some(arr) = val.get("tags").and_then(|v| v.as_array()) {
+        let parsed: Vec<ComposerTagSelection> = arr
+            .iter()
+            .filter_map(|item| {
+                if let Some(s) = item.as_str() {
+                    let clean = s.trim();
+                    (!clean.is_empty()).then(|| ComposerTagSelection::from_name(clean))
+                } else if let Some(obj) = item.as_object() {
+                    let name = obj
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let id = obj.get("id").and_then(|v| v.as_u64()).filter(|&id| id > 0);
+                    if !name.is_empty() {
+                        Some(ComposerTagSelection {
+                            id,
+                            name: name.to_string(),
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    fallback_names
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(ComposerTagSelection::from_name)
+        .collect()
+}
+
+/// 将 ISO8601 时间戳尽最大努力解析为 Unix 秒数（解析失败时返回 `0`）。
+fn parse_iso_timestamp_to_epoch_secs(raw: Option<&str>) -> i64 {
+    raw.and_then(|s| chrono::DateTime::parse_from_rfc3339(s.trim()).ok())
+        .map(|dt| dt.timestamp())
+        .unwrap_or(0)
+}
+
+/// 提取文本摘要（截断超长正文供「我的草稿」箱预览）。
+fn build_draft_excerpt(raw: &str, max_chars: usize) -> String {
+    let cleaned = strip_uploading_placeholders(raw);
+    let compact: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = compact.chars();
+    let taken: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{taken}…")
+    } else {
+        taken
+    }
+}
+
+/// 联合合并当前账号的本地离线草稿与云端草稿箱列表，按更新时间倒序去重展示。
+pub(crate) fn merge_local_and_cloud_drafts(
+    local: &[&LocalDraftEntry],
+    cloud: &[CloudDraftRecord],
+) -> Vec<MergedDraftListItem> {
+    let mut map: HashMap<String, MergedDraftListItem> = HashMap::new();
+
+    for c in cloud {
+        let mode = if c.draft_key.starts_with("new_private_message_")
+            || c.action.as_deref() == Some("privateMessage")
+            || c.archetype_id.as_deref() == Some("private_message")
+            || c.archetype.as_deref() == Some("private_message")
+        {
+            "private_message".to_string()
+        } else if c.topic_id.is_some()
+            || c.draft_key.starts_with("topic_")
+            || c.action.as_deref() == Some("reply")
+        {
+            "reply".to_string()
+        } else {
+            "new_topic".to_string()
+        };
+        let topic_id = c.topic_id.or_else(|| {
+            c.draft_key
+                .strip_prefix("topic_")
+                .and_then(|s| s.parse::<u64>().ok())
+        });
+        let raw = c.reply.clone().unwrap_or_default();
+        let title = c
+            .draft_title
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| c.title.as_deref().filter(|s| !s.trim().is_empty()))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let excerpt = c
+            .excerpt
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| build_draft_excerpt(&raw, 90));
+        let epoch = parse_iso_timestamp_to_epoch_secs(c.updated_at.as_deref());
+        map.insert(
+            c.draft_key.clone(),
+            MergedDraftListItem {
+                draft_key: c.draft_key.clone(),
+                mode,
+                topic_id,
+                reply_to_post_number: c.reply_to_post_number,
+                title,
+                excerpt,
+                raw,
+                category_id: c.category_id,
+                tags: c.tags.clone(),
+                recipients: normalize_pm_recipients(c.recipients.clone()),
+                updated_at_epoch: epoch,
+                updated_at_text: c.updated_at.clone(),
+                draft_sequence: c.draft_sequence,
+                has_local: false,
+                has_cloud: true,
+            },
+        );
+    }
+
+    for l in local {
+        let local_excerpt = build_draft_excerpt(&l.raw, 90);
+        if let Some(existing) = map.get_mut(&l.draft_key) {
+            existing.has_local = true;
+            if l.updated_at_epoch >= existing.updated_at_epoch || existing.raw.trim().is_empty() {
+                if !l.title.trim().is_empty() {
+                    existing.title = l.title.clone();
+                }
+                if !l.raw.trim().is_empty() {
+                    existing.raw = l.raw.clone();
+                    existing.excerpt = local_excerpt;
+                }
+                if l.category_id.is_some() {
+                    existing.category_id = l.category_id;
+                }
+                if !l.tags.is_empty() {
+                    existing.tags = l.tags.clone();
+                }
+                if !l.recipients.is_empty() {
+                    existing.recipients = l.recipients.clone();
+                }
+                if l.reply_to_post_number.is_some() {
+                    existing.reply_to_post_number = l.reply_to_post_number;
+                }
+                existing.updated_at_epoch = existing.updated_at_epoch.max(l.updated_at_epoch);
+            }
+            if let Some(seq) = l.cloud_sequence {
+                existing.draft_sequence = existing.draft_sequence.max(seq);
+            }
+        } else {
+            map.insert(
+                l.draft_key.clone(),
+                MergedDraftListItem {
+                    draft_key: l.draft_key.clone(),
+                    mode: l.mode.clone(),
+                    topic_id: l.topic_id,
+                    reply_to_post_number: l.reply_to_post_number,
+                    title: l.title.clone(),
+                    excerpt: local_excerpt,
+                    raw: l.raw.clone(),
+                    category_id: l.category_id,
+                    tags: l.tags.clone(),
+                    recipients: l.recipients.clone(),
+                    updated_at_epoch: l.updated_at_epoch,
+                    updated_at_text: None,
+                    draft_sequence: l.cloud_sequence.unwrap_or(0),
+                    has_local: true,
+                    has_cloud: false,
+                },
+            );
+        }
+    }
+
+    let mut out: Vec<MergedDraftListItem> = map.into_values().collect();
+    out.sort_by(|a, b| {
+        b.updated_at_epoch
+            .cmp(&a.updated_at_epoch)
+            .then_with(|| a.draft_key.cmp(&b.draft_key))
+    });
+    out
+}
+
+/// 按站点配置推算新话题默认所属板块（遵循 `default_composer_category` 与 `allow_uncategorized_topics`，不硬编码回退 1）。
+pub(crate) fn resolve_default_new_topic_category(
+    selected_category_id: Option<u32>,
+    limits: &SitePostLimits,
+    ordered_categories: &[OrderedCategory],
+    category_map: &HashMap<u32, SiteCategory>,
+) -> Option<u32> {
+    let any_cat_has_perm = ordered_categories
+        .iter()
+        .any(|oc| oc.category.permission.is_some());
+    let valid_cat = |cid: u32| {
+        category_map
+            .get(&cid)
+            .is_some_and(|c| c.can_create_topic(any_cat_has_perm))
+    };
+    if let Some(cid) = selected_category_id.filter(|&id| valid_cat(id)) {
+        return Some(cid);
+    }
+    if let Some(cid) = limits.default_composer_category.filter(|&id| valid_cat(id)) {
+        return Some(cid);
+    }
+    if limits.allow_uncategorized_topics {
+        return None;
+    }
+    ordered_categories
+        .iter()
+        .find(|oc| oc.category.can_create_topic(any_cat_has_perm))
+        .map(|oc| oc.category.id)
+}
+
+/// 检查当前板块配置是否允许使用 `featured_link`。
+pub(crate) fn category_allows_featured_link(
+    category_id: Option<u32>,
+    limits: &SitePostLimits,
+) -> bool {
+    if !limits.topic_featured_link_enabled {
+        return false;
+    }
+    if limits.topic_featured_link_allowed_category_ids.is_empty() {
+        return true;
+    }
+    category_id.is_some_and(|cid| {
+        limits
+            .topic_featured_link_allowed_category_ids
+            .contains(&cid)
+    })
+}
+
+/// 组装发帖/回复/私信的扩展选项（anti-spam 耗时埋点、featured_link、post_voting、whisper）。
+pub(crate) fn build_composer_post_options(
+    comp: &ComposerState,
+    mode: &ComposerMode,
+    category: Option<&SiteCategory>,
+    limits: &SitePostLimits,
+) -> CreatePostOptions {
+    let open_msecs = comp.opened_at.elapsed().as_millis().max(1) as u64;
+    let typing_msecs = comp
+        .first_typed_at
+        .map(|t| t.elapsed().as_millis().max(1) as u64);
+    let featured_link = if matches!(mode, ComposerMode::NewTopic)
+        && category_allows_featured_link(comp.selected_category_id, limits)
+    {
+        let clean = comp.featured_link.trim();
+        (!clean.is_empty()).then(|| clean.to_string())
+    } else {
+        None
+    };
+    let create_as_post_voting = if matches!(mode, ComposerMode::NewTopic) {
+        comp.create_as_post_voting || category.is_some_and(|c| c.only_post_voting_in_this_category)
+    } else {
+        false
+    };
+    let whisper = matches!(mode, ComposerMode::Reply { .. }) && comp.is_whisper;
+    CreatePostOptions {
+        typing_duration_msecs: typing_msecs,
+        composer_open_duration_msecs: Some(open_msecs),
+        featured_link,
+        create_as_post_voting,
+        whisper,
+    }
+}
+
+/// 判断实时推送的 `created` 事件是否属于当前端刚发出的自创帖子（应跳过重复 `fetch_posts_by_ids` 与新回复误提示）。
+pub(crate) fn should_skip_self_created_message_bus(
+    loaded_or_destroyed: bool,
+    in_stream: bool,
+    recently_created_at: Option<Instant>,
+    event_user_id: Option<u64>,
+    current_user_id: Option<u64>,
+    now: Instant,
+) -> bool {
+    if loaded_or_destroyed {
+        return true;
+    }
+    let within_recent = recently_created_at
+        .is_some_and(|at| now.saturating_duration_since(at) <= Duration::from_secs(90));
+    if within_recent {
+        return true;
+    }
+    in_stream
+        && event_user_id.is_some()
+        && current_user_id.is_some()
+        && event_user_id == current_user_id
+}
+
+/// 判断实时推送的 `revised`/`rebaked` 事件是否为当前端刚保存修改的回声（通过 `updated_at` 比对跳过冗余全量拉取）。
+pub(crate) fn should_skip_self_edited_message_bus(
+    event_updated_at: Option<&str>,
+    loaded_updated_at: Option<&str>,
+    recently_edited_updated_at: Option<&str>,
+) -> bool {
+    let Some(ev_ts) = event_updated_at.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if recently_edited_updated_at
+        .map(str::trim)
+        .is_some_and(|s| s == ev_ts)
+    {
+        return true;
+    }
+    loaded_updated_at.map(str::trim).is_some_and(|s| s == ev_ts)
+}
+
+/// 切换板块时按新板块白名单（包含仅约束 `allowed_tag_groups` 且禁全局的板块）清理不兼容的已选标签，返回被移除数量。
+pub(crate) fn prune_incompatible_tags_for_category(
+    cat: &SiteCategory,
+    selected_tags: &mut Vec<ComposerTagSelection>,
+) -> usize {
+    if selected_tags.is_empty() || cat.allow_global_tags {
+        return 0;
+    }
+    let has_explicit_whitelist = !cat.allowed_tags.is_empty() || !cat.allowed_tag_items.is_empty();
+    if has_explicit_whitelist {
+        let before = selected_tags.len();
+        let allowed_ids: HashSet<u64> = cat
+            .allowed_tag_items
+            .iter()
+            .filter_map(|t| t.id)
+            .collect();
+        let allowed_lower: HashSet<String> = cat
+            .allowed_tags
+            .iter()
+            .map(|t| t.trim().to_ascii_lowercase())
+            .collect();
+        let allowed_item_lower: HashSet<String> = cat
+            .allowed_tag_items
+            .iter()
+            .map(|t| t.display_name().to_ascii_lowercase())
+            .collect();
+        selected_tags.retain(|t| {
+            if !allowed_ids.is_empty()
+                && let Some(tid) = t.id
+            {
+                allowed_ids.contains(&tid)
+            } else {
+                let lower = t.name.trim().to_ascii_lowercase();
+                allowed_lower.contains(&lower) || allowed_item_lower.contains(&lower)
+            }
+        });
+        before.saturating_sub(selected_tags.len())
+    } else if !cat.allowed_tag_groups.is_empty() {
+        // 板块仅限制 tag_groups（无静态全量白名单可查）：交由紧随其后的在线 `/tags/filter/search.json` 做精确二次剔除，
+        // 避免误删本来就在目标板块 allowed_tag_groups 内的合法标签；此处返回 0 交由在线校验阶段处置。
+        0
+    } else {
+        0
     }
 }
 
@@ -12151,15 +12698,16 @@ where
     updated_foreground
 }
 
-/// 校验新建话题在当前站点及所选板块下的必选标签组与最少标签数量要求（管理员依法豁免）。
+/// 校验新建话题在当前站点及所选板块下的必选标签组与最少标签数量要求（管理员与版主依法豁免）。
 pub(crate) fn validate_new_topic_tags(
     can_tag_topics: bool,
     is_admin: bool,
+    is_moderator: bool,
     category: Option<&SiteCategory>,
     selected_tags: &[ComposerTagSelection],
     required_tag_group: Option<&RequiredTagGroup>,
 ) -> Result<(), String> {
-    if !can_tag_topics || is_admin {
+    if !can_tag_topics || is_admin || is_moderator {
         return Ok(());
     }
     if let Some(req) = required_tag_group {
@@ -12828,6 +13376,58 @@ pub struct WorkspaceView {
     pub(crate) pending_reply_targets: HashMap<u64, Option<u32>>,
     pub(crate) pending_uncertain_resend_confirm: Option<UncertainSubmissionKey>,
     pub(crate) pending_delete_post_confirm: Option<PendingDeletePostConfirmState>,
+    /// 「我的草稿」面板是否打开。
+    #[allow(dead_code)]
+    pub(crate) drafts_panel_open: bool,
+    /// 「我的草稿」合并列表（本地 + 云端）。
+    #[allow(dead_code)]
+    pub(crate) my_drafts: Vec<MergedDraftListItem>,
+    /// 「我的草稿」列表加载状态。
+    #[allow(dead_code)]
+    pub(crate) my_drafts_loading: bool,
+    /// 「我的草稿」加载错误摘要。
+    #[allow(dead_code)]
+    pub(crate) my_drafts_error: Option<String>,
+    my_drafts_req_gen: u64,
+    local_draft_debounce_gen: u64,
+    cloud_drafts_cache: Vec<CloudDraftRecord>,
+    /// 异步拉取云端草稿后发现本地已有编辑的确认恢复弹窗状态。
+    #[allow(dead_code)]
+    pub(crate) pending_draft_restore_confirm: Option<PendingDraftRestoreConfirmState>,
+    /// 存在未解决的 409 草稿冲突时强制继续发送的确认门控（保存 `composer.instance_id`）。
+    #[allow(dead_code)]
+    pub(crate) pending_draft_conflict_submit_confirm: Option<u64>,
+    /// 切换编辑器模式或回复楼层时触发的防丢确认弹窗状态。
+    #[allow(dead_code)]
+    pub(crate) pending_composer_switch_confirm: Option<PendingComposerSwitchConfirmState>,
+    /// 带有未保存修改直接关闭编辑器时触发的防丢确认弹窗状态（保存 `composer.instance_id`）。
+    #[allow(dead_code)]
+    pub(crate) pending_close_composer_confirm: Option<u64>,
+    /// 回复 `reply_cost > 0` 话题时的消费二次确认弹窗状态。
+    #[allow(dead_code)]
+    pub(crate) pending_reply_cost_confirm: Option<PendingReplyCostConfirmState>,
+    /// 分类模板原文尚未修改时的提交前二次确认状态（保存 `composer.instance_id`）。
+    #[allow(dead_code)]
+    pub(crate) pending_unmodified_template_confirm: Option<u64>,
+    /// 主编辑器站内私信模式的收件人输入框实体。
+    #[allow(dead_code)]
+    pub(crate) composer_pm_recipient_input: Entity<InputState>,
+    /// 主编辑器站内私信模式收件人自动补全候选列表。
+    #[allow(dead_code)]
+    pub(crate) pm_recipient_candidates: Vec<PmRecipientCandidate>,
+    /// 私信收件人检索加载中标志。
+    #[allow(dead_code)]
+    pub(crate) pm_recipient_search_loading: bool,
+    /// 私信收件人检索失败提示。
+    #[allow(dead_code)]
+    pub(crate) pm_recipient_search_error: Option<String>,
+    pm_recipient_search_req_gen: u64,
+    /// 当前登录账号是否为站点版主（在已载帖子或个人权限中观测到的缓存）。
+    pub(crate) current_user_moderator: bool,
+    /// 最近由本客户端主动发出并已本地落地的帖子 ID 映射（用于 MessageBus `created` 自回声去重）。
+    recently_self_created_posts: HashMap<u64, Instant>,
+    /// 最近由本客户端主动编辑保存的 `(post_id -> updated_at)` 映射（用于 MessageBus `revised`/`rebaked` 自回声去重）。
+    recently_self_edited_posts: HashMap<u64, String>,
     composer_draft_save_seq: u64,
     in_flight_composer_draft_save_seq: Option<u64>,
     site_info_fetched_at: Option<Instant>,
@@ -13059,6 +13659,9 @@ impl WorkspaceView {
         let composer_edit_reason_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("可选：填写本次编辑原因...")
         });
+        let composer_pm_recipient_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入用户名或可私信群组名称搜索...")
+        });
         let pm_recipients_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("收件人用户名（多个请用逗号分隔，如: neo, alice）")
         });
@@ -13208,6 +13811,7 @@ impl WorkspaceView {
                     }
                     if let Some(hwnd) = view.sync_main_hwnd() {
                         view.sync_layout_from_window(window);
+                        view.flush_active_composer_to_local_draft_sync(true, cx);
                         view.shrink_caches_for_tray_hidden(window, cx);
                         view.persist_local_state_async();
                         let alive_flag = Arc::clone(&view.main_window_alive);
@@ -13265,6 +13869,11 @@ impl WorkspaceView {
                 Self::on_composer_edit_reason_input_event,
             ),
             cx.subscribe_in(
+                &composer_pm_recipient_input,
+                window,
+                Self::on_composer_pm_recipient_input_event,
+            ),
+            cx.subscribe_in(
                 &settings_search_input,
                 window,
                 Self::on_settings_search_input_event,
@@ -13298,6 +13907,7 @@ impl WorkspaceView {
             cx.observe_window_appearance(window, Self::on_window_appearance_changed),
             cx.observe_window_activation(window, Self::on_window_activation_changed),
             cx.on_app_quit(|view, cx| {
+                view.flush_local_draft_for_shutdown(cx);
                 view.shutdown_primary_and_drain_deeplinks(cx);
                 view.flush_reading_timings();
                 view.populate_shutdown_handoff_payload();
@@ -13623,6 +14233,27 @@ impl WorkspaceView {
             pending_reply_targets: HashMap::new(),
             pending_uncertain_resend_confirm: None,
             pending_delete_post_confirm: None,
+            drafts_panel_open: false,
+            my_drafts: Vec::new(),
+            my_drafts_loading: false,
+            my_drafts_error: None,
+            my_drafts_req_gen: 0,
+            local_draft_debounce_gen: 0,
+            cloud_drafts_cache: Vec::new(),
+            pending_draft_restore_confirm: None,
+            pending_draft_conflict_submit_confirm: None,
+            pending_composer_switch_confirm: None,
+            pending_close_composer_confirm: None,
+            pending_reply_cost_confirm: None,
+            pending_unmodified_template_confirm: None,
+            composer_pm_recipient_input,
+            pm_recipient_candidates: Vec::new(),
+            pm_recipient_search_loading: false,
+            pm_recipient_search_error: None,
+            pm_recipient_search_req_gen: 0,
+            current_user_moderator: false,
+            recently_self_created_posts: HashMap::new(),
+            recently_self_edited_posts: HashMap::new(),
             composer_draft_save_seq: 0,
             in_flight_composer_draft_save_seq: None,
             site_info_fetched_at: None,
@@ -14320,6 +14951,13 @@ impl WorkspaceView {
         self.pending_withdraw_edit_confirm = None;
         self.pending_delete_post_confirm = None;
         self.pending_uncertain_resend_confirm = None;
+        self.drafts_panel_open = false;
+        self.pending_draft_restore_confirm = None;
+        self.pending_draft_conflict_submit_confirm = None;
+        self.pending_composer_switch_confirm = None;
+        self.pending_close_composer_confirm = None;
+        self.pending_reply_cost_confirm = None;
+        self.pending_unmodified_template_confirm = None;
         self.downloads_overlay.open = false;
         self.tab_context_menu = None;
         self.rail_cat_context_menu = None;
@@ -14344,9 +14982,7 @@ impl WorkspaceView {
             .as_ref()
             .is_some_and(|c| !matches!(c.mode, ComposerMode::NewTopic))
         {
-            self.composer = None;
-            self.composer_minimized = false;
-            self.active_composer_submission_id = None;
+            self.request_close_composer(cx);
         }
         if notifications_were_open {
             let weak = cx.weak_entity();
@@ -16091,6 +16727,13 @@ impl WorkspaceView {
             || self.pending_withdraw_edit_confirm.is_some()
             || self.pending_delete_post_confirm.is_some()
             || self.pending_uncertain_resend_confirm.is_some()
+            || self.drafts_panel_open
+            || self.pending_draft_restore_confirm.is_some()
+            || self.pending_draft_conflict_submit_confirm.is_some()
+            || self.pending_composer_switch_confirm.is_some()
+            || self.pending_close_composer_confirm.is_some()
+            || self.pending_reply_cost_confirm.is_some()
+            || self.pending_unmodified_template_confirm.is_some()
             || self.downloads_overlay.open
             || self.search_overlay.open;
         is_composer_visible_for_shortcuts(
@@ -16565,6 +17208,20 @@ impl WorkspaceView {
             cx.notify();
             return true;
         }
+        if self.pending_draft_restore_confirm.take().is_some()
+            || self.pending_draft_conflict_submit_confirm.take().is_some()
+            || self.pending_composer_switch_confirm.take().is_some()
+            || self.pending_close_composer_confirm.take().is_some()
+            || self.pending_reply_cost_confirm.take().is_some()
+            || self.pending_unmodified_template_confirm.take().is_some()
+        {
+            cx.notify();
+            return true;
+        }
+        if self.drafts_panel_open {
+            self.close_drafts_panel(cx);
+            return true;
+        }
         if self.bookmark_dialog.take().is_some() {
             cx.notify();
             return true;
@@ -16615,11 +17272,7 @@ impl WorkspaceView {
                     return true;
                 }
             } else {
-                self.composer = None;
-                self.composer_minimized = false;
-                self.active_composer_submission_id = None;
-                self.composer_draft_gen = self.composer_draft_gen.wrapping_add(1);
-                cx.notify();
+                self.request_close_composer(cx);
                 return true;
             }
         }
@@ -21223,13 +21876,15 @@ impl WorkspaceView {
                             &mut loaded.downloads,
                             &view.downloads_overlay.active_cancels,
                         );
+                        let pruned_drafts =
+                            loaded.prune_expired_local_drafts(LOCAL_DRAFT_MAX_AGE_SECS);
                         loaded.layout = view.local_state.layout.normalized();
                         view.local_state = loaded;
                         view.local_state_owner = Some((target, switch_gen));
                         view.local_state_load_error = None;
                         view.read_later_panel.clearing = false;
                         view.read_later_panel.persist_error = None;
-                        if orphaned > 0 {
+                        if orphaned > 0 || pruned_drafts > 0 {
                             view.persist_local_state_async();
                         }
                     }
@@ -21858,6 +22513,24 @@ impl WorkspaceView {
         self.post_revision_dialog = None;
         self.user_card_overlay = None;
         self.clear_hover_overlays();
+        self.drafts_panel_open = false;
+        self.my_drafts.clear();
+        self.my_drafts_loading = false;
+        self.my_drafts_error = None;
+        self.my_drafts_req_gen = self.my_drafts_req_gen.wrapping_add(1);
+        self.cloud_drafts_cache.clear();
+        self.pending_draft_restore_confirm = None;
+        self.pending_draft_conflict_submit_confirm = None;
+        self.pending_composer_switch_confirm = None;
+        self.pending_close_composer_confirm = None;
+        self.pending_reply_cost_confirm = None;
+        self.pending_unmodified_template_confirm = None;
+        self.pm_recipient_candidates.clear();
+        self.pm_recipient_search_loading = false;
+        self.pm_recipient_search_error = None;
+        self.pm_recipient_search_req_gen = self.pm_recipient_search_req_gen.wrapping_add(1);
+        self.recently_self_created_posts.clear();
+        self.recently_self_edited_posts.clear();
         for tab in &mut self.open_tabs {
             if let WorkspaceTabKind::Topic(tid) = tab.kind {
                 tab.title = format!("话题 #{tid}");
@@ -22049,6 +22722,7 @@ impl WorkspaceView {
             &comp.mode,
             &title,
             &body,
+            comp.selected_category_id,
             &comp.selected_tags,
             comp.applied_topic_template.as_deref(),
         );
@@ -23108,6 +23782,7 @@ impl WorkspaceView {
         self.current_user = user;
         if uid != prev_uid || force_epoch_bump {
             self.session_gen = self.session_gen.wrapping_add(1);
+            self.current_user_moderator = false;
             self.notifications_read_watermark = None;
             // 登录/切号/登出/重核验后统一清理账号关联状态并把最新 (site, uid, session_gen, credential_epoch) 同步给 MessageBus
             self.site_info_fetched_at = None;
@@ -24225,12 +24900,32 @@ impl WorkspaceView {
             match kind {
                 "created" => {
                     if let Some(post_id) = ev.data.get("id").and_then(extract_json_u64) {
-                        let already_loaded_or_destroyed = self.detail.as_ref().is_some_and(|d| {
-                            d.data.id == tid
-                                && (d.loaded_post_ids.contains(&post_id)
-                                    || d.destroyed_post_ids.contains(&post_id))
-                        });
-                        if !already_loaded_or_destroyed {
+                        let now = Instant::now();
+                        self.recently_self_created_posts
+                            .retain(|_, at| now.saturating_duration_since(*at) <= Duration::from_secs(90));
+                        let (loaded_or_destroyed, in_stream) = self
+                            .detail
+                            .as_ref()
+                            .filter(|d| d.data.id == tid)
+                            .map(|d| {
+                                (
+                                    d.loaded_post_ids.contains(&post_id)
+                                        || d.destroyed_post_ids.contains(&post_id),
+                                    d.data.stream_post_ids.contains(&post_id),
+                                )
+                            })
+                            .unwrap_or((false, false));
+                        let event_user_id = ev.data.get("user_id").and_then(extract_json_u64);
+                        let current_uid = self.current_user.as_ref().map(|u| u.id);
+                        let recent_at = self.recently_self_created_posts.get(&post_id).copied();
+                        if !should_skip_self_created_message_bus(
+                            loaded_or_destroyed,
+                            in_stream,
+                            recent_at,
+                            event_user_id,
+                            current_uid,
+                            now,
+                        ) {
                             self.enqueue_live_topic_post_refresh(
                                 tid,
                                 post_id,
@@ -24248,13 +24943,33 @@ impl WorkspaceView {
                         .and_then(extract_json_u64)
                         && is_loaded_post(self, post_id)
                     {
-                        self.enqueue_live_topic_post_refresh(
-                            tid,
-                            post_id,
-                            LivePostIntent::full(),
-                            cx,
-                        );
+                        let event_updated_at = ev.data.get("updated_at").and_then(|v| v.as_str());
+                        let loaded_updated_at = self.detail.as_ref().and_then(|d| {
+                            d.rendered_posts
+                                .iter()
+                                .find(|rp| rp.post.id == post_id)
+                                .map(|rp| rp.post.updated_at.as_str())
+                        });
+                        let self_edited_ts = self
+                            .recently_self_edited_posts
+                            .get(&post_id)
+                            .map(String::as_str);
+                        if !should_skip_self_edited_message_bus(
+                            event_updated_at,
+                            loaded_updated_at,
+                            self_edited_ts,
+                        ) {
+                            self.enqueue_live_topic_post_refresh(
+                                tid,
+                                post_id,
+                                LivePostIntent::full(),
+                                cx,
+                            );
+                        }
                     }
+                }
+                "reload_topic" | "refresh_stream" => {
+                    self.refresh_active_topic_preserving_scroll(tid, cx);
                 }
                 "liked" | "unliked" | "acted" => {
                     if let Some(post_id) = ev
@@ -25422,39 +26137,95 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
+        if !self.guard_unsaved_composer_before_switch(PendingComposerSwitchAction::NewTopic, cx) {
+            return;
+        }
+        self.open_new_topic_composer_unchecked(None, window, cx);
+    }
 
+    fn open_new_topic_composer_unchecked(
+        &mut self,
+        override_draft_item: Option<MergedDraftListItem>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.cancel_pending_topic_navigation(true);
         if !self.switch_workspace_tab_inner(WorkspaceTabKind::NewTopic, None, cx) {
             return;
         }
-        let any_cat_has_perm = self
-            .ordered_categories
-            .iter()
-            .any(|oc| oc.category.permission.is_some());
-        let default_cat = self
-            .selected_category_id
-            .filter(|cid| {
-                self.category_map
-                    .get(cid)
-                    .is_some_and(|c| c.can_create_topic(any_cat_has_perm))
-            })
-            .or_else(|| {
-                self.ordered_categories
-                    .iter()
-                    .find(|oc| oc.category.can_create_topic(any_cat_has_perm))
-                    .map(|oc| oc.category.id)
-            });
-        let initial_template = default_cat
+        let draft_key = override_draft_item
+            .as_ref()
+            .map(|d| d.draft_key.clone())
+            .filter(|k| !k.is_empty())
+            .unwrap_or_else(|| "new_topic".to_string());
+        let active_uname = self.current_user.as_ref().map(|u| u.username.clone());
+        let local_draft = if override_draft_item.is_none() {
+            self.local_state
+                .get_local_draft(&draft_key, active_uname.as_deref())
+                .cloned()
+        } else {
+            None
+        };
+
+        let mut default_cat = resolve_default_new_topic_category(
+            self.selected_category_id,
+            &self.site_post_limits,
+            &self.ordered_categories,
+            &self.category_map,
+        );
+        let mut initial_title = String::new();
+        let mut initial_tags: Vec<ComposerTagSelection> = Vec::new();
+        let mut has_local_prefill = false;
+        let mut prefill_seq: Option<u32> = None;
+
+        let mut initial_template = default_cat
             .and_then(|cid| self.category_map.get(&cid))
             .and_then(|c| c.topic_template.clone())
             .filter(|s| !s.trim().is_empty());
-        let initial_body = initial_template.clone().unwrap_or_default();
+        let mut initial_body = initial_template.clone().unwrap_or_default();
+
+        if let Some(ref item) = override_draft_item {
+            has_local_prefill = true;
+            initial_title = item.title.clone();
+            initial_body = item.raw.clone();
+            if let Some(cid) = item.category_id.filter(|id| self.category_map.contains_key(id)) {
+                default_cat = Some(cid);
+                initial_template = None;
+            }
+            initial_tags = item
+                .tags
+                .iter()
+                .map(|t| ComposerTagSelection::from_name(t.trim()))
+                .filter(|t| !t.name.is_empty())
+                .collect();
+            prefill_seq = Some(item.draft_sequence);
+        } else if let Some(ref local) = local_draft {
+            has_local_prefill = true;
+            initial_title = local.title.clone();
+            initial_body = local.raw.clone();
+            if let Some(cid) = local.category_id.filter(|id| self.category_map.contains_key(id)) {
+                default_cat = Some(cid);
+                initial_template = None;
+            }
+            initial_tags = local
+                .tags
+                .iter()
+                .map(|t| ComposerTagSelection::from_name(t.trim()))
+                .filter(|t| !t.name.is_empty())
+                .collect();
+            prefill_seq = local.cloud_sequence;
+        }
+
+        let cat_post_voting = default_cat
+            .and_then(|cid| self.category_map.get(&cid))
+            .is_some_and(|c| c.create_as_post_voting_default || c.only_post_voting_in_this_category);
+
         self.composer_minimized = false;
         self.composer_body_slot_height.set(None);
         self.reset_composer_draft_tracking();
         let instance_id = self.next_composer_instance_id();
         self.composer_title_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
+            .update(cx, |s, cx| s.set_value(initial_title, window, cx));
         self.composer_category_search_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.composer_tags_input
@@ -25464,39 +26235,49 @@ impl WorkspaceView {
         self.composer_edit_reason_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         let active_uid = self.current_user.as_ref().map(|u| u.id);
-        let dkey_tuple = (self.active_site, active_uid, "new_topic".to_string());
+        let dkey_tuple = (self.active_site, active_uid, draft_key.clone());
         let ledger_entry = self.latest_cloud_draft_by_key.get(&dkey_tuple);
-        let ledger_seq = ledger_entry.map(|e| e.sequence).unwrap_or(0);
+        let ledger_seq = ledger_entry
+            .map(|e| e.sequence)
+            .unwrap_or(0)
+            .max(prefill_seq.unwrap_or(0));
         let unverified = self.unverified_cloud_draft_keys.contains(&dkey_tuple);
         let verified_write_sequence = if !unverified
             && let Some(entry) = ledger_entry
             && entry.saved_by_instance_id.is_some()
         {
-            Some(entry.sequence)
-        } else if !unverified && ledger_seq == 0 {
-            Some(0)
+            Some(entry.sequence.max(ledger_seq))
+        } else if !unverified && (ledger_seq == 0 || prefill_seq.is_some()) {
+            Some(ledger_seq)
         } else {
             None
         };
         let draft_conflict = unverified && ledger_seq > 0;
+        let initial_cv = 1u64;
         self.composer = Some(ComposerState {
             instance_id,
-            content_version: 1,
+            content_version: initial_cv,
             draft_saved_content_version: None,
             mode: ComposerMode::NewTopic,
             preview_mode: false,
             submitting: false,
-            draft_key: "new_topic".to_string(),
+            draft_key: draft_key.clone(),
             draft_sequence: ledger_seq,
             observed_draft_sequence: ledger_seq,
             verified_write_sequence,
             draft_conflict,
-            draft_status: draft_conflict.then(|| {
-                "检测到同草稿键先前曾结算或发生他端修改，自动保存已暂停以防覆写；请点击手动强制保存"
-                    .to_string()
-            }),
+            draft_status: if has_local_prefill {
+                Some("已从本地离线草稿恢复未发送内容，正在同步检查云端版本...".to_string())
+            } else if draft_conflict {
+                Some(
+                    "检测到同草稿键先前曾结算或发生他端修改，自动保存已暂停以防覆写；请点击手动强制保存"
+                        .to_string(),
+                )
+            } else {
+                None
+            },
             selected_category_id: default_cat,
-            selected_tags: Vec::new(),
+            selected_tags: initial_tags,
             applied_topic_template: initial_template,
             category_picker_open: false,
             category_picker_selected_index: 0,
@@ -25510,6 +26291,7 @@ impl WorkspaceView {
             tag_picker_req_gen: 0,
             required_tag_group: None,
             required_tag_group_scope: None,
+            required_tag_group_locked_for_cat: None,
             tag_picker_results_snapshot: None,
             tag_picker_results_online: false,
             tag_search_error: None,
@@ -25522,50 +26304,92 @@ impl WorkspaceView {
             original_raw: String::new(),
             edit_reason: String::new(),
             upload_tasks: Vec::new(),
+            opened_at: Instant::now(),
+            first_typed_at: None,
+            featured_link: String::new(),
+            is_whisper: false,
+            create_as_post_voting: cat_post_voting,
         });
         if self.can_tag_topics {
             self.fetch_composer_tag_candidates(false, cx);
+        }
+        if override_draft_item.is_none() && !self.client.is_cf_or_rate_limited() {
+            self.spawn_fetch_and_restore_cloud_draft(
+                draft_key,
+                initial_cv,
+                instance_id,
+                has_local_prefill,
+                window.window_handle(),
+                cx,
+            );
         }
         let handle = self.composer_title_input.read(cx).focus_handle(cx);
         handle.focus(window, cx);
         cx.notify();
     }
 
-    fn guard_unsaved_new_topic_before_replace(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some((instance_id, draft_key, is_submitting, uploading_count)) =
-            self.composer.as_ref().and_then(|comp| {
-                matches!(comp.mode, ComposerMode::NewTopic).then(|| {
-                    (
-                        comp.instance_id,
-                        comp.draft_key.clone(),
-                        comp.submitting,
-                        comp.uploading_count,
-                    )
-                })
-            })
-        else {
+    /// 统一拦截存在未保存修改时的编辑器模式/回复目标切换，支持保留正文切目标、放弃并切换或取消。
+    fn guard_unsaved_composer_before_switch(
+        &mut self,
+        next_action: PendingComposerSwitchAction,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(comp) = self.composer.as_ref() else {
             return true;
         };
-
-        let (title, body, selected_tags, applied_tpl) = match self.composer.as_ref() {
-            Some(comp) => {
-                let (t, b) = self.composer_draft_title_and_body(comp, cx);
-                (
-                    t,
-                    b,
-                    comp.selected_tags.clone(),
-                    comp.applied_topic_template.clone(),
-                )
-            }
-            None => return true,
-        };
-        let has_non_empty_edits = composer_has_local_edits(
-            &ComposerMode::NewTopic,
+        let instance_id = comp.instance_id;
+        let is_submitting = comp.submitting || self.active_composer_submission_id.is_some();
+        let uploading_count = comp.uploading_count;
+        let mode = comp.mode.clone();
+        let draft_key = comp.draft_key.clone();
+        let selected_cat = comp.selected_category_id;
+        let selected_tags = comp.selected_tags.clone();
+        let applied_tpl = comp.applied_topic_template.clone();
+        let (title, body) = self.composer_draft_title_and_body(comp, cx);
+        let has_local_edits = composer_has_local_edits(
+            &mode,
             &title,
             &body,
+            selected_cat,
             &selected_tags,
             applied_tpl.as_deref(),
         );
+
+        let same_target = match (&mode, &next_action) {
+            (ComposerMode::NewTopic, PendingComposerSwitchAction::NewTopic) => true,
+            (
+                ComposerMode::Reply {
+                    topic_id: cur_tid,
+                    reply_to_post_number: cur_pno,
+                    ..
+                },
+                PendingComposerSwitchAction::Reply {
+                    topic_id: next_tid,
+                    reply_to_post_number: next_pno,
+                    ..
+                },
+            ) => cur_tid == next_tid && cur_pno == next_pno,
+            (
+                ComposerMode::EditPost { post_id: a, .. },
+                PendingComposerSwitchAction::EditPost { post_id: b, .. },
+            ) => a == b,
+            (ComposerMode::EditTopic { .. }, PendingComposerSwitchAction::EditTopic) => true,
+            _ => false,
+        };
+        if same_target {
+            return true;
+        }
+
+        if is_submitting || uploading_count > 0 {
+            let reason = if matches!(mode, ComposerMode::NewTopic) {
+                "当前新话题正在发送或上传附件，请等待完成后再切换编辑器"
+            } else {
+                "当前编辑器正在发送或上传附件，请等待完成后再切换"
+            };
+            self.show_notice(reason, cx);
+            cx.notify();
+            return false;
+        }
 
         let uid = self.current_user.as_ref().map(|u| u.id);
         let dkey_tuple = (self.active_site, uid, draft_key.clone());
@@ -25581,23 +26405,55 @@ impl WorkspaceView {
         let has_in_flight_draft_op =
             self.has_active_draft_op_for_key(self.active_site, uid, &draft_key);
 
-        if let Some(reason) = should_block_new_topic_handoff(NewTopicHandoffGuardInput {
-            has_non_empty_edits,
-            matches_saved_fingerprint,
-            is_submitting: is_submitting || self.active_composer_submission_id.is_some(),
-            is_uploading: uploading_count > 0,
-            has_in_flight_draft_op,
-        }) {
-            if let Some(comp) = self.composer.as_mut()
-                && comp.instance_id == instance_id
+        if matches!(mode, ComposerMode::NewTopic)
+            && let Some(reason) = should_block_new_topic_handoff(NewTopicHandoffGuardInput {
+                has_non_empty_edits: has_local_edits,
+                matches_saved_fingerprint,
+                is_submitting,
+                is_uploading: uploading_count > 0,
+                has_in_flight_draft_op,
+            })
+        {
+            if let Some(c) = self.composer.as_mut()
+                && c.instance_id == instance_id
             {
-                comp.draft_status = Some(reason.to_string());
+                c.draft_status = Some(reason.to_string());
             }
-            self.show_notice(reason, cx);
-            cx.notify();
-            return false;
+        } else if !has_local_edits {
+            return true;
         }
-        true
+
+        if !has_local_edits {
+            return true;
+        }
+
+        let can_keep_body = matches!(
+            (&mode, &next_action),
+            (
+                ComposerMode::Reply { topic_id: a, .. },
+                PendingComposerSwitchAction::Reply { topic_id: b, .. }
+            ) if a == b
+        );
+        let summary = if can_keep_body {
+            "当前回复草稿已有未发送内容，切换回复楼层可选择保留正文继续编辑或清空重填".to_string()
+        } else if matches!(
+            mode,
+            ComposerMode::EditPost { .. } | ComposerMode::EditTopic { .. }
+        ) {
+            "当前修改尚未提交保存，切换后未保存修改将会丢失，确认切换吗？".to_string()
+        } else {
+            "当前编辑器包含未发送内容，切换将离开当前视图（草稿已保存在本地草稿箱），确认切换吗？"
+                .to_string()
+        };
+        self.pending_composer_switch_confirm = Some(PendingComposerSwitchConfirmState {
+            source_instance_id: instance_id,
+            can_keep_body,
+            target_action: next_action,
+            summary: summary.clone(),
+        });
+        self.show_notice(summary, cx);
+        cx.notify();
+        false
     }
 
     /// 检查当前活动话题是否允许回复，返回 `(是否允许, 拒绝原因提示)`。
@@ -25623,65 +26479,187 @@ impl WorkspaceView {
             self.show_error(deny_reason, false, cx);
             return false;
         }
-        if !self.guard_unsaved_new_topic_before_replace(cx) {
-            return false;
-        }
-        let Some(active) = &self.detail else {
+        let Some((topic_id, topic_title, draft_seq, was_at_bottom_at_open)) =
+            self.detail.as_ref().map(|active| {
+                (
+                    active.data.id,
+                    active.data.title.clone(),
+                    active.data.draft_sequence,
+                    !active.has_more_later_posts(),
+                )
+            })
+        else {
             return false;
         };
-        let topic_id = active.data.id;
-        let topic_title = active.data.title.clone();
-        let draft_seq = active.data.draft_sequence;
-        let was_at_bottom_at_open = !active.has_more_later_posts();
 
+        // 同话题已打开回复编辑器时：目标相同直接展开聚焦；无 edits 直接原地切换楼层；有 edits 走二段防丢守卫
+        if let Some(comp) = self.composer.as_ref()
+            && let ComposerMode::Reply {
+                topic_id: cur_tid,
+                reply_to_post_number: cur_pno,
+                ..
+            } = comp.mode
+            && cur_tid == topic_id
+        {
+            if cur_pno == reply_to_post_number {
+                self.composer_minimized = false;
+                let handle = self.composer_body_input.read(cx).focus_handle(cx);
+                handle.focus(window, cx);
+                cx.notify();
+                return true;
+            }
+            let body = self.composer_body_input.read(cx).value().to_string();
+            if !composer_has_local_edits(&comp.mode, "", &body, None, &[], None)
+                && let Some(comp_mut) = self.composer.as_mut()
+            {
+                comp_mut.mode = ComposerMode::Reply {
+                    topic_id,
+                    topic_title,
+                    reply_to_post_number,
+                    reply_to_username,
+                };
+                self.composer_minimized = false;
+                let handle = self.composer_body_input.read(cx).focus_handle(cx);
+                handle.focus(window, cx);
+                cx.notify();
+                return true;
+            }
+        }
+
+        if !self.guard_unsaved_composer_before_switch(
+            PendingComposerSwitchAction::Reply {
+                topic_id,
+                topic_title: topic_title.clone(),
+                reply_to_post_number,
+                reply_to_username: reply_to_username.clone(),
+            },
+            cx,
+        ) {
+            return false;
+        }
+
+        self.open_reply_composer_unchecked(
+            topic_id,
+            topic_title,
+            draft_seq,
+            was_at_bottom_at_open,
+            reply_to_post_number,
+            reply_to_username,
+            None,
+            window,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_reply_composer_unchecked(
+        &mut self,
+        topic_id: u64,
+        topic_title: String,
+        draft_seq: u32,
+        was_at_bottom_at_open: bool,
+        reply_to_post_number: Option<u32>,
+        reply_to_username: Option<String>,
+        override_draft_item: Option<MergedDraftListItem>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         self.close_floating_overlays_only();
         self.composer_minimized = false;
         self.composer_body_slot_height.set(None);
         self.reset_composer_draft_tracking();
         let instance_id = self.next_composer_instance_id();
+        let draft_key = override_draft_item
+            .as_ref()
+            .map(|d| d.draft_key.clone())
+            .filter(|k| !k.is_empty())
+            .unwrap_or_else(|| format!("topic_{topic_id}"));
+        let active_uname = self.current_user.as_ref().map(|u| u.username.clone());
+        let local_draft = if override_draft_item.is_none() {
+            self.local_state
+                .get_local_draft(&draft_key, active_uname.as_deref())
+                .cloned()
+        } else {
+            None
+        };
+
+        let mut initial_body = String::new();
+        let mut effective_reply_to = reply_to_post_number;
+        let mut effective_reply_user = reply_to_username;
+        let mut has_local_prefill = false;
+        let mut prefill_seq: Option<u32> = None;
+        if let Some(ref item) = override_draft_item {
+            has_local_prefill = !item.raw.trim().is_empty();
+            initial_body = item.raw.clone();
+            if effective_reply_to.is_none() {
+                effective_reply_to = item.reply_to_post_number;
+            }
+            prefill_seq = Some(item.draft_sequence);
+        } else if let Some(ref local) = local_draft
+            && !local.raw.trim().is_empty()
+        {
+            has_local_prefill = true;
+            initial_body = local.raw.clone();
+            if effective_reply_to.is_none() {
+                effective_reply_to = local.reply_to_post_number;
+            } else if effective_reply_to != local.reply_to_post_number {
+                effective_reply_user = None;
+            }
+            prefill_seq = local.cloud_sequence;
+        }
+
         self.composer_body_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
+            .update(cx, |s, cx| s.set_value(initial_body, window, cx));
         self.composer_edit_reason_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        let draft_key = format!("topic_{topic_id}");
         let active_uid = self.current_user.as_ref().map(|u| u.id);
         let dkey_tuple = (self.active_site, active_uid, draft_key.clone());
         let ledger_entry = self.latest_cloud_draft_by_key.get(&dkey_tuple);
-        let ledger_seq = ledger_entry.map(|e| e.sequence).unwrap_or(0);
+        let ledger_seq = ledger_entry
+            .map(|e| e.sequence)
+            .unwrap_or(0)
+            .max(prefill_seq.unwrap_or(0));
         let combined_seq = draft_seq.max(ledger_seq);
         let unverified = self.unverified_cloud_draft_keys.contains(&dkey_tuple);
         let verified_write_sequence = if !unverified
             && let Some(entry) = ledger_entry
             && entry.saved_by_instance_id.is_some()
         {
-            Some(entry.sequence.max(draft_seq))
+            Some(entry.sequence.max(combined_seq))
         } else if !unverified {
             Some(combined_seq)
         } else {
             None
         };
         let draft_conflict = unverified && combined_seq > 0;
+        let initial_cv = 1u64;
         self.composer = Some(ComposerState {
             instance_id,
-            content_version: 1,
+            content_version: initial_cv,
             draft_saved_content_version: None,
             mode: ComposerMode::Reply {
                 topic_id,
                 topic_title,
-                reply_to_post_number,
-                reply_to_username,
+                reply_to_post_number: effective_reply_to,
+                reply_to_username: effective_reply_user,
             },
             preview_mode: false,
             submitting: false,
-            draft_key,
+            draft_key: draft_key.clone(),
             draft_sequence: combined_seq,
             observed_draft_sequence: combined_seq,
             verified_write_sequence,
             draft_conflict,
-            draft_status: draft_conflict.then(|| {
-                "检测到同草稿键先前曾结算或发生他端修改，自动保存已暂停以防覆写；请点击手动强制保存"
-                    .to_string()
-            }),
+            draft_status: if has_local_prefill {
+                Some("已从本地离线草稿恢复未发送回复，正在同步检查云端版本...".to_string())
+            } else if draft_conflict {
+                Some(
+                    "检测到同草稿键先前曾结算或发生他端修改，自动保存已暂停以防覆写；请点击手动强制保存"
+                        .to_string(),
+                )
+            } else {
+                None
+            },
             selected_category_id: None,
             selected_tags: Vec::new(),
             applied_topic_template: None,
@@ -25697,6 +26675,7 @@ impl WorkspaceView {
             tag_picker_req_gen: 0,
             required_tag_group: None,
             required_tag_group_scope: None,
+            required_tag_group_locked_for_cat: None,
             tag_picker_results_snapshot: None,
             tag_picker_results_online: false,
             tag_search_error: None,
@@ -25709,8 +26688,23 @@ impl WorkspaceView {
             original_raw: String::new(),
             edit_reason: String::new(),
             upload_tasks: Vec::new(),
+            opened_at: Instant::now(),
+            first_typed_at: None,
+            featured_link: String::new(),
+            is_whisper: false,
+            create_as_post_voting: false,
         });
         self.remove_new_topic_tab_after_composer_replaced(cx);
+        if override_draft_item.is_none() && !self.client.is_cf_or_rate_limited() {
+            self.spawn_fetch_and_restore_cloud_draft(
+                draft_key,
+                initial_cv,
+                instance_id,
+                has_local_prefill,
+                window.window_handle(),
+                cx,
+            );
+        }
         let handle = self.composer_body_input.read(cx).focus_handle(cx);
         handle.focus(window, cx);
         cx.notify();
@@ -25783,9 +26777,25 @@ impl WorkspaceView {
                 return false;
             }
         }
-        if !self.guard_unsaved_new_topic_before_replace(cx) {
+        if !self.guard_unsaved_composer_before_switch(
+            PendingComposerSwitchAction::EditPost {
+                post_id,
+                post_number,
+            },
+            cx,
+        ) {
             return false;
         }
+        self.open_edit_post_composer_unchecked(post_id, post_number, window, cx)
+    }
+
+    fn open_edit_post_composer_unchecked(
+        &mut self,
+        post_id: u64,
+        post_number: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(active) = &self.detail else {
             return false;
         };
@@ -25832,6 +26842,7 @@ impl WorkspaceView {
             tag_picker_req_gen: 0,
             required_tag_group: None,
             required_tag_group_scope: None,
+            required_tag_group_locked_for_cat: None,
             tag_picker_results_snapshot: None,
             tag_picker_results_online: false,
             tag_search_error: None,
@@ -25844,6 +26855,11 @@ impl WorkspaceView {
             original_raw: String::new(),
             edit_reason: String::new(),
             upload_tasks: Vec::new(),
+            opened_at: Instant::now(),
+            first_typed_at: None,
+            featured_link: String::new(),
+            is_whisper: false,
+            create_as_post_voting: false,
         });
         self.remove_new_topic_tab_after_composer_replaced(cx);
         let handle = self.composer_body_input.read(cx).focus_handle(cx);
@@ -25883,13 +26899,14 @@ impl WorkspaceView {
                     }
                     match res {
                         Ok(raw) => {
+                            body_entity.update(cx, |s, cx| s.set_value(raw.clone(), window, cx));
                             if let Some(comp) = view.composer.as_mut() {
-                                comp.original_raw = raw.clone();
+                                comp.original_raw = raw;
                                 comp.loading_raw = false;
+                                comp.first_typed_at = None;
                                 comp.content_version = comp.content_version.wrapping_add(1).max(1);
                                 comp.draft_status = Some("已同步服务端最新源码，可编辑保存".to_string());
                             }
-                            body_entity.update(cx, |s, cx| s.set_value(raw, window, cx));
                         }
                         Err(err) => {
                             if let Some(comp) = view.composer.as_mut() {
@@ -25925,9 +26942,17 @@ impl WorkspaceView {
             self.show_error("当前账号无权编辑该话题的标题、分类或标签", false, cx);
             return false;
         }
-        if !self.guard_unsaved_new_topic_before_replace(cx) {
+        if !self.guard_unsaved_composer_before_switch(PendingComposerSwitchAction::EditTopic, cx) {
             return false;
         }
+        self.open_edit_topic_composer_unchecked(window, cx)
+    }
+
+    fn open_edit_topic_composer_unchecked(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(active) = &self.detail else {
             return false;
         };
@@ -26001,6 +27026,7 @@ impl WorkspaceView {
             tag_picker_req_gen: 0,
             required_tag_group: None,
             required_tag_group_scope: None,
+            required_tag_group_locked_for_cat: None,
             tag_picker_results_snapshot: None,
             tag_picker_results_online: false,
             tag_search_error: None,
@@ -26013,6 +27039,11 @@ impl WorkspaceView {
             original_raw: String::new(),
             edit_reason: String::new(),
             upload_tasks: Vec::new(),
+            opened_at: Instant::now(),
+            first_typed_at: None,
+            featured_link: String::new(),
+            is_whisper: false,
+            create_as_post_voting: false,
         });
         self.remove_new_topic_tab_after_composer_replaced(cx);
         if self.can_tag_topics {
@@ -26022,6 +27053,486 @@ impl WorkspaceView {
         handle.focus(window, cx);
         cx.notify();
         true
+    }
+
+    /// 在主编辑器中打开站内私信创作面板（支持多收件人与可私信群组、独立草稿生命周期与字数限制）。
+    #[allow(dead_code)]
+    pub(crate) fn open_private_message_composer(
+        &mut self,
+        initial_recipients: Vec<String>,
+        initial_title: Option<String>,
+        draft_key: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.require_login("发送站内私信", cx) {
+            return false;
+        }
+        let clean_recipients = normalize_pm_recipients(initial_recipients);
+        if !self.guard_unsaved_composer_before_switch(
+            PendingComposerSwitchAction::PrivateMessage {
+                recipients: clean_recipients.clone(),
+                title: initial_title.clone(),
+                draft_key: draft_key.clone(),
+            },
+            cx,
+        ) {
+            return false;
+        }
+        self.open_private_message_composer_unchecked(
+            clean_recipients,
+            initial_title,
+            draft_key,
+            None,
+            window,
+            cx,
+        )
+    }
+
+    fn open_private_message_composer_unchecked(
+        &mut self,
+        initial_recipients: Vec<String>,
+        initial_title: Option<String>,
+        explicit_draft_key: Option<String>,
+        override_draft_item: Option<MergedDraftListItem>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.close_floating_overlays_only();
+        self.composer_minimized = false;
+        self.composer_body_slot_height.set(None);
+        self.reset_composer_draft_tracking();
+        let instance_id = self.next_composer_instance_id();
+
+        let is_resuming_existing_key = override_draft_item.is_some() || explicit_draft_key.is_some();
+        let draft_key = override_draft_item
+            .as_ref()
+            .map(|d| d.draft_key.clone())
+            .or(explicit_draft_key)
+            .filter(|k| !k.trim().is_empty())
+            .unwrap_or_else(|| {
+                format!(
+                    "new_private_message_{}",
+                    chrono::Utc::now().timestamp_millis()
+                )
+            });
+
+        let active_uname = self.current_user.as_ref().map(|u| u.username.clone());
+        let local_draft = if override_draft_item.is_none() && is_resuming_existing_key {
+            self.local_state
+                .get_local_draft(&draft_key, active_uname.as_deref())
+                .cloned()
+        } else {
+            None
+        };
+
+        let mut recipients = initial_recipients;
+        let mut title = initial_title.unwrap_or_default();
+        let mut body = String::new();
+        let mut has_local_prefill = false;
+        let mut prefill_seq = None;
+
+        if let Some(ref item) = override_draft_item {
+            has_local_prefill = true;
+            if recipients.is_empty() {
+                recipients = normalize_pm_recipients(item.recipients.clone());
+            }
+            if title.trim().is_empty() {
+                title = item.title.clone();
+            }
+            body = item.raw.clone();
+            prefill_seq = Some(item.draft_sequence);
+        } else if let Some(ref local) = local_draft {
+            has_local_prefill = true;
+            if recipients.is_empty() {
+                recipients = normalize_pm_recipients(local.recipients.clone());
+            }
+            if title.trim().is_empty() {
+                title = local.title.clone();
+            }
+            body = local.raw.clone();
+            prefill_seq = local.cloud_sequence;
+        }
+
+        self.pm_recipient_candidates.clear();
+        self.pm_recipient_search_loading = false;
+        self.pm_recipient_search_error = None;
+        self.pm_recipient_search_req_gen = self.pm_recipient_search_req_gen.wrapping_add(1);
+        self.composer_pm_recipient_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.composer_title_input
+            .update(cx, |s, cx| s.set_value(title, window, cx));
+        self.composer_category_search_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.composer_tags_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.composer_body_input
+            .update(cx, |s, cx| s.set_value(body, window, cx));
+        self.composer_edit_reason_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+
+        let active_uid = self.current_user.as_ref().map(|u| u.id);
+        let dkey_tuple = (self.active_site, active_uid, draft_key.clone());
+        let ledger_entry = self.latest_cloud_draft_by_key.get(&dkey_tuple);
+        let ledger_seq = ledger_entry
+            .map(|e| e.sequence)
+            .unwrap_or(0)
+            .max(prefill_seq.unwrap_or(0));
+        let unverified = self.unverified_cloud_draft_keys.contains(&dkey_tuple);
+        let verified_write_sequence = if !unverified
+            && let Some(entry) = ledger_entry
+            && entry.saved_by_instance_id.is_some()
+        {
+            Some(entry.sequence.max(ledger_seq))
+        } else if !unverified {
+            Some(ledger_seq)
+        } else {
+            None
+        };
+        let draft_conflict = unverified && ledger_seq > 0;
+        let initial_cv = 1u64;
+        self.composer = Some(ComposerState {
+            instance_id,
+            content_version: initial_cv,
+            draft_saved_content_version: None,
+            mode: ComposerMode::PrivateMessage {
+                recipients: recipients.clone(),
+            },
+            preview_mode: false,
+            submitting: false,
+            draft_key: draft_key.clone(),
+            draft_sequence: ledger_seq,
+            observed_draft_sequence: ledger_seq,
+            verified_write_sequence,
+            draft_conflict,
+            draft_status: if has_local_prefill {
+                Some("已从草稿恢复未发送私信".to_string())
+            } else {
+                Some("支持添加多个收件人及可接收私信的群组".to_string())
+            },
+            selected_category_id: None,
+            selected_tags: Vec::new(),
+            applied_topic_template: None,
+            category_picker_open: false,
+            category_picker_selected_index: 0,
+            tag_picker_open: false,
+            tag_picker_loading: false,
+            tag_picker_results: Vec::new(),
+            tag_picker_disabled_names: Vec::new(),
+            tag_picker_forbidden: false,
+            tag_picker_forbidden_message: None,
+            tag_picker_selected_index: 0,
+            tag_picker_req_gen: 0,
+            required_tag_group: None,
+            required_tag_group_scope: None,
+            required_tag_group_locked_for_cat: None,
+            tag_picker_results_snapshot: None,
+            tag_picker_results_online: false,
+            tag_search_error: None,
+            uploading_count: 0,
+            emoji_picker_open: false,
+            autocomplete: None,
+            autocomplete_req_gen: 0,
+            was_at_bottom_at_open: false,
+            loading_raw: false,
+            original_raw: String::new(),
+            edit_reason: String::new(),
+            upload_tasks: Vec::new(),
+            opened_at: Instant::now(),
+            first_typed_at: None,
+            featured_link: String::new(),
+            is_whisper: false,
+            create_as_post_voting: false,
+        });
+        self.remove_new_topic_tab_after_composer_replaced(cx);
+        if is_resuming_existing_key
+            && override_draft_item.is_none()
+            && !self.client.is_cf_or_rate_limited()
+        {
+            self.spawn_fetch_and_restore_cloud_draft(
+                draft_key,
+                initial_cv,
+                instance_id,
+                has_local_prefill,
+                window.window_handle(),
+                cx,
+            );
+        }
+        let handle = if recipients.is_empty() {
+            self.composer_pm_recipient_input.read(cx).focus_handle(cx)
+        } else {
+            self.composer_title_input.read(cx).focus_handle(cx)
+        };
+        handle.focus(window, cx);
+        cx.notify();
+        true
+    }
+
+    fn on_composer_pm_recipient_input_event(
+        &mut self,
+        _state: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Change => {
+                let query = self
+                    .composer_pm_recipient_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                self.search_pm_recipients(query, cx);
+            }
+            InputEvent::PressEnter { .. } => {
+                let first_candidate = self.pm_recipient_candidates.first().map(|c| c.username.clone());
+                let raw = self
+                    .composer_pm_recipient_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .trim_start_matches('@')
+                    .to_string();
+                let picked = first_candidate.unwrap_or(raw);
+                if !picked.is_empty() {
+                    self.add_pm_recipient(picked, Some(window), cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 搜索站内私信收件人（包含用户与 `include_messageable_groups=true` 的可私信群组，不含普通不可私信群组）。
+    #[allow(dead_code)]
+    pub(crate) fn search_pm_recipients(&mut self, query: String, cx: &mut Context<Self>) {
+        let Some(instance_id) = self
+            .composer
+            .as_ref()
+            .filter(|c| matches!(c.mode, ComposerMode::PrivateMessage { .. }))
+            .map(|c| c.instance_id)
+        else {
+            return;
+        };
+        let clean = query.trim().trim_start_matches('@').trim().to_string();
+        if clean.is_empty() {
+            self.pm_recipient_search_req_gen =
+                self.pm_recipient_search_req_gen.wrapping_add(1);
+            self.pm_recipient_candidates.clear();
+            self.pm_recipient_search_loading = false;
+            self.pm_recipient_search_error = None;
+            cx.notify();
+            return;
+        }
+        self.pm_recipient_search_req_gen =
+            self.pm_recipient_search_req_gen.wrapping_add(1).max(1);
+        let req_gen = self.pm_recipient_search_req_gen;
+        let expected_site = self.active_site;
+        let expected_switch_gen = self.site_switch_gen;
+        let expected_identity = self.current_identity_key();
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+        self.pm_recipient_search_loading = true;
+        self.pm_recipient_search_error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(180))
+                .await;
+            let still_valid = this
+                .update(cx, |view, _| {
+                    view.active_site == expected_site
+                        && view.site_switch_gen == expected_switch_gen
+                        && !view.account_switch_in_flight
+                        && view.current_identity_key() == expected_identity
+                        && view.pm_recipient_search_req_gen == req_gen
+                        && view.composer.as_ref().is_some_and(|c| {
+                            c.instance_id == instance_id
+                                && matches!(c.mode, ComposerMode::PrivateMessage { .. })
+                        })
+                })
+                .unwrap_or(false);
+            if !still_valid {
+                return;
+            }
+            let res = spawn_tokio(&tokio_rt, async move {
+                client
+                    .search_users_for_mention_with_options(
+                        &clean,
+                        None,
+                        None,
+                        false,
+                        true,
+                        Some(false),
+                    )
+                    .await
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| {
+                if view.active_site != expected_site
+                    || view.site_switch_gen != expected_switch_gen
+                    || view.account_switch_in_flight
+                    || view.current_identity_key() != expected_identity
+                    || view.pm_recipient_search_req_gen != req_gen
+                {
+                    return;
+                }
+                let Some(existing_recipients) = view.composer.as_ref().and_then(|c| {
+                    (c.instance_id == instance_id)
+                        .then_some(&c.mode)
+                        .and_then(|m| match m {
+                            ComposerMode::PrivateMessage { recipients } => Some(recipients.clone()),
+                            _ => None,
+                        })
+                }) else {
+                    return;
+                };
+                view.pm_recipient_search_loading = false;
+                let already: HashSet<String> = existing_recipients
+                    .iter()
+                    .map(|r| r.trim().to_ascii_lowercase())
+                    .collect();
+                match res {
+                    Ok((users, groups)) => {
+                        let mut out = Vec::new();
+                        let mut seen = HashSet::new();
+                        for u in users {
+                            let lower = u.username.trim().to_ascii_lowercase();
+                            if lower.is_empty()
+                                || already.contains(&lower)
+                                || !seen.insert(lower)
+                            {
+                                continue;
+                            }
+                            out.push(PmRecipientCandidate {
+                                username: u.username,
+                                display_name: u.name.filter(|n| !n.trim().is_empty()),
+                                avatar_url: u.avatar_url,
+                                is_group: false,
+                            });
+                            if out.len() >= 10 {
+                                break;
+                            }
+                        }
+                        if out.len() < 10 {
+                            for g in groups {
+                                let lower = g.name.trim().to_ascii_lowercase();
+                                if lower.is_empty()
+                                    || already.contains(&lower)
+                                    || !seen.insert(lower)
+                                {
+                                    continue;
+                                }
+                                out.push(PmRecipientCandidate {
+                                    username: g.name,
+                                    display_name: g
+                                        .full_name
+                                        .filter(|n| !n.trim().is_empty())
+                                        .or_else(|| Some("可私信群组".to_string())),
+                                    avatar_url: None,
+                                    is_group: true,
+                                });
+                                if out.len() >= 10 {
+                                    break;
+                                }
+                            }
+                        }
+                        view.pm_recipient_candidates = out;
+                        view.pm_recipient_search_error = None;
+                    }
+                    Err(err) => {
+                        view.pm_recipient_search_error = Some(format_friendly_discourse_error(
+                            &err,
+                            expected_site.display_name(),
+                        ));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 添加站内私信收件人（自动去重并清空输入与候选下拉）。
+    #[allow(dead_code)]
+    pub(crate) fn add_pm_recipient(
+        &mut self,
+        username: String,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let clean = username.trim().trim_start_matches('@').trim().to_string();
+        if clean.is_empty() {
+            return;
+        }
+        let Some(comp) = self.composer.as_mut() else {
+            return;
+        };
+        let ComposerMode::PrivateMessage { recipients } = &mut comp.mode else {
+            return;
+        };
+        if !recipients
+            .iter()
+            .any(|r| r.trim().eq_ignore_ascii_case(&clean))
+        {
+            recipients.push(clean);
+            comp.content_version = comp.content_version.wrapping_add(1).max(1);
+        }
+        self.pm_recipient_candidates.clear();
+        self.pm_recipient_search_error = None;
+        if let Some(w) = window {
+            self.composer_pm_recipient_input
+                .update(cx, |s, cx| s.set_value("", w, cx));
+        }
+        self.handle_composer_text_changed(cx);
+        cx.notify();
+    }
+
+    /// 移除指定的站内私信收件人。
+    #[allow(dead_code)]
+    pub(crate) fn remove_pm_recipient(&mut self, username: &str, cx: &mut Context<Self>) {
+        let clean = username.trim().trim_start_matches('@').trim();
+        let Some(comp) = self.composer.as_mut() else {
+            return;
+        };
+        let ComposerMode::PrivateMessage { recipients } = &mut comp.mode else {
+            return;
+        };
+        let before = recipients.len();
+        recipients.retain(|r| !r.trim().eq_ignore_ascii_case(clean));
+        if recipients.len() != before {
+            self.bump_composer_content_version();
+            self.handle_composer_text_changed(cx);
+            cx.notify();
+        }
+    }
+
+    /// 清除当前回复编辑器的指定目标楼层，保留用户已输入正文（转为普通话题尾回复）。
+    #[allow(dead_code)]
+    pub(crate) fn clear_composer_reply_target(&mut self, cx: &mut Context<Self>) {
+        let Some(comp) = self.composer.as_mut() else {
+            return;
+        };
+        let ComposerMode::Reply {
+            reply_to_post_number,
+            reply_to_username,
+            ..
+        } = &mut comp.mode
+        else {
+            return;
+        };
+        if reply_to_post_number.is_none() && reply_to_username.is_none() {
+            return;
+        }
+        *reply_to_post_number = None;
+        *reply_to_username = None;
+        self.bump_composer_content_version();
+        self.handle_composer_text_changed(cx);
+        self.show_notice("已取消回复指定楼层，原有正文内容已保留", cx);
+        cx.notify();
     }
 
     /// 更新当前编辑器的编辑原因说明（供 Wave 3 UI 与测试直接同步）。
@@ -26048,6 +27559,7 @@ impl WorkspaceView {
             draft_conflict,
             is_submitting,
             uploading_count,
+            selected_category_id,
             selected_tags,
             applied_tpl,
         )) = self.composer.as_ref().map(|c| {
@@ -26061,6 +27573,7 @@ impl WorkspaceView {
                 c.draft_conflict,
                 c.submitting,
                 c.uploading_count,
+                c.selected_category_id,
                 c.selected_tags.clone(),
                 c.applied_topic_template.clone(),
             )
@@ -26075,6 +27588,7 @@ impl WorkspaceView {
             &mode,
             &title_text,
             &raw_text,
+            selected_category_id,
             &selected_tags,
             applied_tpl.as_deref(),
         );
@@ -26105,16 +27619,13 @@ impl WorkspaceView {
         }) {
             OrphanComposerCloseDecision::NotOrphaned => {}
             OrphanComposerCloseDecision::CloseNow => {
-                self.composer = None;
-                self.composer_minimized = false;
-                self.composer_resize_drag = None;
-                self.active_composer_submission_id = None;
-                self.reset_composer_draft_tracking();
+                self.close_composer_immediate(cx);
             }
             OrphanComposerCloseDecision::KeepRetained {
                 try_save_first,
                 reason,
             } => {
+                self.flush_active_composer_to_local_draft_sync(true, cx);
                 if try_save_first {
                     if !draft_key.is_empty() {
                         self.pending_draft_sync_by_key.insert(
@@ -26141,11 +27652,19 @@ impl WorkspaceView {
         }
     }
 
-    pub(crate) fn close_composer(&mut self, cx: &mut Context<Self>) {
+    fn close_composer_immediate(&mut self, cx: &mut Context<Self>) {
         let closed_new_topic = self
             .composer
             .as_ref()
             .is_some_and(|c| matches!(c.mode, ComposerMode::NewTopic));
+        self.pending_draft_restore_confirm = None;
+        self.pending_draft_conflict_submit_confirm = None;
+        self.pending_close_composer_confirm = None;
+        self.pending_reply_cost_confirm = None;
+        self.pending_unmodified_template_confirm = None;
+        self.pm_recipient_candidates.clear();
+        self.pm_recipient_search_loading = false;
+        self.pm_recipient_search_error = None;
         if self.composer.take().is_some() {
             self.composer_minimized = false;
             self.composer_resize_drag = None;
@@ -26155,6 +27674,1169 @@ impl WorkspaceView {
                 self.close_workspace_tab(WorkspaceTabKind::NewTopic, cx);
                 return;
             }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn close_composer(&mut self, cx: &mut Context<Self>) {
+        self.flush_active_composer_to_local_draft_sync(true, cx);
+        self.close_composer_immediate(cx);
+    }
+
+    /// 带未保存修改校验的关闭请求：若存在未保存/正在上传内容则挂起 `pending_close_composer_confirm` 二次确认。
+    #[allow(dead_code)]
+    pub(crate) fn request_close_composer(&mut self, cx: &mut Context<Self>) {
+        let Some(comp) = self.composer.as_ref() else {
+            return;
+        };
+        let instance_id = comp.instance_id;
+        let is_submitting = comp.submitting || self.active_composer_submission_id.is_some();
+        let is_uploading = comp.uploading_count > 0;
+        let mode = comp.mode.clone();
+        let cat_id = comp.selected_category_id;
+        let tags = comp.selected_tags.clone();
+        let tpl = comp.applied_topic_template.clone();
+        let (title, body) = self.composer_draft_title_and_body(comp, cx);
+        let has_edits = composer_has_local_edits(
+            &mode,
+            &title,
+            &body,
+            cat_id,
+            &tags,
+            tpl.as_deref(),
+        );
+        if is_submitting || is_uploading || has_edits {
+            self.flush_active_composer_to_local_draft_sync(true, cx);
+            self.pending_close_composer_confirm = Some(instance_id);
+            cx.notify();
+            return;
+        }
+        self.close_composer_immediate(cx);
+    }
+
+    /// 确认关闭编辑器弹窗中的「保存草稿并关闭」（本地即刻落盘，支持草稿模式同时发起云端保存后关闭）。
+    #[allow(dead_code)]
+    pub(crate) fn confirm_close_composer_save_and_close(&mut self, cx: &mut Context<Self>) {
+        self.pending_close_composer_confirm = None;
+        self.flush_active_composer_to_local_draft_sync(true, cx);
+        if self.composer.as_ref().is_some_and(|c| {
+            !c.draft_key.is_empty()
+                && !matches!(
+                    c.mode,
+                    ComposerMode::EditPost { .. } | ComposerMode::EditTopic { .. }
+                )
+        }) {
+            self.save_composer_draft_now(DraftSaveMode::ManualConditional, cx);
+        }
+        self.close_composer_immediate(cx);
+    }
+
+    /// 确认关闭编辑器弹窗中的「放弃并关闭」（清理本地与云端草稿后彻底关闭）。
+    #[allow(dead_code)]
+    pub(crate) fn confirm_close_composer_discard(&mut self, cx: &mut Context<Self>) {
+        self.pending_close_composer_confirm = None;
+        self.discard_and_close_composer(cx);
+    }
+
+    /// 取消关闭编辑器确认弹窗，继续保持编辑器打开。
+    #[allow(dead_code)]
+    pub(crate) fn cancel_close_composer(&mut self, cx: &mut Context<Self>) {
+        if self.pending_close_composer_confirm.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// 主动放弃当前草稿并关闭编辑器（删除 `local_drafts` 本地记录，并调用 `client.delete_draft` 删除云端草稿）。
+    #[allow(dead_code)]
+    pub(crate) fn discard_and_close_composer(&mut self, cx: &mut Context<Self>) {
+        let Some((draft_key, draft_seq, is_draft_mode)) = self.composer.as_ref().map(|c| {
+            (
+                c.draft_key.clone(),
+                c.draft_sequence.max(c.observed_draft_sequence),
+                !matches!(
+                    c.mode,
+                    ComposerMode::EditPost { .. } | ComposerMode::EditTopic { .. }
+                ),
+            )
+        }) else {
+            return;
+        };
+
+        if is_draft_mode && !draft_key.is_empty() {
+            let uname = self.current_user.as_ref().map(|u| u.username.clone());
+            self.remove_local_draft_entry_for_scope(&draft_key, uname.as_deref(), true);
+            let site = self.active_site;
+            let uid = self.current_user.as_ref().map(|u| u.id);
+            let dkey_tuple = (site, uid, draft_key.clone());
+            let ledger_seq = self
+                .latest_cloud_draft_by_key
+                .get(&dkey_tuple)
+                .map(|e| e.sequence)
+                .unwrap_or(0);
+            let seq = draft_seq.max(ledger_seq);
+            self.latest_cloud_draft_by_key.remove(&dkey_tuple);
+            self.last_saved_draft_by_key.remove(&dkey_tuple);
+            self.pending_draft_sync_by_key.remove(&dkey_tuple);
+            self.unverified_cloud_draft_keys.remove(&dkey_tuple);
+            self.cloud_drafts_cache.retain(|d| d.draft_key != draft_key);
+            self.refresh_merged_drafts_list();
+
+            if self.current_user.is_some() && !self.client.is_cf_or_rate_limited() {
+                let client = self.client.pinned_write_client_for_current_session();
+                let tokio_rt = self.tokio_rt.clone();
+                let dk = draft_key;
+                cx.spawn(async move |_, _| {
+                    let _ = spawn_tokio(&tokio_rt, async move {
+                        let _ = client.delete_draft(&dk, seq).await;
+                    })
+                    .await;
+                })
+                .detach();
+            }
+        }
+        self.close_composer_immediate(cx);
+        self.show_notice("已放弃编辑并清理关联草稿", cx);
+    }
+
+    /// 构建当前编辑器对应的本地持久化草稿条目（编辑旧帖模式返回 `None`）。
+    fn build_local_draft_entry(&self, cx: &Context<Self>) -> Option<LocalDraftEntry> {
+        let comp = self.composer.as_ref()?;
+        if comp.draft_key.is_empty()
+            || matches!(
+                comp.mode,
+                ComposerMode::EditPost { .. } | ComposerMode::EditTopic { .. }
+            )
+        {
+            return None;
+        }
+        let (title, raw_original) = self.composer_draft_title_and_body(comp, cx);
+        let raw = strip_uploading_placeholders(&raw_original);
+        if !composer_has_local_edits(
+            &comp.mode,
+            &title,
+            &raw,
+            comp.selected_category_id,
+            &comp.selected_tags,
+            comp.applied_topic_template.as_deref(),
+        ) {
+            return None;
+        }
+        let (mode, topic_id, reply_to_post_number, recipients) = match &comp.mode {
+            ComposerMode::NewTopic => ("new_topic".to_string(), None, None, Vec::new()),
+            ComposerMode::Reply {
+                topic_id,
+                reply_to_post_number,
+                ..
+            } => (
+                "reply".to_string(),
+                Some(*topic_id),
+                *reply_to_post_number,
+                Vec::new(),
+            ),
+            ComposerMode::PrivateMessage { recipients } => {
+                ("private_message".to_string(), None, None, recipients.clone())
+            }
+            ComposerMode::EditPost { .. } | ComposerMode::EditTopic { .. } => return None,
+        };
+        let tags = comp
+            .selected_tags
+            .iter()
+            .map(|t| t.name.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        Some(LocalDraftEntry {
+            draft_key: comp.draft_key.clone(),
+            account_username: self.current_user.as_ref().map(|u| u.username.clone()),
+            mode,
+            topic_id,
+            reply_to_post_number,
+            title,
+            raw,
+            category_id: comp.selected_category_id,
+            tags,
+            recipients,
+            updated_at_epoch: linuxdo_core::local_state::now_epoch_secs(),
+            cloud_sequence: (comp.draft_sequence > 0).then_some(comp.draft_sequence),
+        })
+    }
+
+    /// 立即把当前编辑器状态同步写入（或空时移除）`local_state.local_drafts`，按需触发异步落盘。
+    fn flush_active_composer_to_local_draft_sync(
+        &mut self,
+        persist_async: bool,
+        cx: &Context<Self>,
+    ) -> bool {
+        let Some(comp) = self.composer.as_ref() else {
+            return false;
+        };
+        if comp.draft_key.is_empty()
+            || matches!(
+                comp.mode,
+                ComposerMode::EditPost { .. } | ComposerMode::EditTopic { .. }
+            )
+        {
+            return false;
+        }
+        let draft_key = comp.draft_key.clone();
+        let uname = self.current_user.as_ref().map(|u| u.username.clone());
+        let mut changed = false;
+        if let Some(entry) = self.build_local_draft_entry(cx) {
+            let existing = self.local_state.get_local_draft(&draft_key, uname.as_deref());
+            let same_content = existing.is_some_and(|e| {
+                e.title == entry.title
+                    && e.raw == entry.raw
+                    && e.category_id == entry.category_id
+                    && e.tags == entry.tags
+                    && e.recipients == entry.recipients
+                    && e.reply_to_post_number == entry.reply_to_post_number
+                    && e.cloud_sequence == entry.cloud_sequence
+            });
+            if !same_content {
+                self.local_state.upsert_local_draft(entry);
+                changed = true;
+            }
+        } else {
+            changed = self
+                .local_state
+                .remove_local_draft(&draft_key, uname.as_deref());
+        }
+        if changed {
+            self.refresh_merged_drafts_list();
+            if persist_async {
+                self.persist_local_state_async();
+            }
+        }
+        changed
+    }
+
+    /// 窗口关闭/应用退出前同步将最新本地草稿刷入磁盘（确保退出不丢最后一个 500ms 窗口的键入）。
+    fn flush_local_draft_for_shutdown(&mut self, cx: &Context<Self>) {
+        self.flush_active_composer_to_local_draft_sync(false, cx);
+        if self.is_local_state_ready_for_active_site() {
+            let site = self.active_site;
+            let mut snapshot = self.local_state.clone();
+            snapshot.layout = snapshot.layout.normalized();
+            let seq = self.cred_coordinator.enqueue_local_state_for_site(site, snapshot);
+            if let Err(err) = self.cred_coordinator.commit_local_state_if_latest(site, seq) {
+                warn!("关闭前同步持久化本地草稿失败: {err:#}");
+            }
+        }
+    }
+
+    fn remove_local_draft_entry_for_scope(
+        &mut self,
+        draft_key: &str,
+        username: Option<&str>,
+        persist_async: bool,
+    ) {
+        if draft_key.is_empty() {
+            return;
+        }
+        if self.local_state.remove_local_draft(draft_key, username) {
+            self.refresh_merged_drafts_list();
+            if persist_async {
+                self.persist_local_state_async();
+            }
+        }
+    }
+
+    fn schedule_local_draft_debounce(&mut self, cx: &mut Context<Self>) {
+        let Some((inst_id, content_version, draft_key)) = self.composer.as_ref().and_then(|c| {
+            (!c.draft_key.is_empty()
+                && !matches!(
+                    c.mode,
+                    ComposerMode::EditPost { .. } | ComposerMode::EditTopic { .. }
+                ))
+            .then(|| (c.instance_id, c.content_version, c.draft_key.clone()))
+        }) else {
+            return;
+        };
+        self.local_draft_debounce_gen = self.local_draft_debounce_gen.wrapping_add(1).max(1);
+        let debounce_gen = self.local_draft_debounce_gen;
+        let site = self.active_site;
+        let uid = self.current_user.as_ref().map(|u| u.id);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.local_draft_debounce_gen == debounce_gen
+                    && view.active_site == site
+                    && view.current_user.as_ref().map(|u| u.id) == uid
+                    && !view.account_switch_in_flight
+                    && view.composer.as_ref().is_some_and(|c| {
+                        c.instance_id == inst_id
+                            && c.content_version == content_version
+                            && c.draft_key == draft_key
+                    })
+                {
+                    view.flush_active_composer_to_local_draft_sync(true, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_merged_drafts_list(&mut self) {
+        let uname = self.current_user.as_ref().map(|u| u.username.as_str());
+        let local = self.local_state.list_local_drafts_for_account(uname);
+        self.my_drafts = merge_local_and_cloud_drafts(&local, &self.cloud_drafts_cache);
+    }
+
+    /// 异步拉取云端草稿并在用户未改写当前编辑器时安全回填，若期间已有编辑则弹出确认弹窗防止盲目覆盖。
+    fn spawn_fetch_and_restore_cloud_draft(
+        &mut self,
+        draft_key: String,
+        initial_content_version: u64,
+        expected_instance_id: u64,
+        has_local_prefill: bool,
+        win_handle: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        if draft_key.is_empty() || self.current_user.is_none() {
+            return;
+        }
+        let req_gen = self.composer_draft_gen;
+        let expected_site = self.active_site;
+        let expected_switch_gen = self.site_switch_gen;
+        let expected_identity = self.current_identity_key();
+        let client = self.client.pinned_session_client_for_current_session();
+        let tokio_rt = self.tokio_rt.clone();
+        let key_clone = draft_key.clone();
+
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move {
+                client.fetch_draft(&key_clone).await
+            })
+            .await
+            .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = cx.update_window(win_handle, |_, window, cx| {
+                let _ = this.update(cx, |view, cx| {
+                    if view.composer_draft_gen != req_gen
+                        || view.active_site != expected_site
+                        || view.site_switch_gen != expected_switch_gen
+                        || view.account_switch_in_flight
+                        || view.current_identity_key() != expected_identity
+                    {
+                        return;
+                    }
+                    let Some(comp) = view.composer.as_ref() else {
+                        return;
+                    };
+                    if comp.instance_id != expected_instance_id
+                        || comp.draft_key != draft_key
+                        || comp.submitting
+                    {
+                        return;
+                    }
+                    match res {
+                        Ok(None) => {
+                            let dkey_tuple = (
+                                expected_site,
+                                expected_identity.user_id,
+                                draft_key.clone(),
+                            );
+                            view.unverified_cloud_draft_keys.remove(&dkey_tuple);
+                            if let Some(c) = view.composer.as_mut() {
+                                if c.draft_sequence == 0 {
+                                    c.verified_write_sequence = Some(0);
+                                    c.draft_conflict = false;
+                                }
+                                if has_local_prefill {
+                                    c.draft_status = Some(
+                                        "已恢复本地草稿（云端暂无此草稿，可随时发布或保存）"
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                            cx.notify();
+                        }
+                        Ok(Some(cloud)) => {
+                            view.settle_fetched_cloud_draft_for_open_composer(
+                                cloud,
+                                expected_site,
+                                expected_identity,
+                                expected_instance_id,
+                                initial_content_version,
+                                has_local_prefill,
+                                window,
+                                cx,
+                            );
+                        }
+                        Err(_) => {}
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn settle_fetched_cloud_draft_for_open_composer(
+        &mut self,
+        cloud: CloudDraftSingle,
+        expected_site: ForumSite,
+        expected_identity: SessionIdentityKey,
+        expected_instance_id: u64,
+        initial_content_version: u64,
+        has_local_prefill: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((cur_cv, cur_title, cur_body)) = self.composer.as_ref().map(|c| {
+            let (t, b) = self.composer_draft_title_and_body(c, cx);
+            (c.content_version, t, b)
+        }) else {
+            return;
+        };
+        let parsed_val: serde_json::Value =
+            serde_json::from_str(&cloud.data_json).unwrap_or(serde_json::Value::Null);
+        let cloud_raw = cloud.reply.clone().unwrap_or_default();
+        let cloud_title = cloud.title.clone().unwrap_or_default();
+        let cloud_tags = parse_draft_tags_from_value(&parsed_val, &cloud.tags);
+        let cloud_recipients = normalize_pm_recipients(cloud.recipients.clone());
+        let cloud_has_content = !cloud_raw.trim().is_empty()
+            || !cloud_title.trim().is_empty()
+            || !cloud_tags.is_empty();
+
+        let dkey_tuple = (
+            expected_site,
+            expected_identity.user_id,
+            cloud.draft_key.clone(),
+        );
+        self.unverified_cloud_draft_keys.remove(&dkey_tuple);
+
+        if !cloud_has_content {
+            if let Some(c) = self.composer.as_mut()
+                && c.instance_id == expected_instance_id
+            {
+                c.draft_sequence = c.draft_sequence.max(cloud.draft_sequence);
+                c.observed_draft_sequence = c.observed_draft_sequence.max(cloud.draft_sequence);
+                c.verified_write_sequence = Some(cloud.draft_sequence);
+                c.draft_conflict = false;
+                if has_local_prefill {
+                    c.draft_status = Some("已恢复本地草稿内容".to_string());
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        let is_unmodified_since_open = cur_cv == initial_content_version && !has_local_prefill;
+        let norm_cur_body = normalize_post_raw_for_reconcile(&cur_body);
+        let norm_cloud_body = normalize_post_raw_for_reconcile(&cloud_raw);
+        let content_identical =
+            norm_cur_body == norm_cloud_body && cur_title.trim() == cloud_title.trim();
+
+        if is_unmodified_since_open || content_identical {
+            if is_unmodified_since_open {
+                self.apply_cloud_draft_fields_to_composer(
+                    expected_instance_id,
+                    cloud_title,
+                    cloud_raw,
+                    cloud.category_id,
+                    cloud_tags,
+                    cloud.reply_to_post_number,
+                    cloud_recipients,
+                    cloud.draft_sequence,
+                    "已自动恢复上次未发送的云端草稿",
+                    window,
+                    cx,
+                );
+            } else if let Some(c) = self.composer.as_mut()
+                && c.instance_id == expected_instance_id
+            {
+                c.draft_sequence = c.draft_sequence.max(cloud.draft_sequence);
+                c.observed_draft_sequence = c.observed_draft_sequence.max(cloud.draft_sequence);
+                c.verified_write_sequence = Some(cloud.draft_sequence);
+                c.draft_conflict = false;
+                c.draft_status = Some("本地与云端草稿一致，已同步最新版本序列".to_string());
+                self.latest_cloud_draft_by_key.insert(
+                    dkey_tuple,
+                    CloudDraftLedgerEntry {
+                        sequence: c.draft_sequence,
+                        content_version: c.content_version,
+                        fingerprint: String::new(),
+                        saved_by_instance_id: Some(expected_instance_id),
+                    },
+                );
+            }
+            cx.notify();
+            return;
+        }
+
+        // 期间用户已输入正文或本地离线草稿有差异：绝不盲目覆写，挂起确认弹窗并锁定自动同步防覆盖
+        if let Some(c) = self.composer.as_mut()
+            && c.instance_id == expected_instance_id
+        {
+            c.draft_sequence = c.draft_sequence.max(cloud.draft_sequence);
+            c.observed_draft_sequence = c.observed_draft_sequence.max(cloud.draft_sequence);
+            c.verified_write_sequence = None;
+            c.draft_conflict = true;
+            c.draft_status =
+                Some("检测到云端存在不同版本的草稿，请在弹窗选择恢复云端版本或保留当前编辑".to_string());
+        }
+        self.pending_draft_restore_confirm = Some(PendingDraftRestoreConfirmState {
+            instance_id: expected_instance_id,
+            draft_key: cloud.draft_key,
+            title: cloud_title,
+            raw: cloud_raw,
+            category_id: cloud.category_id,
+            tags: cloud_tags,
+            reply_to_post_number: cloud.reply_to_post_number,
+            recipients: cloud_recipients,
+            draft_sequence: cloud.draft_sequence,
+            source_label: if has_local_prefill {
+                "本地与云端草稿内容不一致"
+            } else {
+                "检测到云端保存的历史草稿"
+            },
+        });
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_cloud_draft_fields_to_composer(
+        &mut self,
+        expected_instance_id: u64,
+        title: String,
+        raw: String,
+        category_id: Option<u32>,
+        tags: Vec<ComposerTagSelection>,
+        reply_to_post_number: Option<u32>,
+        recipients: Vec<String>,
+        draft_sequence: u32,
+        status_hint: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mode_kind) = self
+            .composer
+            .as_ref()
+            .filter(|c| c.instance_id == expected_instance_id)
+            .map(|c| c.mode.clone())
+        else {
+            return;
+        };
+
+        let prev_typed_at = self.composer.as_ref().and_then(|c| c.first_typed_at);
+        match mode_kind {
+            ComposerMode::NewTopic => {
+                self.composer_title_input
+                    .update(cx, |s, cx| s.set_value(title, window, cx));
+                self.composer_body_input
+                    .update(cx, |s, cx| s.set_value(raw, window, cx));
+                if let Some(c) = self.composer.as_mut()
+                    && c.instance_id == expected_instance_id
+                {
+                    if let Some(cid) = category_id.filter(|id| self.category_map.contains_key(id))
+                    {
+                        c.selected_category_id = Some(cid);
+                        c.create_as_post_voting = self
+                            .category_map
+                            .get(&cid)
+                            .is_some_and(|cat| {
+                                cat.create_as_post_voting_default
+                                    || cat.only_post_voting_in_this_category
+                            });
+                    }
+                    c.selected_tags = tags;
+                    c.applied_topic_template = None;
+                }
+            }
+            ComposerMode::Reply { .. } => {
+                self.composer_body_input
+                    .update(cx, |s, cx| s.set_value(raw, window, cx));
+                if let Some(c) = self.composer.as_mut()
+                    && c.instance_id == expected_instance_id
+                    && let ComposerMode::Reply {
+                        reply_to_post_number: ref mut rno,
+                        reply_to_username: ref mut runame,
+                        ..
+                    } = c.mode
+                    && let Some(new_pno) = reply_to_post_number
+                    && *rno != Some(new_pno)
+                {
+                    *rno = Some(new_pno);
+                    *runame = None;
+                }
+            }
+            ComposerMode::PrivateMessage { .. } => {
+                self.composer_title_input
+                    .update(cx, |s, cx| s.set_value(title, window, cx));
+                self.composer_body_input
+                    .update(cx, |s, cx| s.set_value(raw, window, cx));
+                if let Some(c) = self.composer.as_mut()
+                    && c.instance_id == expected_instance_id
+                    && let ComposerMode::PrivateMessage {
+                        recipients: ref mut recips,
+                    } = c.mode
+                    && !recipients.is_empty()
+                {
+                    *recips = recipients;
+                }
+            }
+            ComposerMode::EditPost { .. } | ComposerMode::EditTopic { .. } => return,
+        }
+
+        let payload_opt = self.build_composer_draft_payload(cx);
+        let uid = self.current_user.as_ref().map(|u| u.id);
+        let site = self.active_site;
+        if let Some(c) = self.composer.as_mut()
+            && c.instance_id == expected_instance_id
+        {
+            c.first_typed_at = prev_typed_at;
+            c.draft_sequence = draft_sequence;
+            c.observed_draft_sequence = draft_sequence;
+            c.verified_write_sequence = Some(draft_sequence);
+            c.draft_conflict = false;
+            c.draft_status = Some(status_hint.to_string());
+            c.draft_saved_content_version = Some(c.content_version);
+            if let Some((dk, dj, _)) = payload_opt {
+                let fp = draft_fingerprint(&dk, &dj);
+                let dkey_tuple = (site, uid, dk);
+                self.unverified_cloud_draft_keys.remove(&dkey_tuple);
+                self.last_saved_draft_by_key
+                    .insert(dkey_tuple.clone(), (fp.clone(), Instant::now()));
+                self.latest_cloud_draft_by_key.insert(
+                    dkey_tuple,
+                    CloudDraftLedgerEntry {
+                        sequence: draft_sequence,
+                        content_version: c.content_version,
+                        fingerprint: fp,
+                        saved_by_instance_id: Some(expected_instance_id),
+                    },
+                );
+            }
+        }
+        if matches!(mode_kind, ComposerMode::NewTopic) && self.can_tag_topics {
+            self.fetch_composer_tag_candidates(false, cx);
+        }
+        self.flush_active_composer_to_local_draft_sync(true, cx);
+    }
+
+    /// 用户确认应用异步拉取到的云端草稿（覆盖当前编辑器并解除版本冲突）。
+    #[allow(dead_code)]
+    pub(crate) fn apply_pending_draft_restore(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.pending_draft_restore_confirm.take() else {
+            return;
+        };
+        let Some(comp) = self.composer.as_ref() else {
+            cx.notify();
+            return;
+        };
+        if comp.instance_id != pending.instance_id || comp.draft_key != pending.draft_key {
+            cx.notify();
+            return;
+        }
+        self.apply_cloud_draft_fields_to_composer(
+            pending.instance_id,
+            pending.title,
+            pending.raw,
+            pending.category_id,
+            pending.tags,
+            pending.reply_to_post_number,
+            pending.recipients,
+            pending.draft_sequence,
+            "已按云端草稿恢复编辑器内容并同步序号",
+            window,
+            cx,
+        );
+        self.show_notice("已恢复云端草稿内容", cx);
+        cx.notify();
+    }
+
+    /// 忽略异步云端草稿恢复建议，继续保留用户当前本地编辑。
+    #[allow(dead_code)]
+    pub(crate) fn dismiss_pending_draft_restore(&mut self, cx: &mut Context<Self>) {
+        if self.pending_draft_restore_confirm.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// 遇到 HTTP 409 草稿冲突时，主动从服务端重新拉取最新云端草稿覆写本地并解除冲突保护。
+    #[allow(dead_code)]
+    pub(crate) fn reload_cloud_draft_for_composer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.require_login("重新加载云端草稿", cx) {
+            return;
+        }
+        let Some((instance_id, draft_key)) = self.composer.as_ref().and_then(|c| {
+            (!c.draft_key.is_empty()
+                && !matches!(
+                    c.mode,
+                    ComposerMode::EditPost { .. } | ComposerMode::EditTopic { .. }
+                ))
+            .then(|| (c.instance_id, c.draft_key.clone()))
+        }) else {
+            return;
+        };
+        if let Some(c) = self.composer.as_mut() {
+            c.draft_status = Some("正在从云端拉取最新草稿以解决版本冲突...".to_string());
+            cx.notify();
+        }
+        let expected_site = self.active_site;
+        let expected_switch_gen = self.site_switch_gen;
+        let expected_identity = self.current_identity_key();
+        let client = self.client.pinned_session_client_for_current_session();
+        let tokio_rt = self.tokio_rt.clone();
+        let dk = draft_key.clone();
+        let win_handle = window.window_handle();
+
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move { client.fetch_draft(&dk).await })
+                .await
+                .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = cx.update_window(win_handle, |_, window, cx| {
+                let _ = this.update(cx, |view, cx| {
+                    if view.active_site != expected_site
+                        || view.site_switch_gen != expected_switch_gen
+                        || view.account_switch_in_flight
+                        || view.current_identity_key() != expected_identity
+                    {
+                        return;
+                    }
+                    let Some(c) = view.composer.as_ref() else {
+                        return;
+                    };
+                    if c.instance_id != instance_id || c.draft_key != draft_key {
+                        return;
+                    }
+                    let dkey_tuple = (
+                        expected_site,
+                        expected_identity.user_id,
+                        draft_key.clone(),
+                    );
+                    match res {
+                        Ok(Some(cloud)) => {
+                            let parsed_val: serde_json::Value =
+                                serde_json::from_str(&cloud.data_json)
+                                    .unwrap_or(serde_json::Value::Null);
+                            let raw = cloud.reply.unwrap_or_default();
+                            let title = cloud.title.unwrap_or_default();
+                            let tags = parse_draft_tags_from_value(&parsed_val, &cloud.tags);
+                            let recipients = normalize_pm_recipients(cloud.recipients);
+                            view.pending_draft_restore_confirm = None;
+                            view.pending_draft_conflict_submit_confirm = None;
+                            view.apply_cloud_draft_fields_to_composer(
+                                instance_id,
+                                title,
+                                raw,
+                                cloud.category_id,
+                                tags,
+                                cloud.reply_to_post_number,
+                                recipients,
+                                cloud.draft_sequence,
+                                "已重新加载云端最新草稿，冲突已解决",
+                                window,
+                                cx,
+                            );
+                            view.show_notice("已加载云端最新草稿并解除冲突保护", cx);
+                        }
+                        Ok(None) => {
+                            view.unverified_cloud_draft_keys.remove(&dkey_tuple);
+                            view.latest_cloud_draft_by_key.remove(&dkey_tuple);
+                            view.last_saved_draft_by_key.remove(&dkey_tuple);
+                            view.pending_draft_conflict_submit_confirm = None;
+                            if let Some(c) = view.composer.as_mut() {
+                                c.draft_sequence = 0;
+                                c.observed_draft_sequence = 0;
+                                c.verified_write_sequence = Some(0);
+                                c.draft_conflict = false;
+                                c.draft_status =
+                                    Some("云端已无历史草稿，已重置序列并恢复自动同步".to_string());
+                            }
+                            view.show_notice("云端已无历史草稿，已同步序号状态", cx);
+                        }
+                        Err(err) => {
+                            view.handle_discourse_error(&err, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// 在 409 草稿冲突弹窗中确认「忽略云端版本冲突并强制发送当前内容」。
+    #[allow(dead_code)]
+    pub(crate) fn confirm_draft_conflict_submit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(confirm_inst) = self.pending_draft_conflict_submit_confirm.take() else {
+            return;
+        };
+        if self
+            .composer
+            .as_ref()
+            .is_some_and(|c| c.instance_id == confirm_inst)
+        {
+            self.submit_composer_inner(
+                window,
+                cx,
+                SubmitConfirmationBypass {
+                    allow_draft_conflict: true,
+                    ..SubmitConfirmationBypass::default()
+                },
+            );
+        }
+    }
+
+    /// 取消因 409 冲突而挂起的发送二次确认。
+    #[allow(dead_code)]
+    pub(crate) fn cancel_draft_conflict_submit(&mut self, cx: &mut Context<Self>) {
+        if self.pending_draft_conflict_submit_confirm.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// 打开「我的草稿」箱并联合加载本地与云端草稿列表。
+    #[allow(dead_code)]
+    pub(crate) fn open_drafts_panel(&mut self, cx: &mut Context<Self>) {
+        if !self.require_login("查看我的草稿", cx) {
+            return;
+        }
+        self.close_floating_overlays_only();
+        self.drafts_panel_open = true;
+        self.refresh_merged_drafts_list();
+        self.load_my_drafts(cx);
+    }
+
+    /// 关闭「我的草稿」箱。
+    #[allow(dead_code)]
+    pub(crate) fn close_drafts_panel(&mut self, cx: &mut Context<Self>) {
+        if self.drafts_panel_open {
+            self.drafts_panel_open = false;
+            cx.notify();
+        }
+    }
+
+    /// 刷新「我的草稿」列表（先合并本地离线草稿，再异步拉取 `client.fetch_drafts`）。
+    #[allow(dead_code)]
+    pub(crate) fn load_my_drafts(&mut self, cx: &mut Context<Self>) {
+        if !self.require_login("查看我的草稿", cx) {
+            return;
+        }
+        self.refresh_merged_drafts_list();
+        self.my_drafts_req_gen = self.my_drafts_req_gen.wrapping_add(1).max(1);
+        let req_gen = self.my_drafts_req_gen;
+        let expected_site = self.active_site;
+        let expected_switch_gen = self.site_switch_gen;
+        let expected_identity = self.current_identity_key();
+        let client = self.client.pinned_session_client_for_current_session();
+        let tokio_rt = self.tokio_rt.clone();
+        self.my_drafts_loading = true;
+        self.my_drafts_error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = spawn_tokio(&tokio_rt, async move { client.fetch_drafts(0, 50).await })
+                .await
+                .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| {
+                if view.active_site != expected_site
+                    || view.site_switch_gen != expected_switch_gen
+                    || view.account_switch_in_flight
+                    || view.current_identity_key() != expected_identity
+                    || view.my_drafts_req_gen != req_gen
+                {
+                    return;
+                }
+                view.my_drafts_loading = false;
+                match res {
+                    Ok(cloud_list) => {
+                        view.cloud_drafts_cache = cloud_list;
+                        view.my_drafts_error = None;
+                        view.refresh_merged_drafts_list();
+                    }
+                    Err(err) => {
+                        view.my_drafts_error = Some(format_friendly_discourse_error(
+                            &err,
+                            expected_site.display_name(),
+                        ));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 从「我的草稿」箱一键恢复指定草稿至主编辑器。
+    #[allow(dead_code)]
+    pub(crate) fn resume_draft_item(
+        &mut self,
+        item: MergedDraftListItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.require_login("恢复草稿", cx) {
+            return;
+        }
+        if !self.guard_unsaved_composer_before_switch(
+            PendingComposerSwitchAction::ResumeDraft(item.clone()),
+            cx,
+        ) {
+            return;
+        }
+        self.resume_draft_item_unchecked(item, window, cx);
+    }
+
+    fn resume_draft_item_unchecked(
+        &mut self,
+        item: MergedDraftListItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drafts_panel_open = false;
+        match item.mode.as_str() {
+            "private_message" => {
+                let recipients = item.recipients.clone();
+                let title = (!item.title.trim().is_empty()).then(|| item.title.clone());
+                let dk = Some(item.draft_key.clone());
+                self.open_private_message_composer_unchecked(
+                    recipients,
+                    title,
+                    dk,
+                    Some(item),
+                    window,
+                    cx,
+                );
+            }
+            "reply" => {
+                if let Some(tid) = item.topic_id {
+                    let topic_title = if item.title.trim().is_empty() {
+                        self.topics
+                            .iter()
+                            .find(|t| t.id == tid)
+                            .map(|t| t.title.clone())
+                            .unwrap_or_else(|| format!("话题 #{tid}"))
+                    } else {
+                        item.title.clone()
+                    };
+                    let reply_no = item.reply_to_post_number;
+                    self.open_topic_for_navigation(tid, reply_no, false, cx);
+                    self.open_reply_composer_unchecked(
+                        tid,
+                        topic_title,
+                        item.draft_sequence,
+                        false,
+                        reply_no,
+                        None,
+                        Some(item),
+                        window,
+                        cx,
+                    );
+                } else {
+                    self.open_new_topic_composer_unchecked(Some(item), window, cx);
+                }
+            }
+            _ => {
+                self.open_new_topic_composer_unchecked(Some(item), window, cx);
+            }
+        }
+    }
+
+    /// 在「我的草稿」箱中删除一条草稿（联动清除本地 `local_drafts` 与云端 `delete_draft`）。
+    #[allow(dead_code)]
+    pub(crate) fn delete_draft_item(
+        &mut self,
+        draft_key: String,
+        draft_sequence: u32,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.require_login("删除草稿", cx) {
+            return;
+        }
+        let uname = self.current_user.as_ref().map(|u| u.username.clone());
+        self.remove_local_draft_entry_for_scope(&draft_key, uname.as_deref(), true);
+        self.cloud_drafts_cache.retain(|d| d.draft_key != draft_key);
+        self.refresh_merged_drafts_list();
+        let dkey_tuple = (
+            self.active_site,
+            self.current_user.as_ref().map(|u| u.id),
+            draft_key.clone(),
+        );
+        self.latest_cloud_draft_by_key.remove(&dkey_tuple);
+        self.last_saved_draft_by_key.remove(&dkey_tuple);
+        self.pending_draft_sync_by_key.remove(&dkey_tuple);
+        self.unverified_cloud_draft_keys.remove(&dkey_tuple);
+        if let Some(c) = self.composer.as_mut()
+            && c.draft_key == draft_key
+        {
+            c.draft_sequence = 0;
+            c.observed_draft_sequence = 0;
+            c.verified_write_sequence = Some(0);
+            c.draft_conflict = false;
+        }
+
+        if !self.client.is_cf_or_rate_limited() {
+            let expected_site = self.active_site;
+            let expected_switch_gen = self.site_switch_gen;
+            let expected_identity = self.current_identity_key();
+            let client = self.client.pinned_write_client_for_current_session();
+            let tokio_rt = self.tokio_rt.clone();
+            let dk = draft_key.clone();
+            cx.spawn(async move |this, cx| {
+                let res = spawn_tokio(&tokio_rt, async move {
+                    client.delete_draft(&dk, draft_sequence).await
+                })
+                .await
+                .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
+
+                let _ = this.update(cx, |view, cx| {
+                    if view.active_site != expected_site
+                        || view.site_switch_gen != expected_switch_gen
+                        || view.account_switch_in_flight
+                        || view.current_identity_key() != expected_identity
+                    {
+                        return;
+                    }
+                    match res {
+                        Ok(()) => {
+                            view.show_notice("已从云端与本地删除草稿", cx);
+                        }
+                        Err(DiscourseError::HttpStatus { status: 404, .. }) => {
+                            view.show_notice("已删除本地草稿", cx);
+                        }
+                        Err(err) => {
+                            view.handle_discourse_error(&err, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        } else {
+            self.show_notice("已删除本地草稿", cx);
+        }
+        cx.notify();
+    }
+
+    /// 切换编辑器目标确认弹窗：「保留当前正文并切换回复目标」（仅同话题切换回复楼层时有效）。
+    #[allow(dead_code)]
+    pub(crate) fn confirm_composer_switch_keep_body(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(confirm) = self.pending_composer_switch_confirm.take() else {
+            return;
+        };
+        if !confirm.can_keep_body {
+            cx.notify();
+            return;
+        }
+        if let PendingComposerSwitchAction::Reply {
+            topic_id,
+            topic_title,
+            reply_to_post_number,
+            reply_to_username,
+        } = confirm.target_action
+            && let Some(comp) = self.composer.as_mut()
+            && comp.instance_id == confirm.source_instance_id
+            && matches!(comp.mode, ComposerMode::Reply { topic_id: cid, .. } if cid == topic_id)
+        {
+            comp.mode = ComposerMode::Reply {
+                topic_id,
+                topic_title,
+                reply_to_post_number,
+                reply_to_username,
+            };
+            self.composer_minimized = false;
+            self.bump_composer_content_version();
+            self.handle_composer_text_changed(cx);
+            let handle = self.composer_body_input.read(cx).focus_handle(cx);
+            handle.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// 切换编辑器目标确认弹窗：「保存原草稿并切换到新编辑器」。
+    #[allow(dead_code)]
+    pub(crate) fn confirm_composer_switch_discard(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(confirm) = self.pending_composer_switch_confirm.take() else {
+            return;
+        };
+        self.flush_active_composer_to_local_draft_sync(true, cx);
+        match confirm.target_action {
+            PendingComposerSwitchAction::NewTopic => {
+                self.open_new_topic_composer_unchecked(None, window, cx);
+            }
+            PendingComposerSwitchAction::Reply {
+                topic_id,
+                topic_title,
+                reply_to_post_number,
+                reply_to_username,
+            } => {
+                let (draft_seq, was_at_bottom) = self
+                    .detail
+                    .as_ref()
+                    .filter(|d| d.data.id == topic_id)
+                    .map(|d| (d.data.draft_sequence, !d.has_more_later_posts()))
+                    .unwrap_or((0, false));
+                self.open_reply_composer_unchecked(
+                    topic_id,
+                    topic_title,
+                    draft_seq,
+                    was_at_bottom,
+                    reply_to_post_number,
+                    reply_to_username,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+            PendingComposerSwitchAction::EditPost {
+                post_id,
+                post_number,
+            } => {
+                self.open_edit_post_composer_unchecked(post_id, post_number, window, cx);
+            }
+            PendingComposerSwitchAction::EditTopic => {
+                self.open_edit_topic_composer_unchecked(window, cx);
+            }
+            PendingComposerSwitchAction::PrivateMessage {
+                recipients,
+                title,
+                draft_key,
+            } => {
+                self.open_private_message_composer_unchecked(
+                    recipients,
+                    title,
+                    draft_key,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+            PendingComposerSwitchAction::ResumeDraft(item) => {
+                self.resume_draft_item_unchecked(item, window, cx);
+            }
+        }
+    }
+
+    /// 取消切换编辑器目标，留在原编辑器继续编辑。
+    #[allow(dead_code)]
+    pub(crate) fn cancel_composer_switch(&mut self, cx: &mut Context<Self>) {
+        if self.pending_composer_switch_confirm.take().is_some() {
             cx.notify();
         }
     }
@@ -26333,7 +29015,11 @@ impl WorkspaceView {
         let current_body = self.composer_body_input.read(cx).value().to_string();
         let new_cat_info = self.category_map.get(&category_id).cloned();
 
-        let (removed_tags_count, template_action): (usize, Option<Option<String>>) = {
+        let (removed_tags_count, need_async_tag_group_verify, template_action): (
+            usize,
+            bool,
+            Option<Option<String>>,
+        ) = {
             let Some(comp) = self.composer.as_mut() else {
                 return;
             };
@@ -26348,6 +29034,7 @@ impl WorkspaceView {
             }
             comp.required_tag_group = None;
             comp.required_tag_group_scope = None;
+            comp.required_tag_group_locked_for_cat = None;
             comp.tag_search_error = None;
             comp.tag_picker_results.clear();
             comp.tag_picker_disabled_names.clear();
@@ -26356,6 +29043,11 @@ impl WorkspaceView {
             comp.tag_picker_results_snapshot = None;
             comp.tag_picker_results_online = false;
             comp.tag_picker_selected_index = 0;
+            comp.create_as_post_voting = new_cat_info
+                .as_ref()
+                .is_some_and(|c| {
+                    c.create_as_post_voting_default || c.only_post_voting_in_this_category
+                });
 
             let tpl_action = if matches!(comp.mode, ComposerMode::NewTopic)
                 && should_replace_body_with_template(
@@ -26373,46 +29065,32 @@ impl WorkspaceView {
                 None
             };
 
-            let removed = if let Some(ref cat) = new_cat_info
-                && !cat.allow_global_tags
-                && cat.allowed_tag_groups.is_empty()
-                && (!cat.allowed_tags.is_empty() || !cat.allowed_tag_items.is_empty())
-                && !comp.selected_tags.is_empty()
-            {
-                let before = comp.selected_tags.len();
-                let allowed_ids: HashSet<u64> = cat
-                    .allowed_tag_items
-                    .iter()
-                    .filter_map(|t| t.id)
-                    .collect();
-                let allowed_lower: HashSet<String> = cat
-                    .allowed_tags
-                    .iter()
-                    .map(|t| t.trim().to_ascii_lowercase())
-                    .collect();
-                comp.selected_tags.retain(|t| {
-                    if !allowed_ids.is_empty()
-                        && let Some(tid) = t.id
-                    {
-                        allowed_ids.contains(&tid)
-                    } else {
-                        t.id.is_some() || allowed_lower.contains(&t.name.trim().to_ascii_lowercase())
-                    }
-                });
-                before.saturating_sub(comp.selected_tags.len())
+            let removed = if let Some(ref cat) = new_cat_info {
+                prune_incompatible_tags_for_category(cat, &mut comp.selected_tags)
             } else {
                 0
             };
+            let need_verify = new_cat_info.as_ref().is_some_and(|cat| {
+                !cat.allow_global_tags
+                    && cat.allowed_tags.is_empty()
+                    && cat.allowed_tag_items.is_empty()
+                    && !cat.allowed_tag_groups.is_empty()
+                    && !comp.selected_tags.is_empty()
+            });
 
-            (removed, tpl_action)
+            (removed, need_verify, tpl_action)
         };
 
         self.composer_category_search_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         if let Some(next_tpl_opt) = template_action {
             let body_val = next_tpl_opt.unwrap_or_default();
+            let prev_typed = self.composer.as_ref().and_then(|c| c.first_typed_at);
             self.composer_body_input
                 .update(cx, |s, cx| s.set_value(body_val, window, cx));
+            if let Some(comp) = self.composer.as_mut() {
+                comp.first_typed_at = prev_typed;
+            }
         }
         if removed_tags_count > 0 {
             self.show_notice(
@@ -26423,9 +29101,158 @@ impl WorkspaceView {
         self.bump_composer_content_version();
         self.handle_composer_text_changed(cx);
         if self.can_tag_topics {
+            if need_async_tag_group_verify {
+                self.verify_selected_tags_against_category_tag_groups(category_id, cx);
+            }
             self.fetch_composer_tag_candidates(false, cx);
         }
         cx.notify();
+    }
+
+    /// 当站点允许无分类发帖（`allow_uncategorized_topics == true`）时，允许用户清除已选板块。
+    #[allow(dead_code)]
+    pub(crate) fn clear_composer_category(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.site_post_limits.allow_uncategorized_topics {
+            self.show_notice("当前站点不允许发表无分类话题", cx);
+            return;
+        }
+        let current_body = self.composer_body_input.read(cx).value().to_string();
+        let mut clear_body = false;
+        {
+            let Some(comp) = self.composer.as_mut() else {
+                return;
+            };
+            if !matches!(comp.mode, ComposerMode::NewTopic) || comp.selected_category_id.is_none()
+            {
+                return;
+            }
+            comp.selected_category_id = None;
+            comp.category_picker_open = false;
+            comp.category_picker_selected_index = 0;
+            comp.required_tag_group = None;
+            comp.required_tag_group_scope = None;
+            comp.required_tag_group_locked_for_cat = None;
+            comp.tag_search_error = None;
+            comp.tag_picker_results.clear();
+            comp.tag_picker_disabled_names.clear();
+            comp.tag_picker_forbidden = false;
+            comp.tag_picker_forbidden_message = None;
+            comp.tag_picker_results_snapshot = None;
+            comp.tag_picker_results_online = false;
+            comp.tag_picker_selected_index = 0;
+            comp.create_as_post_voting = false;
+            if should_replace_body_with_template(&current_body, comp.applied_topic_template.as_deref())
+                && comp.applied_topic_template.take().is_some()
+            {
+                clear_body = true;
+            }
+        }
+        if clear_body {
+            let prev_typed = self.composer.as_ref().and_then(|c| c.first_typed_at);
+            self.composer_body_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            if let Some(comp) = self.composer.as_mut() {
+                comp.first_typed_at = prev_typed;
+            }
+        }
+        self.bump_composer_content_version();
+        self.handle_composer_text_changed(cx);
+        if self.can_tag_topics {
+            self.fetch_composer_tag_candidates(false, cx);
+        }
+        cx.notify();
+    }
+
+    fn verify_selected_tags_against_category_tag_groups(
+        &mut self,
+        category_id: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((instance_id, selected_tags)) = self.composer.as_ref().map(|c| {
+            (c.instance_id, c.selected_tags.clone())
+        }) else {
+            return;
+        };
+        if selected_tags.is_empty() || self.client.is_cf_or_rate_limited() {
+            return;
+        }
+        let expected_site = self.active_site;
+        let expected_switch_gen = self.site_switch_gen;
+        let expected_identity = self.current_identity_key();
+        let client = self.client.clone();
+        let tokio_rt = self.tokio_rt.clone();
+
+        cx.spawn(async move |this, cx| {
+            let mut incompatible_keys: Vec<(Option<u64>, String)> = Vec::new();
+            for tag in &selected_tags {
+                let Ok(res) = spawn_tokio(&tokio_rt, {
+                    let c = client.clone();
+                    let name = tag.name.trim().to_string();
+                    async move { c.search_tags(&name, Some(category_id), &[], Some(10), true).await }
+                })
+                .await
+                else {
+                    continue;
+                };
+                if let Ok(search_res) = res {
+                    let allowed = !search_res.forbidden
+                        && search_res.results.iter().any(|item| {
+                            (tag.id.is_some() && item.id == tag.id)
+                                || item.name.trim().eq_ignore_ascii_case(tag.name.trim())
+                                || item.text.trim().eq_ignore_ascii_case(tag.name.trim())
+                        })
+                        && !search_res
+                            .disabled_names
+                            .iter()
+                            .any(|d| d.trim().eq_ignore_ascii_case(tag.name.trim()));
+                    if !allowed {
+                        incompatible_keys.push((tag.id, tag.name.clone()));
+                    }
+                }
+            }
+            if incompatible_keys.is_empty() {
+                return;
+            }
+            let _ = this.update(cx, |view, cx| {
+                if view.active_site != expected_site
+                    || view.site_switch_gen != expected_switch_gen
+                    || view.account_switch_in_flight
+                    || view.current_identity_key() != expected_identity
+                {
+                    return;
+                }
+                let removed = if let Some(comp) = view.composer.as_mut()
+                    && comp.instance_id == instance_id
+                    && comp.selected_category_id == Some(category_id)
+                {
+                    let before = comp.selected_tags.len();
+                    comp.selected_tags.retain(|t| {
+                        !incompatible_keys.iter().any(|(id, name)| {
+                            (id.is_some() && t.id == *id)
+                                || t.name.trim().eq_ignore_ascii_case(name.trim())
+                        })
+                    });
+                    before.saturating_sub(comp.selected_tags.len())
+                } else {
+                    0
+                };
+                if removed > 0 {
+                    view.bump_composer_content_version();
+                    view.handle_composer_text_changed(cx);
+                    view.fetch_composer_tag_candidates(false, cx);
+                    view.show_notice(
+                        format!("已移除 {removed} 个不符合新板块标签组限制的已选标签"),
+                        cx,
+                    );
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn open_composer_tag_picker(
@@ -26493,10 +29320,11 @@ impl WorkspaceView {
             id: tag.id,
             name: clean_name,
         });
-        comp.required_tag_group = None;
-        comp.required_tag_group_scope = None;
+        // 等待重新拉取期间锁定保留已知的必选标签组要求，消除异步窗口被绕过
+        if comp.required_tag_group.is_some() && self.can_tag_topics {
+            comp.required_tag_group_locked_for_cat = comp.selected_category_id;
+        }
         comp.tag_search_error = None;
-        comp.tag_picker_results.clear();
         comp.tag_picker_disabled_names.clear();
         comp.tag_picker_forbidden = false;
         comp.tag_picker_forbidden_message = None;
@@ -26539,10 +29367,10 @@ impl WorkspaceView {
         if comp.selected_tags.len() == before {
             return;
         }
-        comp.required_tag_group = None;
-        comp.required_tag_group_scope = None;
+        if comp.required_tag_group.is_some() && self.can_tag_topics {
+            comp.required_tag_group_locked_for_cat = comp.selected_category_id;
+        }
         comp.tag_search_error = None;
-        comp.tag_picker_results.clear();
         comp.tag_picker_disabled_names.clear();
         comp.tag_picker_forbidden = false;
         comp.tag_picker_forbidden_message = None;
@@ -26586,7 +29414,7 @@ impl WorkspaceView {
                 &query,
                 &comp.selected_tags,
             );
-            comp.tag_picker_results.clear();
+            // 不提前清空 tag_picker_results，保留旧列表直至新结果返回或降级，防止连续按键闪烁
             comp.tag_picker_disabled_names.clear();
             comp.tag_picker_forbidden = false;
             comp.tag_picker_forbidden_message = None;
@@ -26594,6 +29422,7 @@ impl WorkspaceView {
             comp.tag_picker_results_online = false;
             comp.tag_picker_selected_index = 0;
             if self.client.is_cf_or_rate_limited() {
+                comp.required_tag_group_locked_for_cat = None;
                 let cat = comp
                     .selected_category_id
                     .and_then(|cid| self.category_map.get(&cid));
@@ -26721,6 +29550,7 @@ impl WorkspaceView {
                         comp.tag_picker_results_snapshot =
                             snap_matches.then_some(live_snapshot);
                         comp.tag_picker_results_online = snap_matches;
+                        comp.required_tag_group_locked_for_cat = None;
                         if cur_scope == expected_scope {
                             comp.required_tag_group = result.required_tag_group;
                             comp.required_tag_group_scope = Some(expected_scope);
@@ -26731,6 +29561,7 @@ impl WorkspaceView {
                         comp.tag_search_error = None;
                     }
                     Err(_) => {
+                        comp.required_tag_group_locked_for_cat = None;
                         apply_composer_tag_search_fallback(
                             comp,
                             category_opt.as_ref(),
@@ -26819,10 +29650,21 @@ impl WorkspaceView {
                 (min_b, max_b, Some(title_lim))
             }
             ComposerMode::Reply { topic_id, .. } => {
-                let cat_id = self
+                let detail_opt = self
                     .detail
                     .as_ref()
                     .filter(|d| d.data.id == *topic_id)
+                    .or_else(|| self.cached_topic_detail(*topic_id));
+                let is_pm = detail_opt.is_some_and(|d| d.data.is_private_message());
+                let kind = if is_pm {
+                    ComposerLengthKind::PrivateMessage {
+                        non_human_user: detail_opt
+                            .is_some_and(|d| d.data.pm_with_non_human_user),
+                    }
+                } else {
+                    ComposerLengthKind::Reply
+                };
+                let cat_id = detail_opt
                     .map(|d| d.data.category_id)
                     .or_else(|| {
                         self.topics
@@ -26830,9 +29672,13 @@ impl WorkspaceView {
                             .find(|t| t.id == *topic_id)
                             .map(|t| t.category_id)
                     });
-                let cat = cat_id.and_then(|cid| self.category_map.get(&cid));
+                let cat = if is_pm {
+                    None
+                } else {
+                    cat_id.and_then(|cid| self.category_map.get(&cid))
+                };
                 let (min_b, max_b) = resolve_composer_min_length(
-                    ComposerLengthKind::Reply,
+                    kind,
                     &self.site_post_limits,
                     cat,
                     self.user_premium_min_post_length,
@@ -26844,10 +29690,23 @@ impl WorkspaceView {
                 post_number,
                 ..
             } => {
-                let cat_id = self
+                let detail_opt = self
                     .detail
                     .as_ref()
                     .filter(|d| d.data.id == *topic_id)
+                    .or_else(|| self.cached_topic_detail(*topic_id));
+                let is_pm = detail_opt.is_some_and(|d| d.data.is_private_message());
+                let kind = if is_pm {
+                    ComposerLengthKind::PrivateMessage {
+                        non_human_user: detail_opt
+                            .is_some_and(|d| d.data.pm_with_non_human_user),
+                    }
+                } else {
+                    ComposerLengthKind::EditPost {
+                        is_first_post: *post_number == 1,
+                    }
+                };
+                let cat_id = detail_opt
                     .map(|d| d.data.category_id)
                     .or_else(|| {
                         self.topics
@@ -26855,11 +29714,13 @@ impl WorkspaceView {
                             .find(|t| t.id == *topic_id)
                             .map(|t| t.category_id)
                     });
-                let cat = cat_id.and_then(|cid| self.category_map.get(&cid));
+                let cat = if is_pm {
+                    None
+                } else {
+                    cat_id.and_then(|cid| self.category_map.get(&cid))
+                };
                 let (min_b, max_b) = resolve_composer_min_length(
-                    ComposerLengthKind::EditPost {
-                        is_first_post: *post_number == 1,
-                    },
+                    kind,
                     &self.site_post_limits,
                     cat,
                     self.user_premium_min_post_length,
@@ -26875,7 +29736,114 @@ impl WorkspaceView {
                 let title_lim = resolve_topic_title_limits(is_pm, &self.site_post_limits);
                 (0, 0, Some(title_lim))
             }
+            ComposerMode::PrivateMessage { recipients } => {
+                let non_human_user = recipients.len() == 1
+                    && matches!(
+                        recipients[0].trim().to_ascii_lowercase().as_str(),
+                        "discobot" | "system"
+                    );
+                let (min_b, max_b) = resolve_composer_min_length(
+                    ComposerLengthKind::PrivateMessage { non_human_user },
+                    &self.site_post_limits,
+                    None,
+                    self.user_premium_min_post_length,
+                );
+                let title_lim = resolve_topic_title_limits(true, &self.site_post_limits);
+                (min_b, max_b, Some(title_lim))
+            }
         }
+    }
+
+    /// 计算当前编辑器正文的有效净字符数（剔除 `[quote]...[/quote]` 引用块与上传占位符，与发布前校验完全一致）。
+    #[allow(dead_code)]
+    pub(crate) fn composer_effective_body_chars(&self, cx: &Context<Self>) -> usize {
+        let raw = self.composer_body_input.read(cx).value();
+        effective_post_char_count(&raw)
+    }
+
+    /// 设置新话题的关联外链（`featured_link`）。
+    #[allow(dead_code)]
+    pub(crate) fn set_composer_featured_link(&mut self, link: String, cx: &mut Context<Self>) {
+        if let Some(comp) = self.composer.as_mut()
+            && comp.featured_link != link
+        {
+            comp.featured_link = link;
+            self.bump_composer_content_version();
+            self.handle_composer_text_changed(cx);
+            cx.notify();
+        }
+    }
+
+    /// 切换回复是否作为管理员/版主悄悄话发送（`whisper`）。
+    #[allow(dead_code)]
+    pub(crate) fn toggle_composer_whisper(&mut self, cx: &mut Context<Self>) {
+        let is_staff = self.current_user.as_ref().is_some_and(|u| u.admin)
+            || self.current_user_moderator;
+        if !is_staff {
+            self.show_notice("仅管理员或版主可使用悄悄话回复", cx);
+            return;
+        }
+        if let Some(comp) = self.composer.as_mut()
+            && matches!(comp.mode, ComposerMode::Reply { .. })
+        {
+            comp.is_whisper = !comp.is_whisper;
+            cx.notify();
+        }
+    }
+
+    /// 切换新话题是否作为 Post Voting 问答帖创建（若板块强制 `only_post_voting_in_this_category` 则不可取消）。
+    #[allow(dead_code)]
+    pub(crate) fn toggle_composer_post_voting(&mut self, cx: &mut Context<Self>) {
+        let forced = self.active_category_forces_post_voting();
+        if forced {
+            if let Some(comp) = self.composer.as_mut() {
+                comp.create_as_post_voting = true;
+            }
+            self.show_notice("当前板块强制所有新话题启用问答投票模式", cx);
+            cx.notify();
+            return;
+        }
+        if let Some(comp) = self.composer.as_mut()
+            && matches!(comp.mode, ComposerMode::NewTopic)
+        {
+            comp.create_as_post_voting = !comp.create_as_post_voting;
+            cx.notify();
+        }
+    }
+
+    /// 当前编辑器所选分类是否允许填写关联外链（`featured_link`）。
+    #[allow(dead_code)]
+    pub(crate) fn can_use_composer_featured_link(&self) -> bool {
+        self.composer.as_ref().is_some_and(|c| {
+            matches!(c.mode, ComposerMode::NewTopic)
+                && category_allows_featured_link(c.selected_category_id, &self.site_post_limits)
+        })
+    }
+
+    /// 当前新话题所选板块是否强制启用 Post Voting 模式（`only_post_voting_in_this_category`）。
+    #[allow(dead_code)]
+    pub(crate) fn active_category_forces_post_voting(&self) -> bool {
+        self.composer.as_ref().is_some_and(|c| {
+            matches!(c.mode, ComposerMode::NewTopic)
+                && c.selected_category_id
+                    .and_then(|cid| self.category_map.get(&cid))
+                    .is_some_and(|cat| cat.only_post_voting_in_this_category)
+        })
+    }
+
+    /// 若当前正在回复开启了慢速模式的话题，返回服务端配置的慢速间隔秒数；否则返回 `None`。
+    #[allow(dead_code)]
+    pub(crate) fn active_topic_slow_mode_seconds(&self) -> Option<u32> {
+        let tid = match self.composer.as_ref()?.mode {
+            ComposerMode::Reply { topic_id, .. } => topic_id,
+            _ => return None,
+        };
+        let detail = self
+            .detail
+            .as_ref()
+            .filter(|d| d.data.id == tid)
+            .or_else(|| self.cached_topic_detail(tid))?;
+        (detail.data.slow_mode_seconds > 0).then_some(detail.data.slow_mode_seconds)
     }
 
     pub(crate) fn pick_and_upload_composer_files(
@@ -27769,6 +30737,11 @@ impl WorkspaceView {
         match event {
             InputEvent::Focus => self.close_composer_pickers(cx),
             InputEvent::Change => {
+                if let Some(comp) = self.composer.as_mut()
+                    && comp.first_typed_at.is_none()
+                {
+                    comp.first_typed_at = Some(Instant::now());
+                }
                 self.bump_composer_content_version();
                 self.handle_composer_text_changed(cx);
             }
@@ -27854,7 +30827,7 @@ impl WorkspaceView {
                     comp.category_picker_open = false;
                     comp.emoji_picker_open = false;
                     comp.tag_picker_open = true;
-                    comp.tag_picker_results.clear();
+                    // 按键搜索时不清空旧 tag_picker_results，保留展示直到新结果返回防界面闪烁
                     comp.tag_picker_disabled_names.clear();
                     comp.tag_picker_forbidden = false;
                     comp.tag_picker_forbidden_message = None;
@@ -27886,6 +30859,11 @@ impl WorkspaceView {
                 if self.composer.as_ref().is_some_and(|c| c.loading_raw) {
                     return;
                 }
+                if let Some(comp) = self.composer.as_mut()
+                    && comp.first_typed_at.is_none()
+                {
+                    comp.first_typed_at = Some(Instant::now());
+                }
                 self.bump_composer_content_version();
                 self.handle_composer_text_changed(cx);
                 self.refresh_composer_autocomplete(cx);
@@ -27904,46 +30882,23 @@ impl WorkspaceView {
     }
 
     fn build_local_mention_candidates(&self, query: &str) -> Vec<AutocompleteCandidate> {
-        let q = query.trim().to_ascii_lowercase();
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        if let Some(active) = &self.detail {
-            for rp in &active.rendered_posts {
-                let uname = rp.post.username.trim();
-                if uname.is_empty() {
-                    continue;
-                }
-                let lower = uname.to_ascii_lowercase();
-                let name_matches = rp
-                    .post
-                    .name
-                    .as_deref()
-                    .is_some_and(|n| n.to_ascii_lowercase().contains(&q));
-                if !q.is_empty() && !lower.contains(&q) && !name_matches {
-                    continue;
-                }
-                if !seen.insert(lower) {
-                    continue;
-                }
-                out.push(AutocompleteCandidate {
-                    kind: AutocompleteKind::Mention,
-                    insert_text: format!("@{uname} "),
-                    primary_label: format!("@{uname}"),
-                    secondary_label: rp
-                        .post
-                        .name
-                        .clone()
-                        .filter(|n| !n.trim().is_empty() && !n.eq_ignore_ascii_case(uname)),
-                    avatar_url: rp.post.avatar_url.clone(),
-                    badge_color: None,
-                    glyph: None,
-                });
-                if out.len() >= 6 {
-                    break;
-                }
-            }
-        }
-        out
+        let composer_topic_id = self.composer.as_ref().and_then(|c| match &c.mode {
+            ComposerMode::NewTopic | ComposerMode::PrivateMessage { .. } => None,
+            ComposerMode::Reply { topic_id, .. }
+            | ComposerMode::EditPost { topic_id, .. }
+            | ComposerMode::EditTopic { topic_id, .. } => Some(*topic_id),
+        });
+        let Some(active) = &self.detail else {
+            return Vec::new();
+        };
+        build_topic_local_mention_candidates(
+            composer_topic_id,
+            Some(active.data.id),
+            &active.data.participants,
+            &active.rendered_posts,
+            query,
+            6,
+        )
     }
 
     fn build_local_hashtag_candidates(&self, query: &str) -> Vec<AutocompleteCandidate> {
@@ -28020,24 +30975,27 @@ impl WorkspaceView {
     }
 
     pub(crate) fn refresh_composer_autocomplete(&mut self, cx: &mut Context<Self>) {
-        let (comp_ok, topic_id, category_id) = match &self.composer {
+        let (comp_ok, topic_id, category_id, is_pm, expected_instance_id) = match &self.composer {
             Some(c) if !self.composer_minimized && !c.preview_mode => {
-                let (tid, cid) = match &c.mode {
-                    ComposerMode::NewTopic => (None, c.selected_category_id),
+                let (tid, cid, pm) = match &c.mode {
+                    ComposerMode::NewTopic => (None, c.selected_category_id, false),
+                    ComposerMode::PrivateMessage { .. } => (None, None, true),
                     ComposerMode::Reply { topic_id, .. }
                     | ComposerMode::EditPost { topic_id, .. }
                     | ComposerMode::EditTopic { topic_id, .. } => {
-                        let cid = self
+                        let detail_opt = self
                             .detail
                             .as_ref()
                             .filter(|d| d.data.id == *topic_id)
-                            .map(|d| d.data.category_id);
-                        (Some(*topic_id), cid)
+                            .or_else(|| self.cached_topic_detail(*topic_id));
+                        let cid = detail_opt.map(|d| d.data.category_id);
+                        let pm = detail_opt.is_some_and(|d| d.data.is_private_message());
+                        (Some(*topic_id), cid, pm)
                     }
                 };
-                (true, tid, cid)
+                (true, tid, cid, pm, c.instance_id)
             }
-            _ => (false, None, None),
+            _ => (false, None, None, false, 0),
         };
         if !comp_ok {
             if let Some(comp) = self.composer.as_mut()
@@ -28062,6 +31020,10 @@ impl WorkspaceView {
             }
             return;
         };
+
+        let expected_site = self.active_site;
+        let expected_switch_gen = self.site_switch_gen;
+        let expected_identity = self.current_identity_key();
 
         match trigger.kind {
             AutocompleteKind::Emoji => {
@@ -28108,27 +31070,49 @@ impl WorkspaceView {
                         .await;
                     let still_valid = this
                         .update(cx, |view, _| {
-                            view.composer
-                                .as_ref()
-                                .is_some_and(|c| c.autocomplete_req_gen == req_gen)
+                            view.active_site == expected_site
+                                && view.site_switch_gen == expected_switch_gen
+                                && !view.account_switch_in_flight
+                                && view.current_identity_key() == expected_identity
+                                && view.composer.as_ref().is_some_and(|c| {
+                                    c.instance_id == expected_instance_id
+                                        && c.autocomplete_req_gen == req_gen
+                                })
                         })
                         .unwrap_or(false);
                     if !still_valid {
                         return;
                     }
+                    let include_groups = !is_pm;
                     let res = spawn_tokio(&tokio_rt, async move {
                         client
-                            .search_users_for_mention(&query, topic_id, category_id, 8)
+                            .search_users_for_mention_with_options(
+                                &query,
+                                topic_id,
+                                category_id,
+                                include_groups,
+                                false,
+                                None,
+                            )
                             .await
                     })
                     .await
                     .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
                     let _ = this.update(cx, |view, cx| {
+                        if view.active_site != expected_site
+                            || view.site_switch_gen != expected_switch_gen
+                            || view.account_switch_in_flight
+                            || view.current_identity_key() != expected_identity
+                        {
+                            return;
+                        }
                         let Some(comp) = view.composer.as_mut() else {
                             return;
                         };
-                        if comp.autocomplete_req_gen != req_gen {
+                        if comp.instance_id != expected_instance_id
+                            || comp.autocomplete_req_gen != req_gen
+                        {
                             return;
                         }
                         if let Some(ac) = comp.autocomplete.as_mut() {
@@ -28158,7 +31142,7 @@ impl WorkspaceView {
                                         break;
                                     }
                                 }
-                                if merged.len() < 8 {
+                                if !is_pm && merged.len() < 8 {
                                     for g in groups {
                                         let label = format!("@{}", g.name);
                                         if seen.insert(label.to_ascii_lowercase()) {
@@ -28229,9 +31213,14 @@ impl WorkspaceView {
                         .await;
                     let still_valid = this
                         .update(cx, |view, _| {
-                            view.composer
-                                .as_ref()
-                                .is_some_and(|c| c.autocomplete_req_gen == req_gen)
+                            view.active_site == expected_site
+                                && view.site_switch_gen == expected_switch_gen
+                                && !view.account_switch_in_flight
+                                && view.current_identity_key() == expected_identity
+                                && view.composer.as_ref().is_some_and(|c| {
+                                    c.instance_id == expected_instance_id
+                                        && c.autocomplete_req_gen == req_gen
+                                })
                         })
                         .unwrap_or(false);
                     if !still_valid {
@@ -28243,10 +31232,19 @@ impl WorkspaceView {
                             .unwrap_or_else(|e| Err(DiscourseError::Network(e.to_string())));
 
                     let _ = this.update(cx, |view, cx| {
+                        if view.active_site != expected_site
+                            || view.site_switch_gen != expected_switch_gen
+                            || view.account_switch_in_flight
+                            || view.current_identity_key() != expected_identity
+                        {
+                            return;
+                        }
                         let Some(comp) = view.composer.as_mut() else {
                             return;
                         };
-                        if comp.autocomplete_req_gen != req_gen {
+                        if comp.instance_id != expected_instance_id
+                            || comp.autocomplete_req_gen != req_gen
+                        {
                             return;
                         }
                         if let Some(ac) = comp.autocomplete.as_mut() {
@@ -28342,6 +31340,7 @@ impl WorkspaceView {
     }
 
     fn handle_composer_text_changed(&mut self, cx: &mut Context<Self>) {
+        self.schedule_local_draft_debounce(cx);
         let auto_enabled = self.app_settings.composer_auto_save_draft;
         let payload_preview = self.build_composer_draft_payload(cx);
         let site = self.active_site;
@@ -28567,6 +31566,7 @@ impl WorkspaceView {
             &comp.mode,
             &title,
             &raw,
+            comp.selected_category_id,
             &comp.selected_tags,
             comp.applied_topic_template.as_deref(),
         ) {
@@ -28590,6 +31590,13 @@ impl WorkspaceView {
                 "action": "reply",
                 "categoryId": serde_json::Value::Null,
                 "replyToPostNumber": reply_to_post_number,
+            }),
+            ComposerMode::PrivateMessage { recipients } => serde_json::json!({
+                "reply": raw,
+                "action": "privateMessage",
+                "title": title,
+                "recipients": recipients.join(","),
+                "archetypeId": "private_message",
             }),
             ComposerMode::EditPost { .. } | ComposerMode::EditTopic { .. } => return None,
         };
@@ -29012,10 +32019,87 @@ impl WorkspaceView {
         self.in_flight_submit_targets.contains_key(&key)
     }
 
+    /// 在未修改新话题默认模板二次确认弹窗中确认「仍按模板内容发布」。
+    #[allow(dead_code)]
+    pub(crate) fn confirm_unmodified_template_submit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(confirm_inst) = self.pending_unmodified_template_confirm.take() else {
+            return;
+        };
+        if self
+            .composer
+            .as_ref()
+            .is_some_and(|c| c.instance_id == confirm_inst)
+        {
+            self.submit_composer_inner(
+                window,
+                cx,
+                SubmitConfirmationBypass {
+                    allow_unmodified_template: true,
+                    ..SubmitConfirmationBypass::default()
+                },
+            );
+        }
+    }
+
+    /// 取消未修改新话题模板提交二次确认弹窗。
+    #[allow(dead_code)]
+    pub(crate) fn cancel_unmodified_template_submit(&mut self, cx: &mut Context<Self>) {
+        if self.pending_unmodified_template_confirm.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// 在 `reply_cost > 0` 积分扣费回复二次确认弹窗中确认提交回复。
+    #[allow(dead_code)]
+    pub(crate) fn confirm_reply_cost_submit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(confirm) = self.pending_reply_cost_confirm.take() else {
+            return;
+        };
+        if self
+            .composer
+            .as_ref()
+            .is_some_and(|c| c.instance_id == confirm.instance_id)
+        {
+            self.submit_composer_inner(
+                window,
+                cx,
+                SubmitConfirmationBypass {
+                    allow_reply_cost: true,
+                    ..SubmitConfirmationBypass::default()
+                },
+            );
+        }
+    }
+
+    /// 取消 `reply_cost > 0` 积分回复二次确认弹窗。
+    #[allow(dead_code)]
+    pub(crate) fn cancel_reply_cost_submit(&mut self, cx: &mut Context<Self>) {
+        if self.pending_reply_cost_confirm.take().is_some() {
+            cx.notify();
+        }
+    }
+
     pub(crate) fn submit_composer(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
+    ) {
+        self.submit_composer_inner(window, cx, SubmitConfirmationBypass::default());
+    }
+
+    fn submit_composer_inner(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        bypass: SubmitConfirmationBypass,
     ) {
         if !self.require_login("提交内容", cx) {
             return;
@@ -29046,6 +32130,11 @@ impl WorkspaceView {
             self.show_error("正在拉取楼层最新源码，请等待加载完成后再保存", false, cx);
             return;
         }
+        if comp.draft_conflict && !bypass.allow_draft_conflict {
+            self.pending_draft_conflict_submit_confirm = Some(comp.instance_id);
+            cx.notify();
+            return;
+        }
         let is_edit_topic = matches!(comp.mode, ComposerMode::EditTopic { .. });
         if !is_edit_topic && comp.uploading_count > 0 {
             self.show_error("仍有图片或附件正在上传，请等待上传完成后再发送", false, cx);
@@ -29066,20 +32155,28 @@ impl WorkspaceView {
             return;
         }
 
+        if let ComposerMode::PrivateMessage { recipients } = &comp.mode
+            && normalize_pm_recipients(recipients.clone()).is_empty()
+        {
+            self.show_error("请至少添加一位站内私信收件人", false, cx);
+            return;
+        }
+
         let (min_body_len, max_body_len, title_limits) = self.composer_length_requirements();
         if !is_edit_topic {
-            let body_chars = body_trimmed.chars().count();
-            if body_chars < min_body_len {
+            let effective_chars = effective_post_char_count(&body_raw);
+            if effective_chars < min_body_len {
                 self.show_error(
-                    format!("正文至少需要 {min_body_len} 个字（当前 {body_chars} 字）"),
+                    format!("有效正文至少需要 {min_body_len} 个字（不含引用与附件占位，当前 {effective_chars} 字）"),
                     false,
                     cx,
                 );
                 return;
             }
-            if body_chars > max_body_len {
+            let total_body_chars = body_trimmed.chars().count();
+            if total_body_chars > max_body_len {
                 self.show_error(
-                    format!("正文超出最大限制 {max_body_len} 字（当前 {body_chars} 字）"),
+                    format!("正文超出最大限制 {max_body_len} 字（当前 {total_body_chars} 字）"),
                     false,
                     cx,
                 );
@@ -29101,6 +32198,9 @@ impl WorkspaceView {
         let composer_instance_id = comp.instance_id;
         let content_version = comp.content_version;
         let was_at_bottom_at_open = comp.was_at_bottom_at_open;
+        let applied_template = comp.applied_topic_template.clone();
+        let cat_opt = selected_cat.and_then(|cid| self.category_map.get(&cid));
+        let post_options = build_composer_post_options(comp, &mode, cat_opt, &self.site_post_limits);
         let reason_from_input = self.composer_edit_reason_input.read(cx).value().to_string();
         let edit_reason = if !reason_from_input.trim().is_empty() || comp.edit_reason.trim().is_empty() {
             reason_from_input
@@ -29108,7 +32208,12 @@ impl WorkspaceView {
             comp.edit_reason.clone()
         };
 
-        if matches!(mode, ComposerMode::NewTopic | ComposerMode::EditTopic { .. }) {
+        if matches!(
+            mode,
+            ComposerMode::NewTopic
+                | ComposerMode::EditTopic { .. }
+                | ComposerMode::PrivateMessage { .. }
+        ) {
             let title = self.composer_title_input.read(cx).value().trim().to_string();
             let (min_t, max_t) = title_limits.unwrap_or((15, 255));
             let title_chars = title.chars().count();
@@ -29140,7 +32245,7 @@ impl WorkspaceView {
                     .as_ref()
                     .filter(|d| d.data.id == *topic_id)
                     .is_some_and(|d| d.data.is_private_message());
-                if !is_pm && selected_cat.is_none() {
+                if !is_pm && !self.site_post_limits.allow_uncategorized_topics && selected_cat.is_none() {
                     self.show_notice("请选择话题所属板块", cx);
                     return;
                 }
@@ -29155,16 +32260,23 @@ impl WorkspaceView {
                     self.show_notice("话题标题、板块和标签未作修改", cx);
                     return;
                 }
-            } else if selected_cat.is_none() {
+            } else if matches!(mode, ComposerMode::NewTopic)
+                && !self.site_post_limits.allow_uncategorized_topics
+                && selected_cat.is_none()
+            {
                 self.show_notice("请选择话题所属板块", cx);
                 return;
             }
-            if selected_cat.is_some() {
+            if matches!(mode, ComposerMode::NewTopic | ComposerMode::EditTopic { .. })
+                && selected_cat.is_some()
+            {
                 let cat_ref = selected_cat.and_then(|cid| self.category_map.get(&cid));
                 let is_admin = self.current_user.as_ref().is_some_and(|u| u.admin);
+                let is_moderator = self.current_user_moderator;
                 if let Err(err_msg) = validate_new_topic_tags(
                     self.can_tag_topics,
                     is_admin,
+                    is_moderator,
                     cat_ref,
                     &selected_tags,
                     req_tag_group.as_ref(),
@@ -29181,15 +32293,49 @@ impl WorkspaceView {
             }
         }
 
+        if !bypass.allow_unmodified_template
+            && matches!(mode, ComposerMode::NewTopic)
+            && is_unmodified_topic_template(&body_raw, applied_template.as_deref())
+        {
+            self.pending_unmodified_template_confirm = Some(composer_instance_id);
+            cx.notify();
+            return;
+        }
+
+        if !bypass.allow_reply_cost
+            && let ComposerMode::Reply { topic_id, .. } = &mode
+            && let Some(cost) = self
+                .detail
+                .as_ref()
+                .filter(|d| d.data.id == *topic_id)
+                .or_else(|| self.cached_topic_detail(*topic_id))
+                .and_then(|d| d.data.reply_cost)
+                .filter(|&c| c > 0)
+        {
+            self.pending_reply_cost_confirm = Some(PendingReplyCostConfirmState {
+                instance_id: composer_instance_id,
+                topic_id: *topic_id,
+                cost,
+            });
+            cx.notify();
+            return;
+        }
+
         let title = self.composer_title_input.read(cx).value().trim().to_string();
         let tags = if matches!(mode, ComposerMode::NewTopic | ComposerMode::EditTopic { .. }) {
             selected_tags
         } else {
             Vec::new()
         };
+        let send_tags_update = match &mode {
+            ComposerMode::EditTopic { original_tags, .. } => {
+                should_send_edit_topic_tags_update(self.can_tag_topics, original_tags, &tags)
+            }
+            _ => true,
+        };
 
         let (topic_id, reply_to_post_number) = match &mode {
-            ComposerMode::NewTopic => (None, None),
+            ComposerMode::NewTopic | ComposerMode::PrivateMessage { .. } => (None, None),
             ComposerMode::Reply {
                 topic_id,
                 reply_to_post_number,
@@ -29285,6 +32431,8 @@ impl WorkspaceView {
             submitted_draft_fingerprint,
             was_at_bottom_at_open,
             edit_reason,
+            post_options,
+            send_tags_update,
         };
 
         if let Some(c) = self.composer.as_mut() {
@@ -29310,6 +32458,29 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// 在发帖/送审安全结算且 `cloud_ledger_allows_delete_draft` 放行时，清理云端冗余草稿（仅在确定发布或入审时调用，决不用于手工核对 R4-14）。
+    fn spawn_delete_settled_cloud_draft(
+        &self,
+        client: &DiscourseClient,
+        draft_key: &str,
+        sequence: u32,
+        cx: &Context<Self>,
+    ) {
+        if draft_key.is_empty() {
+            return;
+        }
+        let client = client.clone();
+        let dk = draft_key.to_string();
+        let tokio_rt = self.tokio_rt.clone();
+        cx.spawn(async move |_, _| {
+            let _ = spawn_tokio(&tokio_rt, async move {
+                let _ = client.delete_draft(&dk, sequence).await;
+            })
+            .await;
+        })
+        .detach();
+    }
+
     fn dispatch_composer_submission(
         &self,
         ctx: ComposerSubmissionContext,
@@ -29328,6 +32499,7 @@ impl WorkspaceView {
                     title: String,
                     category_id: Option<u32>,
                     tags: Vec<ComposerTagSelection>,
+                    update_tags: bool,
                 },
             }
 
@@ -29336,14 +32508,14 @@ impl WorkspaceView {
                 let draft_ref = (!req_ctx.draft_key.is_empty()).then_some(req_ctx.draft_key.as_str());
                 let outcome = match &req_ctx.mode {
                     ComposerMode::NewTopic => {
-                        let cat_id = req_ctx.selected_category_id.unwrap_or(1);
                         let out = client
-                            .create_topic(
+                            .create_topic_with_options(
                                 &req_ctx.title,
                                 &req_ctx.raw,
-                                cat_id,
+                                req_ctx.selected_category_id,
                                 &req_ctx.tags,
                                 draft_ref,
+                                &req_ctx.post_options,
                             )
                             .await?;
                         SubmitRes::Created(out)
@@ -29354,11 +32526,24 @@ impl WorkspaceView {
                         ..
                     } => {
                         let out = client
-                            .create_reply(
+                            .create_reply_with_options(
                                 *topic_id,
                                 &req_ctx.raw,
                                 *reply_to_post_number,
                                 draft_ref,
+                                &req_ctx.post_options,
+                            )
+                            .await?;
+                        SubmitRes::Created(out)
+                    }
+                    ComposerMode::PrivateMessage { recipients } => {
+                        let out = client
+                            .create_private_message_with_options(
+                                &req_ctx.title,
+                                &req_ctx.raw,
+                                recipients,
+                                draft_ref,
+                                &req_ctx.post_options,
                             )
                             .await?;
                         SubmitRes::Created(out)
@@ -29374,12 +32559,15 @@ impl WorkspaceView {
                         SubmitRes::Updated(*topic_id, post)
                     }
                     ComposerMode::EditTopic { topic_id, .. } => {
+                        let tags_arg = req_ctx
+                            .send_tags_update
+                            .then_some(req_ctx.tags.as_slice());
                         client
                             .update_topic(
                                 *topic_id,
                                 Some(&req_ctx.title),
                                 req_ctx.selected_category_id,
-                                Some(&req_ctx.tags),
+                                tags_arg,
                             )
                             .await?;
                         SubmitRes::EditTopicUpdated {
@@ -29387,6 +32575,7 @@ impl WorkspaceView {
                             title: req_ctx.title.clone(),
                             category_id: req_ctx.selected_category_id,
                             tags: req_ctx.tags.clone(),
+                            update_tags: req_ctx.send_tags_update,
                         }
                     }
                 };
@@ -29530,11 +32719,29 @@ impl WorkspaceView {
                     }
                     match res {
                         Ok(SubmitRes::Created(out)) => {
+                            let del_seq = ledger_entry
+                                .map(|e| e.sequence)
+                                .unwrap_or(ctx.draft_sequence);
                             if !ctx.draft_key.is_empty() {
                                 view.last_saved_draft_by_key.remove(&dkey_tuple);
+                                if ctx.site == view.active_site {
+                                    view.remove_local_draft_entry_for_scope(
+                                        &ctx.draft_key,
+                                        ctx.author_username.as_deref(),
+                                        true,
+                                    );
+                                }
                                 if can_delete_cloud_draft {
                                     view.latest_cloud_draft_by_key.remove(&dkey_tuple);
                                 }
+                            }
+                            if can_delete_cloud_draft {
+                                view.spawn_delete_settled_cloud_draft(
+                                    &ctx.pinned_client,
+                                    &ctx.draft_key,
+                                    del_seq,
+                                    cx,
+                                );
                             }
                             if let Some(work) = view
                                 .parked_identity_work
@@ -29595,11 +32802,29 @@ impl WorkspaceView {
                             }
                         }
                         Err(DiscourseError::Enqueued { .. }) => {
+                            let del_seq = ledger_entry
+                                .map(|e| e.sequence)
+                                .unwrap_or(ctx.draft_sequence);
                             if !ctx.draft_key.is_empty() {
                                 view.last_saved_draft_by_key.remove(&dkey_tuple);
+                                if ctx.site == view.active_site {
+                                    view.remove_local_draft_entry_for_scope(
+                                        &ctx.draft_key,
+                                        ctx.author_username.as_deref(),
+                                        true,
+                                    );
+                                }
                                 if can_delete_cloud_draft {
                                     view.latest_cloud_draft_by_key.remove(&dkey_tuple);
                                 }
+                            }
+                            if can_delete_cloud_draft {
+                                view.spawn_delete_settled_cloud_draft(
+                                    &ctx.pinned_client,
+                                    &ctx.draft_key,
+                                    del_seq,
+                                    cx,
+                                );
                             }
                             if let Some(work) = view
                                 .parked_identity_work
@@ -29724,8 +32949,28 @@ impl WorkspaceView {
 
                     match res {
                         Ok(SubmitRes::Created(out)) => {
-                            if !ctx.draft_key.is_empty() && can_delete_cloud_draft {
-                                view.latest_cloud_draft_by_key.remove(&dkey_tuple);
+                            let del_seq = ledger_entry
+                                .map(|e| e.sequence)
+                                .unwrap_or(ctx.draft_sequence);
+                            if !ctx.draft_key.is_empty() {
+                                if ctx.site == view.active_site {
+                                    view.remove_local_draft_entry_for_scope(
+                                        &ctx.draft_key,
+                                        ctx.author_username.as_deref(),
+                                        true,
+                                    );
+                                }
+                                if can_delete_cloud_draft {
+                                    view.latest_cloud_draft_by_key.remove(&dkey_tuple);
+                                }
+                            }
+                            if can_delete_cloud_draft {
+                                view.spawn_delete_settled_cloud_draft(
+                                    &ctx.pinned_client,
+                                    &ctx.draft_key,
+                                    del_seq,
+                                    cx,
+                                );
                             }
                             if let Some(ref mut parked) = view.parked_switch_state {
                                 if !ctx.draft_key.is_empty() {
@@ -29837,6 +33082,7 @@ impl WorkspaceView {
                             title,
                             category_id,
                             tags,
+                            update_tags,
                         }) => {
                             if let Some(ref mut parked) = view.parked_switch_state {
                                 if should_close {
@@ -29864,13 +33110,34 @@ impl WorkspaceView {
                                     &title,
                                     category_id,
                                     &tags,
+                                    update_tags,
                                     false,
                                 );
                             }
                         }
                         Err(DiscourseError::Enqueued { pending_count }) => {
-                            if !ctx.draft_key.is_empty() && can_delete_cloud_draft {
-                                view.latest_cloud_draft_by_key.remove(&dkey_tuple);
+                            let del_seq = ledger_entry
+                                .map(|e| e.sequence)
+                                .unwrap_or(ctx.draft_sequence);
+                            if !ctx.draft_key.is_empty() {
+                                if ctx.site == view.active_site {
+                                    view.remove_local_draft_entry_for_scope(
+                                        &ctx.draft_key,
+                                        ctx.author_username.as_deref(),
+                                        true,
+                                    );
+                                }
+                                if can_delete_cloud_draft {
+                                    view.latest_cloud_draft_by_key.remove(&dkey_tuple);
+                                }
+                            }
+                            if can_delete_cloud_draft {
+                                view.spawn_delete_settled_cloud_draft(
+                                    &ctx.pinned_client,
+                                    &ctx.draft_key,
+                                    del_seq,
+                                    cx,
+                                );
                             }
                             if let Some(ref mut parked) = view.parked_switch_state {
                                 if !ctx.draft_key.is_empty() {
@@ -29997,15 +33264,33 @@ impl WorkspaceView {
 
                 match res {
                     Ok(SubmitRes::Created(out)) => {
+                        let del_seq = ledger_entry
+                            .map(|e| e.sequence)
+                            .unwrap_or(ctx.draft_sequence);
                         let mut kept_new_edits = false;
                         if !ctx.draft_key.is_empty() {
                             view.last_saved_draft_by_key.remove(&dkey_tuple);
+                            if ctx.site == view.active_site {
+                                view.remove_local_draft_entry_for_scope(
+                                    &ctx.draft_key,
+                                    ctx.author_username.as_deref(),
+                                    true,
+                                );
+                            }
                             if should_close_composer {
                                 view.pending_draft_sync_by_key.remove(&dkey_tuple);
                             }
                             if can_delete_cloud_draft {
                                 view.latest_cloud_draft_by_key.remove(&dkey_tuple);
                             }
+                        }
+                        if can_delete_cloud_draft {
+                            view.spawn_delete_settled_cloud_draft(
+                                &ctx.pinned_client,
+                                &ctx.draft_key,
+                                del_seq,
+                                cx,
+                            );
                         }
                         if should_close_composer {
                             view.composer = None;
@@ -30065,6 +33350,8 @@ impl WorkspaceView {
                             };
                             view.notify_enqueued_submission_result(&ctx, msg, cx);
                         } else if let Some(new_post) = out.post {
+                            view.recently_self_created_posts
+                                .insert(new_post.id, Instant::now());
                             let target_tid = out.topic_id.or(ctx.topic_id);
                             let new_no = new_post.post_number;
                             let reply_author = new_post.username.clone();
@@ -30218,6 +33505,10 @@ impl WorkspaceView {
                                     view.reload_topics(cx);
                                     view.open_topic_for_navigation(tid, Some(1), false, cx);
                                     view.show_notice("新话题已发布成功", cx);
+                                } else if matches!(ctx.mode, ComposerMode::PrivateMessage { .. }) {
+                                    view.reload_topics(cx);
+                                    view.open_topic_for_navigation(tid, Some(1), false, cx);
+                                    view.show_notice("站内私信已发送成功", cx);
                                 } else {
                                     view.push_toast_with_topic(
                                         ToastLevel::Success,
@@ -30240,7 +33531,12 @@ impl WorkspaceView {
                             }
                             view.reload_topics(cx);
                             view.open_topic_for_navigation(tid, Some(1), false, cx);
-                            view.show_notice("发布成功，正在打开新话题", cx);
+                            let notice = if matches!(ctx.mode, ComposerMode::PrivateMessage { .. }) {
+                                "私信发送成功，正在打开私信会话"
+                            } else {
+                                "发布成功，正在打开新话题"
+                            };
+                            view.show_notice(notice, cx);
                         } else if should_close_composer
                             && matches!(ctx.mode, ComposerMode::NewTopic)
                         {
@@ -30248,6 +33544,8 @@ impl WorkspaceView {
                         }
                     }
                     Ok(SubmitRes::Updated(target_tid, post)) => {
+                        view.recently_self_edited_posts
+                            .insert(post.id, post.updated_at.clone());
                         let post_no = post.post_number;
                         let mut kept_new_edits = false;
                         if should_close_composer {
@@ -30307,6 +33605,7 @@ impl WorkspaceView {
                         title,
                         category_id,
                         tags,
+                        update_tags,
                     }) => {
                         let mut kept_new_edits = false;
                         if should_close_composer {
@@ -30335,6 +33634,7 @@ impl WorkspaceView {
                             &title,
                             category_id,
                             &tags,
+                            update_tags,
                             true,
                         );
                         view.show_notice(
@@ -30347,14 +33647,32 @@ impl WorkspaceView {
                         );
                     }
                     Err(DiscourseError::Enqueued { pending_count }) => {
+                        let del_seq = ledger_entry
+                            .map(|e| e.sequence)
+                            .unwrap_or(ctx.draft_sequence);
                         if !ctx.draft_key.is_empty() {
                             view.last_saved_draft_by_key.remove(&dkey_tuple);
+                            if ctx.site == view.active_site {
+                                view.remove_local_draft_entry_for_scope(
+                                    &ctx.draft_key,
+                                    ctx.author_username.as_deref(),
+                                    true,
+                                );
+                            }
                             if should_close_composer {
                                 view.pending_draft_sync_by_key.remove(&dkey_tuple);
                             }
                             if can_delete_cloud_draft {
                                 view.latest_cloud_draft_by_key.remove(&dkey_tuple);
                             }
+                        }
+                        if can_delete_cloud_draft {
+                            view.spawn_delete_settled_cloud_draft(
+                                &ctx.pinned_client,
+                                &ctx.draft_key,
+                                del_seq,
+                                cx,
+                            );
                         }
                         let mut kept_new_edits = false;
                         if should_close_composer {
@@ -30455,6 +33773,19 @@ impl WorkspaceView {
                                     .entry(uncertain_key.clone())
                                     .or_insert(restored);
                                 view.selected_uncertain_key = Some(uncertain_key);
+                            }
+                            if matches!(err, DiscourseError::DraftConflict) {
+                                view.unverified_cloud_draft_keys.insert(dkey_tuple.clone());
+                                if same_composer_instance
+                                    && let Some(c) = view.composer.as_mut()
+                                {
+                                    c.draft_conflict = true;
+                                    c.verified_write_sequence = None;
+                                    c.draft_status = Some(
+                                        "云端存在更新草稿序列（HTTP 409），请先加载最新云端草稿合并，或再次发送以强制覆盖"
+                                            .to_string(),
+                                    );
+                                }
                             }
                             view.handle_discourse_error(&err, cx);
                         }
@@ -30609,6 +33940,7 @@ impl WorkspaceView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_edited_topic_metadata(
         &mut self,
         target_identity: SessionIdentityKey,
@@ -30616,6 +33948,7 @@ impl WorkspaceView {
         title: &str,
         category_id: Option<u32>,
         tags: &[ComposerTagSelection],
+        update_tags: bool,
         update_live_detail_and_tabs: bool,
     ) {
         let tag_names: Vec<String> = tags.iter().map(|t| t.name.trim().to_string()).collect();
@@ -30632,8 +33965,10 @@ impl WorkspaceView {
             if let Some(cid) = category_id {
                 data.category_id = cid;
             }
-            data.tags = tag_names.clone();
-            data.tag_items = tag_items.clone();
+            if update_tags {
+                data.tags = tag_names.clone();
+                data.tag_items = tag_items.clone();
+            }
         };
 
         if update_live_detail_and_tabs
@@ -30658,7 +33993,9 @@ impl WorkspaceView {
                     if let Some(cid) = category_id {
                         topic.category_id = cid;
                     }
-                    topic.tags = tag_names.clone();
+                    if update_tags {
+                        topic.tags = tag_names.clone();
+                    }
                 }
             }
             for tab in &mut self.open_tabs {
@@ -30702,7 +34039,7 @@ impl WorkspaceView {
                     cx,
                 );
             }
-            ComposerMode::NewTopic => {
+            ComposerMode::NewTopic | ComposerMode::PrivateMessage { .. } => {
                 let Some(author_uname) = ctx
                     .author_username
                     .as_deref()
@@ -30711,7 +34048,7 @@ impl WorkspaceView {
                     .map(str::to_string)
                 else {
                     self.show_notice(
-                        "新话题发布不支持尾流比对，请前往版块确认是否已发帖后手动选择操作",
+                        "新话题或私信发布暂不支持尾流比对，请确认是否已发布后手动选择操作",
                         cx,
                     );
                     return;
@@ -31442,13 +34779,17 @@ impl WorkspaceView {
         let has_confirm_evidence = uncertain_phase_has_confirm_evidence(&state.phase);
         let can_reconcile = matches!(
             state.ctx.mode,
-            ComposerMode::NewTopic | ComposerMode::Reply { .. } | ComposerMode::EditPost { .. }
+            ComposerMode::NewTopic
+                | ComposerMode::Reply { .. }
+                | ComposerMode::EditPost { .. }
+                | ComposerMode::PrivateMessage { .. }
         );
         let target_tag = match &state.ctx.mode {
             ComposerMode::NewTopic => "新话题".to_string(),
             ComposerMode::Reply { topic_id, .. } => format!("话题 #{topic_id}"),
             ComposerMode::EditPost { post_number, .. } => format!("编辑 #{post_number} 楼"),
             ComposerMode::EditTopic { topic_id, .. } => format!("编辑话题 #{topic_id}"),
+            ComposerMode::PrivateMessage { .. } => "站内私信".to_string(),
         };
         let prefix = if total_count > 1 {
             format!("[{current_pos}/{total_count} · {target_tag}] ")
@@ -32140,12 +35481,30 @@ impl WorkspaceView {
             })
         });
 
-        let opened = self.open_reply_composer(Some(post_number), Some(username), window, cx);
+        let same_topic_reply_open = quote_info.as_ref().is_some_and(|(tid, _)| {
+            self.composer.as_ref().is_some_and(|c| {
+                matches!(c.mode, ComposerMode::Reply { topic_id, .. } if topic_id == *tid)
+            })
+        });
+        let opened = if same_topic_reply_open {
+            self.composer_minimized = false;
+            let handle = self.composer_body_input.read(cx).focus_handle(cx);
+            handle.focus(window, cx);
+            true
+        } else {
+            self.open_reply_composer(Some(post_number), Some(username), window, cx)
+        };
         if let Some((target_tid, snippet)) = quote_info
             && should_apply_quote_to_composer(opened, self.composer.as_ref(), target_tid)
         {
+            let existing = self.composer_body_input.read(cx).value().to_string();
+            let next_body = if existing.trim().is_empty() {
+                snippet
+            } else {
+                format!("{}\n\n{}", existing.trim_end(), snippet)
+            };
             self.composer_body_input
-                .update(cx, |s, cx| s.set_value(snippet, window, cx));
+                .update(cx, |s, cx| s.set_value(next_body, window, cx));
             self.bump_composer_content_version();
             self.handle_composer_text_changed(cx);
             cx.notify();
@@ -33001,7 +36360,31 @@ impl WorkspaceView {
         if !self.require_login("撤回并重新编辑", cx) {
             return;
         }
-        if !self.guard_unsaved_new_topic_before_replace(cx) {
+        let switch_action = if pending.is_new_topic() {
+            PendingComposerSwitchAction::NewTopic
+        } else if let Some(tid) = pending.topic_id {
+            let topic_title = pending
+                .title
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .or_else(|| {
+                    self.topics
+                        .iter()
+                        .find(|t| t.id == tid)
+                        .map(|t| t.title.clone())
+                })
+                .unwrap_or_else(|| format!("话题 #{tid}"));
+            let reply_to = self.pending_reply_targets.get(&pending.id).copied().flatten();
+            PendingComposerSwitchAction::Reply {
+                topic_id: tid,
+                topic_title,
+                reply_to_post_number: reply_to,
+                reply_to_username: None,
+            }
+        } else {
+            PendingComposerSwitchAction::NewTopic
+        };
+        if !self.guard_unsaved_composer_before_switch(switch_action, cx) {
             return;
         }
         if !pending.is_new_topic()
@@ -33041,7 +36424,32 @@ impl WorkspaceView {
         if !self.require_login("撤回并重新编辑", cx) {
             return;
         }
-        if !self.guard_unsaved_new_topic_before_replace(cx) {
+        let is_new_topic_confirm = confirm.topic_id.is_none();
+        let switch_action = if is_new_topic_confirm {
+            PendingComposerSwitchAction::NewTopic
+        } else if let Some(tid) = confirm.topic_id {
+            let topic_title = confirm
+                .title
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .or_else(|| {
+                    self.topics
+                        .iter()
+                        .find(|t| t.id == tid)
+                        .map(|t| t.title.clone())
+                })
+                .unwrap_or_else(|| format!("话题 #{tid}"));
+            PendingComposerSwitchAction::Reply {
+                topic_id: tid,
+                topic_title,
+                reply_to_post_number: None,
+                reply_to_username: None,
+            }
+        } else {
+            PendingComposerSwitchAction::NewTopic
+        };
+        if !self.guard_unsaved_composer_before_switch(switch_action, cx) {
+            self.pending_withdraw_edit_confirm = Some(confirm);
             return;
         }
         let pending = PendingPost {
@@ -33122,6 +36530,12 @@ impl WorkspaceView {
     ) {
         if pending.is_new_topic() {
             self.open_new_topic_composer(window, cx);
+            if let Some(title) = pending.title {
+                self.composer_title_input
+                    .update(cx, |s, cx| s.set_value(title, window, cx));
+            }
+            self.composer_body_input
+                .update(cx, |s, cx| s.set_value(pending.raw, window, cx));
             if let Some(comp) = self.composer.as_mut()
                 && matches!(comp.mode, ComposerMode::NewTopic)
             {
@@ -33132,15 +36546,10 @@ impl WorkspaceView {
                     comp.selected_category_id = Some(cid);
                 }
                 comp.applied_topic_template = None;
+                comp.first_typed_at = None;
                 comp.draft_status = Some("已从审核队列撤回待审新话题，修改后可重新发送".to_string());
                 comp.content_version = comp.content_version.wrapping_add(1).max(1);
             }
-            if let Some(title) = pending.title {
-                self.composer_title_input
-                    .update(cx, |s, cx| s.set_value(title, window, cx));
-            }
-            self.composer_body_input
-                .update(cx, |s, cx| s.set_value(pending.raw, window, cx));
             self.handle_composer_text_changed(cx);
             self.show_notice("已撤回待审新话题并恢复到编辑器", cx);
             cx.notify();
@@ -33181,7 +36590,15 @@ impl WorkspaceView {
             })
             .unwrap_or_else(|| format!("话题 #{target_tid}"));
         self.open_topic_for_navigation(target_tid, reply_to_post_number, false, cx);
-        if !self.guard_unsaved_new_topic_before_replace(cx) {
+        if !self.guard_unsaved_composer_before_switch(
+            PendingComposerSwitchAction::Reply {
+                topic_id: target_tid,
+                topic_title: topic_title.clone(),
+                reply_to_post_number,
+                reply_to_username: None,
+            },
+            cx,
+        ) {
             return;
         }
         self.close_floating_overlays_only();
@@ -33226,6 +36643,7 @@ impl WorkspaceView {
             tag_picker_req_gen: 0,
             required_tag_group: None,
             required_tag_group_scope: None,
+            required_tag_group_locked_for_cat: None,
             tag_picker_results_snapshot: None,
             tag_picker_results_online: false,
             tag_search_error: None,
@@ -33238,6 +36656,11 @@ impl WorkspaceView {
             original_raw: String::new(),
             edit_reason: String::new(),
             upload_tasks: Vec::new(),
+            opened_at: Instant::now(),
+            first_typed_at: None,
+            featured_link: String::new(),
+            is_whisper: false,
+            create_as_post_voting: false,
         });
         self.remove_new_topic_tab_after_composer_replaced(cx);
         self.handle_composer_text_changed(cx);
@@ -35102,6 +38525,7 @@ impl WorkspaceView {
     }
 
     fn prepare_real_shutdown(&mut self, cx: &mut Context<Self>) -> bool {
+        self.flush_local_draft_for_shutdown(cx);
         self.shutdown_primary_and_drain_deeplinks(cx);
         if let Err(err) = flush_shutdown_deeplinks_before_lock_release(&self.shutdown_handoff) {
             self.show_error(format!("无法保存待打开的通知，窗口已保留: {err:#}"), false, cx);
@@ -36732,6 +40156,7 @@ impl WorkspaceView {
         self.clear_notification_toast_dedup_state();
 
         let prev_site = self.active_site;
+        self.flush_active_composer_to_local_draft_sync(false, cx);
         if let Some(parked) = self.parked_switch_state.take() {
             self.last_saved_draft_by_key.extend(parked.last_saved_draft_by_key);
             self.pending_draft_sync_by_key.extend(parked.pending_draft_sync_by_key);
@@ -36812,6 +40237,25 @@ impl WorkspaceView {
         self.my_pending_posts_error = None;
         self.my_pending_posts_loading = false;
         self.pending_posts_req_gen = self.pending_posts_req_gen.wrapping_add(1);
+        self.drafts_panel_open = false;
+        self.my_drafts.clear();
+        self.my_drafts_error = None;
+        self.my_drafts_loading = false;
+        self.my_drafts_req_gen = self.my_drafts_req_gen.wrapping_add(1);
+        self.cloud_drafts_cache.clear();
+        self.pending_draft_restore_confirm = None;
+        self.pending_draft_conflict_submit_confirm = None;
+        self.pending_composer_switch_confirm = None;
+        self.pending_close_composer_confirm = None;
+        self.pending_reply_cost_confirm = None;
+        self.pending_unmodified_template_confirm = None;
+        self.pm_recipient_candidates.clear();
+        self.pm_recipient_search_loading = false;
+        self.pm_recipient_search_error = None;
+        self.pm_recipient_search_req_gen = self.pm_recipient_search_req_gen.wrapping_add(1);
+        self.current_user_moderator = false;
+        self.recently_self_created_posts.clear();
+        self.recently_self_edited_posts.clear();
         self.resolved_upload_short_urls.clear();
         self.composer_preview_resolve_gen = self.composer_preview_resolve_gen.wrapping_add(1);
         self.tabs_reset_gen = self.tabs_reset_gen.wrapping_add(1);
@@ -40025,6 +43469,31 @@ impl WorkspaceView {
         .or_else(|| active.rendered_posts.first().map(|rp| rp.post.post_number))
     }
 
+    /// 供 MessageBus `reload_topic` / `refresh_stream` 触发：保持当前滚动阅读楼层静默刷新活跃话题。
+    fn refresh_active_topic_preserving_scroll(&mut self, topic_id: u64, cx: &mut Context<Self>) {
+        if self.auth_in_flight
+            || self.account_switch_in_flight
+            || self.selected_topic_id != Some(topic_id)
+            || self.detail_loading
+        {
+            return;
+        }
+        let preserve_scroll_post = self.current_visible_post_number_for_refresh(topic_id);
+        self.open_topic_for_navigation_internal(
+            topic_id,
+            TopicNavigationOptions {
+                explicit_post: None,
+                preserve_scroll_post,
+                open_as_retained: false,
+                force_refresh: true,
+                allow_detail_resume_fallback: false,
+                allow_last_read_divider: false,
+                history_nav: None,
+            },
+            cx,
+        );
+    }
+
     /// 统一话题导航入口（普通列表点击传 `open_as_retained = false` 复用单预览槽；通知/深链传 `true` 创建或提升为保留标签）。
     pub(crate) fn open_topic_for_navigation(
         &mut self,
@@ -40794,6 +44263,15 @@ impl WorkspaceView {
                     params.captured_bm_ver,
                     &mut active,
                 );
+                if let Some(uid) = self.current_user.as_ref().map(|u| u.id)
+                    && active
+                        .data
+                        .posts
+                        .iter()
+                        .any(|p| p.user_id == Some(uid) && p.moderator)
+                {
+                    self.current_user_moderator = true;
+                }
                 if params.allow_last_read_divider {
                     active.last_read_divider_post = active
                         .data
@@ -47975,6 +51453,8 @@ mod tests {
             submitted_draft_fingerprint: Some("fp-3".into()),
             was_at_bottom_at_open: true,
             edit_reason: String::new(),
+            post_options: linuxdo_discourse::CreatePostOptions::default(),
+            send_tags_update: true,
         };
         let matching_ledger = CloudDraftLedgerEntry {
             sequence: 2,
@@ -48111,6 +51591,7 @@ mod tests {
             tag_picker_req_gen: 0,
             required_tag_group: None,
             required_tag_group_scope: None,
+            required_tag_group_locked_for_cat: None,
             tag_picker_results_snapshot: None,
             tag_picker_results_online: false,
             tag_search_error: None,
@@ -48123,6 +51604,11 @@ mod tests {
             original_raw: String::new(),
             edit_reason: String::new(),
             upload_tasks: Vec::new(),
+            opened_at: std::time::Instant::now(),
+            first_typed_at: None,
+            featured_link: String::new(),
+            is_whisper: false,
+            create_as_post_voting: false,
         };
         let exact = apply_cloud_draft_save_outcome(&mut comp, 7, "new_topic", 4, 2, false);
         assert!(!exact);
@@ -48479,6 +51965,7 @@ mod tests {
             tag_picker_req_gen: 0,
             required_tag_group: None,
             required_tag_group_scope: None,
+            required_tag_group_locked_for_cat: None,
             tag_picker_results_snapshot: None,
             tag_picker_results_online: false,
             tag_search_error: None,
@@ -48491,6 +51978,11 @@ mod tests {
             original_raw: String::new(),
             edit_reason: String::new(),
             upload_tasks: Vec::new(),
+            opened_at: std::time::Instant::now(),
+            first_typed_at: None,
+            featured_link: String::new(),
+            is_whisper: false,
+            create_as_post_voting: false,
         };
         assert!(apply_settled_submission_draft_sequence(
             &mut other_inst_comp,
@@ -48957,6 +52449,7 @@ mod tests {
             tag_picker_req_gen: 0,
             required_tag_group: None,
             required_tag_group_scope: None,
+            required_tag_group_locked_for_cat: None,
             tag_picker_results_snapshot: None,
             tag_picker_results_online: false,
             tag_search_error: None,
@@ -48969,6 +52462,11 @@ mod tests {
             original_raw: String::new(),
             edit_reason: String::new(),
             upload_tasks: Vec::new(),
+            opened_at: std::time::Instant::now(),
+            first_typed_at: None,
+            featured_link: String::new(),
+            is_whisper: false,
+            create_as_post_voting: false,
         };
 
         assert!(apply_settled_submission_draft_sequence(
@@ -52852,7 +56350,7 @@ mod tests {
 
         // 4. 新话题标签提交前校验
         assert!(
-            super::validate_new_topic_tags(false, false, Some(&dev), &[], None).is_ok(),
+            super::validate_new_topic_tags(false, false, false, Some(&dev), &[], None).is_ok(),
             "关闭站点标签功能时直接放行"
         );
         let req_group = RequiredTagGroup {
@@ -52860,12 +56358,13 @@ mod tests {
             min_count: 1,
         };
         let err_group =
-            super::validate_new_topic_tags(true, false, Some(&dev), &[], Some(&req_group))
+            super::validate_new_topic_tags(true, false, false, Some(&dev), &[], Some(&req_group))
                 .unwrap_err();
         assert!(err_group.contains("优先级"));
 
         let err_min = super::validate_new_topic_tags(
             true,
+            false,
             false,
             Some(&dev),
             &[linuxdo_discourse::ComposerTagSelection::from_name("rust")],
@@ -52876,6 +56375,7 @@ mod tests {
         assert!(
             super::validate_new_topic_tags(
                 true,
+                false,
                 false,
                 Some(&dev),
                 &[
@@ -53009,6 +56509,7 @@ mod tests {
                 min_count: 1,
             }),
             required_tag_group_scope: Some(scope_empty),
+            required_tag_group_locked_for_cat: None,
             tag_picker_results_snapshot: None,
             tag_picker_results_online: false,
             tag_search_error: None,
@@ -53021,6 +56522,11 @@ mod tests {
             original_raw: String::new(),
             edit_reason: String::new(),
             upload_tasks: Vec::new(),
+            opened_at: std::time::Instant::now(),
+            first_typed_at: None,
+            featured_link: String::new(),
+            is_whisper: false,
+            create_as_post_voting: false,
         };
         assert!(comp.active_required_tag_group().is_some());
         // 选中合规标签后，即使旧 required_tag_group 尚未来得及清理，作用域不匹配也不得生效
@@ -53064,8 +56570,9 @@ mod tests {
             custom_fields: serde_json::Value::Null,
             ..Default::default()
         };
-        assert!(super::validate_new_topic_tags(true, false, Some(&cat), &[], None).is_err());
-        assert!(super::validate_new_topic_tags(true, true, Some(&cat), &[], None).is_ok());
+        assert!(super::validate_new_topic_tags(true, false, false, Some(&cat), &[], None).is_err());
+        assert!(super::validate_new_topic_tags(true, true, false, Some(&cat), &[], None).is_ok());
+        assert!(super::validate_new_topic_tags(true, false, true, Some(&cat), &[], None).is_ok());
     }
 
     #[test]
@@ -53350,6 +56857,7 @@ mod tests {
             tag_picker_req_gen: 0,
             required_tag_group: None,
             required_tag_group_scope: None,
+            required_tag_group_locked_for_cat: None,
             tag_picker_results_snapshot: None,
             tag_picker_results_online: false,
             tag_search_error: None,
@@ -53362,6 +56870,11 @@ mod tests {
             original_raw: String::new(),
             edit_reason: String::new(),
             upload_tasks: Vec::new(),
+            opened_at: std::time::Instant::now(),
+            first_typed_at: None,
+            featured_link: String::new(),
+            is_whisper: false,
+            create_as_post_voting: false,
         };
         // open_reply_composer 被守卫拒绝返回 false 时，即使 self.composer 保留着原新帖也绝不可写入引用文本
         assert!(!should_apply_quote_to_composer(
@@ -53408,6 +56921,7 @@ mod tests {
             &ComposerMode::NewTopic,
             "",
             "",
+            None,
             &[ComposerTagSelection::from_name("rust")],
             None,
         ));
@@ -53416,6 +56930,7 @@ mod tests {
             &ComposerMode::NewTopic,
             "",
             "### 模板段落",
+            None,
             &[],
             Some("  ### 模板段落  "),
         ));
@@ -53424,6 +56939,7 @@ mod tests {
             &ComposerMode::NewTopic,
             "",
             "### 模板段落\n我补充了内容",
+            None,
             &[],
             Some("### 模板段落"),
         ));
@@ -54173,7 +57689,8 @@ mod tests {
             filter_composer_fallback_tags(Some(999), None, &site.top_tags, &[], "", 15).is_empty()
         );
 
-        // 3. allow_global_tags=true 或显式空数组白名单仍允许在线新建，但降级仍严禁混入未确认适用性的全站 top_tags
+        // 3. allow_global_tags=true 且无私有白名单的板块允许在离线/降级时回退站点热门标签 top_tags；
+        //    而明确 allow_global_tags=false 且白名单为空的板块（explicit_empty）仍严禁混入全站 top_tags
         assert!(category_allows_creating_new_tags(Some(open_global)));
         assert!(category_allows_creating_new_tags(Some(explicit_empty)));
         for allowed_cat in [open_global, explicit_empty] {
@@ -54199,7 +57716,12 @@ mod tests {
                 "",
                 15,
             );
-            assert!(fallback.is_empty());
+            if allowed_cat.allow_global_tags {
+                assert_eq!(fallback.len(), 1);
+                assert_eq!(fallback[0].id, Some(42));
+            } else {
+                assert!(fallback.is_empty());
+            }
         }
     }
 
@@ -54620,6 +58142,14 @@ mod tests {
                     "allowed_tags": [{"id": 101, "slug": "b-ok", "name": "B合法标签"}],
                     "allowed_tag_groups": [],
                     "allow_global_tags": true
+                },
+                {
+                    "id": 40,
+                    "name": "板块D-禁全局空标签",
+                    "slug": "cat-d-restricted",
+                    "allowed_tags": [],
+                    "allowed_tag_groups": [],
+                    "allow_global_tags": false
                 }
             ],
             "top_tags": [
@@ -54629,6 +58159,7 @@ mod tests {
         let site = parse_site_info_json(site_json, "https://linux.do").unwrap();
         let cat_b = &site.categories[1];
         let cat_c = &site.categories[2];
+        let cat_d = &site.categories[3];
         assert!(category_allows_creating_new_tags(Some(cat_b)));
 
         let mk_comp = |cat_id: u32| ComposerState {
@@ -54659,6 +58190,7 @@ mod tests {
             tag_picker_req_gen: 1,
             required_tag_group: None,
             required_tag_group_scope: None,
+            required_tag_group_locked_for_cat: None,
             tag_picker_results_snapshot: None,
             tag_picker_results_online: false,
             tag_search_error: None,
@@ -54671,34 +58203,36 @@ mod tests {
             original_raw: String::new(),
             edit_reason: String::new(),
             upload_tasks: Vec::new(),
+            opened_at: std::time::Instant::now(),
+            first_typed_at: None,
+            featured_link: String::new(),
+            is_whisper: false,
+            create_as_post_voting: false,
         };
 
-        // 1. 在线查询失败一次（板块 B）：两条降级分支必须严格排除 A 专属热门标签 42 且禁止 CreateNew
+        // 1. 板块 B（允许全局且无私有白名单）在降级时允许回退站点 top_tags，但离线态必须禁止 CreateNew；
+        //    而禁全局且无白名单的板块 D（cat_d）降级时必须严格排除 A 专属热门标签 42 且禁止 CreateNew
         for err_msg in [
             "标签规则校验失败，可重试校验或直接提交由服务端验证",
             "当前处于限流或验证保护状态，暂以本地候选与发帖校验为准",
         ] {
             let mut comp_b = mk_comp(cat_b.id);
-            let snap_b = normalized_tag_search_snapshot(comp_b.selected_category_id, "a-only", &[]);
+            let snap_b = normalized_tag_search_snapshot(comp_b.selected_category_id, "brandnew", &[]);
             apply_composer_tag_search_fallback(
                 &mut comp_b,
                 Some(cat_b),
                 &site.top_tags,
-                "a-only",
+                "brandnew",
                 snap_b,
                 err_msg,
             );
             assert!(!comp_b.tag_picker_loading);
             assert!(!comp_b.tag_picker_results_online);
             assert!(comp_b.tag_search_error.as_deref() == Some(err_msg));
-            assert!(
-                comp_b.tag_picker_results.is_empty(),
-                "板块 B 降级不得暴露板块 A 专属热门标签"
-            );
-            let opts = build_composer_tag_picker_options(
+            let opts_b = build_composer_tag_picker_options(
                 &comp_b.tag_picker_results,
                 &comp_b.selected_tags,
-                "a-only",
+                "brandnew",
                 site.can_create_tag,
                 comp_b.tag_picker_results_online,
                 category_allows_creating_new_tags(Some(cat_b)),
@@ -54708,7 +58242,22 @@ mod tests {
                 Some(20),
                 Some(true),
             );
-            assert!(opts.is_empty());
+            assert!(opts_b.is_empty());
+
+            let mut comp_d = mk_comp(cat_d.id);
+            let snap_d = normalized_tag_search_snapshot(comp_d.selected_category_id, "a-only", &[]);
+            apply_composer_tag_search_fallback(
+                &mut comp_d,
+                Some(cat_d),
+                &site.top_tags,
+                "a-only",
+                snap_d,
+                err_msg,
+            );
+            assert!(
+                comp_d.tag_picker_results.is_empty(),
+                "禁全局板块 D 降级不得暴露板块 A 专属热门标签"
+            );
         }
 
         // 2. 板块 C 允许全局且自身确认白名单含 101：降级与限流仅返回 101，仍排除来自 top_tags 的他版块标签 42
@@ -55264,6 +58813,15 @@ mod tests {
             &edit_topic_mode,
             " 原标题 ",
             "",
+            Some(4),
+            &[ComposerTagSelection::from_name("rust")],
+            None,
+        ));
+        assert!(composer_has_local_edits(
+            &edit_topic_mode,
+            " 原标题 ",
+            "",
+            Some(9),
             &[ComposerTagSelection::from_name("rust")],
             None,
         ));
@@ -55271,6 +58829,7 @@ mod tests {
             &edit_topic_mode,
             "新标题",
             "",
+            Some(4),
             &[ComposerTagSelection::from_name("rust")],
             None,
         ));
@@ -55334,5 +58893,456 @@ mod tests {
         let resolved = resolve_markdown_upload_short_urls(md, &map);
         assert!(resolved.contains("https://linux.do/uploads/default/original/1X/abc123.png"));
         assert!(resolved.contains("upload://xyz999.jpeg"));
+    }
+
+    #[test]
+    fn wave2b_m1_edit_topic_category_diff_and_conditional_tags_update() {
+        use linuxdo_discourse::ComposerTagSelection;
+        use super::{
+            ComposerMode, composer_has_local_edits, should_send_edit_topic_tags_update,
+        };
+
+        let mode = ComposerMode::EditTopic {
+            topic_id: 808,
+            original_title: "初始标题".into(),
+            original_category_id: Some(4),
+            original_tags: vec!["rust".into(), "gpui".into()],
+        };
+        let orig_tags = vec![
+            ComposerTagSelection::from_name("rust"),
+            ComposerTagSelection::from_name("gpui"),
+        ];
+        // 仅修改板块时也必须视为存在本地变更
+        assert!(!composer_has_local_edits(
+            &mode,
+            "初始标题",
+            "",
+            Some(4),
+            &orig_tags,
+            None,
+        ));
+        assert!(composer_has_local_edits(
+            &mode,
+            "初始标题",
+            "",
+            Some(9),
+            &orig_tags,
+            None,
+        ));
+
+        // EditTopic 仅当具备标签权限且标签确实改动时才在 update_topic 携带 tags
+        assert!(!should_send_edit_topic_tags_update(
+            false,
+            &["rust".into(), "gpui".into()],
+            &[ComposerTagSelection::from_name("other")],
+        ));
+        assert!(!should_send_edit_topic_tags_update(
+            true,
+            &["rust".into(), "gpui".into()],
+            &orig_tags,
+        ));
+        assert!(should_send_edit_topic_tags_update(
+            true,
+            &["rust".into(), "gpui".into()],
+            &[ComposerTagSelection::from_name("rust")],
+        ));
+    }
+
+    #[test]
+    fn wave2b_m2_draft_merge_30day_prune_and_tag_id_parse() {
+        use linuxdo_core::local_state::{LocalAppState, LocalDraftEntry};
+        use linuxdo_discourse::{CloudDraftRecord, ComposerTagSelection};
+        use super::{
+            LOCAL_DRAFT_MAX_AGE_SECS, merge_local_and_cloud_drafts, parse_draft_tags_from_value,
+        };
+
+        // 1. 解析云草稿 tags 时保留对象数字 ID
+        let parsed = parse_draft_tags_from_value(
+            &serde_json::json!({
+                "tags": [
+                    {"id": 11, "name": "rust"},
+                    {"name": "gpui"}
+                ]
+            }),
+            &["fallback".into()],
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                ComposerTagSelection {
+                    id: Some(11),
+                    name: "rust".into(),
+                },
+                ComposerTagSelection {
+                    id: None,
+                    name: "gpui".into(),
+                },
+            ]
+        );
+
+        // 2. 合并本地离线草稿与云端草稿（按更新时间新旧优先与来源合并标记）
+        let local_reply = LocalDraftEntry {
+            draft_key: "topic_42".into(),
+            account_username: Some("neo".into()),
+            mode: "reply".into(),
+            topic_id: Some(42),
+            reply_to_post_number: Some(3),
+            title: "话题 42".into(),
+            raw: "本地最新未同步回复".into(),
+            category_id: None,
+            tags: vec![],
+            recipients: vec![],
+            updated_at_epoch: 1_900_000_200,
+            cloud_sequence: Some(2),
+        };
+        let local_pm = LocalDraftEntry {
+            draft_key: "new_private_message_1700000000".into(),
+            account_username: Some("neo".into()),
+            mode: "private_message".into(),
+            topic_id: None,
+            reply_to_post_number: None,
+            title: "私信标题".into(),
+            raw: "你好".into(),
+            category_id: None,
+            tags: vec![],
+            recipients: vec!["alice".into()],
+            updated_at_epoch: 1_900_000_100,
+            cloud_sequence: None,
+        };
+        let cloud = vec![CloudDraftRecord {
+            draft_key: "topic_42".into(),
+            data_json: "{}".into(),
+            draft_sequence: 2,
+            title: Some("话题 42".into()),
+            excerpt: Some("云端旧正文".into()),
+            updated_at: Some("2026-01-01T00:00:00Z".into()),
+            username: Some("neo".into()),
+            avatar_url: None,
+            topic_id: Some(42),
+            archetype: None,
+            reply: Some("云端旧正文".into()),
+            draft_title: None,
+            category_id: None,
+            tags: vec![],
+            reply_to_post_number: Some(3),
+            action: Some("reply".into()),
+            archetype_id: None,
+            recipients: vec![],
+        }];
+        let merged = merge_local_and_cloud_drafts(&[&local_reply, &local_pm], &cloud);
+        assert_eq!(merged.len(), 2);
+        let top = merged.iter().find(|d| d.draft_key == "topic_42").unwrap();
+        assert!(top.has_local && top.has_cloud);
+        assert_eq!(top.raw, "本地最新未同步回复");
+        let pm = merged
+            .iter()
+            .find(|d| d.draft_key == "new_private_message_1700000000")
+            .unwrap();
+        assert_eq!(pm.mode, "private_message");
+        assert!(pm.has_local && !pm.has_cloud);
+
+        // 3. 本地草稿超过 30 天自动清理，未满 30 天保留
+        let mut st = LocalAppState::default();
+        let now = 1_900_000_000;
+        let mut old_entry = local_pm.clone();
+        old_entry.draft_key = "expired".into();
+        old_entry.updated_at_epoch = now - LOCAL_DRAFT_MAX_AGE_SECS - 10;
+        let mut fresh_entry = local_pm;
+        fresh_entry.draft_key = "fresh".into();
+        fresh_entry.updated_at_epoch = now - 60;
+        st.upsert_local_draft(old_entry);
+        st.upsert_local_draft(fresh_entry);
+        assert_eq!(st.prune_expired_local_drafts_at(now, LOCAL_DRAFT_MAX_AGE_SECS), 1);
+        assert!(st.get_local_draft("expired", Some("neo")).is_none());
+        assert!(st.get_local_draft("fresh", Some("neo")).is_some());
+    }
+
+    #[test]
+    fn wave2b_m3_pm_recipients_normalization_length_and_effective_char_count() {
+        use crate::composer_helpers::effective_post_char_count;
+        use linuxdo_discourse::{
+            SitePostLimits,
+            api_models::{ComposerLengthKind, resolve_composer_min_length},
+        };
+        use super::{ComposerMode, composer_has_local_edits, normalize_pm_recipients};
+
+        let normalized = normalize_pm_recipients(vec![
+            " @Alice ".into(),
+            "bob".into(),
+            "alice".into(),
+            "@".into(),
+            "".into(),
+        ]);
+        assert_eq!(normalized, vec!["Alice".to_string(), "bob".to_string()]);
+
+        let pm_mode = ComposerMode::PrivateMessage {
+            recipients: vec!["Alice".into()],
+        };
+        assert!(!composer_has_local_edits(&pm_mode, "", "", None, &[], None));
+        assert!(composer_has_local_edits(
+            &pm_mode,
+            "主题",
+            "",
+            None,
+            &[],
+            None
+        ));
+
+        let limits = SitePostLimits {
+            min_post_length: 20,
+            min_personal_message_post_length: 10,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_composer_min_length(
+                ComposerLengthKind::PrivateMessage {
+                    non_human_user: false
+                },
+                &limits,
+                None,
+                None,
+            )
+            .0,
+            10
+        );
+        assert_eq!(
+            resolve_composer_min_length(
+                ComposerLengthKind::PrivateMessage {
+                    non_human_user: true
+                },
+                &limits,
+                None,
+                None,
+            )
+            .0,
+            1
+        );
+
+        let body_with_quote =
+            "[quote=\"alice, post:1, topic:5\"]\n很长的引用文本\n[/quote]\n你好世界";
+        assert_eq!(effective_post_char_count(body_with_quote), 4);
+    }
+
+    #[test]
+    fn wave2b_m4_message_bus_echo_guards_local_mentions_tag_cleanup_and_moderator_exempt() {
+        use std::time::{Duration, Instant};
+        use crate::composer_autocomplete::build_topic_local_mention_candidates_from_posts;
+        use linuxdo_discourse::{
+            ComposerTagSelection, RequiredTagGroup, TopicParticipant, TopicPost,
+        };
+        use super::{
+            prune_incompatible_tags_for_category, should_skip_self_created_message_bus,
+            should_skip_self_edited_message_bus, validate_new_topic_tags,
+        };
+
+        let now = Instant::now();
+        assert!(should_skip_self_created_message_bus(
+            false,
+            false,
+            Some(now - Duration::from_secs(2)),
+            None,
+            Some(42),
+            now,
+        ));
+        assert!(!should_skip_self_created_message_bus(
+            false,
+            true,
+            None,
+            Some(99),
+            Some(42),
+            now,
+        ));
+        assert!(should_skip_self_created_message_bus(
+            false,
+            true,
+            Some(now - Duration::from_secs(120)),
+            Some(42),
+            Some(42),
+            now,
+        ));
+        assert!(should_skip_self_edited_message_bus(
+            Some("2026-12-08T01:02:03Z"),
+            None,
+            Some("2026-12-08T01:02:03Z"),
+        ));
+        assert!(!should_skip_self_edited_message_bus(
+            Some("2026-12-08T01:05:00Z"),
+            Some("2026-12-08T01:00:00Z"),
+            Some("2026-12-08T01:02:03Z"),
+        ));
+
+        // NewTopic / PrivateMessage 传入 composer_topic_id = None 时绝不泄露上一浏览话题的参与者
+        let participants = vec![TopicParticipant {
+            id: 7,
+            username: "leak_user".into(),
+            name: Some("泄露用户".into()),
+            avatar_url: None,
+            post_count: 3,
+        }];
+        let posts: [TopicPost; 0] = [];
+        assert!(
+            build_topic_local_mention_candidates_from_posts(
+                None,
+                Some(999),
+                &participants,
+                posts.iter(),
+                "",
+                10,
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            build_topic_local_mention_candidates_from_posts(
+                Some(999),
+                Some(999),
+                &participants,
+                posts.iter(),
+                "",
+                10,
+            )
+            .len(),
+            1
+        );
+
+        // 仅限制 allowed_tag_groups 且无静态白名单的板块保留原标签交由后续在线标签组校验（防误删），
+        // 带显式白名单且禁止全局标签的板块在同步切换时立即剔除跨板块不兼容标签
+        let mut restricted_group_cat = sample_category(12, "分组板块", None, 0, 0);
+        restricted_group_cat.allow_global_tags = false;
+        restricted_group_cat.allowed_tag_groups = vec!["开发组".into()];
+        let mut group_tags = vec![ComposerTagSelection::from_name("misc")];
+        assert_eq!(
+            prune_incompatible_tags_for_category(&restricted_group_cat, &mut group_tags),
+            0
+        );
+        assert_eq!(group_tags.len(), 1);
+
+        let mut whitelist_cat = sample_category(13, "白名单板块", None, 0, 0);
+        whitelist_cat.allow_global_tags = false;
+        whitelist_cat.allowed_tags = vec!["rust".into()];
+        let mut tags = vec![
+            ComposerTagSelection::from_name("misc"),
+            ComposerTagSelection::from_name("rust"),
+        ];
+        assert_eq!(
+            prune_incompatible_tags_for_category(&whitelist_cat, &mut tags),
+            1
+        );
+        assert_eq!(tags, vec![ComposerTagSelection::from_name("rust")]);
+
+        // 版主与管理员同享标签数量与必选标签组豁免
+        let mut mod_cat = sample_category(15, "版主测试", None, 2, 0);
+        mod_cat.required_tag_groups = vec![RequiredTagGroup {
+            name: "核心".into(),
+            min_count: 1,
+        }];
+        assert!(validate_new_topic_tags(true, false, true, Some(&mod_cat), &[], None).is_ok());
+    }
+
+    #[test]
+    fn wave2b_m5_default_category_featured_link_and_post_options() {
+        use std::collections::HashMap;
+        use std::time::Instant;
+        use linuxdo_discourse::{SiteCategory, SitePostLimits};
+        use super::{
+            ComposerMode, ComposerState, build_composer_post_options,
+            category_allows_featured_link, resolve_default_new_topic_category,
+        };
+
+        let c2 = sample_category(2, "闲聊", None, 0, 10);
+        let c5 = sample_category(5, "默认板块", None, 0, 20);
+        let ordered = vec![
+            super::OrderedCategory {
+                category: c2.clone(),
+                is_child: false,
+            },
+            super::OrderedCategory {
+                category: c5.clone(),
+                is_child: false,
+            },
+        ];
+        let mut map: HashMap<u32, SiteCategory> = HashMap::new();
+        map.insert(2, c2);
+        map.insert(5, c5.clone());
+
+        let mut limits = SitePostLimits {
+            default_composer_category: Some(5),
+            allow_uncategorized_topics: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_default_new_topic_category(None, &limits, &ordered, &map),
+            Some(5)
+        );
+        limits.default_composer_category = None;
+        assert_eq!(
+            resolve_default_new_topic_category(None, &limits, &ordered, &map),
+            None
+        );
+        limits.allow_uncategorized_topics = false;
+        assert_eq!(
+            resolve_default_new_topic_category(None, &limits, &ordered, &map),
+            Some(2)
+        );
+
+        limits.topic_featured_link_enabled = true;
+        limits.topic_featured_link_allowed_category_ids = vec![5];
+        assert!(category_allows_featured_link(Some(5), &limits));
+        assert!(!category_allows_featured_link(Some(2), &limits));
+
+        let mut pv_cat = c5;
+        pv_cat.only_post_voting_in_this_category = true;
+        let comp = ComposerState {
+            instance_id: 1,
+            content_version: 1,
+            draft_saved_content_version: None,
+            mode: ComposerMode::NewTopic,
+            preview_mode: false,
+            submitting: false,
+            draft_key: "new_topic".into(),
+            draft_sequence: 0,
+            observed_draft_sequence: 0,
+            verified_write_sequence: Some(0),
+            draft_conflict: false,
+            draft_status: None,
+            selected_category_id: Some(5),
+            selected_tags: Vec::new(),
+            applied_topic_template: None,
+            category_picker_open: false,
+            category_picker_selected_index: 0,
+            tag_picker_open: false,
+            tag_picker_loading: false,
+            tag_picker_results: Vec::new(),
+            tag_picker_disabled_names: Vec::new(),
+            tag_picker_forbidden: false,
+            tag_picker_forbidden_message: None,
+            tag_picker_selected_index: 0,
+            tag_picker_req_gen: 0,
+            required_tag_group: None,
+            required_tag_group_scope: None,
+            required_tag_group_locked_for_cat: None,
+            tag_picker_results_snapshot: None,
+            tag_picker_results_online: false,
+            tag_search_error: None,
+            uploading_count: 0,
+            emoji_picker_open: false,
+            autocomplete: None,
+            autocomplete_req_gen: 0,
+            was_at_bottom_at_open: false,
+            loading_raw: false,
+            original_raw: String::new(),
+            edit_reason: String::new(),
+            upload_tasks: Vec::new(),
+            opened_at: Instant::now(),
+            first_typed_at: Some(Instant::now()),
+            featured_link: " https://example.com ".into(),
+            is_whisper: true,
+            create_as_post_voting: false,
+        };
+        let opts = build_composer_post_options(&comp, &ComposerMode::NewTopic, Some(&pv_cat), &limits);
+        assert!(opts.composer_open_duration_msecs.is_some());
+        assert!(opts.typing_duration_msecs.is_some());
+        assert_eq!(opts.featured_link.as_deref(), Some("https://example.com"));
+        assert!(opts.create_as_post_voting);
+        assert!(!opts.whisper);
     }
 }
