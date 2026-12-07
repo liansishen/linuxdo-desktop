@@ -424,6 +424,14 @@ impl WorkspaceView {
                 "修改话题标题、所属板块与标签".to_string(),
                 "保存修改",
             ),
+            ComposerMode::PrivateMessage { recipients } => {
+                let sub = if recipients.is_empty() {
+                    "输入收件人用户名或可接收私信的群组，发送站内私信".to_string()
+                } else {
+                    format!("发送给：{}", recipients.join(", "))
+                };
+                ("发送私信".to_string(), sub, "发送私信")
+            }
         }
     }
 
@@ -466,6 +474,7 @@ impl WorkspaceView {
             &state.mode,
             &title_value,
             &body_value,
+            state.selected_category_id,
             &state.selected_tags,
             state.applied_topic_template.as_deref(),
         );
@@ -1592,6 +1601,7 @@ impl WorkspaceView {
         let tag_validation_err = validate_new_topic_tags(
             self.can_tag_topics,
             is_admin,
+            self.current_user_moderator,
             selected_cat_ref,
             &state.selected_tags,
             active_req_group,
