@@ -24,8 +24,10 @@ use gpui_kit::{
     },
     div, img, prelude::FluentBuilder as _, px, relative, rgb, rgba,
 };
-use linuxdo_core::time::format_relative_cn;
-use linuxdo_discourse::{PostPoll, TopicDetailData, TopicListItem, TopicPost};
+use linuxdo_core::time::{format_relative_cn, parse_utc_to_local};
+use linuxdo_discourse::{
+    PendingPost, PostPoll, TopicDetailData, TopicListItem, TopicPost, TopicTimerInfo,
+};
 use linuxdo_richtext::{
     CodeBlock, DetailsBlock, MathBlock, MediaBlock, MediaBlockKind, MermaidBlock, PollBlock,
     PostContentBlock, PostImage, QuoteCardBlock, SpoilerBlock, apply_pangu_spacing,
@@ -49,7 +51,8 @@ use crate::{
     workspace::{
         ActiveTopicDetail, RenderedPost, SITE_ORIGIN, TopicFailureKind, TopicFailureScope,
         TopicTabErrorState, TopicTabLoadState, WorkspaceTabKind, WorkspaceView,
-        infer_current_post_number_from_snapshot, strip_html_plain_text,
+        check_can_create_post_in_topic, infer_current_post_number_from_snapshot,
+        strip_html_plain_text,
     },
 };
 
@@ -395,6 +398,214 @@ fn render_post_role_badge(
         .child(label)
 }
 
+/// 严格依据服务端下发的 `TopicPost.can_edit` 决定单楼层是否展示「编辑」操作，绝不按用户名伪造权限。
+pub(crate) fn can_edit_topic_post(post: &TopicPost) -> bool {
+    post.can_edit
+}
+
+/// 解析当前话题全入口回复门禁，返回 `(是否可回复, 紧凑原因标签, 完整说明)`。
+pub(crate) fn resolve_topic_reply_gate(
+    data: &TopicDetailData,
+) -> (bool, &'static str, &'static str) {
+    let (allowed, full_reason) = check_can_create_post_in_topic(data);
+    if allowed {
+        return (true, "写下你的回复…", "");
+    }
+    let short_label = if data.closed {
+        "话题已关闭"
+    } else if data.archived {
+        "话题已归档"
+    } else {
+        "无回复权限"
+    };
+    (false, short_label, full_reason)
+}
+
+/// 将 UTC RFC3339 时间戳转为面向未来/绝对节点展示的本地时间文本（避免未来时间被相对格式误判为“刚刚”）。
+pub(crate) fn format_local_datetime_cn(rfc3339_utc: &str) -> String {
+    let trimmed = rfc3339_utc.trim();
+    if trimmed.is_empty() {
+        return "未知时间".to_string();
+    }
+    let Some(local_dt) = parse_utc_to_local(trimmed) else {
+        return trimmed.to_string();
+    };
+    let now_local = chrono::Local::now();
+    if local_dt.date_naive() == now_local.date_naive() {
+        local_dt.format("今天 %H:%M").to_string()
+    } else if local_dt.format("%Y").to_string() == now_local.format("%Y").to_string() {
+        local_dt.format("%m-%d %H:%M").to_string()
+    } else {
+        local_dt.format("%Y-%m-%d %H:%M").to_string()
+    }
+}
+
+/// 格式化慢速模式提示文案（例如“慢速模式：每 30 秒可回复 1 次”）。
+pub(crate) fn format_slow_mode_banner_text(
+    seconds: u32,
+    enabled_until: Option<&str>,
+) -> String {
+    if seconds == 0 {
+        return String::new();
+    }
+    let interval = if seconds < 60 {
+        format!("{seconds} 秒")
+    } else if seconds.is_multiple_of(3600) {
+        format!("{} 小时（{seconds} 秒）", seconds / 3600)
+    } else if seconds.is_multiple_of(60) {
+        format!("{} 分钟（{seconds} 秒）", seconds / 60)
+    } else {
+        format!("{} 分 {} 秒（{seconds} 秒）", seconds / 60, seconds % 60)
+    };
+    let mut text = format!("慢速模式：每 {interval}可回复 1 次");
+    if let Some(until) = enabled_until.map(str::trim).filter(|s| !s.is_empty()) {
+        text.push_str(&format!("（持续至 {}）", format_local_datetime_cn(until)));
+    }
+    text
+}
+
+/// 格式化话题定时任务提示说明。
+pub(crate) fn format_topic_timer_banner_text(
+    timer: &TopicTimerInfo,
+    category_name: Option<&str>,
+) -> String {
+    let action = match timer.status_type.trim().to_ascii_lowercase().as_str() {
+        "close" => "定时自动关闭".to_string(),
+        "silent_close" => "定时静默关闭".to_string(),
+        "open" => "定时重新开放".to_string(),
+        "publish_to_category" => match category_name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(cat) => format!("定时发布到「{cat}」"),
+            None => "定时发布到指定分类".to_string(),
+        },
+        "delete" => "定时自动删除".to_string(),
+        "bump" => "定时自动顶帖".to_string(),
+        "delete_replies" => "定时清理回复".to_string(),
+        "" => "话题定时任务".to_string(),
+        other => format!("定时任务（{other}）"),
+    };
+    let timing = if let Some(exec_at) = timer
+        .execute_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(format!("预计 {}", format_local_datetime_cn(exec_at)))
+    } else if timer.duration_minutes > 0 {
+        if timer.duration_minutes.is_multiple_of(1440) {
+            Some(format!("{} 天后执行", timer.duration_minutes / 1440))
+        } else if timer.duration_minutes.is_multiple_of(60) {
+            Some(format!("{} 小时后执行", timer.duration_minutes / 60))
+        } else {
+            Some(format!("{} 分钟后执行", timer.duration_minutes))
+        }
+    } else {
+        None
+    };
+    let mut summary = match timing {
+        Some(t) => format!("{action} · {t}"),
+        None => action,
+    };
+    if timer.based_on_last_post {
+        summary.push_str("（基于最后回复）");
+    }
+    summary
+}
+
+/// 生成待审核回复正文的安全字符截断预览。
+pub(crate) fn format_pending_post_preview(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "（无正文内容）".to_string();
+    }
+    let mut chars = trimmed.chars();
+    let preview: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{preview}…")
+    } else {
+        preview
+    }
+}
+
+fn render_topic_status_pill(
+    id: (&'static str, usize),
+    icon: Option<LucideIcon>,
+    label: impl Into<SharedString>,
+    tooltip_text: impl Into<SharedString>,
+    bg: Hsla,
+    border: Option<Hsla>,
+    fg: Hsla,
+) -> impl IntoElement {
+    h_flex()
+        .id(id)
+        .flex_shrink_0()
+        .items_center()
+        .gap_1()
+        .px_2p5()
+        .py(px(3.))
+        .rounded_full()
+        .bg(bg)
+        .when_some(border, |el, b| el.border_1().border_color(b))
+        .text_size(px(12.5))
+        .font_medium()
+        .text_color(fg)
+        .tooltip(build_text_tooltip(tooltip_text))
+        .when_some(icon, |row, ic| {
+            row.child(Icon::new(ic).size(px(12.5)).flex_shrink_0())
+        })
+        .child(label.into())
+}
+
+fn render_post_state_badge(
+    id: (&'static str, usize),
+    icon: LucideIcon,
+    label: &'static str,
+    tooltip_text: &'static str,
+    bg: Hsla,
+    border: Hsla,
+    fg: Hsla,
+) -> impl IntoElement {
+    h_flex()
+        .id(id)
+        .flex_shrink_0()
+        .items_center()
+        .gap_1()
+        .px_1p5()
+        .py(px(1.))
+        .rounded(px(4.))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_size(px(11.5))
+        .font_medium()
+        .text_color(fg)
+        .tooltip(build_text_tooltip(tooltip_text))
+        .child(Icon::new(icon).size(px(11.)).flex_shrink_0())
+        .child(label)
+}
+
+fn render_topic_notice_row(
+    icon: LucideIcon,
+    text: String,
+    bg: Hsla,
+    border: Hsla,
+    fg: Hsla,
+) -> impl IntoElement {
+    h_flex()
+        .w_full()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py_1p5()
+        .rounded(px(8.))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_size(px(12.5))
+        .text_color(fg)
+        .child(Icon::new(icon).size(px(13.5)).flex_shrink_0())
+        .child(div().flex_1().min_w_0().child(text))
+}
+
 #[derive(Clone)]
 struct TocEntryItem {
     post_id: u64,
@@ -430,6 +641,9 @@ struct ReadingRailPanelModel {
     ai_drawer_open: bool,
     notif_label: &'static str,
     notif_active: bool,
+    can_create_post: bool,
+    reply_short_label: &'static str,
+    reply_deny_reason: &'static str,
     jump_floor_input: Entity<InputState>,
     timeline_track_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     weak_view: WeakEntity<WorkspaceView>,
@@ -956,15 +1170,14 @@ impl WorkspaceView {
                                                 .map(|rp| (NestedDisplayMeta::default(), rp))
                                                 .collect()
                                         };
+                                    let reply_gate = resolve_topic_reply_gate(detail);
                                     let mut rendered_post_numbers: Vec<u32> =
                                         Vec::with_capacity(display_rows.len());
                                     let mut rendered_items: Vec<AnyElement> =
                                         Vec::with_capacity(display_rows.len());
                                     for (nested_meta, rp) in display_rows {
                                         rendered_post_numbers.push(rp.post.post_number);
-                                        let can_edit_post = rp.post.can_edit
-                                            || current_uname
-                                                .is_some_and(|u| u.eq_ignore_ascii_case(&rp.post.username));
+                                        let can_edit_post = can_edit_topic_post(&rp.post);
                                         let show_op_badge = should_show_op_badge(
                                             rp.post.post_number,
                                             &rp.post.username,
@@ -997,6 +1210,7 @@ impl WorkspaceView {
                                                 rp,
                                                 nested_meta,
                                                 can_edit_post,
+                                                reply_gate,
                                                 show_op_badge,
                                                 show_self_badge,
                                                 show_divider,
@@ -1167,6 +1381,18 @@ impl WorkspaceView {
                                                                                         );
                                                                                 })
                                                                                 .children(rendered_items),
+                                                                        )
+                                                                        .when(
+                                                                            !detail.pending_posts.is_empty(),
+                                                                            |col| {
+                                                                                col.child(
+                                                                                    self.render_topic_pending_posts_section(
+                                                                                        &detail.pending_posts,
+                                                                                        &palette,
+                                                                                        cx,
+                                                                                    ),
+                                                                                )
+                                                                            },
                                                                         )
                                                                         .child(self.render_detail_footer(
                                                                             total_stream,
@@ -1729,12 +1955,18 @@ impl WorkspaceView {
             detail.title.clone()
         };
 
+        let is_pm = detail.is_private_message();
+        let show_category_pill = !is_pm || category.is_some();
+        let has_notice_bar = detail.slow_mode_seconds > 0
+            || detail.topic_timer.is_some()
+            || detail.queued_posts_count > 0;
+
         v_flex()
             .pb_4()
             .gap_2p5()
             .border_b_1()
             .border_color(palette.border.opacity(0.75))
-            // 1. 大号粗体主标题 + 阅读菜单收起态展开按钮
+            // 1. 大号粗体主标题 + 编辑话题入口 + 阅读菜单收起态展开按钮
             .child(
                 h_flex()
                     .items_start()
@@ -1750,73 +1982,132 @@ impl WorkspaceView {
                             .text_color(palette.text_primary)
                             .child(display_detail_title),
                     )
-                    .when(!self.reading_rail_visible, |row| {
+                    .when(detail.can_edit || !self.reading_rail_visible, |row| {
                         row.child(
-                            Button::new("toggle-reading-rail-btn")
-                                .ghost()
-                                .small()
-                                .icon(IconName::PanelRightOpen)
-                                .tooltip("展开右侧阅读菜单")
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.toggle_reading_rail(cx);
-                                })),
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap_1p5()
+                                .when(detail.can_edit, |actions| {
+                                    actions.child(
+                                        Button::new("topic-edit-meta-btn")
+                                            .ghost()
+                                            .small()
+                                            .icon(LucideIcon::Pencil)
+                                            .label("编辑话题")
+                                            .tooltip("编辑话题标题、分类或标签")
+                                            .on_click(cx.listener(|view, _, window, cx| {
+                                                view.open_edit_topic_composer(window, cx);
+                                            })),
+                                    )
+                                })
+                                .when(!self.reading_rail_visible, |actions| {
+                                    actions.child(
+                                        Button::new("toggle-reading-rail-btn")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::PanelRightOpen)
+                                            .tooltip("展开右侧阅读菜单")
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.toggle_reading_rail(cx);
+                                            })),
+                                    )
+                                }),
                         )
                     }),
             )
-            // 2. 分类软胶囊 + 标签软胶囊
+            // 2. 私信/分类软胶囊 + 状态徽章 + 标签软胶囊
             .child(
                 h_flex()
                     .items_center()
                     .gap_2()
                     .flex_wrap()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_1p5()
-                            .px_2p5()
-                            .py(px(3.))
-                            .rounded_full()
-                            .bg(category_color.opacity(0.14))
-                            .child(match category {
-                                Some(cat) => render_category_icon(cat, category_color, px(14.)),
-                                None => div()
-                                    .w(px(8.))
-                                    .h(px(8.))
-                                    .rounded_full()
-                                    .bg(category_color)
-                                    .into_any_element(),
-                            })
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_medium()
-                                    .text_color(palette.text_primary)
-                                    .child(category_name),
-                            ),
-                    )
-                    .when(detail.has_accepted_answer, |this| {
+                    .when(is_pm, |this| {
+                        let pm_tip = if detail.pm_with_non_human_user {
+                            "站内私信话题（包含系统/机器人参与者）"
+                        } else {
+                            "站内私信话题"
+                        };
+                        this.child(render_topic_status_pill(
+                            ("topic-header-pm-badge", detail.id as usize),
+                            Some(LucideIcon::MessagesSquare),
+                            "私信",
+                            pm_tip,
+                            palette.accent_soft,
+                            Some(palette.accent.opacity(0.35)),
+                            palette.accent,
+                        ))
+                    })
+                    .when(show_category_pill, |this| {
                         this.child(
-                            div()
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
                                 .px_2p5()
                                 .py(px(3.))
                                 .rounded_full()
-                                .bg(palette.success.opacity(0.14))
-                                .text_size(px(13.))
-                                .text_color(palette.success)
-                                .child("已有解决方案"),
+                                .bg(category_color.opacity(0.14))
+                                .child(match category {
+                                    Some(cat) => render_category_icon(cat, category_color, px(14.)),
+                                    None => div()
+                                        .w(px(8.))
+                                        .h(px(8.))
+                                        .rounded_full()
+                                        .bg(category_color)
+                                        .into_any_element(),
+                                })
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_medium()
+                                        .text_color(palette.text_primary)
+                                        .child(category_name),
+                                ),
                         )
                     })
+                    .when(detail.is_warning, |this| {
+                        this.child(render_topic_status_pill(
+                            ("topic-header-warning-badge", detail.id as usize),
+                            Some(LucideIcon::ShieldAlert),
+                            "官方警告",
+                            "该私信为站点官方警告通知",
+                            palette.error.opacity(0.14),
+                            Some(palette.error.opacity(0.35)),
+                            palette.error,
+                        ))
+                    })
+                    .when(detail.has_accepted_answer, |this| {
+                        this.child(render_topic_status_pill(
+                            ("topic-header-solved-badge", detail.id as usize),
+                            None,
+                            "已有解决方案",
+                            "该话题已标记解决方案",
+                            palette.success.opacity(0.14),
+                            None,
+                            palette.success,
+                        ))
+                    })
                     .when(detail.closed, |this| {
-                        this.child(
-                            div()
-                                .px_2p5()
-                                .py(px(3.))
-                                .rounded_full()
-                                .bg(palette.surface2)
-                                .text_size(px(13.))
-                                .text_color(palette.text_muted)
-                                .child("已关闭"),
-                        )
+                        this.child(render_topic_status_pill(
+                            ("topic-header-closed-badge", detail.id as usize),
+                            Some(LucideIcon::Lock),
+                            "已关闭",
+                            "该话题已关闭，不再接受新回复",
+                            palette.surface2,
+                            Some(palette.border),
+                            palette.text_muted,
+                        ))
+                    })
+                    .when(detail.archived, |this| {
+                        this.child(render_topic_status_pill(
+                            ("topic-header-archived-badge", detail.id as usize),
+                            Some(LucideIcon::Folder),
+                            "已归档",
+                            "该话题已归档，仅供浏览阅读",
+                            palette.warning.opacity(0.14),
+                            Some(palette.warning.opacity(0.35)),
+                            palette.warning,
+                        ))
                     })
                     .children(detail.resolved_tag_items().into_iter().enumerate().map(|(idx, tag_item)| {
                         let label = tag_item.display_name().to_string();
@@ -1979,6 +2270,52 @@ impl WorkspaceView {
                     )
                 },
             )
+            // 5. 慢速模式、定时任务与话题待审提示条
+            .when(has_notice_bar, |this| {
+                this.child(
+                    v_flex()
+                        .w_full()
+                        .pt_1()
+                        .gap_1p5()
+                        .when(detail.slow_mode_seconds > 0, |col| {
+                            col.child(render_topic_notice_row(
+                                LucideIcon::Clock,
+                                format_slow_mode_banner_text(
+                                    detail.slow_mode_seconds,
+                                    detail.slow_mode_enabled_until.as_deref(),
+                                ),
+                                palette.warning.opacity(0.10),
+                                palette.warning.opacity(0.32),
+                                palette.warning,
+                            ))
+                        })
+                        .when_some(detail.topic_timer.as_ref(), |col, timer| {
+                            let timer_cat_name = timer
+                                .category_id
+                                .and_then(|cid| self.category_map.get(&cid))
+                                .map(|c| c.name.as_str());
+                            col.child(render_topic_notice_row(
+                                LucideIcon::Clock,
+                                format_topic_timer_banner_text(timer, timer_cat_name),
+                                palette.surface1,
+                                palette.border.opacity(0.85),
+                                palette.text_secondary,
+                            ))
+                        })
+                        .when(detail.queued_posts_count > 0, |col| {
+                            col.child(render_topic_notice_row(
+                                LucideIcon::ShieldAlert,
+                                format!(
+                                    "待版主审核回复：当前有 {} 条待审内容等待处理",
+                                    detail.queued_posts_count
+                                ),
+                                palette.accent_soft,
+                                palette.accent.opacity(0.32),
+                                palette.accent,
+                            ))
+                        }),
+                )
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1988,6 +2325,7 @@ impl WorkspaceView {
         rendered: &RenderedPost,
         nested: NestedDisplayMeta,
         can_edit_post: bool,
+        reply_gate: (bool, &'static str, &'static str),
         show_op_badge: bool,
         show_self_badge: bool,
         show_last_read_divider: bool,
@@ -2002,6 +2340,9 @@ impl WorkspaceView {
         weak_view: WeakEntity<Self>,
     ) -> impl IntoElement {
         let post = &rendered.post;
+        let (can_reply_in_topic, _, reply_full_reason) = reply_gate;
+        let is_whisper = post.post_type == 4;
+        let is_user_deleted = post.user_deleted;
         let is_first_post = post.post_number == 1;
         let is_nested_child = nested.active && nested.depth > 0 && !is_first_post;
         let effective_depth = if is_nested_child {
@@ -2238,6 +2579,28 @@ impl WorkspaceView {
                                                                 .text_color(palette.success)
                                                                 .child("解决方案"),
                                                         )
+                                                    })
+                                                    .when(is_whisper, |row| {
+                                                        row.child(render_post_state_badge(
+                                                            ("post-whisper-badge", post_id_usize),
+                                                            LucideIcon::EyeOff,
+                                                            "悄悄话",
+                                                            "悄悄话（仅版主与管理员可见）",
+                                                            palette.warning.opacity(0.14),
+                                                            palette.warning.opacity(0.35),
+                                                            palette.warning,
+                                                        ))
+                                                    })
+                                                    .when(is_user_deleted, |row| {
+                                                        row.child(render_post_state_badge(
+                                                            ("post-deleted-badge", post_id_usize),
+                                                            LucideIcon::Trash,
+                                                            "作者已删除",
+                                                            "该楼层已被作者删除",
+                                                            palette.error.opacity(0.12),
+                                                            palette.error.opacity(0.32),
+                                                            palette.error,
+                                                        ))
                                                     }),
                                             )
                                             .when(!trimmed_username.is_empty(), |col| {
@@ -2473,6 +2836,14 @@ impl WorkspaceView {
                         div()
                             .id(("post-body-wrap", post_id_usize))
                             .w_full()
+                            .when(is_whisper, |el| {
+                                el.p_2p5()
+                                    .rounded(px(8.))
+                                    .bg(palette.warning.opacity(0.06))
+                                    .border_1()
+                                    .border_color(palette.warning.opacity(0.24))
+                            })
+                            .when(is_user_deleted, |el| el.opacity(0.68))
                             .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, window, cx| {
                                 let selected =
                                     gpui_kit::base::TextSelection::selected_text(window, cx);
@@ -2853,6 +3224,7 @@ impl WorkspaceView {
                                         ("post-bookmark-btn", post_id_usize),
                                         Icon::new(LucideIcon::Bookmark).size(px(15.)),
                                         post.bookmarked,
+                                        false,
                                         if post.bookmarked {
                                             "取消收藏该楼层"
                                         } else {
@@ -2869,7 +3241,12 @@ impl WorkspaceView {
                                         ("post-reply-btn", post_id_usize),
                                         Icon::new(LucideIcon::Reply).size(px(15.)),
                                         false,
-                                        "回复该楼层",
+                                        !can_reply_in_topic,
+                                        if can_reply_in_topic {
+                                            "回复该楼层"
+                                        } else {
+                                            reply_full_reason
+                                        },
                                         palette,
                                         move |_, window, cx| {
                                             let uname = reply_author_name.clone();
@@ -2888,6 +3265,7 @@ impl WorkspaceView {
                                             ("post-edit-btn", post_id_usize),
                                             Icon::new(LucideIcon::Pencil).size(px(14.5)),
                                             false,
+                                            false,
                                             "编辑该楼层",
                                             palette,
                                             move |_, window, cx| {
@@ -2905,6 +3283,7 @@ impl WorkspaceView {
                                         row.child(Self::render_post_icon_action(
                                             ("post-boost-btn", post_id_usize),
                                             Icon::new(LucideIcon::Sparkles).size(px(14.5)),
+                                            false,
                                             false,
                                             "发送 Boost 评价气泡",
                                             palette,
@@ -3239,6 +3618,7 @@ impl WorkspaceView {
         id: (&'static str, usize),
         icon: Icon,
         active: bool,
+        disabled: bool,
         tooltip: &'static str,
         palette: &ClaudePalette,
         on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut App) + 'static,
@@ -3248,24 +3628,240 @@ impl WorkspaceView {
             .px_2()
             .py_1()
             .rounded(px(8.))
-            .cursor_pointer()
             .tooltip(build_text_tooltip(tooltip))
             .flex()
             .items_center()
             .justify_center()
-            .bg(if active {
+            .bg(if !disabled && active {
                 palette.accent_soft
             } else {
                 rgba(0x00000000).into()
             })
-            .text_color(if active {
+            .text_color(if disabled {
+                palette.text_muted.opacity(0.42)
+            } else if active {
                 palette.accent
             } else {
                 palette.text_muted
             })
-            .hover(|s| s.bg(palette.surface1).text_color(palette.text_primary))
-            .on_click(on_click)
+            .when(!disabled, |el| {
+                el.cursor_pointer()
+                    .hover(|s| s.bg(palette.surface1).text_color(palette.text_primary))
+                    .on_click(on_click)
+            })
             .child(icon)
+    }
+
+    fn render_topic_pending_posts_section(
+        &self,
+        pending_posts: &[PendingPost],
+        palette: &ClaudePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let count = pending_posts.len();
+        v_flex()
+            .id("topic-pending-posts-section")
+            .w_full()
+            .mt_4()
+            .p_4()
+            .gap_3()
+            .rounded(px(12.))
+            .bg(palette.surface1.opacity(0.8))
+            .border_1()
+            .border_color(palette.warning.opacity(0.35))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Icon::new(LucideIcon::Clock)
+                                    .size(px(15.))
+                                    .text_color(palette.warning),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_semibold()
+                                    .text_color(palette.text_primary)
+                                    .child("等待审核的回复"),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py(px(1.5))
+                                    .rounded_full()
+                                    .bg(palette.warning.opacity(0.14))
+                                    .text_size(px(11.5))
+                                    .font_medium()
+                                    .text_color(palette.warning)
+                                    .child(format!("{count} 条")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(palette.text_muted)
+                            .child("通过审核前仅自己可见，可撤回或撤回重编"),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_2p5()
+                    .children(pending_posts.iter().enumerate().map(|(idx, pending)| {
+                        let pending_id = pending.id;
+                        let reply_target =
+                            self.pending_reply_targets.get(&pending_id).copied().flatten();
+                        let created_raw = pending
+                            .created_at
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let time_rel = created_raw
+                            .map(format_relative_cn)
+                            .unwrap_or_else(|| "刚刚提交".to_string());
+                        let time_abs = created_raw.map(format_local_datetime_cn);
+                        let preview = format_pending_post_preview(&pending.raw, 420);
+                        let pending_for_edit = pending.clone();
+                        let card_id = SharedString::from(format!(
+                            "topic-pending-card-{idx}-{pending_id}"
+                        ));
+                        let withdraw_id = SharedString::from(format!(
+                            "topic-pending-withdraw-{idx}-{pending_id}"
+                        ));
+                        let edit_id = SharedString::from(format!(
+                            "topic-pending-withdraw-edit-{idx}-{pending_id}"
+                        ));
+                        let badge_id = SharedString::from(format!(
+                            "topic-pending-badge-{idx}-{pending_id}"
+                        ));
+                        let time_id = SharedString::from(format!(
+                            "topic-pending-time-{idx}-{pending_id}"
+                        ));
+
+                        v_flex()
+                            .id(card_id)
+                            .w_full()
+                            .p_3()
+                            .gap_2()
+                            .rounded(px(10.))
+                            .bg(palette.background)
+                            .border_1()
+                            .border_color(palette.border.opacity(0.85))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .flex_wrap()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                h_flex()
+                                                    .id(badge_id)
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .px_2()
+                                                    .py(px(1.5))
+                                                    .rounded_full()
+                                                    .bg(palette.warning.opacity(0.14))
+                                                    .border_1()
+                                                    .border_color(palette.warning.opacity(0.32))
+                                                    .text_size(px(11.5))
+                                                    .font_medium()
+                                                    .text_color(palette.warning)
+                                                    .child(
+                                                        Icon::new(LucideIcon::Clock)
+                                                            .size(px(11.))
+                                                            .flex_shrink_0(),
+                                                    )
+                                                    .child("等待审核"),
+                                            )
+                                            .when_some(reply_target, |row, target_no| {
+                                                row.child(
+                                                    div()
+                                                        .px_2()
+                                                        .py(px(1.5))
+                                                        .rounded_full()
+                                                        .bg(palette.accent_soft)
+                                                        .text_size(px(11.5))
+                                                        .font_medium()
+                                                        .text_color(palette.accent)
+                                                        .child(format!("回复 #{target_no}")),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(time_id)
+                                            .text_size(px(12.))
+                                            .text_color(palette.text_muted)
+                                            .when_some(time_abs, |el, abs| {
+                                                el.tooltip(build_text_tooltip(format!(
+                                                    "提交时间：{abs}"
+                                                )))
+                                            })
+                                            .child(time_rel),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .p_2p5()
+                                    .rounded(px(8.))
+                                    .bg(palette.surface1.opacity(0.65))
+                                    .border_1()
+                                    .border_color(palette.border.opacity(0.5))
+                                    .text_size(px(13.))
+                                    .line_height(px(19.))
+                                    .text_color(palette.text_primary)
+                                    .child(preview),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        Button::new(withdraw_id)
+                                            .ghost()
+                                            .small()
+                                            .icon(LucideIcon::Trash)
+                                            .label("撤回")
+                                            .tooltip("撤回并删除该条待审核回复")
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                view.withdraw_pending_post(pending_id, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(edit_id)
+                                            .outline()
+                                            .small()
+                                            .icon(LucideIcon::Pencil)
+                                            .label("撤回并重新编辑")
+                                            .tooltip("撤回该条待审核回复并将内容恢复到编辑器")
+                                            .on_click(cx.listener(move |view, _, window, cx| {
+                                                view.request_withdraw_and_edit_pending_post(
+                                                    pending_for_edit.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            )
+                    })),
+            )
     }
 
     fn render_detail_footer(
@@ -3461,6 +4057,9 @@ impl WorkspaceView {
         )
         .is_some();
 
+        let (can_create_post, reply_deny_reason) = self.can_create_post_in_active_topic();
+        let (_, reply_short_label, _) = resolve_topic_reply_gate(&active.data);
+
         ReadingRailPanelModel {
             topic_id,
             topic_title,
@@ -3486,6 +4085,9 @@ impl WorkspaceView {
             ai_drawer_open: self.ai_assistant_overlay.open,
             notif_label,
             notif_active,
+            can_create_post,
+            reply_short_label,
+            reply_deny_reason,
             jump_floor_input: self.jump_floor_input.clone(),
             timeline_track_bounds: self.timeline_track_bounds.clone(),
             weak_view: cx.weak_entity(),
@@ -5924,47 +6526,82 @@ fn render_reading_rail_panel_body(
                     },
                 )),
         )
-        // 高频主操作：写回复 + AI 总结 / AI 助手
-        .child(
+        // 高频主操作：写回复（受全入口回复门禁控制） + AI 总结 / AI 助手
+        .child({
+            let can_reply = model.can_create_post;
+            let pill_label = if can_reply {
+                "写下你的回复…"
+            } else {
+                model.reply_short_label
+            };
+            let pill_tooltip = if can_reply {
+                "打开回复编辑器"
+            } else {
+                model.reply_deny_reason
+            };
             h_flex()
                 .id("rail-quick-reply-pill")
                 .w_full()
                 .px_3()
                 .py_2()
                 .rounded_full()
-                .cursor_pointer()
-                .bg(palette.surface2)
                 .border_1()
-                .border_color(palette.border.opacity(0.85))
-                .hover(|s| {
-                    s.bg(palette.surface3)
-                        .border_color(palette.accent.opacity(0.6))
-                })
                 .items_center()
                 .justify_center()
                 .gap_1p5()
-                .on_click(move |_, window, cx| {
-                    if let Some(dismiss) = &dismiss_reply {
-                        dismiss(window, cx);
-                    }
-                    let _ = weak_reply.update(cx, |view, cx| {
-                        view.open_reply_composer(None, None, window, cx);
-                    });
+                .tooltip(build_text_tooltip(pill_tooltip))
+                .bg(if can_reply {
+                    palette.surface2
+                } else {
+                    palette.surface1
+                })
+                .border_color(if can_reply {
+                    palette.border.opacity(0.85)
+                } else {
+                    palette.border.opacity(0.5)
+                })
+                .when(!can_reply, |el| el.opacity(0.62))
+                .when(can_reply, |el| {
+                    el.cursor_pointer()
+                        .hover(|s| {
+                            s.bg(palette.surface3)
+                                .border_color(palette.accent.opacity(0.6))
+                        })
+                        .on_click(move |_, window, cx| {
+                            if let Some(dismiss) = &dismiss_reply {
+                                dismiss(window, cx);
+                            }
+                            let _ = weak_reply.update(cx, |view, cx| {
+                                view.open_reply_composer(None, None, window, cx);
+                            });
+                        })
                 })
                 .child(
-                    Icon::new(LucideIcon::Pencil)
-                        .size(px(13.5))
-                        .text_color(palette.text_secondary),
+                    Icon::new(if can_reply {
+                        LucideIcon::Pencil
+                    } else {
+                        LucideIcon::Lock
+                    })
+                    .size(px(13.5))
+                    .text_color(if can_reply {
+                        palette.text_secondary
+                    } else {
+                        palette.text_muted
+                    }),
                 )
                 .child(
                     div()
                         .text_size(px(12.5))
                         .font_medium()
-                        .text_color(palette.text_primary)
+                        .text_color(if can_reply {
+                            palette.text_primary
+                        } else {
+                            palette.text_muted
+                        })
                         .truncate()
-                        .child("写下你的回复…"),
-                ),
-        )
+                        .child(pill_label),
+                )
+        })
         .child(
             h_flex()
                 .w_full()
@@ -6786,5 +7423,87 @@ mod tests {
             super::classify_post_link_button_flags(false, true),
             super::PostLinkClickMode::Ignore
         );
+    }
+
+    #[test]
+    fn post_edit_button_strictly_follows_can_edit_flag() {
+        let mut own_uneditable = make_test_rendered_post(10, 2, "alice", "2026-01-01T00:00:00Z");
+        own_uneditable.post.can_edit = false;
+        assert!(!can_edit_topic_post(&own_uneditable.post));
+
+        let mut editable = make_test_rendered_post(11, 3, "bob", "2026-01-01T00:00:00Z");
+        editable.post.can_edit = true;
+        assert!(can_edit_topic_post(&editable.post));
+    }
+
+    #[test]
+    fn topic_reply_gate_enforces_closed_archived_and_permission_with_clear_labels() {
+        let mut detail = make_test_topic_detail(100, "2026-01-01T00:00:00Z");
+        detail.can_create_post = true;
+        detail.closed = false;
+        detail.archived = false;
+        assert_eq!(resolve_topic_reply_gate(&detail), (true, "写下你的回复…", ""));
+
+        detail.closed = true;
+        detail.archived = true;
+        let (allowed_closed, short_closed, full_closed) = resolve_topic_reply_gate(&detail);
+        assert!(!allowed_closed);
+        assert_eq!(short_closed, "话题已关闭");
+        assert!(full_closed.contains("已关闭"));
+
+        detail.closed = false;
+        let (allowed_arch, short_arch, full_arch) = resolve_topic_reply_gate(&detail);
+        assert!(!allowed_arch);
+        assert_eq!(short_arch, "话题已归档");
+        assert!(full_arch.contains("已归档"));
+
+        detail.archived = false;
+        detail.can_create_post = false;
+        let (allowed_perm, short_perm, full_perm) = resolve_topic_reply_gate(&detail);
+        assert!(!allowed_perm);
+        assert_eq!(short_perm, "无回复权限");
+        assert!(full_perm.contains("无权"));
+    }
+
+    #[test]
+    fn slow_mode_and_topic_timer_formatters_produce_clear_chinese_summaries() {
+        assert_eq!(format_slow_mode_banner_text(0, None), "");
+        assert_eq!(
+            format_slow_mode_banner_text(45, None),
+            "慢速模式：每 45 秒可回复 1 次"
+        );
+        let slow_with_until =
+            format_slow_mode_banner_text(300, Some("2026-12-10T00:00:00Z"));
+        assert!(slow_with_until.contains("慢速模式：每 5 分钟（300 秒）可回复 1 次"));
+        assert!(slow_with_until.contains("持续至"));
+
+        let close_timer = TopicTimerInfo {
+            status_type: "close".to_string(),
+            duration_minutes: 1440,
+            execute_at: Some("2026-12-09T12:00:00Z".to_string()),
+            based_on_last_post: true,
+            category_id: None,
+        };
+        let close_text = format_topic_timer_banner_text(&close_timer, None);
+        assert!(close_text.contains("定时自动关闭"));
+        assert!(close_text.contains("预计"));
+        assert!(close_text.contains("基于最后回复"));
+
+        let publish_timer = TopicTimerInfo {
+            status_type: "publish_to_category".to_string(),
+            duration_minutes: 120,
+            execute_at: None,
+            based_on_last_post: false,
+            category_id: Some(8),
+        };
+        let publish_text = format_topic_timer_banner_text(&publish_timer, Some("开发调优"));
+        assert_eq!(publish_text, "定时发布到「开发调优」 · 2 小时后执行");
+    }
+
+    #[test]
+    fn pending_post_preview_handles_empty_short_and_multibyte_truncation() {
+        assert_eq!(format_pending_post_preview("   \n ", 10), "（无正文内容）");
+        assert_eq!(format_pending_post_preview("  正常回复正文  ", 20), "正常回复正文");
+        assert_eq!(format_pending_post_preview("你好世界和平", 4), "你好世界…");
     }
 }
