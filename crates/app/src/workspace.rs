@@ -2134,6 +2134,33 @@ pub(crate) fn format_friendly_discourse_error(err: &DiscourseError, site_name: &
     message
 }
 
+/// 格式化编辑器图片/附件上传失败时的面向用户提示文案（避免把上传 403 误译为“无权查看话题”）。
+pub(crate) fn format_composer_upload_error(err: &DiscourseError, site_name: &str) -> String {
+    if err.is_write_outcome_uncertain() {
+        return "附件/图片上传结果未知（连接中断或超时），已停止自动重传，请确认后手动重试"
+            .to_string();
+    }
+    match err {
+        DiscourseError::HttpStatus { status: 403, .. } => {
+            if let Some(msg) = err.user_facing_server_message() {
+                format!("上传被拒绝：{msg}（HTTP 403）")
+            } else {
+                format!(
+                    "{site_name} 拒绝了本次文件上传（HTTP 403），可能是对象存储直传签名校验失败、当前账号受上传限制或会话需刷新。"
+                )
+            }
+        }
+        DiscourseError::HttpStatus { status: 413, .. } => {
+            if let Some(msg) = err.user_facing_server_message() {
+                format!("上传体积超出限制：{msg}（HTTP 413）")
+            } else {
+                "上传文件体积超出服务端限制（HTTP 413）。".to_string()
+            }
+        }
+        _ => format_friendly_discourse_error(err, site_name),
+    }
+}
+
 pub(crate) type UncertainSubmissionKey = (ForumSite, Option<u64>, SubmissionTargetKey);
 
 /// 云端同键草稿写入账本条目（与当前编辑器实例生命周期解耦，防止脱离实例后旧重发误删云稿）。
@@ -30065,14 +30092,10 @@ impl WorkspaceView {
                                     format!("已上传并插入：{}", uploaded.original_filename)
                                 }
                                 Err(err) => {
-                                    let msg = if err.is_write_outcome_uncertain() {
-                                        "附件/图片上传结果未知（连接中断或超时），已停止自动重传，请确认后手动重试".to_string()
-                                    } else {
-                                        format_friendly_discourse_error(
-                                            err,
-                                            expected_site.display_name(),
-                                        )
-                                    };
+                                    let msg = format_composer_upload_error(
+                                        err,
+                                        expected_site.display_name(),
+                                    );
                                     if let Some(task) =
                                         comp.upload_tasks.iter_mut().find(|t| t.task_id == task_id)
                                     {
@@ -30160,14 +30183,10 @@ impl WorkspaceView {
                                 );
                             }
                             Err(err) => {
-                                let msg = if err.is_write_outcome_uncertain() {
-                                    "附件/图片上传结果未知（连接中断或超时），已停止自动重传，请确认后手动重试".to_string()
-                                } else {
-                                    format_friendly_discourse_error(
-                                        err,
-                                        expected_site.display_name(),
-                                    )
-                                };
+                                let msg = format_composer_upload_error(
+                                    err,
+                                    expected_site.display_name(),
+                                );
                                 if let Some(comp) = view.composer.as_mut() {
                                     if let Some(task) =
                                         comp.upload_tasks.iter_mut().find(|t| t.task_id == task_id)
@@ -30225,7 +30244,7 @@ impl WorkspaceView {
                                     "附件/图片上传结果未知（连接中断或超时），请切回后手动重试"
                                         .to_string()
                                 } else {
-                                    format_friendly_discourse_error(
+                                    format_composer_upload_error(
                                         err,
                                         expected_site.display_name(),
                                     )
@@ -59198,5 +59217,43 @@ mod tests {
         assert_eq!(opts.featured_link.as_deref(), Some("https://example.com"));
         assert!(opts.create_as_post_voting);
         assert!(!opts.whisper);
+    }
+
+    #[test]
+    fn format_composer_upload_error_never_misleads_403_as_topic_permission() {
+        use super::format_composer_upload_error;
+        use linuxdo_discourse::{DiscourseError, TransportStage};
+
+        let redacted_403 = DiscourseError::HttpStatus {
+            status: 403,
+            body_preview: "[redacted html body, len=256]".into(),
+        };
+        let msg_redacted = format_composer_upload_error(&redacted_403, "LINUX DO");
+        assert!(msg_redacted.contains("文件上传（HTTP 403）"));
+        assert!(!msg_redacted.contains("查看该话题"));
+        assert!(!msg_redacted.contains("私密板块"));
+
+        let coded_403 = DiscourseError::HttpStatus {
+            status: 403,
+            body_preview: "对象存储拒绝请求: SignatureDoesNotMatch".into(),
+        };
+        let msg_coded = format_composer_upload_error(&coded_403, "LINUX DO");
+        assert_eq!(
+            msg_coded,
+            "上传被拒绝：对象存储拒绝请求: SignatureDoesNotMatch（HTTP 403）"
+        );
+
+        let err_413 = DiscourseError::HttpStatus {
+            status: 413,
+            body_preview: "[redacted html body, len=100]".into(),
+        };
+        assert!(format_composer_upload_error(&err_413, "LINUX DO").contains("HTTP 413"));
+
+        let err_timeout = DiscourseError::Transport {
+            stage: TransportStage::PostSend,
+            timed_out: true,
+            message: "timed out".into(),
+        };
+        assert!(format_composer_upload_error(&err_timeout, "LINUX DO").contains("上传结果未知"));
     }
 }

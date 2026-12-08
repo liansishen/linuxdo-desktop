@@ -5749,21 +5749,23 @@ impl DiscourseClient {
 
         if prefer_direct_s3 {
             match client
-                .upload_s3_presigned_or_multipart(clean_name, content_type, &bytes)
+                .upload_s3_multipart_direct(clean_name, &bytes)
                 .await
             {
                 Ok(res) => return Ok(res),
-                Err(s3_err @ DiscourseError::HttpStatus { status: 404 | 422, .. }) => {
-                    debug!(
+                Err(S3DirectError::BeforeComplete(s3_err)) => {
+                    warn!(
                         filename = %clean_name,
                         error = %s3_err,
-                        "优先 S3 直传被服务端拒绝，回退常规 /uploads.json"
+                        "优先 S3 分片直传在完成合并前失败，自动回退常规 /uploads.json"
                     );
                     return client
                         .send_standard_composer_upload(clean_name, content_type, bytes)
                         .await;
                 }
-                Err(s3_err) => return Err(s3_err),
+                Err(S3DirectError::ControlBlocked(err) | S3DirectError::AfterComplete(err)) => {
+                    return Err(err);
+                }
             }
         }
 
@@ -5781,17 +5783,18 @@ impl DiscourseClient {
             ) => {
                 debug!(
                     filename = %clean_name,
-                    "常规 /uploads.json 返回 404/413/422，尝试 S3 直传回退"
+                    "常规 /uploads.json 返回 404/413/422，尝试 S3 分片直传回退"
                 );
                 match client
-                    .upload_s3_presigned_or_multipart(clean_name, content_type, &bytes)
+                    .upload_s3_multipart_direct(clean_name, &bytes)
                     .await
                 {
                     Ok(res) => Ok(res),
                     Err(s3_err) => {
-                        warn!(error = %s3_err, "S3 直传回退失败");
-                        if s3_err.is_write_outcome_uncertain() || s3_err.is_timeout() {
-                            Err(s3_err)
+                        let s3_inner = s3_err.into_discourse_error();
+                        warn!(error = %s3_inner, "S3 分片直传回退失败");
+                        if s3_inner.is_write_outcome_uncertain() || s3_inner.is_timeout() {
+                            Err(s3_inner)
                         } else {
                             Err(err)
                         }
@@ -5960,16 +5963,18 @@ impl DiscourseClient {
         } else {
             content_type.trim()
         };
+        let include_content_type = presigned_url_requires_content_type(&parsed);
         const MAX_RETRIES: u32 = 3;
         let mut attempt: u32 = 0;
         loop {
-            let send_res = storage
+            let mut req = storage
                 .put(parsed.as_str())
-                .header("Content-Type", mime)
-                .header("Content-Length", bytes.len().to_string())
-                .body(bytes.clone())
-                .send()
-                .await;
+                .header("Content-Length", bytes.len().to_string());
+            // 仅当预签名 URL 的 X-Amz-SignedHeaders 显式包含 content-type 时才附带 Content-Type，防止 SigV4 403
+            if include_content_type {
+                req = req.header("Content-Type", mime);
+            }
+            let send_res = req.body(bytes.clone()).send().await;
             let resp = match send_res {
                 Ok(resp) => resp,
                 Err(err) => {
@@ -6012,10 +6017,14 @@ impl DiscourseClient {
                     return Err(mapped);
                 }
             };
-            let summary = summarize_body_for_log(&body_text);
+            let s3_code = extract_s3_xml_error_code(&body_text);
+            let body_preview = match s3_code.as_deref() {
+                Some(code) => format!("对象存储拒绝请求: {code}"),
+                None => summarize_body_for_log(&body_text),
+            };
             let err = DiscourseError::HttpStatus {
                 status,
-                body_preview: summary,
+                body_preview,
             };
             let retryable_status = matches!(status, 408 | 429 | 500..=599);
             if retryable_status && attempt < MAX_RETRIES {
@@ -6024,56 +6033,35 @@ impl DiscourseClient {
                     attempt = attempt + 1,
                     backoff_ms,
                     status,
+                    s3_code = ?s3_code,
                     "S3 预签名 PUT 返回临时状态码，准备指数退避重试"
                 );
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                 attempt += 1;
                 continue;
             }
+            warn!(
+                status,
+                s3_code = ?s3_code,
+                include_content_type,
+                "S3 预签名 PUT 返回非 2xx 状态"
+            );
             return Err(err);
         }
     }
 
-    async fn upload_s3_presigned_or_multipart(
+    async fn upload_s3_multipart_direct(
         &self,
         filename: &str,
-        content_type: &str,
         bytes: &[u8],
-    ) -> Result<UploadResult, DiscourseError> {
-        let storage = self.build_storage_put_client()?;
+    ) -> Result<UploadResult, S3DirectError> {
+        let storage = self
+            .build_storage_put_client()
+            .map_err(S3DirectError::BeforeComplete)?;
         let size = bytes.len();
 
-        // 1. 优先单文件 presigned PUT（< 5 MiB 常见形态）
-        if size < 5 * 1024 * 1024
-            && let Ok(presigned) = self
-                .post_upload_control_json(
-                    "generate-presigned-put",
-                    serde_json::json!({
-                        "file_name": filename,
-                        "file_size": size,
-                        "type": "composer",
-                    }),
-                )
-                .await
-            && let (Some(put_url), Some(uid)) = (
-                presigned.get("url").and_then(|v| v.as_str()),
-                presigned.get("unique_identifier").and_then(|v| v.as_str()),
-            )
-        {
-            Self::put_presigned_s3_bytes(&storage, put_url, content_type, bytes.to_vec()).await?;
-            let completed = self
-                .post_upload_control_json(
-                    "complete-external-upload",
-                    serde_json::json!({ "unique_identifier": uid }),
-                )
-                .await?;
-            let text = serde_json::to_string(&completed)
-                .map_err(|e| DiscourseError::Parse(e.to_string()))?;
-            return parse_upload_result_json(&text, filename, &self.base_url())
-                .map_err(|e| classify_write_parse_error(200, &text, e.to_string()));
-        }
-
-        // 2. 分片直传（create-multipart -> batch-presign-multipart-parts -> PUT -> complete-multipart）
+        // 统一走分片直传（create-multipart -> batch-presign-multipart-parts -> PUT -> complete-multipart），
+        // 避免 generate-presigned-put 在小文件场景丢失服务端签名的 x-amz-* 请求头触发对象存储 403。
         let part_size = if size >= 500 * 1024 * 1024 {
             20 * 1024 * 1024
         } else if size >= 100 * 1024 * 1024 {
@@ -6091,27 +6079,32 @@ impl DiscourseClient {
                     "upload_type": "composer",
                 }),
             )
-            .await?;
+            .await
+            .map_err(S3DirectError::from_control_before_complete)?;
         let external_id = created
             .get("external_upload_identifier")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| DiscourseError::ResponseParse {
-                status: 200,
-                message: "缺少 external_upload_identifier".to_string(),
+            .ok_or_else(|| {
+                S3DirectError::BeforeComplete(DiscourseError::ResponseParse {
+                    status: 200,
+                    message: "缺少 external_upload_identifier".to_string(),
+                })
             })?
             .to_string();
         let unique_id = created
             .get("unique_identifier")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| DiscourseError::ResponseParse {
-                status: 200,
-                message: "缺少 unique_identifier".to_string(),
+            .ok_or_else(|| {
+                S3DirectError::BeforeComplete(DiscourseError::ResponseParse {
+                    status: 200,
+                    message: "缺少 unique_identifier".to_string(),
+                })
             })?
             .to_string();
 
-        let multipart_res: Result<serde_json::Value, DiscourseError> = async {
+        let parts_res: Result<Vec<serde_json::Value>, S3DirectError> = async {
             let mut parts_payload = Vec::with_capacity(part_count);
             for batch_start in (1..=part_count).step_by(5) {
                 let batch_end = (batch_start + 5).min(part_count + 1);
@@ -6124,22 +6117,27 @@ impl DiscourseClient {
                             "part_numbers": part_numbers,
                         }),
                     )
-                    .await?;
+                    .await
+                    .map_err(S3DirectError::from_control_before_complete)?;
                 let urls = signed
                     .get("presigned_urls")
                     .and_then(|v| v.as_object())
-                    .ok_or_else(|| DiscourseError::ResponseParse {
-                        status: 200,
-                        message: "缺少分片签名 presigned_urls".to_string(),
+                    .ok_or_else(|| {
+                        S3DirectError::BeforeComplete(DiscourseError::ResponseParse {
+                            status: 200,
+                            message: "缺少分片签名 presigned_urls".to_string(),
+                        })
                     })?;
                 for number in part_numbers {
                     let key = number.to_string();
                     let put_url = urls
                         .get(&key)
                         .and_then(|v| v.as_str())
-                        .ok_or_else(|| DiscourseError::ResponseParse {
-                            status: 200,
-                            message: format!("缺少第 {number} 片签名地址"),
+                        .ok_or_else(|| {
+                            S3DirectError::BeforeComplete(DiscourseError::ResponseParse {
+                                status: 200,
+                                message: format!("缺少第 {number} 片签名地址"),
+                            })
                         })?;
                     let offset = (number - 1) * part_size;
                     let end = (offset + part_size).min(size);
@@ -6150,10 +6148,13 @@ impl DiscourseClient {
                         "application/octet-stream",
                         chunk,
                     )
-                    .await?
-                    .ok_or_else(|| DiscourseError::ResponseParse {
-                        status: 200,
-                        message: "分片上传响应缺少 ETag".to_string(),
+                    .await
+                    .map_err(S3DirectError::BeforeComplete)?
+                    .ok_or_else(|| {
+                        S3DirectError::BeforeComplete(DiscourseError::ResponseParse {
+                            status: 200,
+                            message: "分片上传响应缺少 ETag".to_string(),
+                        })
                     })?;
                     parts_payload.push(serde_json::json!({
                         "part_number": number,
@@ -6161,24 +6162,12 @@ impl DiscourseClient {
                     }));
                 }
             }
-            self.post_upload_control_json(
-                "complete-multipart",
-                serde_json::json!({
-                    "unique_identifier": unique_id,
-                    "parts": parts_payload,
-                }),
-            )
-            .await
+            Ok(parts_payload)
         }
         .await;
 
-        match multipart_res {
-            Ok(completed) => {
-                let text = serde_json::to_string(&completed)
-                    .map_err(|e| DiscourseError::Parse(e.to_string()))?;
-                parse_upload_result_json(&text, filename, &self.base_url())
-                    .map_err(|e| classify_write_parse_error(200, &text, e.to_string()))
-            }
+        let parts_payload = match parts_res {
+            Ok(parts) => parts,
             Err(err) => {
                 let _ = self
                     .post_upload_control_json(
@@ -6188,9 +6177,25 @@ impl DiscourseClient {
                         }),
                     )
                     .await;
-                Err(err)
+                return Err(err);
             }
-        }
+        };
+
+        let completed = self
+            .post_upload_control_json(
+                "complete-multipart",
+                serde_json::json!({
+                    "unique_identifier": unique_id,
+                    "parts": parts_payload,
+                }),
+            )
+            .await
+            .map_err(S3DirectError::AfterComplete)?;
+        let text = serde_json::to_string(&completed)
+            .map_err(|e| S3DirectError::AfterComplete(DiscourseError::Parse(e.to_string())))?;
+        parse_upload_result_json(&text, filename, &self.base_url()).map_err(|e| {
+            S3DirectError::AfterComplete(classify_write_parse_error(200, &text, e.to_string()))
+        })
     }
 
     /// 公开公共媒体专用：挂载空白只读 Cookie 仓按跳手动跟踪（最多 5 跳），全程零发送/零写入任何 Cookie 并按跳释放物理占槽。
@@ -8928,6 +8933,62 @@ pub(crate) fn extract_route_template(raw_url: &str) -> String {
     match Url::parse(raw_url) {
         Ok(u) => normalize_route_template(u.path()),
         Err(_) => normalize_route_template(raw_url),
+    }
+}
+
+fn presigned_url_requires_content_type(parsed: &Url) -> bool {
+    parsed.query_pairs().any(|(k, v)| {
+        k.eq_ignore_ascii_case("x-amz-signedheaders")
+            && v.split(';')
+                .any(|hdr| hdr.trim().eq_ignore_ascii_case("content-type"))
+    })
+}
+
+fn extract_s3_xml_error_code(body: &str) -> Option<String> {
+    let start_tag = "<Code>";
+    let end_tag = "</Code>";
+    let start = body.find(start_tag)? + start_tag.len();
+    let rest = body.get(start..)?;
+    let end = rest.find(end_tag)?;
+    let code = rest.get(..end)?.trim();
+    if code.is_empty()
+        || code.len() > 64
+        || !code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    Some(code.to_string())
+}
+
+enum S3DirectError {
+    /// `complete-multipart` 尚未发出前的失败（可安全回退到常规 `/uploads.json`）。
+    BeforeComplete(DiscourseError),
+    /// 主站明确拒绝（401 / 限流 429 / Cloudflare 挑战），不可盲目回退加重站点拦截。
+    ControlBlocked(DiscourseError),
+    /// `complete-multipart` 阶段（含解析）失败，严禁回退重发以防产生重复附件。
+    AfterComplete(DiscourseError),
+}
+
+impl S3DirectError {
+    fn from_control_before_complete(err: DiscourseError) -> Self {
+        if matches!(
+            err,
+            DiscourseError::Unauthorized
+                | DiscourseError::RateLimited { .. }
+                | DiscourseError::CfChallenge { .. }
+        ) {
+            Self::ControlBlocked(err)
+        } else {
+            Self::BeforeComplete(err)
+        }
+    }
+
+    fn into_discourse_error(self) -> DiscourseError {
+        match self {
+            Self::BeforeComplete(err) | Self::ControlBlocked(err) | Self::AfterComplete(err) => err,
+        }
     }
 }
 
@@ -14454,11 +14515,17 @@ mod tests {
                                     )
                                 }
                             }
-                        } else if req_line.starts_with("POST /uploads/generate-presigned-put.json") {
+                        } else if req_line.starts_with("POST /uploads/create-multipart.json") {
+                            respond(
+                                "200 OK",
+                                r#"{"external_upload_identifier":"ext-1","unique_identifier":"uid-s3"}"#,
+                                "",
+                            )
+                        } else if req_line.starts_with("POST /uploads/batch-presign-multipart-parts.json") {
                             respond(
                                 "200 OK",
                                 &format!(
-                                    r#"{{"url":"{srv_origin}/s3-put-target","unique_identifier":"uid-s3"}}"#
+                                    r#"{{"presigned_urls":{{"1":"{srv_origin}/s3-put-target?X-Amz-SignedHeaders=host"}}}}"#
                                 ),
                                 "",
                             )
@@ -14469,12 +14536,14 @@ mod tests {
                             } else {
                                 "HTTP/1.1 200 OK\r\nETag: \"etag-ok\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
                             }
-                        } else if req_line.starts_with("POST /uploads/complete-external-upload.json") {
+                        } else if req_line.starts_with("POST /uploads/complete-multipart.json") {
                             respond(
                                 "200 OK",
                                 r#"{"id":2,"url":"/uploads/s3-done.png","short_url":"upload://s3-done.png","original_filename":"too_big.png"}"#,
                                 "",
                             )
+                        } else if req_line.starts_with("POST /uploads/abort-multipart.json") {
+                            respond("200 OK", r#"{"success":"OK"}"#, "")
                         } else {
                             respond("200 OK", "{}", "")
                         };
@@ -14664,6 +14733,254 @@ mod tests {
                 .find(|(l, _)| l.starts_with("GET /composer/mentions"))
                 .expect("应捕获 mentions 校验查询");
             assert!(check_req.0.contains("topic_id=88"));
+
+            srv.abort();
+        });
+    }
+
+    #[test]
+    fn direct_s3_helpers_respect_signed_headers_and_xml_error_code() {
+        let host_only = Url::parse("https://s3.example.com/k?X-Amz-SignedHeaders=host").unwrap();
+        assert!(!presigned_url_requires_content_type(&host_only));
+
+        let with_ct =
+            Url::parse("https://s3.example.com/k?x-amz-signedheaders=host%3BContent-Type").unwrap();
+        assert!(presigned_url_requires_content_type(&with_ct));
+
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>SignatureDoesNotMatch</Code><Message>bad</Message></Error>"#;
+        assert_eq!(
+            extract_s3_xml_error_code(xml).as_deref(),
+            Some("SignatureDoesNotMatch")
+        );
+        assert_eq!(extract_s3_xml_error_code("<Error><Code></Code></Error>"), None);
+        assert_eq!(
+            extract_s3_xml_error_code("<Error><Code>Bad Code!</Code></Error>"),
+            None
+        );
+    }
+
+    #[test]
+    fn direct_s3_multipart_signed_headers_and_fallbacks_work_safely() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let base = format!("http://{addr}");
+
+            #[derive(Clone, Copy)]
+            enum MockS3Scenario {
+                DirectOkWithContentTypeSigned,
+                Put403FallbackToStandard,
+                Create403FallbackToStandard,
+                Complete500NoFallback,
+            }
+
+            let scenario = Arc::new(Mutex::new(MockS3Scenario::DirectOkWithContentTypeSigned));
+            let s3_put_saw_ct = Arc::new(Mutex::new(Vec::<bool>::new()));
+            let aborted = Arc::new(AtomicBool::new(false));
+            let std_upload_hits = Arc::new(AtomicUsize::new(0));
+            let gen_presigned_hits = Arc::new(AtomicUsize::new(0));
+
+            let srv_origin = base.clone();
+            let scenario_srv = scenario.clone();
+            let put_ct_srv = s3_put_saw_ct.clone();
+            let aborted_srv = aborted.clone();
+            let std_hits_srv = std_upload_hits.clone();
+            let gen_hits_srv = gen_presigned_hits.clone();
+
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let srv_origin = srv_origin.clone();
+                    let scenario_srv = scenario_srv.clone();
+                    let put_ct_srv = put_ct_srv.clone();
+                    let aborted_srv = aborted_srv.clone();
+                    let std_hits_srv = std_hits_srv.clone();
+                    let gen_hits_srv = gen_hits_srv.clone();
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let header_end = loop {
+                            let n = stream.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                break None;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(pos + 4);
+                            }
+                        };
+                        let Some(hend) = header_end else {
+                            return;
+                        };
+                        let header_text = String::from_utf8_lossy(&buf[..hend]).to_string();
+                        let content_len = header_text
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        while buf.len() < hend + content_len {
+                            let n = stream.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                        }
+                        let req_line = header_text.lines().next().unwrap_or("").to_string();
+                        let has_ct_header = header_text.lines().skip(1).any(|l| {
+                            l.split_once(':')
+                                .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("content-type"))
+                        });
+                        let mode = *scenario_srv.lock().unwrap();
+
+                        let respond = |status_line: &str, ctype: &str, body_str: &str| {
+                            format!(
+                                "HTTP/1.1 {status_line}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+                                body_str.len()
+                            )
+                        };
+
+                        let resp_raw = if req_line.starts_with("POST /uploads/generate-presigned-put.json") {
+                            gen_hits_srv.fetch_add(1, Ordering::SeqCst);
+                            respond("404 Not Found", "application/json", "{}")
+                        } else if req_line.starts_with("POST /uploads/create-multipart.json") {
+                            match mode {
+                                MockS3Scenario::Create403FallbackToStandard => {
+                                    respond("403 Forbidden", "application/json", r#"{"errors":["multipart disabled"]}"#)
+                                }
+                                _ => respond(
+                                    "200 OK",
+                                    "application/json",
+                                    r#"{"external_upload_identifier":"ext-1","unique_identifier":"uid-1"}"#,
+                                ),
+                            }
+                        } else if req_line.starts_with("POST /uploads/batch-presign-multipart-parts.json") {
+                            let signed_hdrs = match mode {
+                                MockS3Scenario::DirectOkWithContentTypeSigned => "content-type%3Bhost",
+                                _ => "host",
+                            };
+                            respond(
+                                "200 OK",
+                                "application/json",
+                                &format!(
+                                    r#"{{"presigned_urls":{{"1":"{srv_origin}/s3-part?X-Amz-SignedHeaders={signed_hdrs}"}}}}"#
+                                ),
+                            )
+                        } else if req_line.starts_with("PUT /s3-part") {
+                            put_ct_srv.lock().unwrap().push(has_ct_header);
+                            match mode {
+                                MockS3Scenario::Put403FallbackToStandard => respond(
+                                    "403 Forbidden",
+                                    "application/xml",
+                                    "<Error><Code>SignatureDoesNotMatch</Code></Error>",
+                                ),
+                                _ => "HTTP/1.1 200 OK\r\nETag: \"etag-1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                            }
+                        } else if req_line.starts_with("POST /uploads/abort-multipart.json") {
+                            aborted_srv.store(true, Ordering::SeqCst);
+                            respond("200 OK", "application/json", r#"{"success":"OK"}"#)
+                        } else if req_line.starts_with("POST /uploads/complete-multipart.json") {
+                            match mode {
+                                MockS3Scenario::Complete500NoFallback => {
+                                    respond("500 Internal Server Error", "text/plain", "boom")
+                                }
+                                _ => respond(
+                                    "200 OK",
+                                    "application/json",
+                                    r#"{"id":10,"url":"/uploads/mp-ok.png","short_url":"upload://mp-ok.png","original_filename":"a.png"}"#,
+                                ),
+                            }
+                        } else if req_line.starts_with("POST /uploads.json") {
+                            std_hits_srv.fetch_add(1, Ordering::SeqCst);
+                            respond(
+                                "200 OK",
+                                "application/json",
+                                r#"{"id":11,"url":"/uploads/std-fallback.png","short_url":"upload://std-fallback.png","original_filename":"a.png"}"#,
+                            )
+                        } else {
+                            respond("200 OK", "application/json", "{}")
+                        };
+                        let _ = stream.write_all(resp_raw.as_bytes()).await;
+                    });
+                }
+            });
+
+            let client = DiscourseClient::new(&base).unwrap();
+            client.apply_session_with_test_csrf(&PersistedSession {
+                site_origin: base.clone(),
+                username: Some("alice".to_string()),
+                user_agent: DEFAULT_USER_AGENT.to_string(),
+                csrf_token: Some("csrf-init".to_string()),
+                accept_language: None,
+                cookies: vec![],
+                ..Default::default()
+            });
+
+            // 1. prefer_direct_s3=true 走 multipart 且当 signedHeaders 含 content-type 时发送 Content-Type
+            let res_ok = client
+                .upload_composer_bytes_with_s3_hint("a.png", "image/png", b"img".to_vec(), true)
+                .await
+                .unwrap();
+            assert_eq!(res_ok.short_url.as_deref(), Some("upload://mp-ok.png"));
+            assert_eq!(gen_presigned_hits.load(Ordering::SeqCst), 0);
+            assert_eq!(*s3_put_saw_ct.lock().unwrap(), vec![true]);
+
+            // 2. 分片 PUT 403（host-only 签名不发 Content-Type）时 abort-multipart 并自动回退 /uploads.json
+            *scenario.lock().unwrap() = MockS3Scenario::Put403FallbackToStandard;
+            s3_put_saw_ct.lock().unwrap().clear();
+            aborted.store(false, Ordering::SeqCst);
+            std_upload_hits.store(0, Ordering::SeqCst);
+            let res_put403 = client
+                .upload_composer_bytes_with_s3_hint("a.png", "image/png", b"img".to_vec(), true)
+                .await
+                .unwrap();
+            assert_eq!(
+                res_put403.short_url.as_deref(),
+                Some("upload://std-fallback.png")
+            );
+            assert_eq!(*s3_put_saw_ct.lock().unwrap(), vec![false]);
+            assert!(aborted.load(Ordering::SeqCst));
+            assert_eq!(std_upload_hits.load(Ordering::SeqCst), 1);
+
+            // 3. create-multipart 返回 403 时自动回退 /uploads.json
+            *scenario.lock().unwrap() = MockS3Scenario::Create403FallbackToStandard;
+            std_upload_hits.store(0, Ordering::SeqCst);
+            let res_create403 = client
+                .upload_composer_bytes_with_s3_hint("a.png", "image/png", b"img".to_vec(), true)
+                .await
+                .unwrap();
+            assert_eq!(
+                res_create403.short_url.as_deref(),
+                Some("upload://std-fallback.png")
+            );
+            assert_eq!(std_upload_hits.load(Ordering::SeqCst), 1);
+
+            // 4. complete-multipart 返回 500 时绝不回退 /uploads.json
+            *scenario.lock().unwrap() = MockS3Scenario::Complete500NoFallback;
+            std_upload_hits.store(0, Ordering::SeqCst);
+            aborted.store(false, Ordering::SeqCst);
+            let err_complete = client
+                .upload_composer_bytes_with_s3_hint("a.png", "image/png", b"img".to_vec(), true)
+                .await
+                .unwrap_err();
+            assert!(matches!(err_complete, DiscourseError::HttpStatus { status: 500, .. }));
+            assert_eq!(std_upload_hits.load(Ordering::SeqCst), 0);
+            assert!(!aborted.load(Ordering::SeqCst));
 
             srv.abort();
         });
