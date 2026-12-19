@@ -5242,7 +5242,7 @@ pub fn parse_tag_search_json(json: &str) -> Result<TagSearchResult, serde_json::
         if item.disabled {
             for cand in [name, text]
                 .into_iter()
-                .chain(id_as_name.into_iter())
+                .chain(id_as_name)
                 .filter(|s| !s.is_empty())
             {
                 if seen_disabled.insert(cand.to_ascii_lowercase()) {

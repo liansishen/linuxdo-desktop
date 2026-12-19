@@ -12557,6 +12557,7 @@ pub(crate) fn plan_post_bookmark_write_refresh(
 }
 
 /// 重新激活个人中心标签页时，若本人书签存在待刷脏标记且未在拉取当前版本，则触发一次收敛补拉。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn should_refresh_profile_bookmarks_on_reactivate(
     profile_active_subtab: ProfileTab,
     profile_target_is_self: bool,
@@ -21609,14 +21610,14 @@ impl WorkspaceView {
             .confirmed_deleted_bookmark_ids
             .entry(identity)
             .or_default();
-        if entry.len() >= 256 && !entry.contains_key(&bookmark_id) {
-            if let Some(oldest_key) = entry
+        if entry.len() >= 256
+            && !entry.contains_key(&bookmark_id)
+            && let Some(oldest_key) = entry
                 .iter()
                 .min_by_key(|(_, ver)| *ver)
                 .map(|(k, _)| *k)
-            {
-                entry.remove(&oldest_key);
-            }
+        {
+            entry.remove(&oldest_key);
         }
         entry.insert(bookmark_id, bm_ver);
     }
@@ -56730,10 +56731,12 @@ mod tests {
     fn r1_p1_13_bookmarks_panel_invalidation_resets_loading_and_marks_dirty() {
         use super::BookmarksPanelState;
 
-        let mut panel = BookmarksPanelState::default();
-        panel.loading = true;
-        panel.req_gen = 5;
-        panel.dirty = false;
+        let mut panel = BookmarksPanelState {
+            loading: true,
+            req_gen: 5,
+            dirty: false,
+            ..Default::default()
+        };
 
         panel.invalidate_in_flight_for_identity_transition();
         assert!(!panel.loading);
@@ -57443,14 +57446,16 @@ mod tests {
         far_post.username = "bob".into();
         far_post.bookmarked = true;
         far_post.bookmark_id = Some(850);
-        let mut fresh_jump = TopicDetailData::default();
-        fresh_jump.id = 320;
-        fresh_jump.title = "T320".into();
-        fresh_jump.slug = "t320".into();
-        fresh_jump.posts_count = 50;
-        fresh_jump.highest_post_number = 50;
-        fresh_jump.stream_post_ids = vec![320_001, 320_002, 320_050];
-        fresh_jump.posts = vec![far_post];
+        let fresh_jump = TopicDetailData {
+            id: 320,
+            title: "T320".into(),
+            slug: "t320".into(),
+            posts_count: 50,
+            highest_post_number: 50,
+            stream_post_ids: vec![320_001, 320_002, 320_050],
+            posts: vec![far_post],
+            ..Default::default()
+        };
         jump_detail.apply_jump_window(fresh_jump, super::SITE_ORIGIN);
         let jump_deleted = HashMap::from([(850u64, 5u64)]);
         apply_confirmed_bookmark_overrides_to_detail(
@@ -57888,7 +57893,7 @@ mod tests {
         let coord2 = CredPersistCoordinator::with_test_ops(Arc::clone(&ops) as Arc<_>);
         let mut reloaded_from_disk = coord2
             .try_load_latest_local_state_with(ForumSite::LinuxDo, |_| {
-                Ok(load_local_state_from(&a_disk_path)?)
+                load_local_state_from(&a_disk_path)
             })
             .unwrap();
         assert_eq!(
@@ -57918,7 +57923,7 @@ mod tests {
         let coord3 = CredPersistCoordinator::with_test_ops(Arc::clone(&ops) as Arc<_>);
         let persisted_check = coord3
             .try_load_latest_local_state_with(ForumSite::LinuxDo, |_| {
-                Ok(load_local_state_from(&a_disk_path)?)
+                load_local_state_from(&a_disk_path)
             })
             .unwrap();
         assert_eq!(persisted_check.downloads[0].status, DownloadStatus::Cancelled);
@@ -57956,9 +57961,11 @@ mod tests {
         assert!(should_refetch_stale_bookmarks_panel(true, true, false));
 
         // 场景 ②：本人个人中心书签页处于后台时发生收藏/旧 GET 后台作废 -> 保留脏标记与可信列表 -> 重新激活时消耗重拉
-        let mut prof = ProfilePanelState::default();
-        prof.active_tab = ProfileTab::Bookmarks;
-        prof.bookmarks_dirty = true;
+        let prof = ProfilePanelState {
+            active_tab: ProfileTab::Bookmarks,
+            bookmarks_dirty: true,
+            ..Default::default()
+        };
         // 在话题页（个人中心未激活）收藏确认不触发个人中心后台空跑
         assert_eq!(
             plan_post_bookmark_write_refresh(false, false, prof.active_tab, true, true, false),
@@ -58222,23 +58229,25 @@ mod tests {
         };
 
         // 初始状态：已加载资料头（含 profile + summary）与本人书签列表 [bm_1]
-        let mut profile_panel = ProfilePanelState::default();
-        profile_panel.target_username = "neo".into();
-        profile_panel.active_tab = ProfileTab::Bookmarks;
-        profile_panel.profile = Some(UserProfile {
-            id: 7,
-            username: "neo".into(),
-            name: Some("Neo".into()),
-            avatar_url: None,
-            bio_excerpt: None,
-            title: None,
-            trust_level: 2,
-            badge_count: 3,
-            created_at: None,
-            last_seen_at: None,
-            gamification_score: None,
-        });
-        profile_panel.summary = Some(UserSummaryStats::default());
+        let mut profile_panel = ProfilePanelState {
+            target_username: "neo".into(),
+            active_tab: ProfileTab::Bookmarks,
+            profile: Some(UserProfile {
+                id: 7,
+                username: "neo".into(),
+                name: Some("Neo".into()),
+                avatar_url: None,
+                bio_excerpt: None,
+                title: None,
+                trust_level: 2,
+                badge_count: 3,
+                created_at: None,
+                last_seen_at: None,
+                gamification_score: None,
+            }),
+            summary: Some(UserSummaryStats::default()),
+            ..Default::default()
+        };
         let mut bookmarks_panel = BookmarksPanelState::default();
         let mut bm_ver = 1u64;
         assert!(settle_profile_bookmarks_fetch_result(
@@ -58377,14 +58386,16 @@ mod tests {
 
         // 场景 1：首次进入本人个人中心，主资料头请求失败一次（profile=None, loading_header=false），
         // 但书签接口正常已加载 [bm_1]；在「账号与安全」发起 OAuth 后切到「我的书签」并用同一账号续授。
-        let mut profile_panel = ProfilePanelState::default();
-        profile_panel.target_username = "neo".into();
-        profile_panel.active_tab = ProfileTab::Bookmarks;
-        profile_panel.profile = None;
-        profile_panel.summary = None;
-        profile_panel.loading_header = false;
-        profile_panel.loading_list = false;
-        profile_panel.tab_req_gen = 5;
+        let mut profile_panel = ProfilePanelState {
+            target_username: "neo".into(),
+            active_tab: ProfileTab::Bookmarks,
+            profile: None,
+            summary: None,
+            loading_header: false,
+            loading_list: false,
+            tab_req_gen: 5,
+            ..Default::default()
+        };
         let mut bookmarks_panel = BookmarksPanelState::default();
         assert!(settle_profile_bookmarks_fetch_result(
             &mut profile_panel,

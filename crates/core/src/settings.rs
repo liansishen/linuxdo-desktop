@@ -1946,8 +1946,10 @@ mod tests {
         assert!(outcome1.persisted);
         assert_eq!(outcome1.persisted_seq, seq1);
 
-        let mut s2 = AppSettings::default();
-        s2.dark_mode = true;
+        let s2 = AppSettings {
+            dark_mode: true,
+            ..Default::default()
+        };
         let seq2 = coord.enqueue(s2);
         let outcome2 = coord.commit_through_with(seq2, |_| Ok(false)).unwrap();
         assert!(!outcome2.persisted);

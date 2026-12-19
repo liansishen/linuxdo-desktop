@@ -1903,7 +1903,7 @@ mod tests {
 
         let legacy_bin = dir.join("oldhash1.bin");
         let legacy_meta = dir.join("oldhash1.meta");
-        fs::write(&legacy_bin, &[5u8; 64]).unwrap();
+        fs::write(&legacy_bin, [5u8; 64]).unwrap();
         fs::write(&legacy_meta, b"{\"url\":\"old\"}").unwrap();
 
         // 1. 只读降级模式和 stats() 绝不删除遗留 .bin/.meta

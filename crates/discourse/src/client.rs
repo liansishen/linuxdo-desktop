@@ -13749,7 +13749,7 @@ mod tests {
             })
             .await;
 
-            let client = DiscourseClient::new(&format!("http://127.0.0.1:{port}")).unwrap();
+            let client = DiscourseClient::new(format!("http://127.0.0.1:{port}")).unwrap();
             client
                 .search_tags("ru", Some(4), &[], None, true)
                 .await
@@ -13825,7 +13825,7 @@ mod tests {
             })
             .await;
 
-            let client = DiscourseClient::new(&format!("http://127.0.0.1:{port}")).unwrap();
+            let client = DiscourseClient::new(format!("http://127.0.0.1:{port}")).unwrap();
             let page = client
                 .fetch_topics_with_period(TopicFeedFilter::Latest, None, None, Some("123"), 0)
                 .await
@@ -13869,7 +13869,7 @@ mod tests {
             })
             .await;
 
-            let client = DiscourseClient::new(&format!("http://127.0.0.1:{port}")).unwrap();
+            let client = DiscourseClient::new(format!("http://127.0.0.1:{port}")).unwrap();
             let page = client
                 .fetch_topics_with_period(TopicFeedFilter::Latest, None, None, Some("node.js"), 0)
                 .await
