@@ -732,7 +732,580 @@ fn extract_sha1_from_url_path(url: &str) -> Vec<String> {
     found
 }
 
-/// 渲染单楼正文 Markdown（使用同楼 `cooked` 与可选补查表将 `upload://` 还原为真实 CDN 直链）。
+const MD_FENCE_PREFIX: &str = "\u{E002}MD_FENCE_";
+const MD_INLINE_PREFIX: &str = "\u{E002}MD_INLINE_";
+const MD_PLACEHOLDER_SUFFIX: &str = "\u{E003}";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BbcodeTag {
+    Details,
+    Quote,
+    Spoiler,
+    Center,
+    Left,
+    Right,
+    Wrap,
+}
+
+impl BbcodeTag {
+    fn from_name(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("details") {
+            Some(Self::Details)
+        } else if name.eq_ignore_ascii_case("quote") {
+            Some(Self::Quote)
+        } else if name.eq_ignore_ascii_case("spoiler") {
+            Some(Self::Spoiler)
+        } else if name.eq_ignore_ascii_case("center") {
+            Some(Self::Center)
+        } else if name.eq_ignore_ascii_case("left") {
+            Some(Self::Left)
+        } else if name.eq_ignore_ascii_case("right") {
+            Some(Self::Right)
+        } else if name.eq_ignore_ascii_case("wrap") {
+            Some(Self::Wrap)
+        } else {
+            None
+        }
+    }
+
+    fn allows_arg(self) -> bool {
+        matches!(self, Self::Details | Self::Quote | Self::Wrap)
+    }
+}
+
+struct ParsedBbcodeOpen<'a> {
+    tag: BbcodeTag,
+    arg: Option<&'a str>,
+    end: usize,
+}
+
+/// 将 Discourse Markdown 中的常见 BBCode 标签规范化为标准 Markdown / HTML。
+/// 自动跳过围栏代码块与行内代码；未发生任何有效改写时原样返回输入。
+pub fn normalize_discourse_markdown_bbcode(markdown: &str) -> String {
+    if !markdown.contains('[') {
+        return markdown.to_string();
+    }
+    let normalized = markdown.replace("\r\n", "\n").replace('\r', "\n");
+    let (masked, fences, inlines) = mask_markdown_code_spans(&normalized);
+    let mut changed = false;
+    let rewritten = rewrite_bbcode_segments(&masked, &mut changed);
+    if !changed {
+        return markdown.to_string();
+    }
+    let collapsed = collapse_bbcode_blank_lines(&rewritten);
+    unmask_markdown_code_spans(&collapsed, &fences, &inlines)
+}
+
+fn mask_markdown_code_spans(input: &str) -> (String, Vec<String>, Vec<String>) {
+    let mut masked = String::with_capacity(input.len());
+    let mut fences: Vec<String> = Vec::new();
+    let mut inlines: Vec<String> = Vec::new();
+    let mut active_fence: Option<(u8, usize, String)> = None;
+
+    for line in input.split_inclusive('\n') {
+        let eol_start = line.trim_end_matches('\n').len();
+        let line_no_eol = &line[..eol_start];
+        let eol = &line[eol_start..];
+
+        if let Some((fch, flen, mut buf)) = active_fence.take() {
+            buf.push_str(line);
+            if is_closing_fence_line(line_no_eol, fch, flen) {
+                let stored = buf.strip_suffix('\n').unwrap_or(&buf).to_string();
+                let had_eol = buf.ends_with('\n');
+                let idx = fences.len();
+                fences.push(stored);
+                masked.push_str(MD_FENCE_PREFIX);
+                masked.push_str(&idx.to_string());
+                masked.push_str(MD_PLACEHOLDER_SUFFIX);
+                if had_eol {
+                    masked.push('\n');
+                }
+            } else {
+                active_fence = Some((fch, flen, buf));
+            }
+            continue;
+        }
+
+        if let Some((fch, flen)) = parse_opening_fence_line(line_no_eol) {
+            active_fence = Some((fch, flen, line.to_string()));
+            continue;
+        }
+
+        masked.push_str(&mask_line_inline_code(line_no_eol, &mut inlines));
+        masked.push_str(eol);
+    }
+
+    if let Some((_, _, buf)) = active_fence {
+        let stored = buf.strip_suffix('\n').unwrap_or(&buf).to_string();
+        let had_eol = buf.ends_with('\n');
+        let idx = fences.len();
+        fences.push(stored);
+        masked.push_str(MD_FENCE_PREFIX);
+        masked.push_str(&idx.to_string());
+        masked.push_str(MD_PLACEHOLDER_SUFFIX);
+        if had_eol {
+            masked.push('\n');
+        }
+    }
+
+    (masked, fences, inlines)
+}
+
+fn mask_line_inline_code(line: &str, inlines: &mut Vec<String>) -> String {
+    if !line.contains('`') {
+        return line.to_string();
+    }
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let mut tick_len = 0usize;
+            while i + tick_len < bytes.len() && bytes[i + tick_len] == b'`' {
+                tick_len += 1;
+            }
+            if let Some(close_end) = find_inline_code_close(bytes, i + tick_len, tick_len) {
+                let idx = inlines.len();
+                inlines.push(line[i..close_end].to_string());
+                out.push_str(MD_INLINE_PREFIX);
+                out.push_str(&idx.to_string());
+                out.push_str(MD_PLACEHOLDER_SUFFIX);
+                i = close_end;
+            } else {
+                out.push_str(&line[i..i + tick_len]);
+                i += tick_len;
+            }
+            continue;
+        }
+        let ch = line[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn parse_bbcode_open_tag(input: &str, start: usize) -> Option<ParsedBbcodeOpen<'_>> {
+    let bytes = input.as_bytes();
+    if bytes.get(start) != Some(&b'[') {
+        return None;
+    }
+    let mut pos = start + 1;
+    while pos < bytes.len() && bytes[pos].is_ascii_alphabetic() {
+        pos += 1;
+    }
+    if pos == start + 1 {
+        return None;
+    }
+    let tag = BbcodeTag::from_name(&input[start + 1..pos])?;
+    let next = *bytes.get(pos)?;
+    if next == b']' {
+        return Some(ParsedBbcodeOpen {
+            tag,
+            arg: None,
+            end: pos + 1,
+        });
+    }
+    if next == b'=' {
+        if !tag.allows_arg() {
+            return None;
+        }
+        let (arg, end) = scan_bbcode_arg(input, pos + 1)?;
+        return Some(ParsedBbcodeOpen {
+            tag,
+            arg: Some(arg),
+            end,
+        });
+    }
+    if next == b' ' || next == b'\t' {
+        while pos < bytes.len() && (bytes[pos] == b' ' || bytes[pos] == b'\t') {
+            pos += 1;
+        }
+        if bytes.get(pos) == Some(&b']') {
+            return Some(ParsedBbcodeOpen {
+                tag,
+                arg: None,
+                end: pos + 1,
+            });
+        }
+        if !tag.allows_arg() {
+            return None;
+        }
+        let (arg, end) = scan_bbcode_arg(input, pos)?;
+        return Some(ParsedBbcodeOpen {
+            tag,
+            arg: Some(arg.trim()),
+            end,
+        });
+    }
+    None
+}
+
+fn scan_bbcode_arg(input: &str, arg_start: usize) -> Option<(&str, usize)> {
+    let bytes = input.as_bytes();
+    let mut pos = arg_start;
+    let mut quote: Option<u8> = None;
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if b == b'\n' || b == b'\r' {
+            return None;
+        }
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b']' => return Some((&input[arg_start..pos], pos + 1)),
+            None => {}
+        }
+        pos += 1;
+    }
+    None
+}
+
+fn parse_bbcode_close_tag(input: &str, start: usize, expected: BbcodeTag) -> Option<usize> {
+    let bytes = input.as_bytes();
+    if bytes.get(start) != Some(&b'[') || bytes.get(start + 1) != Some(&b'/') {
+        return None;
+    }
+    let mut pos = start + 2;
+    while pos < bytes.len() && bytes[pos].is_ascii_alphabetic() {
+        pos += 1;
+    }
+    if pos == start + 2 || BbcodeTag::from_name(&input[start + 2..pos]) != Some(expected) {
+        return None;
+    }
+    while pos < bytes.len() && (bytes[pos] == b' ' || bytes[pos] == b'\t') {
+        pos += 1;
+    }
+    if bytes.get(pos) == Some(&b']') {
+        Some(pos + 1)
+    } else {
+        None
+    }
+}
+
+fn find_matching_bbcode_close(
+    input: &str,
+    tag: BbcodeTag,
+    from: usize,
+) -> Option<(usize, usize)> {
+    let mut depth = 1usize;
+    let mut cursor = from;
+    while let Some(rel) = input[cursor..].find('[') {
+        let pos = cursor + rel;
+        if let Some(close_end) = parse_bbcode_close_tag(input, pos, tag) {
+            depth -= 1;
+            if depth == 0 {
+                return Some((pos, close_end));
+            }
+            cursor = close_end;
+            continue;
+        }
+        if let Some(nested) = parse_bbcode_open_tag(input, pos)
+            && nested.tag == tag
+        {
+            depth += 1;
+            cursor = nested.end;
+            continue;
+        }
+        cursor = pos + 1;
+    }
+    None
+}
+
+fn strip_matching_quotes(s: &str) -> &str {
+    let trimmed = s.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        trimmed[1..trimmed.len() - 1].trim()
+    } else {
+        trimmed
+    }
+}
+
+fn is_inline_bbcode_span(input: &str, open_start: usize, close_end: usize, inner: &str) -> bool {
+    let left_has_content = input[..open_start]
+        .rsplit('\n')
+        .next()
+        .is_some_and(|l| !l.trim().is_empty());
+    let right_has_content = input[close_end..]
+        .split('\n')
+        .next()
+        .is_some_and(|r| !r.trim().is_empty());
+    (left_has_content || right_has_content)
+        && !inner.contains('\n')
+        && !inner.contains(MD_FENCE_PREFIX)
+}
+
+fn is_visually_empty_bbcode_inner(s: &str) -> bool {
+    if s.contains('\u{E002}') {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    if ["<img", "<video", "<audio", "<iframe", "<svg", "<hr"]
+        .iter()
+        .any(|tag| lower.contains(tag))
+    {
+        return false;
+    }
+    strip_remaining_html_tags(s).trim().is_empty()
+}
+
+fn push_block_fragment(out: &mut String, block: &str) {
+    let trailing_ws_len = out.len() - out.trim_end_matches([' ', '\t']).len();
+    let before_ws = &out[..out.len() - trailing_ws_len];
+    if !before_ws.is_empty() {
+        if trailing_ws_len > 0 && before_ws.ends_with('\n') {
+            out.truncate(before_ws.len());
+        }
+        let trailing_newlines = out.bytes().rev().take_while(|&b| b == b'\n').count();
+        if trailing_newlines == 0 {
+            out.push_str("\n\n");
+        } else if trailing_newlines == 1 {
+            out.push('\n');
+        }
+    } else if trailing_ws_len > 0 {
+        out.clear();
+    }
+    out.push_str(block);
+    out.push_str("\n\n");
+}
+
+fn rewrite_bbcode_segments(input: &str, changed: &mut bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+
+    while let Some(rel) = input[cursor..].find('[') {
+        let open_start = cursor + rel;
+        out.push_str(&input[cursor..open_start]);
+
+        let Some(open) = parse_bbcode_open_tag(input, open_start) else {
+            out.push('[');
+            cursor = open_start + 1;
+            continue;
+        };
+        let Some((inner_end, close_end)) =
+            find_matching_bbcode_close(input, open.tag, open.end)
+        else {
+            out.push_str(&input[open_start..open.end]);
+            cursor = open.end;
+            continue;
+        };
+
+        *changed = true;
+        let raw_inner = &input[open.end..inner_end];
+        let mut inner_changed = false;
+        let inner = rewrite_bbcode_segments(raw_inner, &mut inner_changed);
+        let inner_trimmed = inner.trim();
+
+        match open.tag {
+            BbcodeTag::Details => {
+                let raw_title = open.arg.map(strip_matching_quotes).unwrap_or("");
+                let title = if raw_title.is_empty() {
+                    "详细信息"
+                } else {
+                    raw_title
+                };
+                let summary = escape_html_text(title);
+                let block = if inner_trimmed.is_empty() {
+                    format!("<details>\n<summary>{summary}</summary>\n</details>")
+                } else {
+                    format!("<details>\n<summary>{summary}</summary>\n\n{inner_trimmed}\n\n</details>")
+                };
+                push_block_fragment(&mut out, &block);
+            }
+            BbcodeTag::Quote => {
+                let author = open
+                    .arg
+                    .map(strip_matching_quotes)
+                    .and_then(|s| s.split(',').next())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.contains(':'))
+                    .map(|s| s.trim_start_matches('@').trim())
+                    .filter(|s| !s.is_empty());
+                if author.is_some() || !inner_trimmed.is_empty() {
+                    let mut quoted = String::new();
+                    if let Some(user) = author {
+                        quoted.push_str(&format!("> **@{user}**:"));
+                        if !inner_trimmed.is_empty() {
+                            quoted.push_str("\n>\n");
+                        }
+                    }
+                    if !inner_trimmed.is_empty() {
+                        for (idx, line) in inner_trimmed.split('\n').enumerate() {
+                            if idx > 0 {
+                                quoted.push('\n');
+                            }
+                            if line.trim().is_empty() {
+                                quoted.push('>');
+                            } else {
+                                quoted.push_str("> ");
+                                quoted.push_str(line);
+                            }
+                        }
+                    }
+                    push_block_fragment(&mut out, &quoted);
+                }
+            }
+            BbcodeTag::Spoiler => {
+                if !is_visually_empty_bbcode_inner(&inner) {
+                    if is_inline_bbcode_span(input, open_start, close_end, &inner) {
+                        out.push_str(&format!(
+                            "<span class=\"spoiler\" title=\"隐藏内容\">{inner_trimmed}</span>"
+                        ));
+                    } else {
+                        let block = format!(
+                            "<details>\n<summary>隐藏内容</summary>\n\n{inner_trimmed}\n\n</details>"
+                        );
+                        push_block_fragment(&mut out, &block);
+                    }
+                }
+            }
+            BbcodeTag::Center | BbcodeTag::Left | BbcodeTag::Right | BbcodeTag::Wrap => {
+                if !is_visually_empty_bbcode_inner(&inner) {
+                    if is_inline_bbcode_span(input, open_start, close_end, &inner) {
+                        out.push_str(inner_trimmed);
+                    } else {
+                        push_block_fragment(&mut out, inner_trimmed);
+                    }
+                }
+            }
+        }
+        cursor = close_end;
+    }
+
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn collapse_bbcode_blank_lines(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut pending_blank = false;
+    for line in input.split('\n') {
+        if line.trim().is_empty() {
+            if !out.is_empty() {
+                pending_blank = true;
+            }
+        } else {
+            if !out.is_empty() {
+                out.push('\n');
+                if pending_blank {
+                    out.push('\n');
+                }
+            }
+            pending_blank = false;
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+fn parse_placeholder_index(token: &str, prefix: &str, suffix: &str) -> Option<usize> {
+    let num = token.strip_prefix(prefix)?.strip_suffix(suffix)?;
+    if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    num.parse().ok()
+}
+
+fn replace_indexed_placeholders(
+    input: &str,
+    prefix: &str,
+    suffix: &str,
+    values: &[String],
+) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = input[cursor..].find(prefix) {
+        let start = cursor + rel;
+        out.push_str(&input[cursor..start]);
+        let num_start = start + prefix.len();
+        if let Some(end_rel) = input[num_start..].find(suffix) {
+            let num_end = num_start + end_rel;
+            let num_str = &input[num_start..num_end];
+            if !num_str.is_empty()
+                && num_str.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(idx) = num_str.parse::<usize>()
+                && let Some(val) = values.get(idx)
+            {
+                out.push_str(val);
+                cursor = num_end + suffix.len();
+                continue;
+            }
+        }
+        out.push_str(prefix);
+        cursor = num_start;
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn unmask_markdown_code_spans(input: &str, fences: &[String], inlines: &[String]) -> String {
+    let after_fences = if !input.contains(MD_FENCE_PREFIX) {
+        input.to_string()
+    } else {
+        let mut buf = String::with_capacity(input.len());
+        let mut first_line = true;
+        for line in input.split('\n') {
+            if !first_line {
+                buf.push('\n');
+            }
+            first_line = false;
+
+            let prefix_len = line
+                .bytes()
+                .take_while(|&b| b == b'>' || b == b' ')
+                .count();
+            let prefix = &line[..prefix_len];
+            let rest = line[prefix_len..].trim_end();
+            if let Some(idx) =
+                parse_placeholder_index(rest, MD_FENCE_PREFIX, MD_PLACEHOLDER_SUFFIX)
+                && let Some(fence) = fences.get(idx)
+            {
+                for (f_idx, fence_line) in fence.split('\n').enumerate() {
+                    if f_idx > 0 {
+                        buf.push('\n');
+                    }
+                    if prefix.is_empty() {
+                        buf.push_str(fence_line);
+                    } else if fence_line.is_empty() {
+                        buf.push_str(prefix.trim_end());
+                    } else {
+                        buf.push_str(prefix);
+                        buf.push_str(fence_line);
+                    }
+                }
+                continue;
+            }
+
+            if line.contains(MD_FENCE_PREFIX) {
+                buf.push_str(&replace_indexed_placeholders(
+                    line,
+                    MD_FENCE_PREFIX,
+                    MD_PLACEHOLDER_SUFFIX,
+                    fences,
+                ));
+            } else {
+                buf.push_str(line);
+            }
+        }
+        buf
+    };
+
+    if !after_fences.contains(MD_INLINE_PREFIX) {
+        after_fences
+    } else {
+        replace_indexed_placeholders(
+            &after_fences,
+            MD_INLINE_PREFIX,
+            MD_PLACEHOLDER_SUFFIX,
+            inlines,
+        )
+    }
+}
+
+/// 渲染单楼正文 Markdown（使用同楼 `cooked` 与可选补查表将 `upload://` 还原为真实 CDN 直链，并对 BBCode 做规范化）。
 /// 返回值第二项为 `true` 表示使用了原始 `raw`，`false` 表示走了 HTML 结构化降级。
 pub fn render_single_post_markdown_with_uploads(
     post: &ExportPostInput,
@@ -740,17 +1313,18 @@ pub fn render_single_post_markdown_with_uploads(
     extra_upload_urls: &HashMap<String, String>,
 ) -> (String, bool) {
     if let Some(raw) = post.raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if raw.contains("upload://") {
+        let rewritten = if raw.contains("upload://") {
             let mut merged = resolve_upload_urls_from_cooked(raw, &post.cooked, base_url);
             for (k, v) in extra_upload_urls {
                 if is_direct_http_image_url(v) {
                     merged.entry(k.clone()).or_insert_with(|| v.clone());
                 }
             }
-            (rewrite_markdown_upload_urls(raw, &merged), true)
+            rewrite_markdown_upload_urls(raw, &merged)
         } else {
-            (raw.to_string(), true)
-        }
+            raw.to_string()
+        };
+        (normalize_discourse_markdown_bbcode(&rewritten), true)
     } else {
         (cooked_html_to_markdown(&post.cooked, base_url), false)
     }
@@ -2052,5 +2626,177 @@ mod tests {
             md.contains("![tilde](upload://vDdjvSeQQfOVGqb7CphQcMU5f3C.jpeg)"),
             "{md}"
         );
+    }
+
+    #[test]
+    fn normalize_discourse_markdown_bbcode_converts_tags_drops_empty_center_and_skips_code() {
+        let input = r#"前文内容  
+
+[center]
+<small>图注：E2176M CPUBenchMark详细参数</small> 
+[/center]
+
+[center]
+<small></small> 
+[/center]
+
+[details="配置单（价格截止2026-12-19）"]
+CPU：Intel E-2176M 258
+[/details]
+
+[details="含 <tag> & [2026]"]
+[details="内层"]
+嵌套正文
+[/details]
+[/details]
+
+[details]
+无标题默认折叠
+[/details]
+
+[quote="alice, post:1, topic:10"]
+引用说明
+
+```rust
+let s = "[center]keep[/center]";
+
+let y = 2;
+```
+[/quote]
+
+[spoiler]
+块级隐藏内容
+[/spoiler]
+
+剧透：[spoiler]彩蛋[/spoiler]结束
+
+[wrap=center]
+包裹正文
+[/wrap]
+
+行内代码 `[center]demo[/center]` 与链接 [center](https://example.com)
+
+未闭合 [details="broken"]正文
+
+```markdown
+[details="code"]
+[center]keep[/center]
+[/details]
+```
+
+~~~text
+[spoiler]tilde[/spoiler]
+~~~"#;
+
+        let normalized = normalize_discourse_markdown_bbcode(input);
+
+        // 保留行尾双空格硬换行
+        assert!(normalized.contains("前文内容  \n"), "{normalized}");
+        // 真实样本 [center] 图注剥离标签保留内容
+        assert!(
+            normalized.contains("\n\n<small>图注：E2176M CPUBenchMark详细参数</small>\n\n"),
+            "{normalized}"
+        );
+        // 空 [center]<small></small>[/center] 整块移除且无 3+ 连续空行
+        assert!(!normalized.contains("<small></small>"), "{normalized}");
+        assert!(!normalized.contains("\n\n\n"), "{normalized}");
+        // 真实样本 [details] 转换
+        assert!(
+            normalized.contains(
+                "<details>\n<summary>配置单（价格截止2026-12-19）</summary>\n\nCPU：Intel E-2176M 258\n\n</details>"
+            ),
+            "{normalized}"
+        );
+        // 引号内 ] 与 HTML 转义 + 同名嵌套
+        assert!(
+            normalized.contains("<summary>含 &lt;tag&gt; &amp; [2026]</summary>"),
+            "{normalized}"
+        );
+        assert!(
+            normalized.contains("<details>\n<summary>内层</summary>\n\n嵌套正文\n\n</details>"),
+            "{normalized}"
+        );
+        // 无参数 [details] 使用默认标题
+        assert!(
+            normalized.contains("<details>\n<summary>详细信息</summary>\n\n无标题默认折叠\n\n</details>"),
+            "{normalized}"
+        );
+        // [quote] 转换且围栏代码块每行带 > 前缀、空行写 >、代码内 BBCode 原样保留
+        assert!(
+            normalized.contains(
+                "> **@alice**:\n>\n> 引用说明\n>\n> ```rust\n> let s = \"[center]keep[/center]\";\n>\n> let y = 2;\n> ```"
+            ),
+            "{normalized}"
+        );
+        // 块级与行内 [spoiler]
+        assert!(
+            normalized.contains("<details>\n<summary>隐藏内容</summary>\n\n块级隐藏内容\n\n</details>"),
+            "{normalized}"
+        );
+        assert!(
+            normalized.contains("剧透：<span class=\"spoiler\" title=\"隐藏内容\">彩蛋</span>结束"),
+            "{normalized}"
+        );
+        // [wrap=...] 剥离外层标签
+        assert!(normalized.contains("\n\n包裹正文\n\n"), "{normalized}");
+        assert!(!normalized.contains("[wrap="), "{normalized}");
+        // 行内代码、普通链接、未闭合标签与围栏代码块原样保留
+        assert!(normalized.contains("`[center]demo[/center]`"), "{normalized}");
+        assert!(normalized.contains("[center](https://example.com)"), "{normalized}");
+        assert!(normalized.contains("未闭合 [details=\"broken\"]正文"), "{normalized}");
+        assert!(
+            normalized.contains("```markdown\n[details=\"code\"]\n[center]keep[/center]\n[/details]\n```"),
+            "{normalized}"
+        );
+        assert!(
+            normalized.contains("~~~text\n[spoiler]tilde[/spoiler]\n~~~"),
+            "{normalized}"
+        );
+        // 未发生改写时原样返回（包含 CRLF）
+        let untouched = "普通文本\r\n[普通括号]\r\n`[center]code[/center]`\r\n";
+        assert_eq!(normalize_discourse_markdown_bbcode(untouched), untouched);
+    }
+
+    #[test]
+    fn render_topic_markdown_with_uploads_applies_cdn_and_bbcode_normalization() {
+        let cooked = r#"<p><img src="https://cdn3.ldstatic.com/original/4X/a/b/demo.png" data-base62-sha1="demoKey1"></p>"#;
+        let raw = r#"[details="图集"]
+![图](upload://demoKey1.png)
+
+[center]
+<small>图注：示例</small>
+[/center]
+[/details]"#;
+        let post = ExportPostInput {
+            id: 1,
+            post_number: 1,
+            username: "alice".into(),
+            cooked: cooked.into(),
+            raw: Some(raw.into()),
+            ..Default::default()
+        };
+        let meta = TopicExportMeta {
+            topic_id: 1001,
+            title: "BBCode 与 CDN 联合测试".into(),
+            slug: "bbcode-cdn".into(),
+            site_base_url: "https://linux.do".into(),
+            ..Default::default()
+        };
+        let (md, stats) = render_topic_markdown_with_uploads(
+            &meta,
+            &[post],
+            &TopicExportOptions::default(),
+            &HashMap::new(),
+        );
+        assert_eq!(stats.raw_posts, 1);
+        assert_eq!(stats.fallback_posts, 0);
+        assert!(
+            md.contains(
+                "<details>\n<summary>图集</summary>\n\n![图](https://cdn3.ldstatic.com/original/4X/a/b/demo.png)\n\n<small>图注：示例</small>\n\n</details>"
+            ),
+            "{md}"
+        );
+        assert!(!md.contains("[details="), "{md}");
+        assert!(!md.contains("[center]"), "{md}");
     }
 }

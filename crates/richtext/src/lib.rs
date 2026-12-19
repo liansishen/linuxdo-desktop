@@ -11,7 +11,7 @@ pub use export::{
     EmbeddedImageAsset, ExportPostInput, HtmlRenderOutput, MarkdownRenderStats,
     TopicExportFormat, TopicExportMeta, TopicExportOptions, TopicExportScope,
     collect_unresolved_markdown_upload_urls, cooked_html_to_markdown, escape_html_text,
-    extract_html_embeddable_image_urls, extract_markdown_upload_short_urls,
+    extract_html_embeddable_image_urls, extract_markdown_upload_short_urls, normalize_discourse_markdown_bbcode,
     prepare_cooked_html_for_export, render_single_post_markdown,
     render_single_post_markdown_with_uploads, render_topic_html, render_topic_markdown,
     render_topic_markdown_with_uploads, resolve_upload_urls_from_cooked,
