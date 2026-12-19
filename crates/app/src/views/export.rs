@@ -1,4 +1,4 @@
-//! 话题导出为 Markdown / 自包含离线 HTML 浮层弹窗与导出历史管理器。
+//! 话题导出为 Markdown / 自包含离线 HTML / 纯 Rust 原生 PDF 浮层弹窗与导出历史管理器。
 
 use std::{
     collections::{HashMap, HashSet},
@@ -32,8 +32,9 @@ use linuxdo_media::DiskMediaCache;
 use linuxdo_richtext::{
     EmbeddedImageAsset, ExportPostInput, TopicExportFormat, TopicExportMeta, TopicExportOptions,
     TopicExportScope, collect_unresolved_markdown_upload_urls, extract_html_embeddable_image_urls,
-    render_single_post_markdown, render_single_post_markdown_with_uploads, render_topic_html,
-    render_topic_markdown_with_uploads, sanitize_export_filename,
+    extract_pdf_embeddable_image_urls, render_single_post_markdown,
+    render_single_post_markdown_with_uploads, render_topic_html,
+    render_topic_markdown_with_uploads, render_topic_pdf, sanitize_export_filename,
 };
 use tokio::task::AbortHandle;
 use tracing::warn;
@@ -78,6 +79,7 @@ pub(crate) enum ExportHistoryFilter {
     All,
     Markdown,
     Html,
+    Pdf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +96,7 @@ pub(crate) struct ExportTopicOverlayState {
     pub format: TopicExportFormat,
     pub include_frontmatter: bool,
     pub html_embed_images: bool,
+    pub pdf_embed_images: bool,
     pub history_filter: ExportHistoryFilter,
     pub running: bool,
     pub phase_label: String,
@@ -116,6 +119,7 @@ impl Default for ExportTopicOverlayState {
             format: TopicExportFormat::Markdown,
             include_frontmatter: false,
             html_embed_images: false,
+            pdf_embed_images: true,
             history_filter: ExportHistoryFilter::All,
             running: false,
             phase_label: String::new(),
@@ -148,11 +152,12 @@ enum ExportProgressMsg {
         total: usize,
     },
     Done {
-        content: String,
+        content: Option<String>,
         post_count: usize,
         raw_posts: usize,
         fallback_posts: usize,
         embedded_images: usize,
+        page_count: usize,
         saved_path: Option<PathBuf>,
         byte_size: u64,
     },
@@ -306,6 +311,7 @@ fn format_to_history(format: TopicExportFormat) -> ExportHistoryFormat {
     match format {
         TopicExportFormat::Markdown => ExportHistoryFormat::Markdown,
         TopicExportFormat::Html => ExportHistoryFormat::Html,
+        TopicExportFormat::Pdf => ExportHistoryFormat::Pdf,
     }
 }
 
@@ -372,6 +378,58 @@ fn collect_sorted_posts_for_scope(
     };
     posts.sort_by_key(|p| (p.post_number, p.id));
     posts
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_embeddable_images_for_export(
+    client: &DiscourseClient,
+    media_cache: &Arc<DiskMediaCache>,
+    urls: Vec<String>,
+    cancel_flag: &AtomicBool,
+    phase_prefix: &str,
+    send_phase: &impl Fn(String, usize, usize),
+) -> Option<HashMap<String, EmbeddedImageAsset>> {
+    let mut assets: HashMap<String, EmbeddedImageAsset> = HashMap::new();
+    let urls: Vec<String> = urls.into_iter().take(MAX_EMBEDDED_IMAGES).collect();
+    let total = urls.len();
+    let mut total_bytes = 0usize;
+    for (idx, url) in urls.into_iter().enumerate() {
+        if is_cancelled(cancel_flag) {
+            return None;
+        }
+        if total_bytes >= MAX_TOTAL_EMBEDDED_IMAGE_BYTES {
+            break;
+        }
+        send_phase(
+            format!("{phase_prefix} ({}/{total})", idx + 1),
+            idx + 1,
+            total,
+        );
+        let entry_ctx = client.capture_media_entry_context(&url);
+        match load_or_fetch_image_bytes_with_entry_ctx(media_cache, client, &entry_ctx).await {
+            Ok(bytes) => {
+                if bytes.len() > MAX_SINGLE_EMBEDDED_IMAGE_BYTES
+                    || total_bytes.saturating_add(bytes.len()) > MAX_TOTAL_EMBEDDED_IMAGE_BYTES
+                {
+                    continue;
+                }
+                if let Some(mime) = detect_safe_image_mime(&bytes, &url) {
+                    total_bytes = total_bytes.saturating_add(bytes.len());
+                    assets.insert(
+                        url,
+                        EmbeddedImageAsset {
+                            mime: mime.to_string(),
+                            bytes,
+                        },
+                    );
+                }
+            }
+            Err(err) => {
+                warn!(url = %url, "导出内嵌图片拉取失败，跳过或保留占位: {err}");
+            }
+        }
+    }
+    Some(assets)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -634,111 +692,150 @@ async fn run_export_job(
 
     let export_inputs: Vec<ExportPostInput> =
         target_posts.iter().map(to_export_post_input).collect();
+    let post_count = export_inputs.len();
 
-    // 3. 渲染内容（Markdown 自动补查剩余 upload:// 图片直链；HTML 可选离线图片内嵌）
-    let (content, raw_posts, fallback_posts, embedded_images) = match format {
-        TopicExportFormat::Markdown => {
-            let unresolved =
-                collect_unresolved_markdown_upload_urls(&export_inputs, &snap.meta.site_base_url);
-            let extra_uploads = if !unresolved.is_empty() {
-                lookup_remaining_upload_urls(
-                    &client,
-                    &unresolved,
-                    Some(&cancel_flag),
-                    |done, total| {
-                        send_phase(
-                            format!("正在解析图片直链 ({done}/{total})"),
-                            done,
-                            total,
-                        );
-                    },
-                )
-                .await
-            } else {
-                HashMap::new()
-            };
-            if is_cancelled(&cancel_flag) {
-                let _ = progress_tx.send(ExportProgressMsg::Cancelled);
-                return;
+    // 3. 渲染内容（Markdown 自动补查剩余 upload:// 图片直链；HTML/PDF 可选离线图片内嵌）
+    let (content_opt, out_bytes, raw_posts, fallback_posts, embedded_images, page_count) =
+        match format {
+            TopicExportFormat::Markdown => {
+                let unresolved = collect_unresolved_markdown_upload_urls(
+                    &export_inputs,
+                    &snap.meta.site_base_url,
+                );
+                let extra_uploads = if !unresolved.is_empty() {
+                    lookup_remaining_upload_urls(
+                        &client,
+                        &unresolved,
+                        Some(&cancel_flag),
+                        |done, total| {
+                            send_phase(
+                                format!("正在解析图片直链 ({done}/{total})"),
+                                done,
+                                total,
+                            );
+                        },
+                    )
+                    .await
+                } else {
+                    HashMap::new()
+                };
+                if is_cancelled(&cancel_flag) {
+                    let _ = progress_tx.send(ExportProgressMsg::Cancelled);
+                    return;
+                }
+                send_phase("正在生成 Markdown…".into(), 1, 1);
+                let (md, stats) = render_topic_markdown_with_uploads(
+                    &snap.meta,
+                    &export_inputs,
+                    &opts,
+                    &extra_uploads,
+                );
+                let bytes = md.as_bytes().to_vec();
+                (Some(md), bytes, stats.raw_posts, stats.fallback_posts, 0usize, 0usize)
             }
-            send_phase("正在生成 Markdown…".into(), 1, 1);
-            let (md, stats) = render_topic_markdown_with_uploads(
-                &snap.meta,
-                &export_inputs,
-                &opts,
-                &extra_uploads,
-            );
-            (md, stats.raw_posts, stats.fallback_posts, 0usize)
-        }
-        TopicExportFormat::Html => {
-            let mut assets: HashMap<String, EmbeddedImageAsset> = HashMap::new();
-            if opts.html_embed_images {
-                let urls: Vec<String> =
-                    extract_html_embeddable_image_urls(&export_inputs, &snap.meta.site_base_url)
-                        .into_iter()
-                        .take(MAX_EMBEDDED_IMAGES)
-                        .collect();
-                let total = urls.len();
-                let mut total_bytes = 0usize;
-                for (idx, url) in urls.into_iter().enumerate() {
-                    if is_cancelled(&cancel_flag) {
+            TopicExportFormat::Html => {
+                let assets = if opts.html_embed_images {
+                    let urls = extract_html_embeddable_image_urls(
+                        &export_inputs,
+                        &snap.meta.site_base_url,
+                    );
+                    let Some(map) = fetch_embeddable_images_for_export(
+                        &client,
+                        &media_cache,
+                        urls,
+                        &cancel_flag,
+                        "正在离线内嵌图片",
+                        &send_phase,
+                    )
+                    .await
+                    else {
                         let _ = progress_tx.send(ExportProgressMsg::Cancelled);
                         return;
-                    }
-                    if total_bytes >= MAX_TOTAL_EMBEDDED_IMAGE_BYTES {
-                        break;
-                    }
-                    send_phase(
-                        format!("正在离线内嵌图片 ({}/{total})", idx + 1),
-                        idx + 1,
-                        total,
-                    );
-                    let entry_ctx = client.capture_media_entry_context(&url);
-                    match load_or_fetch_image_bytes_with_entry_ctx(&media_cache, &client, &entry_ctx)
-                        .await
-                    {
-                        Ok(bytes) => {
-                            if bytes.len() > MAX_SINGLE_EMBEDDED_IMAGE_BYTES
-                                || total_bytes.saturating_add(bytes.len())
-                                    > MAX_TOTAL_EMBEDDED_IMAGE_BYTES
-                            {
-                                continue;
-                            }
-                            if let Some(mime) = detect_safe_image_mime(&bytes, &url) {
-                                total_bytes = total_bytes.saturating_add(bytes.len());
-                                assets.insert(
-                                    url,
-                                    EmbeddedImageAsset {
-                                        mime: mime.to_string(),
-                                        bytes,
-                                    },
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            warn!(url = %url, "导出 HTML 内嵌图片失败，保留原始链接: {err}");
-                        }
-                    }
-                }
+                    };
+                    map
+                } else {
+                    HashMap::new()
+                };
+                send_phase("正在生成 HTML…".into(), 1, 1);
+                let rendered = render_topic_html(&snap.meta, &export_inputs, &opts, &assets);
+                let bytes = rendered.html.as_bytes().to_vec();
+                (
+                    Some(rendered.html),
+                    bytes,
+                    0usize,
+                    0usize,
+                    rendered.embedded_image_count,
+                    0usize,
+                )
             }
-            send_phase("正在生成 HTML…".into(), 1, 1);
-            let rendered = render_topic_html(&snap.meta, &export_inputs, &opts, &assets);
-            (rendered.html, 0usize, 0usize, rendered.embedded_image_count)
-        }
-    };
+            TopicExportFormat::Pdf => {
+                let assets = if opts.pdf_embed_images {
+                    let urls = extract_pdf_embeddable_image_urls(
+                        &export_inputs,
+                        &snap.meta.site_base_url,
+                    );
+                    let Some(map) = fetch_embeddable_images_for_export(
+                        &client,
+                        &media_cache,
+                        urls,
+                        &cancel_flag,
+                        "正在准备 PDF 内嵌图片",
+                        &send_phase,
+                    )
+                    .await
+                    else {
+                        let _ = progress_tx.send(ExportProgressMsg::Cancelled);
+                        return;
+                    };
+                    map
+                } else {
+                    HashMap::new()
+                };
+                if is_cancelled(&cancel_flag) {
+                    let _ = progress_tx.send(ExportProgressMsg::Cancelled);
+                    return;
+                }
+                send_phase("正在排版生成 PDF…".into(), 1, 1);
+                let meta_clone = snap.meta.clone();
+                let opts_clone = opts.clone();
+                let render_res = tokio::task::spawn_blocking(move || {
+                    render_topic_pdf(&meta_clone, &export_inputs, &opts_clone, &assets)
+                })
+                .await;
+                let pdf = match render_res {
+                    Ok(Ok(pdf)) => pdf,
+                    Ok(Err(err)) => {
+                        let _ = progress_tx.send(ExportProgressMsg::Failed(err));
+                        return;
+                    }
+                    Err(err) => {
+                        let _ = progress_tx
+                            .send(ExportProgressMsg::Failed(format!("PDF 渲染任务异常中止: {err}")));
+                        return;
+                    }
+                };
+                (
+                    None,
+                    pdf.bytes,
+                    0usize,
+                    0usize,
+                    pdf.embedded_image_count,
+                    pdf.page_count,
+                )
+            }
+        };
 
     if is_cancelled(&cancel_flag) {
         let _ = progress_tx.send(ExportProgressMsg::Cancelled);
         return;
     }
 
-    let byte_size = content.len() as u64;
+    let byte_size = out_bytes.len() as u64;
     if let Some(path) = save_path.clone() {
         send_phase("正在写入文件…".into(), 1, 1);
-        let bytes = content.as_bytes().to_vec();
         let write_path = path.clone();
         let write_res = tokio::task::spawn_blocking(move || {
-            atomic_write_file_same_dir(&write_path, &bytes)
+            atomic_write_file_same_dir(&write_path, &out_bytes)
         })
         .await;
         match write_res {
@@ -757,11 +854,12 @@ async fn run_export_job(
     }
 
     let _ = progress_tx.send(ExportProgressMsg::Done {
-        content,
-        post_count: export_inputs.len(),
+        content: content_opt,
+        post_count,
         raw_posts,
         fallback_posts,
         embedded_images,
+        page_count,
         saved_path: save_path,
         byte_size,
     });
@@ -875,10 +973,17 @@ impl WorkspaceView {
 
         let scope = self.export_overlay.scope;
         let format = self.export_overlay.format;
+        if format == TopicExportFormat::Pdf && delivery == ExportDeliveryKind::CopyToClipboard {
+            self.export_overlay.last_error =
+                Some("PDF 为二进制文档，请使用「保存到文件…」导出".into());
+            cx.notify();
+            return;
+        }
         let opts = TopicExportOptions {
             include_frontmatter: self.export_overlay.include_frontmatter,
             html_embed_images: self.export_overlay.html_embed_images,
             html_dark_auto: true,
+            pdf_embed_images: self.export_overlay.pdf_embed_images,
         };
 
         self.export_overlay.last_error = None;
@@ -1023,6 +1128,7 @@ impl WorkspaceView {
                             raw_posts,
                             fallback_posts,
                             embedded_images,
+                            page_count,
                             saved_path,
                             byte_size,
                         } => {
@@ -1040,8 +1146,10 @@ impl WorkspaceView {
                             }
 
                             let is_clipboard = saved_path.is_none();
-                            if is_clipboard {
-                                cx.write_to_clipboard(ClipboardItem::new_string(content));
+                            if is_clipboard
+                                && let Some(text_content) = content
+                            {
+                                cx.write_to_clipboard(ClipboardItem::new_string(text_content));
                             }
 
                             let file_path_str =
@@ -1055,6 +1163,10 @@ impl WorkspaceView {
                                     format!("已内嵌 {embedded_images} 张图片")
                                 }
                                 TopicExportFormat::Html => "在线图片绝对链接".to_string(),
+                                TopicExportFormat::Pdf if embedded_images > 0 => {
+                                    format!("共 {page_count} 页 · 内嵌 {embedded_images} 张图")
+                                }
+                                TopicExportFormat::Pdf => format!("共 {page_count} 页 · 纯文字版"),
                             };
                             let summary = if let Some(ref p) = file_path_str {
                                 format!(
@@ -1286,7 +1398,7 @@ impl WorkspaceView {
             "export-overlay-backdrop",
             "导出文章",
             LucideIcon::Download,
-            660.0,
+            720.0,
             palette,
             cx.listener(|view, _, _, cx| {
                 view.close_export_overlay(false, cx);
@@ -1392,6 +1504,7 @@ impl WorkspaceView {
             v_flex()
                 .id(id)
                 .flex_1()
+                .min_w_0()
                 .p_3()
                 .gap_1()
                 .rounded(px(10.))
@@ -1416,6 +1529,8 @@ impl WorkspaceView {
                 })
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .text_size(px(13.5))
                         .font_semibold()
                         .text_color(if active {
@@ -1427,6 +1542,8 @@ impl WorkspaceView {
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .text_size(px(11.5))
                         .text_color(palette.text_muted)
                         .child(desc),
@@ -1441,6 +1558,8 @@ impl WorkspaceView {
                              cx: &mut Context<Self>| {
             h_flex()
                 .id(id)
+                .w_full()
+                .min_w_0()
                 .p_2p5()
                 .gap_2p5()
                 .rounded(px(8.))
@@ -1509,20 +1628,28 @@ impl WorkspaceView {
 
         v_flex()
             .flex_1()
+            .w_full()
+            .min_w_0()
             .min_h_0()
             .child(
                 div()
                     .id("export-config-scroll")
                     .flex_1()
+                    .w_full()
+                    .min_w_0()
                     .min_h_0()
                     .overflow_y_scroll()
                     .p_4()
                     .child(
                         v_flex()
+                            .w_full()
+                            .min_w_0()
                             .gap_4()
                             // 话题摘要卡片
                             .child(
                                 v_flex()
+                                    .w_full()
+                                    .min_w_0()
                                     .p_3()
                                     .gap_1()
                                     .rounded(px(10.))
@@ -1552,6 +1679,8 @@ impl WorkspaceView {
                             // 导出范围
                             .child(
                                 v_flex()
+                                    .w_full()
+                                    .min_w_0()
                                     .gap_2()
                                     .child(
                                         div()
@@ -1597,6 +1726,8 @@ impl WorkspaceView {
                             // 文件格式
                             .child(
                                 v_flex()
+                                    .w_full()
+                                    .min_w_0()
                                     .gap_2()
                                     .child(
                                         div()
@@ -1607,19 +1738,29 @@ impl WorkspaceView {
                                     )
                                     .child(
                                         h_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .items_stretch()
                                             .gap_2p5()
                                             .child(format_btn(
                                                 "exp-fmt-md",
                                                 "Markdown (.md)",
-                                                "优先批量拉取原始源码，缺失时自动结构化 HTML 降级",
+                                                "自动还原 CDN 直链，缺失源码自动结构化转换",
                                                 TopicExportFormat::Markdown,
                                                 cx,
                                             ))
                                             .child(format_btn(
                                                 "exp-fmt-html",
                                                 "HTML (.html)",
-                                                "自包含单文件、亮暗自适应样式、支持离线内嵌图片",
+                                                "自包含单文件、亮暗自适应、支持离线内嵌图",
                                                 TopicExportFormat::Html,
+                                                cx,
+                                            ))
+                                            .child(format_btn(
+                                                "exp-fmt-pdf",
+                                                "PDF (.pdf)",
+                                                "纯 Rust 单文件图文，免 CF 盾、适合发给 AI",
+                                                TopicExportFormat::Pdf,
                                                 cx,
                                             )),
                                     ),
@@ -1645,6 +1786,17 @@ impl WorkspaceView {
                                     |view| {
                                         view.export_overlay.html_embed_images =
                                             !view.export_overlay.html_embed_images;
+                                    },
+                                    cx,
+                                ),
+                                TopicExportFormat::Pdf => render_toggle(
+                                    "exp-opt-pdf-embed-images",
+                                    st.pdf_embed_images,
+                                    "内嵌帖子原图（推荐，单文件发给 AI 可同时看文字和截图）",
+                                    "复用客户端登录态与本地缓存拉取原图并嵌入 PDF，绕开 CF 盾与板块权限限制；单张上限 8 MB，累计上限 40 MB。",
+                                    |view| {
+                                        view.export_overlay.pdf_embed_images =
+                                            !view.export_overlay.pdf_embed_images;
                                     },
                                     cx,
                                 ),
@@ -1716,6 +1868,8 @@ impl WorkspaceView {
                             .when_some(st.last_summary.clone(), |col, summary| {
                                 col.child(
                                     v_flex()
+                                        .w_full()
+                                        .min_w_0()
                                         .p_3()
                                         .gap_2()
                                         .rounded(px(8.))
@@ -1724,6 +1878,8 @@ impl WorkspaceView {
                                         .border_color(palette.success.opacity(0.35))
                                         .child(
                                             div()
+                                                .w_full()
+                                                .min_w_0()
                                                 .text_size(px(12.))
                                                 .text_color(palette.success)
                                                 .child(summary),
@@ -1777,16 +1933,18 @@ impl WorkspaceView {
                     .border_color(palette.border)
                     .justify_end()
                     .gap_2()
-                    .child(
-                        Button::new("exp-copy-clipboard-btn")
-                            .ghost()
-                            .icon(LucideIcon::Copy)
-                            .label("复制到剪贴板")
-                            .disabled(st.running)
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.start_topic_export(ExportDeliveryKind::CopyToClipboard, cx);
-                            })),
-                    )
+                    .when(st.format != TopicExportFormat::Pdf, |row| {
+                        row.child(
+                            Button::new("exp-copy-clipboard-btn")
+                                .ghost()
+                                .icon(LucideIcon::Copy)
+                                .label("复制到剪贴板")
+                                .disabled(st.running)
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.start_topic_export(ExportDeliveryKind::CopyToClipboard, cx);
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("exp-save-file-btn")
                             .primary()
@@ -1815,6 +1973,7 @@ impl WorkspaceView {
                 ExportHistoryFilter::All => true,
                 ExportHistoryFilter::Markdown => entry.format == ExportHistoryFormat::Markdown,
                 ExportHistoryFilter::Html => entry.format == ExportHistoryFormat::Html,
+                ExportHistoryFilter::Pdf => entry.format == ExportHistoryFormat::Pdf,
             })
             .collect();
 
@@ -1860,6 +2019,12 @@ impl WorkspaceView {
                                 "HTML",
                                 ExportHistoryFilter::Html,
                                 cx,
+                            ))
+                            .child(filter_btn(
+                                "exp-hist-pdf",
+                                "PDF",
+                                ExportHistoryFilter::Pdf,
+                                cx,
                             )),
                     )
                     .child(
@@ -1904,10 +2069,12 @@ impl WorkspaceView {
                                 let fmt_badge = match entry.format {
                                     ExportHistoryFormat::Markdown => "MD",
                                     ExportHistoryFormat::Html => "HTML",
+                                    ExportHistoryFormat::Pdf => "PDF",
                                 };
                                 let fmt_color = match entry.format {
                                     ExportHistoryFormat::Markdown => palette.accent,
                                     ExportHistoryFormat::Html => palette.success,
+                                    ExportHistoryFormat::Pdf => palette.warning,
                                 };
                                 let target_label = match entry.target {
                                     ExportHistoryTarget::LocalFile => "本地文件",

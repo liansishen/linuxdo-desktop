@@ -6,5 +6,8 @@ license.workspace = true
 
 [dependencies]
 base64.workspace = true
+cosmic-text.workspace = true
+image.workspace = true
+krilla.workspace = true
 serde.workspace = true
 url.workspace = true

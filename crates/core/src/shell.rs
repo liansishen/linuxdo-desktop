@@ -301,7 +301,7 @@ pub fn open_local_directory(path: &Path) -> Result<()> {
     }
 }
 
-/// 校验本地导出文件路径安全（非空、不含控制字符、文件存在且扩展名在 `.md`/`.html`/`.htm` 白名单内）。
+/// 校验本地导出文件路径安全（非空、不含控制字符、文件存在且扩展名在 `.md`/`.html`/`.htm`/`.pdf` 白名单内）。
 pub fn validate_local_export_file_path(path: &Path) -> Result<String> {
     let raw = path.to_string_lossy().trim().to_string();
     if raw.is_empty() {
@@ -315,8 +315,8 @@ pub fn validate_local_export_file_path(path: &Path) -> Result<String> {
         .and_then(|s| s.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    if !matches!(ext.as_str(), "md" | "html" | "htm") {
-        bail!("仅支持打开 .md、.html 或 .htm 导出文件");
+    if !matches!(ext.as_str(), "md" | "html" | "htm" | "pdf") {
+        bail!("仅支持打开 .md、.html、.htm 或 .pdf 导出文件");
     }
     if !path.is_file() {
         bail!("导出文件已不存在或已被移动: {}", path.display());
@@ -324,7 +324,7 @@ pub fn validate_local_export_file_path(path: &Path) -> Result<String> {
     Ok(raw)
 }
 
-/// 使用系统默认应用安全打开本地导出文件（仅限 `.md`/`.html`/`.htm`）。
+/// 使用系统默认应用安全打开本地导出文件（仅限 `.md`/`.html`/`.htm`/`.pdf`）。
 pub fn open_local_export_file(path: &Path) -> Result<()> {
     let safe_path = validate_local_export_file_path(path)?;
 
@@ -1330,14 +1330,17 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let md = dir.join("topic.md");
         let html = dir.join("topic.html");
+        let pdf = dir.join("topic.pdf");
         let exe = dir.join("bad.exe");
         let missing = dir.join("missing.md");
         std::fs::write(&md, b"# ok").unwrap();
         std::fs::write(&html, b"<html></html>").unwrap();
+        std::fs::write(&pdf, b"%PDF-1.7").unwrap();
         std::fs::write(&exe, b"MZ").unwrap();
 
         assert!(validate_local_export_file_path(&md).is_ok());
         assert!(validate_local_export_file_path(&html).is_ok());
+        assert!(validate_local_export_file_path(&pdf).is_ok());
         assert!(validate_local_export_file_path(&exe).is_err());
         assert!(validate_local_export_file_path(&missing).is_err());
         assert!(validate_local_export_file_path(Path::new("bad\npath.md")).is_err());

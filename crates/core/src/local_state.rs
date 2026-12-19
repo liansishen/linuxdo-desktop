@@ -217,6 +217,7 @@ pub enum ExportHistoryFormat {
     #[default]
     Markdown,
     Html,
+    Pdf,
 }
 
 /// 导出历史记录的范围。
@@ -1085,10 +1086,10 @@ mod tests {
                 topic_id: idx as u64,
                 title: format!("话题 {idx}"),
                 slug: format!("topic-{idx}"),
-                format: if idx % 2 == 0 {
-                    ExportHistoryFormat::Markdown
-                } else {
-                    ExportHistoryFormat::Html
+                format: match idx % 3 {
+                    0 => ExportHistoryFormat::Markdown,
+                    1 => ExportHistoryFormat::Html,
+                    _ => ExportHistoryFormat::Pdf,
                 },
                 scope: ExportHistoryScope::AllPosts,
                 target: ExportHistoryTarget::LocalFile,
@@ -1117,6 +1118,12 @@ mod tests {
         let json = serde_json::to_string(&st).unwrap();
         let mut restored: LocalAppState = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.export_history.len(), MAX_EXPORT_HISTORY);
+        assert!(
+            restored
+                .export_history
+                .iter()
+                .any(|e| e.format == ExportHistoryFormat::Pdf)
+        );
         assert!(restored.remove_export_history("exp_5"));
         assert!(!restored.remove_export_history("not_exist"));
         assert_eq!(restored.export_history.len(), MAX_EXPORT_HISTORY - 1);

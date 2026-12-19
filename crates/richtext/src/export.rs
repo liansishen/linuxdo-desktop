@@ -15,6 +15,7 @@ pub enum TopicExportFormat {
     #[default]
     Markdown,
     Html,
+    Pdf,
 }
 
 impl TopicExportFormat {
@@ -22,6 +23,7 @@ impl TopicExportFormat {
         match self {
             Self::Markdown => "md",
             Self::Html => "html",
+            Self::Pdf => "pdf",
         }
     }
 
@@ -29,6 +31,7 @@ impl TopicExportFormat {
         match self {
             Self::Markdown => "Markdown",
             Self::Html => "HTML",
+            Self::Pdf => "PDF",
         }
     }
 }
@@ -92,6 +95,7 @@ pub struct TopicExportOptions {
     pub include_frontmatter: bool,
     pub html_embed_images: bool,
     pub html_dark_auto: bool,
+    pub pdf_embed_images: bool,
 }
 
 impl Default for TopicExportOptions {
@@ -100,6 +104,7 @@ impl Default for TopicExportOptions {
             include_frontmatter: false,
             html_embed_images: false,
             html_dark_auto: true,
+            pdf_embed_images: true,
         }
     }
 }
@@ -636,7 +641,7 @@ fn decode_discourse_base62_to_sha1_hex(encoded: &str) -> Option<String> {
     Some(hex)
 }
 
-fn attrs_has_css_class(attrs: &str, target: &str) -> bool {
+pub(crate) fn attrs_has_css_class(attrs: &str, target: &str) -> bool {
     extract_attr(attrs, "class").is_some_and(|classes| {
         classes
             .split_ascii_whitespace()
@@ -1014,7 +1019,7 @@ pub fn render_topic_html(
     }
 }
 
-fn find_next_img_tag(lower: &str, from: usize) -> Option<(usize, usize)> {
+pub(crate) fn find_next_img_tag(lower: &str, from: usize) -> Option<(usize, usize)> {
     let mut scan = from;
     while let Some(rel) = lower[scan..].find("<img") {
         let start = scan + rel;
@@ -1029,7 +1034,7 @@ fn find_next_img_tag(lower: &str, from: usize) -> Option<(usize, usize)> {
     None
 }
 
-fn find_tag_close_angle(slice: &str) -> Option<usize> {
+pub(crate) fn find_tag_close_angle(slice: &str) -> Option<usize> {
     let mut quote: Option<u8> = None;
     for (idx, b) in slice.bytes().enumerate() {
         match quote {
@@ -1043,7 +1048,7 @@ fn find_tag_close_angle(slice: &str) -> Option<usize> {
     None
 }
 
-fn extract_tag_inner_attrs(tag_slice: &str) -> &str {
+pub(crate) fn extract_tag_inner_attrs(tag_slice: &str) -> &str {
     let trimmed = tag_slice.strip_suffix('>').unwrap_or(tag_slice);
     let trimmed = trimmed.strip_suffix('/').unwrap_or(trimmed);
     if let Some(ws_pos) = trimmed.find(|c: char| c.is_ascii_whitespace()) {
@@ -1167,7 +1172,7 @@ fn parse_html_attributes(attrs: &str) -> Vec<(&str, Option<&str>)> {
     out
 }
 
-fn find_paired_tag_block(input: &str, tag: &str, from: usize) -> Option<(usize, usize, usize, usize)> {
+pub(crate) fn find_paired_tag_block(input: &str, tag: &str, from: usize) -> Option<(usize, usize, usize, usize)> {
     let lower = input.to_ascii_lowercase();
     let open_prefix = format!("<{tag}");
     let close_pat = format!("</{tag}>");
@@ -1560,7 +1565,7 @@ fn replace_close_tag_case_insensitive(input: &str, tag: &str, replacement: &str)
     out
 }
 
-fn strip_remaining_html_tags(input: &str) -> String {
+pub(crate) fn strip_remaining_html_tags(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.char_indices().peekable();
     while let Some((_, ch)) = chars.next() {
@@ -1589,7 +1594,7 @@ fn strip_remaining_html_tags(input: &str) -> String {
     out
 }
 
-fn collapse_excess_blank_lines(input: &str) -> String {
+pub(crate) fn collapse_excess_blank_lines(input: &str) -> String {
     let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
     let mut out = String::with_capacity(normalized.len());
     let mut blank_run = 0usize;

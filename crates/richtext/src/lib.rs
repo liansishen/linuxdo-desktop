@@ -3,6 +3,7 @@
 pub mod export;
 pub mod html;
 pub mod pangu;
+pub mod pdf_export;
 
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +17,7 @@ pub use export::{
     render_topic_markdown_with_uploads, resolve_upload_urls_from_cooked,
     rewrite_markdown_upload_urls, sanitize_export_filename,
 };
+pub use pdf_export::{PdfRenderOutput, extract_pdf_embeddable_image_urls, render_topic_pdf};
 pub use html::{
     CodeBlock, DetailsBlock, MathBlock, MediaBlock, MediaBlockKind, MermaidBlock, PollBlock,
     PostContentBlock, PostImage, QuoteCardBlock, SpoilerBlock, extract_code_blocks,

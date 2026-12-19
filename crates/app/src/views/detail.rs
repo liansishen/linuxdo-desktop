@@ -6801,7 +6801,7 @@ fn render_reading_rail_panel_body(
                 .child(render_rail_bottom_icon(
                     "rail-export-btn",
                     Icon::new(LucideIcon::Download).size(px(15.)),
-                    "导出文章 (Markdown / HTML)",
+                    "导出文章 (Markdown / HTML / PDF)",
                     false,
                     false,
                     palette,
