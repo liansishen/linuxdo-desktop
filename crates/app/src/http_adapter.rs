@@ -44,6 +44,153 @@ const FAILURE_COOLDOWN_RATE_LIMIT: Duration = Duration::from_secs(30);
 const MAX_RETRY_AFTER_SECS: u64 = 3600;
 const SAME_ORIGIN_MIN_PACING: Duration = Duration::from_millis(300);
 const MAX_COOLDOWN_ENTRIES: usize = 512;
+/// 交付给 GPUI 渲染的单个栅格图最大允许边长（远低于 DirectXAtlas 的 16384 硬件上限）。
+pub(crate) const MAX_GPU_RENDER_IMAGE_DIM: u32 = 8_192;
+/// 交付给 GPUI 渲染的单个栅格图最大允许总像素（4096x4096 ≈ 64 MiB RGBA）。
+pub(crate) const MAX_GPU_RENDER_IMAGE_PIXELS: u64 = 16_777_216;
+/// 允许在后台解压缩以便降采样的源图最大总像素（防极端压缩像素炸弹 OOM）。
+pub(crate) const MAX_DECODABLE_SOURCE_PIXELS: u64 = 64_000_000;
+pub(crate) const MAX_DECODABLE_SOURCE_DIM: u32 = 65_536;
+const MAX_DECODE_ALLOC_BYTES: u64 = 320 * 1024 * 1024;
+
+/// 若图片宽高或总像素超过 GPU 渲染安全上限，返回等比缩放后的目标 `(width, height)`；
+/// 正常尺寸返回 `None` 以保持零拷贝直通。
+pub(crate) fn compute_safe_render_dimensions(width: u32, height: u32) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let pixels = u64::from(width).saturating_mul(u64::from(height));
+    if width <= MAX_GPU_RENDER_IMAGE_DIM
+        && height <= MAX_GPU_RENDER_IMAGE_DIM
+        && pixels <= MAX_GPU_RENDER_IMAGE_PIXELS
+    {
+        return None;
+    }
+    let dim_scale = (MAX_GPU_RENDER_IMAGE_DIM as f64) / (width.max(height) as f64);
+    let pixel_scale = ((MAX_GPU_RENDER_IMAGE_PIXELS as f64) / (pixels as f64)).sqrt();
+    let scale = dim_scale.min(pixel_scale).min(1.0);
+    let mut tw = ((width as f64) * scale).round().max(1.0) as u32;
+    let mut th = ((height as f64) * scale).round().max(1.0) as u32;
+    tw = tw.clamp(1, MAX_GPU_RENDER_IMAGE_DIM);
+    th = th.clamp(1, MAX_GPU_RENDER_IMAGE_DIM);
+    if u64::from(tw).saturating_mul(u64::from(th)) > MAX_GPU_RENDER_IMAGE_PIXELS {
+        if tw >= th {
+            tw = (MAX_GPU_RENDER_IMAGE_PIXELS / u64::from(th))
+                .clamp(1, u64::from(MAX_GPU_RENDER_IMAGE_DIM)) as u32;
+        } else {
+            th = (MAX_GPU_RENDER_IMAGE_PIXELS / u64::from(tw))
+                .clamp(1, u64::from(MAX_GPU_RENDER_IMAGE_DIM)) as u32;
+        }
+    }
+    Some((tw, th))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ImageDimensionProbe {
+    Dimensions(u32, u32),
+    LimitExceeded(String),
+    UnknownOrNonRaster,
+}
+
+/// 仅解析栅格图像文件头读取尺寸（不解码像素）。
+/// 若识别到栅格格式且触发 decoder 内存/尺寸限制，显式返回 `LimitExceeded` 防止像素炸弹漏放。
+pub(crate) fn probe_image_dimensions(bytes: &[u8]) -> ImageDimensionProbe {
+    let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()
+    else {
+        return ImageDimensionProbe::UnknownOrNonRaster;
+    };
+    if reader.format().is_none() {
+        return ImageDimensionProbe::UnknownOrNonRaster;
+    }
+    match reader.into_dimensions() {
+        Ok((w, h)) => ImageDimensionProbe::Dimensions(w, h),
+        Err(image::ImageError::Limits(err)) => ImageDimensionProbe::LimitExceeded(err.to_string()),
+        Err(_) => ImageDimensionProbe::UnknownOrNonRaster,
+    }
+}
+
+/// 在交付 GPUI 渲染前对超长/超大栅格图执行安全等比降采样或拦截像素炸弹。
+/// 磁盘缓存仍保留原始字节，因此另存为/复制原图不受影响。
+pub(crate) fn sanitize_image_bytes_for_gpu_render(
+    bytes: Vec<u8>,
+    url_for_log: &str,
+) -> anyhow::Result<(Vec<u8>, Option<&'static str>)> {
+    let (w, h) = match probe_image_dimensions(&bytes) {
+        ImageDimensionProbe::UnknownOrNonRaster => return Ok((bytes, None)),
+        ImageDimensionProbe::LimitExceeded(reason) => {
+            warn!(
+                url = %sanitize_url_for_log(url_for_log),
+                reason = %reason,
+                "图片头信息触发解码安全限制，已阻止渲染"
+            );
+            return Err(anyhow!(
+                "图片头信息触发解码安全限制，已阻止渲染: {reason}"
+            ));
+        }
+        ImageDimensionProbe::Dimensions(w, h) => (w, h),
+    };
+    let Some((tw, th)) = compute_safe_render_dimensions(w, h) else {
+        return Ok((bytes, None));
+    };
+    let source_pixels = u64::from(w).saturating_mul(u64::from(h));
+    if source_pixels > MAX_DECODABLE_SOURCE_PIXELS
+        || w > MAX_DECODABLE_SOURCE_DIM
+        || h > MAX_DECODABLE_SOURCE_DIM
+    {
+        warn!(
+            url = %sanitize_url_for_log(url_for_log),
+            width = w,
+            height = h,
+            source_pixels,
+            "拦截超大像素尺寸图片，防止解码 OOM 与 GPU 图集溢出"
+        );
+        return Err(anyhow!(
+            "图片尺寸过大 ({w}x{h})，已阻止渲染以保护显存安全"
+        ));
+    }
+
+    let original_len = bytes.len();
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODABLE_SOURCE_DIM);
+    limits.max_image_height = Some(MAX_DECODABLE_SOURCE_DIM);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|e| anyhow!("识别超大图格式失败 ({w}x{h}): {e}"))?;
+    reader.limits(limits);
+    let decoded = reader
+        .decode()
+        .map_err(|e| anyhow!("解码超大图以进行安全降采样失败 ({w}x{h}): {e}"))?;
+    let resized = decoded.resize_exact(tw, th, image::imageops::FilterType::Triangle);
+
+    let mut encoded = Vec::new();
+    let mime = if resized.color().has_alpha() {
+        resized
+            .write_to(&mut std::io::Cursor::new(&mut encoded), image::ImageFormat::Png)
+            .map_err(|e| anyhow!("重新编码降采样 PNG 图片失败 ({tw}x{th}): {e}"))?;
+        "image/png"
+    } else {
+        let rgb = resized.to_rgb8();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, 88);
+        encoder
+            .encode_image(&rgb)
+            .map_err(|e| anyhow!("重新编码降采样 JPEG 图片失败 ({tw}x{th}): {e}"))?;
+        "image/jpeg"
+    };
+
+    warn!(
+        url = %sanitize_url_for_log(url_for_log),
+        orig_width = w,
+        orig_height = h,
+        new_width = tw,
+        new_height = th,
+        orig_bytes = original_len,
+        new_bytes = encoded.len(),
+        mime,
+        "已对超限图片执行 GPU 渲染前等比降采样（缓存原图保持不变）"
+    );
+    Ok((encoded, Some(mime)))
+}
 
 struct SameOriginLimiter {
     active: Mutex<usize>,
@@ -487,6 +634,8 @@ impl HttpClient for DiscourseGpuiHttpClient {
             }
 
             let (tx, rx) = oneshot::channel();
+            let tokio_for_sanitize = tokio_handle.clone();
+            let uri_for_sanitize = uri_str.clone();
             tokio_handle.spawn(async move {
                 let is_public_anon = entry_ctx.is_public_anonymous;
                 let is_main_avatar = entry_ctx.scope == RateLimitScope::MainAvatar;
@@ -858,10 +1007,33 @@ impl HttpClient for DiscourseGpuiHttpClient {
                 let _ = tx.send(shared_res);
             });
 
-            let (status_u16, headers, bytes) = rx
+            let (status_u16, mut headers, mut bytes) = rx
                 .await
                 .map_err(|_| anyhow!("Tokio 后台资源加载任务异常中止"))?
                 .map_err(|msg| anyhow!("{msg}"))?;
+
+            let needs_sanitize = status_u16 == 200
+                && !bytes.is_empty()
+                && match probe_image_dimensions(&bytes) {
+                    ImageDimensionProbe::Dimensions(w, h) => {
+                        compute_safe_render_dimensions(w, h).is_some()
+                    }
+                    ImageDimensionProbe::LimitExceeded(_) => true,
+                    ImageDimensionProbe::UnknownOrNonRaster => false,
+                };
+            if needs_sanitize {
+                let (sanitized_bytes, new_mime) = tokio_for_sanitize
+                    .spawn_blocking(move || {
+                        sanitize_image_bytes_for_gpu_render(bytes, &uri_for_sanitize)
+                    })
+                    .await
+                    .map_err(|e| anyhow!("后台图片安全降采样任务异常中止: {e}"))??;
+                bytes = sanitized_bytes;
+                if let Some(mime) = new_mime {
+                    headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-type"));
+                    headers.push(("Content-Type".to_string(), mime.to_string()));
+                }
+            }
 
             let status = StatusCode::from_u16(status_u16)
                 .map_err(|e| anyhow!("无效 HTTP 状态码 {status_u16}: {e}"))?;
@@ -1420,5 +1592,94 @@ mod tests {
 
             srv.abort();
         });
+    }
+
+    #[test]
+    fn compute_safe_render_dimensions_preserves_normal_and_scales_oversized() {
+        use super::{MAX_GPU_RENDER_IMAGE_DIM, MAX_GPU_RENDER_IMAGE_PIXELS, compute_safe_render_dimensions};
+
+        assert_eq!(compute_safe_render_dimensions(1920, 1080), None);
+        assert_eq!(compute_safe_render_dimensions(3840, 2160), None);
+        assert_eq!(compute_safe_render_dimensions(4096, 4096), None);
+
+        let tall = compute_safe_render_dimensions(1228, 27369).expect("超长图必须降采样");
+        assert_eq!(tall.1, MAX_GPU_RENDER_IMAGE_DIM);
+        assert!((360..=375).contains(&tall.0), "实际宽度: {}", tall.0);
+        assert!(u64::from(tall.0) * u64::from(tall.1) <= MAX_GPU_RENDER_IMAGE_PIXELS);
+
+        let huge_square = compute_safe_render_dimensions(8000, 8000).expect("超总像素方图必须降采样");
+        assert_eq!(huge_square, (4096, 4096));
+    }
+
+    #[test]
+    fn sanitize_image_bytes_passes_normal_png_untouched() {
+        let img = image::RgbaImage::from_pixel(64, 64, image::Rgba([10, 20, 30, 255]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let expected = png.clone();
+        let (out, mime) =
+            super::sanitize_image_bytes_for_gpu_render(png, "https://example.com/normal.png")
+                .unwrap();
+        assert_eq!(mime, None);
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn sanitize_image_bytes_downscales_tall_png() {
+        let img = image::RgbaImage::from_pixel(16, 9000, image::Rgba([200, 80, 40, 200]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let (out, mime) =
+            super::sanitize_image_bytes_for_gpu_render(png, "https://example.com/tall.png")
+                .unwrap();
+        assert_eq!(mime, Some("image/png"));
+        let decoded = image::load_from_memory(&out).unwrap();
+        assert!(decoded.width() <= super::MAX_GPU_RENDER_IMAGE_DIM);
+        assert!(decoded.height() <= super::MAX_GPU_RENDER_IMAGE_DIM);
+        assert!(
+            u64::from(decoded.width()) * u64::from(decoded.height())
+                <= super::MAX_GPU_RENDER_IMAGE_PIXELS
+        );
+    }
+
+    #[test]
+    fn sanitize_image_bytes_rejects_pixel_bomb_header() {
+        fn crc32_ieee(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+                }
+            }
+            !crc
+        }
+        fn push_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], payload: &[u8]) {
+            let mut body = Vec::with_capacity(4 + payload.len());
+            body.extend_from_slice(chunk_type);
+            body.extend_from_slice(payload);
+            let crc = crc32_ieee(&body);
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            out.extend_from_slice(&body);
+            out.extend_from_slice(&crc.to_be_bytes());
+        }
+
+        let mut png = Vec::from([137u8, 80, 78, 71, 13, 10, 26, 10]);
+        let mut ihdr_payload = Vec::with_capacity(13);
+        ihdr_payload.extend_from_slice(&100_000u32.to_be_bytes());
+        ihdr_payload.extend_from_slice(&100_000u32.to_be_bytes());
+        ihdr_payload.extend_from_slice(&[8, 6, 0, 0, 0]);
+        push_chunk(&mut png, b"IHDR", &ihdr_payload);
+        push_chunk(&mut png, b"IDAT", &[]);
+        push_chunk(&mut png, b"IEND", &[]);
+
+        let err = super::sanitize_image_bytes_for_gpu_render(png, "https://example.com/bomb.png")
+            .unwrap_err();
+        assert!(err.to_string().contains("100000x100000"), "实际错误: {err}");
     }
 }

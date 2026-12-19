@@ -25,6 +25,47 @@ pub(crate) const MAX_IN_FLIGHT_IMAGE_LOADS: usize = 64;
 pub(crate) const FAILED_IMAGE_TTL: Duration = Duration::from_secs(30);
 /// 闲置冷图回收阈值：当已用解码字节超过上限一半且久未访问时回收。
 pub(crate) const IDLE_IMAGE_EVICT_AGE: Duration = Duration::from_secs(300);
+/// 送入 GPU 图集前的最终物理安全边长上限（低于 DirectXAtlas 16384 硬件上限）。
+pub(crate) const MAX_SAFE_GPU_ATLAS_DIM: i32 = 12_288;
+
+/// 校验 `RenderImage` 所有帧尺寸均处于 GPU 图集可安全分配范围内。
+pub(crate) fn validate_render_image_for_gpu_atlas(img: &RenderImage) -> Result<(), String> {
+    for frame_idx in 0..img.frame_count() {
+        let sz = img.size(frame_idx);
+        if sz.width.0 > MAX_SAFE_GPU_ATLAS_DIM || sz.height.0 > MAX_SAFE_GPU_ATLAS_DIM {
+            return Err(format!(
+                "解码位图第 {frame_idx} 帧尺寸 ({}x{}) 超过 GPU 图集安全上限 ({MAX_SAFE_GPU_ATLAS_DIM})",
+                sz.width.0, sz.height.0
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 将超限的解码位图拦截为 `ImageCacheError`，防止其进入 DirectXAtlas 触发每帧纹理泄漏。
+fn guard_loaded_render_image(
+    result: Option<Result<Arc<RenderImage>, ImageCacheError>>,
+    url: Option<&str>,
+    log_on_reject: bool,
+) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+    match result {
+        Some(Ok(img)) => {
+            if let Err(reason) = validate_render_image_for_gpu_atlas(&img) {
+                if log_on_reject {
+                    tracing::warn!(
+                        url = url.unwrap_or("<non-uri>"),
+                        reason = %reason,
+                        "拦截超 GPU 图集安全上限的解码位图，阻止触发显存泄漏"
+                    );
+                }
+                Some(Err(ImageCacheError::from(anyhow::anyhow!("{reason}"))))
+            } else {
+                Some(Ok(img))
+            }
+        }
+        other => other,
+    }
+}
 
 /// 精确累加 `RenderImage` 所有帧的 decoded RGBA/BGRA 像素字节数（防溢出）。
 pub(crate) fn estimate_render_image_bytes(img: &RenderImage) -> usize {
@@ -580,13 +621,31 @@ impl LruImageCache {
             }
             match res {
                 Some(Ok(img)) => {
-                    let bytes = estimate_render_image_bytes(&img);
-                    let id = img.id;
-                    if let Some(slot) = self.handles.get_mut(&key) {
-                        slot.decoded = Some(img);
+                    if let Err(reason) = validate_render_image_for_gpu_atlas(&img) {
+                        let url = self
+                            .ledger
+                            .slots
+                            .get(&key)
+                            .and_then(|m| m.url.as_deref());
+                        tracing::warn!(
+                            url = url.unwrap_or("<non-uri>"),
+                            reason = %reason,
+                            "在途解码完成但位图超出 GPU 图集安全上限，已标记失败并丢弃"
+                        );
+                        if let Some(slot) = self.handles.get_mut(&key) {
+                            slot.decoded = None;
+                        }
+                        self.ledger
+                            .set_slot_state(key, CacheSlotState::Failed { failed_at: now });
+                    } else {
+                        let bytes = estimate_render_image_bytes(&img);
+                        let id = img.id;
+                        if let Some(slot) = self.handles.get_mut(&key) {
+                            slot.decoded = Some(img);
+                        }
+                        self.ledger
+                            .set_slot_state(key, CacheSlotState::Decoded { image_id: id, bytes });
                     }
-                    self.ledger
-                        .set_slot_state(key, CacheSlotState::Decoded { image_id: id, bytes });
                 }
                 Some(Err(_)) => {
                     if let Some(slot) = self.handles.get_mut(&key) {
@@ -834,10 +893,15 @@ impl ImageCache for LruImageCache {
 
         if self.ledger.slots.contains_key(&key) {
             self.ledger.touch_slot(key, now);
-            let result = self
+            let already_failed = matches!(
+                self.ledger.slots.get(&key).map(|m| m.state),
+                Some(CacheSlotState::Failed { .. })
+            );
+            let raw_result = self
                 .handles
                 .get(&key)
                 .and_then(|slot| slot.item.use_image(window));
+            let result = guard_loaded_render_image(raw_result, url.as_deref(), !already_failed);
             self.sync_loaded_result(key, &result, now);
             let removed = self.ledger.enforce_budgets(true, now);
             self.collect_evicted_handles(removed);
@@ -851,7 +915,8 @@ impl ImageCache for LruImageCache {
         self.collect_evicted_handles(in_flight_evicted);
 
         let item = ImageCacheItem::new(resource, cx);
-        let result = item.use_image(window);
+        let raw_result = item.use_image(window);
+        let result = guard_loaded_render_image(raw_result, url.as_deref(), true);
         self.handles.insert(
             key,
             SlotHandles {
@@ -1097,5 +1162,30 @@ mod tests {
         assert!(!ledger.slots.contains_key(&10));
         assert!(ledger.slots.contains_key(&20));
         assert_eq!(ledger.decoded_count, 1);
+    }
+
+    #[test]
+    fn validate_render_image_for_gpu_atlas_blocks_oversized_frames() {
+        let normal = make_test_render_image(64, 64, 1);
+        assert!(validate_render_image_for_gpu_atlas(&normal).is_ok());
+
+        let oversized_single = make_test_render_image(1, (MAX_SAFE_GPU_ATLAS_DIM + 1) as u32, 1);
+        assert!(validate_render_image_for_gpu_atlas(&oversized_single).is_err());
+
+        let small_frame = Frame::new(ImageBuffer::from_pixel(16, 16, Rgba([1, 2, 3, 255])));
+        let wide_frame = Frame::new(ImageBuffer::from_pixel(
+            (MAX_SAFE_GPU_ATLAS_DIM + 1) as u32,
+            1,
+            Rgba([4, 5, 6, 255]),
+        ));
+        let oversized_anim = Arc::new(RenderImage::new(vec![small_frame, wide_frame]));
+        assert!(validate_render_image_for_gpu_atlas(&oversized_anim).is_err());
+
+        let guarded = guard_loaded_render_image(
+            Some(Ok(oversized_single)),
+            Some("https://example.com/tall.png"),
+            false,
+        );
+        assert!(matches!(guarded, Some(Err(_))));
     }
 }

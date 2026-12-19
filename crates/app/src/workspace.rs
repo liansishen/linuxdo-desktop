@@ -47847,7 +47847,34 @@ pub(crate) fn build_rotated_render_image(
     raw: &[u8],
     rotation_deg: u16,
 ) -> anyhow::Result<Arc<RenderImage>> {
+    match crate::http_adapter::probe_image_dimensions(raw) {
+        crate::http_adapter::ImageDimensionProbe::LimitExceeded(reason) => {
+            anyhow::bail!("图片触发解码安全限制，无法旋转预览: {reason}");
+        }
+        crate::http_adapter::ImageDimensionProbe::Dimensions(w, h) => {
+            let source_pixels = u64::from(w).saturating_mul(u64::from(h));
+            if source_pixels > crate::http_adapter::MAX_DECODABLE_SOURCE_PIXELS
+                || w > crate::http_adapter::MAX_DECODABLE_SOURCE_DIM
+                || h > crate::http_adapter::MAX_DECODABLE_SOURCE_DIM
+            {
+                anyhow::bail!("图片尺寸过大 ({w}x{h})，无法旋转预览");
+            }
+        }
+        crate::http_adapter::ImageDimensionProbe::UnknownOrNonRaster => {}
+    }
     let mut bgra = decode_and_rotate_image_rgba(raw, rotation_deg)?;
+    if let Some((tw, th)) =
+        crate::http_adapter::compute_safe_render_dimensions(bgra.width(), bgra.height())
+    {
+        tracing::warn!(
+            orig_width = bgra.width(),
+            orig_height = bgra.height(),
+            new_width = tw,
+            new_height = th,
+            "灯箱旋转预览已对超限图片执行等比降采样（保存/复制原图不受影响）"
+        );
+        bgra = image::imageops::resize(&bgra, tw, th, image::imageops::FilterType::Triangle);
+    }
     // GPUI RenderImage 采用 BGRA 像素排列（与 gpui-pre decode_static_image 一致）
     for pixel in bgra.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
@@ -53563,6 +53590,21 @@ mod tests {
         assert_eq!((sz270.width.0, sz270.height.0), (1, 2));
         let bytes270 = rot270.as_bytes(0).unwrap();
         assert_eq!(&bytes270[0..4], &[120, 80, 40, 255]);
+    }
+
+    #[test]
+    fn build_rotated_render_image_downscales_oversized_image() {
+        let img = image::RgbaImage::from_pixel(16, 9000, image::Rgba([100, 150, 200, 255]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+
+        let rotated = super::build_rotated_render_image(&png, 90).unwrap();
+        let sz = rotated.size(0);
+        let max_dim = crate::http_adapter::MAX_GPU_RENDER_IMAGE_DIM as i32;
+        assert!(sz.width.0 > sz.height.0, "旋转 90 度后应为横图: {sz:?}");
+        assert!(sz.width.0 <= max_dim && sz.height.0 <= max_dim, "超出上限: {sz:?}");
     }
 
     #[test]
