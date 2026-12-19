@@ -25,8 +25,8 @@ pub const DEFAULT_MAX_PER_WINDOW: u32 = 6;
 pub const DEFAULT_WINDOW_SECONDS: u32 = 3;
 /// 权威独立 CDN 媒体作用域默认并发上限（支持 HTTP/2 多路复用快速加载头像与静态图片）。
 pub const DEFAULT_CDN_MEDIA_MAX_CONCURRENT: u32 = 8;
-/// 权威独立 CDN 媒体作用域默认滑动窗口最大请求数（每 3 秒 24 次）。
-pub const DEFAULT_CDN_MEDIA_MAX_PER_WINDOW: u32 = 24;
+/// 权威独立 CDN 媒体作用域的默认窗口请求上限（配合 3 秒滑窗约 16 req/s）。
+pub const DEFAULT_CDN_MEDIA_MAX_PER_WINDOW: u32 = 48;
 /// 权威独立 CDN 媒体作用域默认滑动窗口时长（秒）。
 pub const DEFAULT_CDN_MEDIA_WINDOW_SECONDS: u32 = 3;
 /// 命中 429 真限流且无 Retry-After 时的默认退避时长（秒）。

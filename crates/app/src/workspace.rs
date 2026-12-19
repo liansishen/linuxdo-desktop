@@ -19963,7 +19963,9 @@ impl WorkspaceView {
 
     pub(crate) fn clear_memory_media_cache_now(&mut self, cx: &mut Context<Self>) {
         let report = self.media_cache.clear_memory_only_all();
-        self.media_stats_cache = self.media_cache.stats();
+        self.media_stats_cache.mem_entries = 0;
+        self.media_stats_cache.mem_bytes = 0;
+        self.refresh_media_cache_stats(cx);
         self.flush_image_cache_action(cx, |cache, window, cx| {
             cache.clear_all(window, cx);
         });

@@ -7,7 +7,7 @@ use std::sync::{
     Arc, Mutex, RwLock,
     atomic::{AtomicU64, Ordering},
 };
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use linuxdo_core::sha256_digest;
@@ -15,12 +15,16 @@ use linuxdo_core::shell::{atomic_create_new_file_same_dir, atomic_write_file_sam
 use linuxdo_core::storage_lease::{StorageWriteMode, WritePermit, WriterCapability};
 use serde::{Deserialize, Serialize};
 
-/// 默认内存缓存上限：16 MB（解压后像素由上层 GPUI 有界缓存统一管控）。
-pub const DEFAULT_MEM_CACHE_BYTES: usize = 16 * 1024 * 1024;
+/// 默认内存缓存上限：64 MB（解压后像素由上层 GPUI 有界缓存统一管控）。
+pub const DEFAULT_MEM_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// 默认磁盘缓存上限：300 MB。
 pub const DEFAULT_DISK_CACHE_BYTES: u64 = 300 * 1024 * 1024;
 /// 单条媒体允许缓存的最大字节数：16 MB。
 pub const MAX_CACHEABLE_MEDIA_BYTES: usize = 16 * 1024 * 1024;
+/// 未超过内存估算上限时，触发一次后台淘汰/巡检扫描的最小累计写入次数阈值。
+const EVICT_SCAN_WRITE_INTERVAL: u64 = 128;
+/// 常规巡检扫描的最小时间间隔。
+const EVICT_SCAN_MIN_INTERVAL: Duration = Duration::from_secs(120);
 
 static NEXT_CACHE_RUN_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -370,18 +374,34 @@ impl<'a> DeleteOps<'a> {
     }
 }
 
+/// 轻量级内存磁盘容量与写入计数账本（仅作叶锁短暂持有，严禁在持锁期间执行任何磁盘 I/O）。
+#[derive(Debug, Default)]
+struct DiskAccounting {
+    known_disk_bytes: Option<u64>,
+    bytes_written_since_scan: u64,
+    writes_since_scan: u64,
+    last_scan_at: Option<Instant>,
+    mutation_seq: u64,
+    clear_seq: u64,
+    legacy_cleaned: bool,
+}
+
 /// 线程安全的「内存 LRU + 不可变磁盘 `.entry`/`.idx` LRU」双层媒体缓存。
 ///
-/// 统一无环锁序：`disk_lock -> route_state.read() -> memory.lock()`；
-/// `route_state.write()` 仅短暂独立持有，绝不嵌套获取 `disk_lock` 或 `memory.lock()`。
+/// 统一严格无环锁序：
+/// `evict_mutex (0) -> disk_rw (1) -> write_commit_lock (2) -> route_state.read() (3) -> memory (4) -> in_flight_entry_files / disk_accounting (5，叶锁互不嵌套)`；
+/// `route_state.write()` 仅短暂独立持有，绝不嵌套获取上述任何锁。
 pub struct DiskMediaCache {
     cache_dir: PathBuf,
     run_id: u64,
     max_disk_bytes: AtomicU64,
     route_state: RwLock<MediaCacheRouteState>,
     memory: Mutex<MemoryLru>,
-    disk_lock: Mutex<()>,
+    evict_mutex: Mutex<()>,
+    disk_rw: RwLock<()>,
+    write_commit_lock: Mutex<()>,
     in_flight_entry_files: Mutex<HashSet<String>>,
+    disk_accounting: Mutex<DiskAccounting>,
     next_entry_seq: AtomicU64,
     last_created_ms: AtomicU64,
     write_policy: DiskWritePolicy,
@@ -448,7 +468,7 @@ impl DiskMediaCache {
         }
     }
 
-    /// 使用桌面端默认限制（16 MB 内存 + 300 MB 磁盘）创建隔离本地缓存实例。
+    /// 使用桌面端默认限制（64 MB 内存 + 300 MB 磁盘）创建隔离本地缓存实例。
     pub fn default_limits(cache_dir: PathBuf) -> Self {
         Self::new(cache_dir, DEFAULT_MEM_CACHE_BYTES, DEFAULT_DISK_CACHE_BYTES)
     }
@@ -465,8 +485,11 @@ impl DiskMediaCache {
             max_disk_bytes: AtomicU64::new(max_disk_bytes),
             route_state: RwLock::new(MediaCacheRouteState::default()),
             memory: Mutex::new(MemoryLru::new(max_mem_bytes)),
-            disk_lock: Mutex::new(()),
+            evict_mutex: Mutex::new(()),
+            disk_rw: RwLock::new(()),
+            write_commit_lock: Mutex::new(()),
             in_flight_entry_files: Mutex::new(HashSet::new()),
+            disk_accounting: Mutex::new(DiskAccounting::default()),
             next_entry_seq: AtomicU64::new(1),
             last_created_ms: AtomicU64::new(0),
             write_policy,
@@ -507,13 +530,10 @@ impl DiskMediaCache {
         self.max_disk_bytes.load(Ordering::Relaxed)
     }
 
-    /// 热更新磁盘缓存上限并在允许写盘时按 LRU 淘汰旧文件（零重入获取写许可）。
+    /// 热更新磁盘缓存上限并在允许写盘时按 LRU 淘汰旧文件（零重入获取写许可，不阻塞冷读）。
     pub fn set_max_disk_bytes(&self, max_bytes: u64) {
         self.max_disk_bytes.store(max_bytes, Ordering::Relaxed);
         let _ = self.with_single_disk_write_permit(|permit| {
-            let Ok(_guard) = self.disk_lock.lock() else {
-                return;
-            };
             self.evict_disk_if_needed_with_permit_ops(permit, DeleteOps::real());
         });
     }
@@ -554,7 +574,7 @@ impl DiskMediaCache {
         }
     }
 
-    /// 按 URL 读取缓存，先查内存 LRU，再持 `disk_lock -> route_state.read() -> memory.lock()` 读盘验证并回填内存。
+    /// 按 URL 读取缓存，先查内存 LRU，再持 `disk_rw.read() -> route_state.read() -> memory.lock()` 读盘验证并回填内存。
     pub fn get_cached_bytes(&self, url: &str) -> Option<(String, Vec<u8>)> {
         self.get_cached_bytes_with_hook(url, || {})
     }
@@ -582,7 +602,7 @@ impl DiskMediaCache {
             .map(|s| s.clone())
             .unwrap_or_default();
 
-        // 在测试注入点不持 disk_lock 以允许真实并发清理交错，正常冷读在加锁前先读并加锁后二次复核！
+        // 在测试注入点不持 disk_rw 以允许真实并发清理交错，正常冷读在加锁前先读并加读锁后二次复核！
         let pre_idx = self.read_idx(&self.idx_path(&key))?;
         if pre_idx.url != url {
             return None;
@@ -595,7 +615,7 @@ impl DiskMediaCache {
 
         after_disk_read_before_mem_fill();
 
-        let _disk_guard = self.disk_lock.lock().ok()?;
+        let _disk_guard = self.disk_rw.read().ok()?;
         let cur_state = self.route_state.read().ok()?;
         // 防清理复活：若期间发生过清理或磁盘 .idx 已被移除/替换成其他条目，绝不将旧读结果回填内存！
         if cur_state.clear_generation != start_state.clear_generation {
@@ -617,6 +637,54 @@ impl DiskMediaCache {
             );
         }
         Some((pre_idx.mime_type, bytes))
+    }
+
+    fn should_trigger_evict_after_put(&self, max_bytes: u64) -> bool {
+        let Ok(acc) = self.disk_accounting.lock() else {
+            return false;
+        };
+        if let Some(known) = acc.known_disk_bytes {
+            if known > max_bytes {
+                return true;
+            }
+            acc.writes_since_scan >= EVICT_SCAN_WRITE_INTERVAL
+                && acc
+                    .last_scan_at
+                    .is_none_or(|t| t.elapsed() >= EVICT_SCAN_MIN_INTERVAL)
+        } else {
+            acc.bytes_written_since_scan > max_bytes
+                || acc.writes_since_scan >= EVICT_SCAN_WRITE_INTERVAL
+        }
+    }
+
+    fn finish_disk_accounting_scan(
+        &self,
+        scan_start_seq: u64,
+        scan_start_clear_seq: u64,
+        scan_start_written: u64,
+        scanned_bytes: u64,
+        mark_legacy_cleaned: bool,
+    ) {
+        let Ok(mut acc) = self.disk_accounting.lock() else {
+            return;
+        };
+        if mark_legacy_cleaned {
+            acc.legacy_cleaned = true;
+        }
+        if acc.clear_seq != scan_start_clear_seq {
+            return;
+        }
+        if acc.mutation_seq == scan_start_seq {
+            acc.known_disk_bytes = Some(scanned_bytes);
+            acc.bytes_written_since_scan = 0;
+            acc.writes_since_scan = 0;
+        } else {
+            let delta = acc.bytes_written_since_scan.saturating_sub(scan_start_written);
+            acc.known_disk_bytes = Some(scanned_bytes.saturating_add(delta));
+            acc.bytes_written_since_scan = delta;
+            acc.writes_since_scan = 0;
+        }
+        acc.last_scan_at = Some(Instant::now());
     }
 
     /// 带响应头合规性（拒 `Set-Cookie`、白名单 `Vary`）与期望路由代次校验的写入接口。
@@ -670,74 +738,123 @@ impl DiskMediaCache {
 
         let mut committed_disk = false;
         let _ = self.with_single_disk_write_permit(|permit| {
-            let Ok(_disk_guard) = self.disk_lock.lock() else {
-                return;
-            };
-            if let Ok(st) = self.route_state.read()
-                && expected_epoch.is_some_and(|exp| st.committed_epoch != exp)
             {
-                return;
-            }
-            if fs::create_dir_all(&self.cache_dir).is_err() {
-                return;
-            }
-
-            let nonce = self.next_entry_seq.fetch_add(1, Ordering::AcqRel);
-            let entry_filename =
-                format!("{key}.{run:016x}.{epoch}.{nonce:016x}.entry", run = self.run_id, epoch = commit_epoch);
-            let entry_path = self.cache_dir.join(&entry_filename);
-
-            if let Ok(mut set) = self.in_flight_entry_files.lock() {
-                set.insert(entry_filename.clone());
-            }
-
-            let create_res = atomic_create_new_file_same_dir(&entry_path, bytes);
-            if create_res.is_ok() {
-                let created_epoch_ms = self.allocate_created_epoch_ms();
-                let record = DiskIndexRecord {
-                    entry_id,
-                    committed_epoch: commit_epoch,
-                    created_epoch_ms,
-                    size_bytes: bytes.len() as u64,
-                    entry_filename: entry_filename.clone(),
-                    mime_type: mime.to_string(),
-                    url: url.to_string(),
+                let Ok(_disk_read) = self.disk_rw.read() else {
+                    return;
                 };
-                let idx_path = self.idx_path(&key);
-                let prev_idx_entry = self.read_idx(&idx_path).map(|old| old.entry_filename);
-                let stale_epoch = self
-                    .route_state
-                    .read()
-                    .ok()
-                    .is_some_and(|st| expected_epoch.is_some_and(|exp| st.committed_epoch != exp));
-                if stale_epoch {
-                    let _ = fs::remove_file(&entry_path);
-                    if let Ok(mut set) = self.in_flight_entry_files.lock() {
-                        set.remove(&entry_filename);
-                    }
-                } else if atomic_write_file_same_dir(&idx_path, record.encode().as_bytes()).is_ok()
+                if let Ok(st) = self.route_state.read()
+                    && expected_epoch.is_some_and(|exp| st.committed_epoch != exp)
                 {
-                    if let Ok(mut set) = self.in_flight_entry_files.lock() {
-                        set.remove(&entry_filename);
-                    }
-                    if let Some(old_entry) = prev_idx_entry
-                        && old_entry != entry_filename
-                    {
-                        let _ = fs::remove_file(self.cache_dir.join(old_entry));
-                    }
-                    if let Ok(mut mem) = self.memory.lock() {
-                        mem.put_with_id(&key, entry_id, commit_epoch, url, mime, bytes);
-                    }
-                    self.evict_disk_if_needed_with_permit_ops(permit, DeleteOps::real());
-                    committed_disk = true;
-                } else {
-                    let _ = fs::remove_file(&entry_path);
-                    if let Ok(mut set) = self.in_flight_entry_files.lock() {
-                        set.remove(&entry_filename);
-                    }
+                    return;
                 }
-            } else if let Ok(mut set) = self.in_flight_entry_files.lock() {
-                set.remove(&entry_filename);
+                if fs::create_dir_all(&self.cache_dir).is_err() {
+                    return;
+                }
+
+                let nonce = self.next_entry_seq.fetch_add(1, Ordering::AcqRel);
+                let entry_filename = format!(
+                    "{key}.{run:016x}.{epoch}.{nonce:016x}.entry",
+                    run = self.run_id,
+                    epoch = commit_epoch
+                );
+                let entry_path = self.cache_dir.join(&entry_filename);
+
+                if let Ok(mut set) = self.in_flight_entry_files.lock() {
+                    set.insert(entry_filename.clone());
+                }
+
+                // .entry 文件写盘在 write_commit_lock 之外进行，允许不同 URL 并发写入而不阻塞冷读
+                let create_res = atomic_create_new_file_same_dir(&entry_path, bytes);
+                if create_res.is_ok() {
+                    let Ok(_commit_guard) = self.write_commit_lock.lock() else {
+                        let _ = fs::remove_file(&entry_path);
+                        if let Ok(mut set) = self.in_flight_entry_files.lock() {
+                            set.remove(&entry_filename);
+                        }
+                        return;
+                    };
+
+                    let created_epoch_ms = self.allocate_created_epoch_ms();
+                    let record = DiskIndexRecord {
+                        entry_id,
+                        committed_epoch: commit_epoch,
+                        created_epoch_ms,
+                        size_bytes: bytes.len() as u64,
+                        entry_filename: entry_filename.clone(),
+                        mime_type: mime.to_string(),
+                        url: url.to_string(),
+                    };
+                    let idx_path = self.idx_path(&key);
+                    let prev_idx = self.read_idx(&idx_path);
+                    let stale_epoch = self
+                        .route_state
+                        .read()
+                        .ok()
+                        .is_some_and(|st| expected_epoch.is_some_and(|exp| st.committed_epoch != exp));
+                    let superseded_same_epoch = !stale_epoch
+                        && prev_idx.as_ref().is_some_and(|old| {
+                            old.committed_epoch == commit_epoch && old.entry_id >= entry_id
+                        });
+
+                    if stale_epoch || superseded_same_epoch {
+                        let _ = fs::remove_file(&entry_path);
+                        if let Ok(mut set) = self.in_flight_entry_files.lock() {
+                            set.remove(&entry_filename);
+                        }
+                    } else if atomic_write_file_same_dir(&idx_path, record.encode().as_bytes())
+                        .is_ok()
+                    {
+                        if let Ok(mut set) = self.in_flight_entry_files.lock() {
+                            set.remove(&entry_filename);
+                        }
+                        let mut removed_old_bytes = 0u64;
+                        if let Some(old) = prev_idx
+                            && old.entry_filename != entry_filename
+                        {
+                            let old_path = self.cache_dir.join(&old.entry_filename);
+                            let old_len = fs::metadata(&old_path)
+                                .map(|m| m.len())
+                                .unwrap_or(old.size_bytes);
+                            match fs::remove_file(&old_path) {
+                                Ok(()) => removed_old_bytes = old_len,
+                                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                                    removed_old_bytes = old_len;
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        if let Ok(mut mem) = self.memory.lock() {
+                            mem.put_with_id(&key, entry_id, commit_epoch, url, mime, bytes);
+                        }
+                        let added = bytes.len() as u64;
+                        if let Ok(mut acc) = self.disk_accounting.lock() {
+                            acc.mutation_seq = acc.mutation_seq.saturating_add(1);
+                            acc.writes_since_scan = acc.writes_since_scan.saturating_add(1);
+                            acc.bytes_written_since_scan =
+                                acc.bytes_written_since_scan.saturating_add(added);
+                            if let Some(known) = acc.known_disk_bytes.as_mut() {
+                                *known = known
+                                    .saturating_sub(removed_old_bytes)
+                                    .saturating_add(added);
+                            }
+                        }
+                        committed_disk = true;
+                    } else {
+                        let _ = fs::remove_file(&entry_path);
+                        if let Ok(mut set) = self.in_flight_entry_files.lock() {
+                            set.remove(&entry_filename);
+                        }
+                    }
+                } else if let Ok(mut set) = self.in_flight_entry_files.lock() {
+                    set.remove(&entry_filename);
+                }
+            }
+
+            if committed_disk
+                && self.should_trigger_evict_after_put(self.max_disk_bytes.load(Ordering::Relaxed))
+                && let Ok(_evict_guard) = self.evict_mutex.try_lock()
+            {
+                self.evict_disk_if_needed_locked(permit, DeleteOps::real(), || {});
             }
         });
         Ok(committed_disk || self.is_read_only())
@@ -748,14 +865,20 @@ impl DiskMediaCache {
         let _ = self.put_verified(url, content_type, &[], bytes, None);
     }
 
-    /// 统计当前内存与磁盘缓存占有情况（按 `metadata.len()` 累加 `.entry`/孤儿 `.entry`/遗留 `.bin` 逻辑字节）。
+    /// 统计当前内存与磁盘缓存占有情况（按 `metadata.len()` 累加 `.entry`/孤儿 `.entry`/遗留 `.bin` 逻辑字节，严格只读且不阻塞冷读）。
     pub fn stats(&self) -> MediaCacheStats {
-        let _disk_guard = self.disk_lock.lock().ok();
+        let _disk_guard = self.disk_rw.read().ok();
         let (mem_entries, mem_bytes) = self
             .memory
             .lock()
             .map(|m| m.stats())
             .unwrap_or((0, 0));
+
+        let (scan_start_seq, scan_start_clear_seq, scan_start_written) = self
+            .disk_accounting
+            .lock()
+            .map(|acc| (acc.mutation_seq, acc.clear_seq, acc.bytes_written_since_scan))
+            .unwrap_or((0, 0, 0));
 
         let mut disk_entries = 0usize;
         let mut disk_bytes = 0u64;
@@ -764,6 +887,7 @@ impl DiskMediaCache {
         let mut post_image_entries = 0usize;
         let mut post_image_bytes = 0u64;
         let mut orphan_disk_bytes = 0u64;
+        let mut scanned_dir = false;
 
         let in_flight: HashSet<String> = self
             .in_flight_entry_files
@@ -772,6 +896,7 @@ impl DiskMediaCache {
             .unwrap_or_default();
 
         if let Ok(read_dir) = fs::read_dir(&self.cache_dir) {
+            scanned_dir = true;
             let mut active_entry_files: HashMap<String, DiskIndexRecord> = HashMap::new();
             let mut physical_entries: Vec<(String, u64)> = Vec::new();
             let mut legacy_bins_bytes = 0u64;
@@ -819,6 +944,16 @@ impl DiskMediaCache {
                 orphan_disk_bytes = orphan_disk_bytes.saturating_add(legacy_bins_bytes);
                 disk_bytes = disk_bytes.saturating_add(legacy_bins_bytes);
             }
+        }
+
+        if scanned_dir {
+            self.finish_disk_accounting_scan(
+                scan_start_seq,
+                scan_start_clear_seq,
+                scan_start_written,
+                disk_bytes,
+                false,
+            );
         }
 
         MediaCacheStats {
@@ -915,7 +1050,7 @@ impl DiskMediaCache {
         };
         let mut removed_urls = Vec::new();
         {
-            let _disk_guard = self.disk_lock.lock().ok();
+            let _disk_guard = self.disk_rw.write().ok();
             let _route_read = self.route_state.read().ok();
             if let Ok(mut mem) = self.memory.lock() {
                 let (cnt, mem_urls) = mem.clear();
@@ -1006,6 +1141,20 @@ impl DiskMediaCache {
                             report.failed_disk_entries += 1;
                         }
                     }
+                }
+            }
+
+            if let Ok(mut acc) = self.disk_accounting.lock() {
+                acc.mutation_seq = acc.mutation_seq.saturating_add(1);
+                acc.clear_seq = acc.clear_seq.saturating_add(1);
+                acc.writes_since_scan = 0;
+                acc.bytes_written_since_scan = 0;
+                if report.failed_disk_entries == 0 {
+                    acc.known_disk_bytes = Some(0);
+                    acc.last_scan_at = Some(Instant::now());
+                    acc.legacy_cleaned = true;
+                } else {
+                    acc.known_disk_bytes = None;
                 }
             }
         }
@@ -1108,7 +1257,7 @@ impl DiskMediaCache {
         };
         let mut removed_urls = Vec::new();
         {
-            let _disk_guard = self.disk_lock.lock().ok();
+            let _disk_guard = self.disk_rw.write().ok();
             let _route_read = self.route_state.read().ok();
             let (_mem_keys, mem_urls) = self.clear_memory_by_predicate(pred);
             report.removed_memory_entries = mem_urls.len();
@@ -1160,6 +1309,18 @@ impl DiskMediaCache {
                     }
                 }
             }
+
+            if let Ok(mut acc) = self.disk_accounting.lock() {
+                acc.mutation_seq = acc.mutation_seq.saturating_add(1);
+                acc.clear_seq = acc.clear_seq.saturating_add(1);
+                if report.failed_disk_entries == 0 {
+                    if let Some(known) = acc.known_disk_bytes.as_mut() {
+                        *known = known.saturating_sub(report.freed_bytes);
+                    }
+                } else {
+                    acc.known_disk_bytes = None;
+                }
+            }
         }
         self.bump_clear_generation();
         removed_urls.sort();
@@ -1168,22 +1329,44 @@ impl DiskMediaCache {
         Ok(report)
     }
 
-    fn evict_disk_if_needed_with_permit_ops(&self, _permit: Option<&WritePermit<'_>>, ops: DeleteOps<'_>) {
+    fn evict_disk_if_needed_with_permit_ops(&self, permit: Option<&WritePermit<'_>>, ops: DeleteOps<'_>) {
+        self.evict_disk_if_needed_with_permit_ops_and_hook(permit, ops, || {});
+    }
+
+    fn evict_disk_if_needed_with_permit_ops_and_hook(
+        &self,
+        permit: Option<&WritePermit<'_>>,
+        ops: DeleteOps<'_>,
+        before_evict_deletes: impl FnOnce(),
+    ) {
+        let Ok(_evict_guard) = self.evict_mutex.lock() else {
+            return;
+        };
+        self.evict_disk_if_needed_locked(permit, ops, before_evict_deletes);
+    }
+
+    fn evict_disk_if_needed_locked(
+        &self,
+        _permit: Option<&WritePermit<'_>>,
+        ops: DeleteOps<'_>,
+        before_evict_deletes: impl FnOnce(),
+    ) {
         let max_bytes = self.max_disk_bytes.load(Ordering::Relaxed);
+        let (scan_start_seq, scan_start_clear_seq, scan_start_written) = self
+            .disk_accounting
+            .lock()
+            .map(|acc| (acc.mutation_seq, acc.clear_seq, acc.bytes_written_since_scan))
+            .unwrap_or((0, 0, 0));
+
+        // 阶段 1：轻量目录体积扫描（仅读 metadata，不打开任何 .idx，且完全不持有 disk_rw 锁）
         let Ok(read_dir) = fs::read_dir(&self.cache_dir) else {
             return;
         };
 
-        let in_flight: HashSet<String> = self
-            .in_flight_entry_files
-            .lock()
-            .map(|s| s.clone())
-            .unwrap_or_default();
-
-        let mut indexed_records: Vec<(PathBuf, DiskIndexRecord, u64)> = Vec::new();
-        let mut active_entry_files: HashSet<String> = HashSet::new();
+        let mut idx_paths: Vec<PathBuf> = Vec::new();
         let mut physical_sizes: HashMap<String, u64> = HashMap::new();
-        let mut legacy_or_orphan_files: Vec<(PathBuf, u64)> = Vec::new();
+        let mut legacy_bin_files: Vec<(PathBuf, u64)> = Vec::new();
+        let mut legacy_meta_files: Vec<PathBuf> = Vec::new();
         let mut total_bytes = 0u64;
 
         for entry in read_dir.flatten() {
@@ -1199,44 +1382,107 @@ impl DiskMediaCache {
                 continue;
             };
             if ext == Some("idx") {
-                if let Some(rec) = self.read_idx(&path) {
-                    active_entry_files.insert(rec.entry_filename.clone());
-                    indexed_records.push((path, rec, 0));
-                }
+                idx_paths.push(path);
             } else if ext == Some("entry") {
                 physical_sizes.insert(fname.to_string(), meta.len());
-                if !in_flight.contains(fname) {
-                    total_bytes = total_bytes.saturating_add(meta.len());
-                }
             } else if ext == Some("bin") {
-                total_bytes = total_bytes.saturating_add(meta.len());
-                legacy_or_orphan_files.push((path, meta.len()));
+                let len = meta.len();
+                total_bytes = total_bytes.saturating_add(len);
+                legacy_bin_files.push((path, len));
+            } else if ext == Some("meta") {
+                legacy_meta_files.push(path);
             }
         }
 
-        // 先收集未被引用的孤儿 .entry（排除在途文件），确保计入且优先可清理
+        let in_flight: HashSet<String> = self
+            .in_flight_entry_files
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+
         for (fname, len) in &physical_sizes {
-            if !active_entry_files.contains(fname) && !in_flight.contains(fname) {
-                legacy_or_orphan_files.push((self.cache_dir.join(fname), *len));
+            if !in_flight.contains(fname) {
+                total_bytes = total_bytes.saturating_add(*len);
             }
         }
-        for (_, rec, size) in &mut indexed_records {
-            *size = physical_sizes
-                .get(&rec.entry_filename)
-                .copied()
-                .unwrap_or(0);
+
+        // 仅在拥有写许可的维护路径下清理历史遗留 .bin / .meta；只读降级绝不进入本方法
+        for (bin_path, len) in legacy_bin_files {
+            match (ops.remove_entry)(&bin_path) {
+                Ok(()) => total_bytes = total_bytes.saturating_sub(len),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    total_bytes = total_bytes.saturating_sub(len);
+                }
+                Err(_) => {}
+            }
+        }
+        for meta_path in legacy_meta_files {
+            let _ = (ops.remove_entry)(&meta_path);
         }
 
         if total_bytes <= max_bytes {
+            self.finish_disk_accounting_scan(
+                scan_start_seq,
+                scan_start_clear_seq,
+                scan_start_written,
+                total_bytes,
+                true,
+            );
             return;
         }
 
+        // 阶段 2：仅当总字节超过 max_bytes 时才读取 .idx 并淘汰，读取期间同样不持有 disk_rw
         let target_bytes = (max_bytes.saturating_mul(9)) / 10;
+        let mut active_entry_files: HashSet<String> = HashSet::new();
+        let mut indexed_records: Vec<(PathBuf, DiskIndexRecord, u64)> =
+            Vec::with_capacity(idx_paths.len());
 
-        // 先清理孤儿 .entry / 旧 .bin，再按 created_epoch_ms 淘汰活跃索引条目
-        for (orphan_path, len) in legacy_or_orphan_files {
+        for idx_path in idx_paths {
+            if let Some(rec) = self.read_idx(&idx_path) {
+                active_entry_files.insert(rec.entry_filename.clone());
+                let size = physical_sizes
+                    .get(&rec.entry_filename)
+                    .copied()
+                    .unwrap_or(0);
+                indexed_records.push((idx_path, rec, size));
+            }
+        }
+
+        let mut orphan_entries: Vec<(String, PathBuf, u64)> = Vec::new();
+        for (fname, len) in &physical_sizes {
+            if !active_entry_files.contains(fname) && !in_flight.contains(fname) {
+                orphan_entries.push((fname.clone(), self.cache_dir.join(fname), *len));
+            }
+        }
+
+        indexed_records.sort_by_key(|(_, rec, _)| (rec.created_epoch_ms, rec.entry_id));
+        before_evict_deletes();
+
+        // 先清理孤儿 .entry（每条仅短暂持共享读锁 + write_commit_lock，绝不阻塞冷读）
+        for (fname, orphan_path, len) in orphan_entries {
             if total_bytes <= target_bytes {
                 break;
+            }
+            let Ok(_disk_read) = self.disk_rw.read() else {
+                break;
+            };
+            let Ok(_commit_guard) = self.write_commit_lock.lock() else {
+                break;
+            };
+            if self
+                .in_flight_entry_files
+                .lock()
+                .is_ok_and(|set| set.contains(&fname))
+            {
+                continue;
+            }
+            if let Some(key) = fname.split('.').next()
+                && !key.is_empty()
+                && self
+                    .read_idx(&self.idx_path(key))
+                    .is_some_and(|cur| cur.entry_filename == fname)
+            {
+                continue;
             }
             match (ops.remove_entry)(&orphan_path) {
                 Ok(()) => total_bytes = total_bytes.saturating_sub(len),
@@ -1247,10 +1493,23 @@ impl DiskMediaCache {
             }
         }
 
-        indexed_records.sort_by_key(|(_, rec, _)| (rec.created_epoch_ms, rec.entry_id));
         for (idx_path, rec, len) in indexed_records {
             if total_bytes <= target_bytes {
                 break;
+            }
+            let Ok(_disk_read) = self.disk_rw.read() else {
+                break;
+            };
+            let Ok(_commit_guard) = self.write_commit_lock.lock() else {
+                break;
+            };
+            let Some(cur_idx) = self.read_idx(&idx_path) else {
+                total_bytes = total_bytes.saturating_sub(len);
+                continue;
+            };
+            // 若并发写入刚将该 key 替换为更新条目，跳过不删以免误伤新条目
+            if cur_idx.entry_id != rec.entry_id || cur_idx.entry_filename != rec.entry_filename {
+                continue;
             }
             // 先删 .idx：失败则保留 .entry 且绝不扣减 total_bytes
             match (ops.remove_idx)(&idx_path) {
@@ -1269,12 +1528,20 @@ impl DiskMediaCache {
                 }
             }
         }
+
+        self.finish_disk_accounting_scan(
+            scan_start_seq,
+            scan_start_clear_seq,
+            scan_start_written,
+            total_bytes,
+            true,
+        );
     }
 }
 
 impl MediaCache for DiskMediaCache {
     fn get_cached(&self, url: &str) -> Result<Option<CachedMedia>> {
-        let _disk_guard = self.disk_lock.lock().ok();
+        let _disk_guard = self.disk_rw.read().ok();
         let key = hash_url_key(url);
         let idx_path = self.idx_path(&key);
         let Some(rec) = self.read_idx(&idx_path) else {
@@ -1311,6 +1578,11 @@ fn hash_url_key(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{
+        Barrier,
+        atomic::AtomicBool,
+        mpsc,
+    };
     use std::thread;
     use std::time::Duration;
 
@@ -1618,5 +1890,225 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         thread::yield_now();
+    }
+
+    #[test]
+    fn cleans_legacy_bin_and_meta_files_in_write_mode_but_never_in_read_only_or_stats() {
+        let dir = temp_cache_dir("legacy_cleanup");
+        let valid_url = "https://linux.do/user_avatar/linux.do/valid/96/1.png";
+        {
+            let seed = DiskMediaCache::new(dir.clone(), 1024, 4096);
+            seed.put(valid_url, "image/png", &[8u8; 32]);
+        }
+
+        let legacy_bin = dir.join("oldhash1.bin");
+        let legacy_meta = dir.join("oldhash1.meta");
+        fs::write(&legacy_bin, &[5u8; 64]).unwrap();
+        fs::write(&legacy_meta, b"{\"url\":\"old\"}").unwrap();
+
+        // 1. 只读降级模式和 stats() 绝不删除遗留 .bin/.meta
+        let ro = DiskMediaCache::read_only_limits(dir.clone(), 1024, 4096);
+        let st_ro = ro.stats();
+        assert_eq!(st_ro.disk_entries, 1);
+        assert_eq!(st_ro.orphan_disk_bytes, 64);
+        assert!(legacy_bin.exists());
+        assert!(legacy_meta.exists());
+
+        ro.put("https://linux.do/ro_ignore.png", "image/png", &[1u8; 16]);
+        ro.set_max_disk_bytes(1);
+        assert!(legacy_bin.exists(), "ReadOnlyDegraded 禁止清理遗留 .bin");
+        assert!(legacy_meta.exists(), "ReadOnlyDegraded 禁止清理遗留 .meta");
+
+        // 2. 写模式下调用 set_max_disk_bytes 即使总容量未超限（阶段 1 快路径）也应清理遗留 .bin/.meta 并保留有效条目
+        let rw = DiskMediaCache::new(dir.clone(), 1024, 4096);
+        rw.set_max_disk_bytes(4096);
+        assert!(!legacy_bin.exists(), "写模式维护扫描应清理历史 .bin");
+        assert!(!legacy_meta.exists(), "写模式维护扫描应清理历史 .meta");
+        let st_after = rw.stats();
+        assert_eq!(st_after.disk_entries, 1);
+        assert_eq!(st_after.orphan_disk_bytes, 0);
+        assert_eq!(
+            rw.get_cached_bytes(valid_url),
+            Some(("image/png".to_string(), vec![8u8; 32]))
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn put_accounting_avoids_redundant_eviction_and_evicts_precisely_when_crossing_limit() {
+        let dir = temp_cache_dir("accounting_evict");
+        let cache = DiskMediaCache::new(dir.clone(), 128, 60);
+        // 先建立 0 字节基线
+        cache.set_max_disk_bytes(60);
+        assert_eq!(cache.disk_accounting.lock().unwrap().known_disk_bytes, Some(0));
+
+        let u1 = "https://linux.do/a1.png";
+        let u2 = "https://linux.do/a2.png";
+        let u3 = "https://linux.do/a3.png";
+
+        cache.put(u1, "image/png", &[1u8; 25]);
+        {
+            let acc = cache.disk_accounting.lock().unwrap();
+            assert_eq!(acc.known_disk_bytes, Some(25));
+            assert_eq!(acc.writes_since_scan, 1);
+        }
+
+        // 同 key 替换缩小体积，应精准扣旧增新且不触发全扫
+        cache.put(u1, "image/png", &[9u8; 15]);
+        {
+            let acc = cache.disk_accounting.lock().unwrap();
+            assert_eq!(acc.known_disk_bytes, Some(15));
+            assert_eq!(acc.writes_since_scan, 2);
+        }
+
+        cache.put(u2, "image/png", &[2u8; 30]);
+        {
+            let acc = cache.disk_accounting.lock().unwrap();
+            assert_eq!(acc.known_disk_bytes, Some(45));
+            assert_eq!(acc.writes_since_scan, 3);
+        }
+
+        // 写入 u3 (25B) 后总计 70B > 60B，应立即触发淘汰至 <= 54B 并刷新 writes_since_scan=0
+        cache.put(u3, "image/png", &[3u8; 25]);
+        let st = cache.stats();
+        assert!(st.disk_bytes <= 60, "超限写入后未即时淘汰: {}", st.disk_bytes);
+        assert_eq!(
+            cache.disk_accounting.lock().unwrap().known_disk_bytes,
+            Some(st.disk_bytes)
+        );
+        assert!(cache.get_cached(u1).unwrap().is_none());
+        assert!(cache.get_cached(u3).unwrap().is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_cold_reads_are_not_blocked_by_in_progress_eviction() {
+        let dir = temp_cache_dir("concurrent_cold_read");
+        let cache = Arc::new(DiskMediaCache::new(dir.clone(), 128, 100));
+        let u_old = "https://linux.do/old.png";
+        let u_keep = "https://linux.do/keep.png";
+
+        cache.put(u_old, "image/png", &[1u8; 20]);
+        cache.put(u_keep, "image/png", &[2u8; 20]);
+        cache.memory.lock().unwrap().clear();
+        cache.max_disk_bytes.store(30, Ordering::Relaxed);
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let paused_once = Arc::new(AtomicBool::new(false));
+
+        let cache_evict = Arc::clone(&cache);
+        let entered_c = Arc::clone(&entered);
+        let release_c = Arc::clone(&release);
+        let paused_c = Arc::clone(&paused_once);
+        let evict_handle = thread::spawn(move || {
+            let ops = DeleteOps {
+                remove_idx: &|p| fs::remove_file(p),
+                remove_entry: &|p| {
+                    if paused_c
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        entered_c.wait();
+                        release_c.wait();
+                    }
+                    fs::remove_file(p)
+                },
+            };
+            cache_evict.evict_disk_if_needed_with_permit_ops(None, ops);
+        });
+
+        // 等待后台线程停在淘汰删除回调中间
+        entered.wait();
+
+        // 在后台淘汰持锁暂停期间并发发起冷读，绝不可阻塞或死锁
+        let cache_read = Arc::clone(&cache);
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let hit = cache_read.get_cached_bytes(u_keep);
+            let _ = tx.send(hit);
+        });
+        let cold_hit = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("冷读被正在进行的淘汰阻塞");
+        assert_eq!(cold_hit, Some(("image/png".to_string(), vec![2u8; 20])));
+
+        // 放行淘汰线程并校验最终结果
+        release.wait();
+        evict_handle.join().unwrap();
+        assert!(cache.get_cached(u_old).unwrap().is_none());
+        assert!(cache.get_cached(u_keep).unwrap().is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eviction_skips_entry_replaced_concurrently_by_newer_put() {
+        let dir = temp_cache_dir("evict_skip_replaced");
+        let cache = DiskMediaCache::new(dir.clone(), 128, 1024);
+        let a_url = "https://linux.do/a_replace.png";
+        let b_url = "https://linux.do/b_victim.png";
+
+        cache.put(a_url, "image/png", &[1u8; 20]);
+        cache.put(b_url, "image/png", &[2u8; 20]);
+        cache.max_disk_bytes.store(35, Ordering::Relaxed);
+
+        let v2_payload = b"new-v2-payload".to_vec();
+        cache.evict_disk_if_needed_with_permit_ops_and_hook(None, DeleteOps::real(), || {
+            // 在淘汰扫描出旧 a 并准备删档前并发写入同 key 新版本 v2
+            cache.put(a_url, "image/png", &v2_payload);
+        });
+
+        // 清空内存，强迫从磁盘冷读验证 a_url 的新 v2 磁盘索引与内容未被淘汰误删
+        cache.memory.lock().unwrap().clear();
+        assert!(cache.get_cached(a_url).unwrap().is_some());
+        assert_eq!(
+            cache.get_cached_bytes(a_url),
+            Some(("image/png".to_string(), v2_payload))
+        );
+        assert!(cache.get_cached(b_url).unwrap().is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn put_skips_redundant_eviction_scan_when_eviction_already_in_progress() {
+        let dir = temp_cache_dir("put_skip_redundant_evict");
+        let cache = Arc::new(DiskMediaCache::new(dir.clone(), 128, 100));
+        cache.put("https://linux.do/seed.png", "image/png", &[1u8; 20]);
+        cache.max_disk_bytes.store(10, Ordering::Relaxed);
+
+        // 模拟其他线程正在执行淘汰扫描
+        let evict_guard = cache.evict_mutex.lock().unwrap();
+
+        let cache_w = Arc::clone(&cache);
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let res = cache_w.put_verified(
+                "https://linux.do/fast_write.png",
+                "image/png",
+                &[],
+                &[7u8; 25],
+                None,
+            );
+            let _ = tx.send(res);
+        });
+
+        let put_res = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("put_verified 不应被正在进行的淘汰扫描阻塞")
+            .unwrap();
+        assert!(put_res);
+
+        cache.memory.lock().unwrap().clear();
+        assert_eq!(
+            cache.get_cached_bytes("https://linux.do/fast_write.png"),
+            Some(("image/png".to_string(), vec![7u8; 25]))
+        );
+
+        drop(evict_guard);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
