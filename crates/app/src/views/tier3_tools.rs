@@ -751,7 +751,7 @@ pub(crate) fn publish_unique_download_file(
     )
 }
 
-fn format_byte_size(bytes: u64) -> String {
+pub(crate) fn format_byte_size(bytes: u64) -> String {
     if bytes >= 1024 * 1024 * 1024 {
         format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
     } else if bytes >= 1024 * 1024 {
@@ -4717,7 +4717,7 @@ impl WorkspaceView {
     // --- 浮层 UI 渲染 ---
 
     #[allow(clippy::too_many_arguments)]
-    fn render_overlay_frame(
+    pub(crate) fn render_overlay_frame(
         id: &'static str,
         title: &'static str,
         icon: LucideIcon,
@@ -4817,6 +4817,18 @@ impl WorkspaceView {
 
         let header_actions = h_flex()
             .gap_1p5()
+            .child(
+                Button::new("dl-export-history-btn")
+                    .ghost()
+                    .small()
+                    .icon(LucideIcon::FileText)
+                    .label("导出历史")
+                    .tooltip("查看 Markdown / HTML 文章导出历史")
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.downloads_overlay.open = false;
+                        view.open_export_history_overlay(cx);
+                    })),
+            )
             .child(
                 Button::new("dl-open-dir-btn")
                     .ghost()

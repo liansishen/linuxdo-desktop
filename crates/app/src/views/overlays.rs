@@ -265,6 +265,10 @@ impl WorkspaceView {
             layers.push(dl_overlay);
         }
 
+        if let Some(export_overlay) = self.render_export_overlay(&palette, cx) {
+            layers.push(export_overlay);
+        }
+
         if let Some(pending_panel) = self.render_pending_posts_panel_overlay(&palette, cx) {
             layers.push(pending_panel);
         }
@@ -1744,7 +1748,7 @@ impl WorkspaceView {
             format!("{topic_title} (#{post_no} 楼)")
         };
 
-        let visible_items = 4
+        let visible_items = 5
             + usize::from(img_count > 0)
             + usize::from(is_logged_in)
             + usize::from(show_edit_history)
@@ -1833,6 +1837,17 @@ impl WorkspaceView {
                         cx.listener(move |view, _, _, cx| {
                             view.close_post_more_menu(cx);
                             view.copy_post_content(post_id, cx);
+                        }),
+                    ))
+                    .child(Self::render_context_menu_item(
+                        "post-more-copy-markdown",
+                        Icon::new(LucideIcon::Code),
+                        "复制为 Markdown",
+                        false,
+                        palette,
+                        cx.listener(move |view, _, _, cx| {
+                            view.close_post_more_menu(cx);
+                            view.copy_single_post_markdown(post_id, cx);
                         }),
                     ))
                     .when(img_count > 0, |menu| {

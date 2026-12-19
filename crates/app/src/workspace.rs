@@ -13593,6 +13593,7 @@ pub struct WorkspaceView {
     pub(crate) eco_cdk_project_input: Entity<InputState>,
     pub(crate) eco_store_search_input: Entity<InputState>,
     pub(crate) downloads_overlay: DownloadsOverlayState,
+    pub(crate) export_overlay: crate::views::export::ExportTopicOverlayState,
     pub(crate) download_seq: u64,
 
     _subscriptions: Vec<Subscription>,
@@ -14416,6 +14417,7 @@ impl WorkspaceView {
             eco_cdk_project_input,
             eco_store_search_input,
             downloads_overlay: DownloadsOverlayState::default(),
+            export_overlay: crate::views::export::ExportTopicOverlayState::default(),
             download_seq: 0,
             applied_accounts_rev_by_site: HashMap::new(),
 
@@ -14987,6 +14989,7 @@ impl WorkspaceView {
         self.pending_reply_cost_confirm = None;
         self.pending_unmodified_template_confirm = None;
         self.downloads_overlay.open = false;
+        self.export_overlay.open = false;
         self.tab_context_menu = None;
         self.rail_cat_context_menu = None;
         self.rail_tag_context_menu = None;
@@ -16763,6 +16766,7 @@ impl WorkspaceView {
             || self.pending_reply_cost_confirm.is_some()
             || self.pending_unmodified_template_confirm.is_some()
             || self.downloads_overlay.open
+            || self.export_overlay.open
             || self.search_overlay.open;
         is_composer_visible_for_shortcuts(
             is_new_topic,
@@ -17221,6 +17225,11 @@ impl WorkspaceView {
         }
         if self.downloads_overlay.open {
             self.downloads_overlay.open = false;
+            cx.notify();
+            return true;
+        }
+        if self.export_overlay.open {
+            self.export_overlay.open = false;
             cx.notify();
             return true;
         }
@@ -40062,6 +40071,8 @@ impl WorkspaceView {
             &mut self.local_state.downloads,
             &mut self.downloads_overlay.active_cancels,
         );
+        self.cancel_active_export_silent();
+        self.export_overlay.open = false;
         if self.is_local_state_ready_for_active_site() {
             let mut prev_state = self.local_state.clone();
             prev_state.layout = prev_layout.clone();
@@ -47747,7 +47758,7 @@ async fn fetch_main_origin_fallback_image_bytes(
     fetch_main_origin_bytes_with_snapshot(client, snap, target_url).await
 }
 
-async fn load_or_fetch_image_bytes_with_entry_ctx(
+pub(crate) async fn load_or_fetch_image_bytes_with_entry_ctx(
     media_cache: &Arc<DiskMediaCache>,
     client: &DiscourseClient,
     entry_ctx: &MediaEntryContext,

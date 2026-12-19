@@ -3305,7 +3305,7 @@ impl WorkspaceView {
                                             .rounded(px(8.))
                                             .cursor_pointer()
                                             .tooltip(build_text_tooltip(
-                                                "更多操作（复制链接/附图/引用/举报）",
+                                                "更多操作（复制链接/Markdown/附图/引用/举报）",
                                             ))
                                             .flex()
                                             .items_center()
@@ -6470,6 +6470,7 @@ fn render_reading_rail_panel_body(
     let weak_rl = model.weak_view.clone();
     let weak_refresh = model.weak_view.clone();
     let weak_copy = model.weak_view.clone();
+    let weak_export = model.weak_view.clone();
     let weak_browser = model.weak_view.clone();
 
     let dismiss_top = on_dismiss_popover.clone();
@@ -6795,6 +6796,21 @@ fn render_reading_rail_panel_body(
                         let _ = weak_copy.update(cx, |view, cx| {
                             view.copy_current_topic_url(cx);
                         });
+                    },
+                ))
+                .child(render_rail_bottom_icon(
+                    "rail-export-btn",
+                    Icon::new(LucideIcon::Download).size(px(15.)),
+                    "导出文章 (Markdown / HTML)",
+                    false,
+                    false,
+                    palette,
+                    {
+                        move |_, _, cx| {
+                            let _ = weak_export.update(cx, |view, cx| {
+                                view.open_export_overlay(cx);
+                            });
+                        }
                     },
                 ))
                 .child(render_rail_bottom_icon(

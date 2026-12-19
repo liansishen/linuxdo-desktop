@@ -14,6 +14,10 @@ pub mod time;
 pub mod tray;
 pub mod updater;
 
-pub use local_state::LocalDraftEntry;
+pub use local_state::{
+    ExportHistoryEntry, ExportHistoryFormat, ExportHistoryScope, ExportHistoryStatus,
+    ExportHistoryTarget, LocalDraftEntry, MAX_EXPORT_HISTORY,
+};
+pub use shell::{open_local_export_file, reveal_local_file, validate_local_export_file_path};
 pub use storage_lease::{sha256_digest, sha256_hex};
 pub use site::ForumSite;

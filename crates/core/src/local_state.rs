@@ -26,6 +26,9 @@ pub const MAX_LOCAL_DRAFTS: usize = MAX_LOCAL_ENTRIES;
 /// 本地离线草稿默认最大保留时长（30 天，单位：秒）。
 pub const DEFAULT_LOCAL_DRAFT_MAX_AGE_SECS: i64 = 30 * 24 * 3600;
 
+/// 本地导出历史默认最大保留条目数。
+pub const MAX_EXPORT_HISTORY: usize = 100;
+
 /// 本地全站搜索历史默认最大保留条目数。
 pub const MAX_SEARCH_HISTORY: usize = 20;
 
@@ -207,6 +210,65 @@ fn draft_entry_matches(
             == normalized_account
 }
 
+/// 导出历史记录的文档格式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportHistoryFormat {
+    #[default]
+    Markdown,
+    Html,
+}
+
+/// 导出历史记录的范围。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportHistoryScope {
+    #[default]
+    FirstPostOnly,
+    OpOnly,
+    LoadedPosts,
+    AllPosts,
+    SinglePost,
+}
+
+/// 导出历史记录的目标去向。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportHistoryTarget {
+    #[default]
+    LocalFile,
+    Clipboard,
+}
+
+/// 导出历史记录的状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportHistoryStatus {
+    #[default]
+    Success,
+    Failed,
+}
+
+/// 单条本地导出历史记录。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExportHistoryEntry {
+    pub id: String,
+    pub topic_id: u64,
+    pub title: String,
+    pub slug: String,
+    pub format: ExportHistoryFormat,
+    pub scope: ExportHistoryScope,
+    pub target: ExportHistoryTarget,
+    pub file_path: Option<String>,
+    pub byte_size: u64,
+    pub post_count: u32,
+    pub embedded_images: u32,
+    pub status: ExportHistoryStatus,
+    pub error: Option<String>,
+    pub exported_at_epoch: i64,
+}
+
 /// 持久化到本地 `local_state.json` 的用户本地状态。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -226,6 +288,8 @@ pub struct LocalAppState {
     pub ldc_bound_user_id: Option<u64>,
     #[serde(default)]
     pub local_drafts: Vec<LocalDraftEntry>,
+    #[serde(default)]
+    pub export_history: Vec<ExportHistoryEntry>,
 }
 
 /// 获取当前 Unix 秒级时间戳。
@@ -520,6 +584,27 @@ impl LocalAppState {
         self.local_drafts
             .retain(|entry| entry.updated_at_epoch >= cutoff);
         before - self.local_drafts.len()
+    }
+
+    /// 记录或置顶一条导出历史（按 `id` 去重，最多保留 `MAX_EXPORT_HISTORY` 条）。
+    pub fn record_export_history(&mut self, entry: ExportHistoryEntry) {
+        if !entry.id.trim().is_empty() {
+            self.export_history.retain(|item| item.id != entry.id);
+        }
+        self.export_history.insert(0, entry);
+        self.export_history.truncate(MAX_EXPORT_HISTORY);
+    }
+
+    /// 按 `id` 移除一条导出历史；若命中并移除则返回 `true`。
+    pub fn remove_export_history(&mut self, id: &str) -> bool {
+        let before = self.export_history.len();
+        self.export_history.retain(|item| item.id != id);
+        self.export_history.len() < before
+    }
+
+    /// 清空全部导出历史记录。
+    pub fn clear_export_history(&mut self) {
+        self.export_history.clear();
     }
 }
 
@@ -989,5 +1074,53 @@ mod tests {
             0
         );
         assert_eq!(st.local_drafts.len(), 1);
+    }
+
+    #[test]
+    fn export_history_records_truncates_removes_and_roundtrips_json() {
+        let mut st = LocalAppState::default();
+        for idx in 0..(MAX_EXPORT_HISTORY + 5) {
+            st.record_export_history(ExportHistoryEntry {
+                id: format!("exp_{idx}"),
+                topic_id: idx as u64,
+                title: format!("话题 {idx}"),
+                slug: format!("topic-{idx}"),
+                format: if idx % 2 == 0 {
+                    ExportHistoryFormat::Markdown
+                } else {
+                    ExportHistoryFormat::Html
+                },
+                scope: ExportHistoryScope::AllPosts,
+                target: ExportHistoryTarget::LocalFile,
+                file_path: Some(format!(r"C:\tmp\topic_{idx}.md")),
+                byte_size: 128 + idx as u64,
+                post_count: 3,
+                embedded_images: 1,
+                status: ExportHistoryStatus::Success,
+                error: None,
+                exported_at_epoch: 1_700_000_000 + idx as i64,
+            });
+        }
+        assert_eq!(st.export_history.len(), MAX_EXPORT_HISTORY);
+        assert_eq!(st.export_history.first().unwrap().id, "exp_104");
+        assert_eq!(st.export_history.last().unwrap().id, "exp_5");
+
+        // 同 ID 去重置顶
+        let mut updated = st.export_history.last().unwrap().clone();
+        updated.title = "更新后置顶".into();
+        st.record_export_history(updated);
+        assert_eq!(st.export_history.len(), MAX_EXPORT_HISTORY);
+        assert_eq!(st.export_history.first().unwrap().id, "exp_5");
+        assert_eq!(st.export_history.first().unwrap().title, "更新后置顶");
+
+        // JSON 往返与移除/清空
+        let json = serde_json::to_string(&st).unwrap();
+        let mut restored: LocalAppState = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.export_history.len(), MAX_EXPORT_HISTORY);
+        assert!(restored.remove_export_history("exp_5"));
+        assert!(!restored.remove_export_history("not_exist"));
+        assert_eq!(restored.export_history.len(), MAX_EXPORT_HISTORY - 1);
+        restored.clear_export_history();
+        assert!(restored.export_history.is_empty());
     }
 }

@@ -4,6 +4,7 @@ pub mod chat;
 pub mod components;
 pub mod composer;
 pub mod detail;
+pub mod export;
 pub mod fa_icons;
 pub mod lightbox;
 pub mod notifications;

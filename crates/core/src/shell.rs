@@ -301,6 +301,77 @@ pub fn open_local_directory(path: &Path) -> Result<()> {
     }
 }
 
+/// 校验本地导出文件路径安全（非空、不含控制字符、文件存在且扩展名在 `.md`/`.html`/`.htm` 白名单内）。
+pub fn validate_local_export_file_path(path: &Path) -> Result<String> {
+    let raw = path.to_string_lossy().trim().to_string();
+    if raw.is_empty() {
+        bail!("导出文件路径为空");
+    }
+    if raw.chars().any(|ch| ch.is_control()) {
+        bail!("导出文件路径包含非法控制字符");
+    }
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "md" | "html" | "htm") {
+        bail!("仅支持打开 .md、.html 或 .htm 导出文件");
+    }
+    if !path.is_file() {
+        bail!("导出文件已不存在或已被移动: {}", path.display());
+    }
+    Ok(raw)
+}
+
+/// 使用系统默认应用安全打开本地导出文件（仅限 `.md`/`.html`/`.htm`）。
+pub fn open_local_export_file(path: &Path) -> Result<()> {
+    let safe_path = validate_local_export_file_path(path)?;
+
+    #[cfg(target_os = "windows")]
+    {
+        open_with_shell_execute(&safe_path, "打开导出文件失败")
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = safe_path;
+        bail!("当前平台暂未实现导出文件打开")
+    }
+}
+
+/// 在系统文件管理器中选中并定位本地文件；若文件已不存在但父目录存在，则打开父目录。
+pub fn reveal_local_file(path: &Path) -> Result<()> {
+    let raw = path.to_string_lossy().trim().to_string();
+    if raw.is_empty() {
+        bail!("文件路径为空");
+    }
+    if raw.chars().any(|ch| ch.is_control()) || raw.contains('"') {
+        bail!("文件路径包含非法字符");
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if path.is_file() {
+            std::process::Command::new("explorer.exe")
+                .arg(format!("/select,{raw}"))
+                .spawn()
+                .with_context(|| format!("调用资源管理器定位文件失败: {raw}"))?;
+            return Ok(());
+        }
+        if let Some(parent) = path.parent().filter(|p| p.is_dir()) {
+            return open_local_directory(parent);
+        }
+        bail!("目标文件及其父目录均不存在: {}", path.display())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = raw;
+        bail!("当前平台暂未实现文件定位")
+    }
+}
+
 /// 将 RGBA 像素排列为 Windows `CF_DIB` 标准 40 字节 `BITMAPINFOHEADER` + 自底向上 BGRA 数据。
 pub fn build_dib_bytes(width: u32, height: u32, rgba_pixels: &[u8]) -> Result<Vec<u8>> {
     if width == 0 || height == 0 {
@@ -1246,6 +1317,30 @@ mod tests {
         )
         .expect("hard_link 已成功时删除 tmp 失败应视为发布成功");
         assert_eq!(std::fs::read(&dst2).unwrap(), b"published-despite-rm-err");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_local_export_file_path_enforces_whitelist_and_existence() {
+        let dir = std::env::temp_dir().join(format!(
+            "linuxdo_export_path_check_{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let md = dir.join("topic.md");
+        let html = dir.join("topic.html");
+        let exe = dir.join("bad.exe");
+        let missing = dir.join("missing.md");
+        std::fs::write(&md, b"# ok").unwrap();
+        std::fs::write(&html, b"<html></html>").unwrap();
+        std::fs::write(&exe, b"MZ").unwrap();
+
+        assert!(validate_local_export_file_path(&md).is_ok());
+        assert!(validate_local_export_file_path(&html).is_ok());
+        assert!(validate_local_export_file_path(&exe).is_err());
+        assert!(validate_local_export_file_path(&missing).is_err());
+        assert!(validate_local_export_file_path(Path::new("bad\npath.md")).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

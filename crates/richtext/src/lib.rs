@@ -1,10 +1,21 @@
 //! 富文本解析、HTML 清洗预处理与文档大纲提取模块。
 
+pub mod export;
 pub mod html;
 pub mod pangu;
 
 use serde::{Deserialize, Serialize};
 
+pub use export::{
+    EmbeddedImageAsset, ExportPostInput, HtmlRenderOutput, MarkdownRenderStats,
+    TopicExportFormat, TopicExportMeta, TopicExportOptions, TopicExportScope,
+    collect_unresolved_markdown_upload_urls, cooked_html_to_markdown, escape_html_text,
+    extract_html_embeddable_image_urls, extract_markdown_upload_short_urls,
+    prepare_cooked_html_for_export, render_single_post_markdown,
+    render_single_post_markdown_with_uploads, render_topic_html, render_topic_markdown,
+    render_topic_markdown_with_uploads, resolve_upload_urls_from_cooked,
+    rewrite_markdown_upload_urls, sanitize_export_filename,
+};
 pub use html::{
     CodeBlock, DetailsBlock, MathBlock, MediaBlock, MediaBlockKind, MermaidBlock, PollBlock,
     PostContentBlock, PostImage, QuoteCardBlock, SpoilerBlock, extract_code_blocks,

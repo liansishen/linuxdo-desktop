@@ -3613,6 +3613,17 @@ impl DiscourseClient {
         topic_id: u64,
         post_ids: &[u64],
     ) -> Result<Vec<TopicPost>, DiscourseError> {
+        self.fetch_posts_by_ids_with_raw(topic_id, post_ids, false)
+            .await
+    }
+
+    /// 批量拉取指定楼层内容（每次最多 20 条 ID），可选通过 `include_raw=true` 同步请求原始 Markdown。
+    pub async fn fetch_posts_by_ids_with_raw(
+        &self,
+        topic_id: u64,
+        post_ids: &[u64],
+        include_raw: bool,
+    ) -> Result<Vec<TopicPost>, DiscourseError> {
         if post_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -3622,6 +3633,9 @@ impl DiscourseClient {
             let mut pairs = url.query_pairs_mut();
             for id in post_ids.iter().take(20) {
                 pairs.append_pair("post_ids[]", &id.to_string());
+            }
+            if include_raw {
+                pairs.append_pair("include_raw", "true");
             }
         }
         let (_status, text) = self
@@ -14981,6 +14995,43 @@ mod tests {
             assert!(matches!(err_complete, DiscourseError::HttpStatus { status: 500, .. }));
             assert_eq!(std_upload_hits.load(Ordering::SeqCst), 0);
             assert!(!aborted.load(Ordering::SeqCst));
+
+            srv.abort();
+        });
+    }
+
+    #[test]
+    fn fetch_posts_by_ids_with_raw_sends_query_and_parses_raw_field() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let seen_req = Arc::new(std::sync::Mutex::new(String::new()));
+            let seen_req_srv = Arc::clone(&seen_req);
+            let (port, _hits, srv) = spawn_mock_http_server("127.0.0.1", move |_idx, req_line| {
+                let seen_req_srv = Arc::clone(&seen_req_srv);
+                Box::pin(async move {
+                    *seen_req_srv.lock().unwrap() = req_line;
+                    (
+                        200,
+                        vec![("Content-Type", "application/json".to_string())],
+                        r#"{"post_stream":{"posts":[{"id":101,"post_number":1,"username":"alice","cooked":"<p>hello</p>","raw":"**hello**","created_at":"2026-01-01T00:00:00Z"}]}}"#.to_string(),
+                    )
+                })
+            })
+            .await;
+
+            let client = DiscourseClient::new(format!("http://127.0.0.1:{port}")).unwrap();
+            let posts = client
+                .fetch_posts_by_ids_with_raw(42, &[101], true)
+                .await
+                .unwrap();
+            let req = seen_req.lock().unwrap().clone();
+            assert!(
+                req.contains("include_raw=true"),
+                "请求应包含 include_raw=true，实际: {req}"
+            );
+            assert!(req.contains("post_ids%5B%5D=101"), "实际: {req}");
+            assert_eq!(posts.len(), 1);
+            assert_eq!(posts[0].raw.as_deref(), Some("**hello**"));
 
             srv.abort();
         });

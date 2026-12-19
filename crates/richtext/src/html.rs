@@ -105,7 +105,7 @@ pub enum PostContentBlock {
     Media(MediaBlock),
 }
 
-fn strip_common_html_noise(cooked: &str) -> String {
+pub(crate) fn strip_common_html_noise(cooked: &str) -> String {
     let mut html = strip_tag_block_with_predicate(cooked, "svg", |_| true);
     html = strip_tag_block_with_predicate(&html, "div", |attrs| {
         attrs_has_class(attrs, "meta")
@@ -677,7 +677,7 @@ fn attrs_has_class(attrs: &str, class_name: &str) -> bool {
 }
 
 /// 从标签属性串中读取 `attr="..."` 或 `attr='...'` 值（解码常见实体）。
-fn extract_attr(attrs: &str, attr_name: &str) -> Option<String> {
+pub(crate) fn extract_attr(attrs: &str, attr_name: &str) -> Option<String> {
     let lower_attrs = attrs.to_ascii_lowercase();
     let needle = attr_name.to_ascii_lowercase();
     for quote in ['"', '\''] {
@@ -855,7 +855,7 @@ fn strip_all_tags(input: &str) -> String {
     out
 }
 
-fn decode_basic_entities(input: &str) -> String {
+pub(crate) fn decode_basic_entities(input: &str) -> String {
     input
         .replace("&amp;", "&")
         .replace("&lt;", "<")
@@ -1486,7 +1486,7 @@ fn parse_single_poll_block(attrs: &str, inner: &str) -> PollBlock {
 }
 
 /// 将 HTML 属性 `attr="/..."` 或 `attr="//..."` 补全为绝对 URL。
-fn absolutize_attr(input: &str, attr: &str, base: &str, scheme: &str) -> String {
+pub(crate) fn absolutize_attr(input: &str, attr: &str, base: &str, scheme: &str) -> String {
     let mut result = input.to_string();
     for quote in ['"', '\''] {
         let proto_pat = format!("{attr}={quote}//");
