@@ -10602,6 +10602,7 @@ impl ReadingScreenTracker {
         self.cf_frozen = frozen;
         if frozen {
             self.timings.clear();
+            self.total_timings.clear();
             self.consolidated.clear();
             self.pending_topic_time_ms = 0;
             self.in_flight_seq = None;
@@ -10927,6 +10928,25 @@ pub(crate) fn evaluate_bottom_sync_step(
     }
     let elapsed_ms = (opened_elapsed.as_millis() as u64).clamp(1000, 300_000);
     BottomSyncDecision::ExecuteSync { elapsed_ms }
+}
+
+/// 判定阅读进度上报器当前是否应因 Cloudflare 挑战或限流保持冻结。
+/// 除全局限流/过盾态外，还绑定触发 `/topics/timings` 403 时的 `credential_epoch`，
+/// 避免其他 `GET` 接口返回 200 后或 1 秒轮询覆写导致假冻结死循环撞盾。
+pub(crate) fn is_reading_tracker_cf_blocked(
+    client_cf_or_rate_limited: bool,
+    cf_verify_phase: CfVerifyPhase,
+    cf_challenge_url_present: bool,
+    timings_cf_blocked_cred_epoch: Option<u64>,
+    current_credential_epoch: u64,
+) -> bool {
+    client_cf_or_rate_limited
+        || cf_challenge_url_present
+        || matches!(
+            cf_verify_phase,
+            CfVerifyPhase::AutoVerifying | CfVerifyPhase::ManualRequired
+        )
+        || timings_cf_blocked_cred_epoch == Some(current_credential_epoch)
 }
 
 /// 将阅读到达的最高楼层进度写回本地话题列表，及时刷新未读角标与标题灰显。
@@ -13518,6 +13538,7 @@ pub struct WorkspaceView {
     scroll_anchor_expected_y: Option<f32>,
     reading_tracker: ReadingScreenTracker,
     reading_tracker_loop_gen: u64,
+    reading_timings_cf_blocked_cred_epoch: Option<u64>,
     pub(crate) site_post_limits: SitePostLimits,
     pub(crate) user_premium_min_post_length: Option<u32>,
     preloaded_config_fetched_at: Option<Instant>,
@@ -14345,6 +14366,7 @@ impl WorkspaceView {
             scroll_anchor_expected_y: None,
             reading_tracker: ReadingScreenTracker::default(),
             reading_tracker_loop_gen: 0,
+            reading_timings_cf_blocked_cred_epoch: None,
             site_post_limits: SitePostLimits::default(),
             user_premium_min_post_length: None,
             preloaded_config_fetched_at: None,
@@ -22370,6 +22392,7 @@ impl WorkspaceView {
         self.topic_tracking_states.clear();
         self.reading_tracker.clear_all(Instant::now());
         self.reading_tracker_loop_gen = self.reading_tracker_loop_gen.wrapping_add(1);
+        self.reading_timings_cf_blocked_cred_epoch = None;
         self.inaccessible_topics.clear();
         self.active_foreground_load_token = None;
         self.detail = None;
@@ -43592,6 +43615,15 @@ impl WorkspaceView {
                 }
                 self.show_notice(format!("已定位至 #{target_no} 楼"), cx);
             }
+            if self.reading_tracker.active_topic_id() != Some(topic_id) {
+                if self.reading_tracker.active_topic_id().is_some() {
+                    self.flush_reading_timings_with_cx(cx);
+                }
+                self.start_reading_tracker_for_active_topic(cx);
+            } else {
+                self.reading_tracker.record_activity(Instant::now());
+                self.sync_reading_tracker_onscreen();
+            }
             self.sync_active_topic_new_posts(topic_id, cx);
             cx.notify();
             return;
@@ -45182,6 +45214,40 @@ impl WorkspaceView {
         self.reading_tracker.set_onscreen(visible);
     }
 
+    fn is_reading_tracker_cf_blocked(&self) -> bool {
+        is_reading_tracker_cf_blocked(
+            self.client.is_cf_or_rate_limited(),
+            self.cf_verify_phase,
+            self.cf_challenge_url.is_some(),
+            self.reading_timings_cf_blocked_cred_epoch,
+            self.credential_epoch,
+        )
+    }
+
+    fn resume_reading_tracker_after_cf_clear(&mut self, cx: &mut Context<Self>) {
+        if self.account_switch_in_flight || self.detail_loading {
+            return;
+        }
+        let Some(WorkspaceTabKind::Topic(active_tid)) = self.active_tab else {
+            return;
+        };
+        if self.detail_identity != Some(self.current_identity_key())
+            || !self.detail.as_ref().is_some_and(|d| d.data.id == active_tid)
+        {
+            return;
+        }
+        let now = Instant::now();
+        if self.reading_tracker.active_topic_id() == Some(active_tid) {
+            self.reading_tracker
+                .set_cf_frozen(self.is_reading_tracker_cf_blocked(), now);
+            self.reading_tracker.record_activity(now);
+            self.sync_reading_tracker_onscreen();
+            self.ensure_reading_tracker_loop(cx);
+        } else {
+            self.start_reading_tracker_for_active_topic(cx);
+        }
+    }
+
     fn start_reading_tracker_for_active_topic(&mut self, cx: &mut Context<Self>) {
         let cur_id = self.current_identity_key();
         let Some(active) = self.detail.as_ref() else {
@@ -45206,7 +45272,7 @@ impl WorkspaceView {
         self.reading_tracker
             .set_has_focus(self.is_reading_tracker_focused(), now);
         self.reading_tracker
-            .set_cf_frozen(self.client.is_cf_or_rate_limited(), now);
+            .set_cf_frozen(self.is_reading_tracker_cf_blocked(), now);
         self.sync_reading_tracker_onscreen();
         self.ensure_reading_tracker_loop(cx);
     }
@@ -45239,7 +45305,7 @@ impl WorkspaceView {
                     let now = Instant::now();
                     let focused = view.is_reading_tracker_focused();
                     view.reading_tracker.set_has_focus(focused, now);
-                    let cf_limited = view.client.is_cf_or_rate_limited();
+                    let cf_limited = view.is_reading_tracker_cf_blocked();
                     view.reading_tracker.set_cf_frozen(cf_limited, now);
                     view.sync_reading_tracker_onscreen();
                     if let Some(batch) = view.reading_tracker.tick(now) {
@@ -45392,7 +45458,7 @@ impl WorkspaceView {
             self.commit_confirmed_read_progress(tid, &posts, cx);
             return;
         }
-        if self.client.is_cf_or_rate_limited() {
+        if self.is_reading_tracker_cf_blocked() {
             self.reading_tracker
                 .on_dispatch_failed(batch.dispatch_seq, batch, true, false, now);
             return;
@@ -45406,6 +45472,12 @@ impl WorkspaceView {
             return;
         }
 
+        struct TimingDispatchFailure {
+            cf_hit: Option<(String, u16)>,
+            retryable: bool,
+            err_msg: String,
+        }
+
         let (scope, client) = self.snapshot_ui_write_scope();
         let tokio_rt = self.tokio_rt.clone();
         let topic_id = batch.topic_id;
@@ -45416,11 +45488,11 @@ impl WorkspaceView {
             let outcome = spawn_tokio(&tokio_rt, async move {
                 let mut confirmed_posts: Vec<u32> = Vec::new();
                 let mut remaining_chunks: Vec<(u64, Vec<(u32, u64)>)> = Vec::new();
-                let mut failure_info: Option<(bool, bool, String)> = None;
+                let mut failure_info: Option<TimingDispatchFailure> = None;
 
                 for (idx, (chunk_time_ms, chunk_timings)) in chunks.into_iter().enumerate() {
-                    if let Some((is_cf, retryable, _)) = &failure_info {
-                        if !*is_cf && *retryable {
+                    if let Some(ref fail) = failure_info {
+                        if fail.cf_hit.is_none() && fail.retryable {
                             remaining_chunks.push((chunk_time_ms, chunk_timings));
                         }
                         continue;
@@ -45436,7 +45508,13 @@ impl WorkspaceView {
                             confirmed_posts.extend(chunk_timings.iter().map(|&(no, _)| no));
                         }
                         Err(err) => {
-                            let is_cf = matches!(err, DiscourseError::CfChallenge { .. });
+                            let cf_hit = match &err {
+                                DiscourseError::CfChallenge { url, status } => {
+                                    Some((url.clone(), *status))
+                                }
+                                _ => None,
+                            };
+                            let is_cf = cf_hit.is_some();
                             let retryable = match &err {
                                 DiscourseError::CfChallenge { .. } => false,
                                 DiscourseError::RateLimited { .. }
@@ -45452,7 +45530,11 @@ impl WorkspaceView {
                             if !is_cf && retryable {
                                 remaining_chunks.push((chunk_time_ms, chunk_timings));
                             }
-                            failure_info = Some((is_cf, retryable, err_msg));
+                            failure_info = Some(TimingDispatchFailure {
+                                cf_hit,
+                                retryable,
+                                err_msg,
+                            });
                         }
                     }
                 }
@@ -45465,7 +45547,11 @@ impl WorkspaceView {
                 Err(err) => (
                     Vec::new(),
                     Vec::new(),
-                    Some((false, false, format!("阅读计时任务执行异常: {err}"))),
+                    Some(TimingDispatchFailure {
+                        cf_hit: None,
+                        retryable: false,
+                        err_msg: format!("阅读计时任务执行异常: {err}"),
+                    }),
                 ),
             };
 
@@ -45487,11 +45573,22 @@ impl WorkspaceView {
                             &confirmed_posts,
                         );
                     }
-                    Some((is_cf, retryable, err_msg)) => {
+                    Some(TimingDispatchFailure {
+                        cf_hit,
+                        retryable,
+                        err_msg,
+                    }) => {
+                        let is_cf = cf_hit.is_some();
                         if is_cf {
                             debug!("阅读进度上报遇 Cloudflare 挑战（冻结计时队列）: {err_msg}");
                         } else {
                             debug!("阅读进度上报未完成（retryable={retryable}）: {err_msg}");
+                        }
+                        let already_blocked = view.reading_timings_cf_blocked_cred_epoch
+                            == Some(view.credential_epoch);
+                        if is_cf {
+                            view.reading_timings_cf_blocked_cred_epoch =
+                                Some(view.credential_epoch);
                         }
                         let mut rem_timings: BTreeMap<u32, u64> = BTreeMap::new();
                         let mut rem_topic_ms = 0u64;
@@ -45520,8 +45617,21 @@ impl WorkspaceView {
                             retryable,
                             cb_now,
                         );
-                        if !is_cf && retryable {
-                            view.ensure_reading_tracker_loop(cx);
+                        match cf_hit {
+                            Some((cf_url, cf_status)) => {
+                                if !already_blocked && !view.account_switch_in_flight {
+                                    let safe_cf_url = resolve_manual_cf_target_url(
+                                        view.site_origin(),
+                                        view.active_site.cf_verification_path(),
+                                        Some(&cf_url),
+                                    );
+                                    view.handle_cf_challenge_hit(safe_cf_url, cf_status, cx);
+                                }
+                            }
+                            None if retryable => {
+                                view.ensure_reading_tracker_loop(cx);
+                            }
+                            None => {}
                         }
                     }
                 }
@@ -45535,7 +45645,7 @@ impl WorkspaceView {
             || !self.app_settings.auto_report_read_timings
             || self.current_user.is_none()
             || !self.client.has_auth_token()
-            || self.client.is_cf_or_rate_limited()
+            || self.is_reading_tracker_cf_blocked()
         {
             return;
         }
@@ -46782,6 +46892,7 @@ impl WorkspaceView {
         self.cf_active_silent_target = None;
         self.cf_verify_phase = CfVerifyPhase::Idle;
         self.background_polling_suspended_by_cf = false;
+        self.reading_timings_cf_blocked_cred_epoch = None;
 
         if verified_user.is_some()
             && staged_handoff
@@ -46978,6 +47089,7 @@ impl WorkspaceView {
         if had_cf_block || verified_user.is_some() {
             self.message_bus.resume_after_cf();
         }
+        self.resume_reading_tracker_after_cf_clear(cx);
 
         if self.auth_verify_in_flight {
             if verified_user.is_some() {
@@ -49307,6 +49419,109 @@ mod tests {
         assert!(cf_tracker.has_pending_consolidated());
         cf_tracker.set_cf_frozen(true, ct0 + Duration::from_secs(3));
         assert!(!cf_tracker.has_pending_consolidated());
+    }
+
+    #[test]
+    fn reading_tracker_cf_freeze_blocks_until_cred_epoch_advances_and_rushes_unreported_posts() {
+        use std::collections::HashSet;
+        use std::time::{Duration, Instant};
+
+        // 1. 阻塞状态纯函数：任意全局风控或当前 cred_epoch 命中 /topics/timings 403 阻塞均保持冻结
+        assert!(!super::is_reading_tracker_cf_blocked(
+            false,
+            super::CfVerifyPhase::Idle,
+            false,
+            None,
+            7
+        ));
+        assert!(super::is_reading_tracker_cf_blocked(
+            true,
+            super::CfVerifyPhase::Idle,
+            false,
+            None,
+            7
+        ));
+        assert!(super::is_reading_tracker_cf_blocked(
+            false,
+            super::CfVerifyPhase::AutoVerifying,
+            false,
+            None,
+            7
+        ));
+        assert!(super::is_reading_tracker_cf_blocked(
+            false,
+            super::CfVerifyPhase::ManualRequired,
+            false,
+            None,
+            7
+        ));
+        assert!(super::is_reading_tracker_cf_blocked(
+            false,
+            super::CfVerifyPhase::Idle,
+            true,
+            None,
+            7
+        ));
+        // 即使 GET /latest.json 返回 200 把全局 phase/url 清空，同 credential_epoch 仍维持冻结
+        assert!(super::is_reading_tracker_cf_blocked(
+            false,
+            super::CfVerifyPhase::Idle,
+            false,
+            Some(7),
+            7
+        ));
+        // 过盾后 credential_epoch 推进或阻塞标记清零后立即恢复
+        assert!(!super::is_reading_tracker_cf_blocked(
+            false,
+            super::CfVerifyPhase::Idle,
+            false,
+            Some(7),
+            8
+        ));
+        assert!(!super::is_reading_tracker_cf_blocked(
+            false,
+            super::CfVerifyPhase::Idle,
+            false,
+            None,
+            8
+        ));
+
+        // 2. CF 403 冻结清空 total_timings 但保留 read_posts；解冻后 #1 不误报，#2 满 2 秒立刻 rush 补报
+        let mut tracker = super::ReadingScreenTracker::default();
+        let t0 = Instant::now();
+        tracker.start(500, HashSet::from([1]), t0);
+        tracker.set_onscreen(vec![1, 2]);
+        let batch = tracker
+            .tick(t0 + Duration::from_secs(2))
+            .expect("首次满 2 秒应触发 rush");
+        assert_eq!(batch.post_numbers, vec![1, 2]);
+        let seq = batch.dispatch_seq;
+        tracker.on_dispatch_failed(seq, batch, true, false, t0 + Duration::from_secs(2));
+        assert!(!tracker.has_pending_consolidated());
+        assert!(tracker.tick(t0 + Duration::from_secs(5)).is_none());
+        assert!(tracker.tick(t0 + Duration::from_secs(10)).is_none());
+
+        tracker.set_cf_frozen(false, t0 + Duration::from_secs(10));
+        tracker.set_onscreen(vec![1]);
+        assert!(
+            tracker.tick(t0 + Duration::from_secs(12)).is_none(),
+            "已确认在 read_posts 中的 #1 不应误触发 rush"
+        );
+        tracker.set_onscreen(vec![2]);
+        let rushed = tracker
+            .tick(t0 + Duration::from_secs(14))
+            .expect("解冻后未确认楼层 #2 应在 2 秒内立即触发 rush 补报");
+        assert!(rushed.post_numbers.contains(&2), "{:?}", rushed.post_numbers);
+
+        // 3. POST /topics/timings 撞盾 URL 归一化为网页版 /challenge 入口
+        assert_eq!(
+            super::resolve_manual_cf_target_url(
+                "https://linux.do",
+                "/challenge",
+                Some("https://linux.do/topics/timings")
+            ),
+            "https://linux.do/challenge"
+        );
     }
 
     #[test]
