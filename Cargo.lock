@@ -4368,7 +4368,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "linuxdo-auth-webview"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -4387,7 +4387,7 @@ dependencies = [
 
 [[package]]
 name = "linuxdo-core"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -4406,7 +4406,7 @@ dependencies = [
 
 [[package]]
 name = "linuxdo-desktop"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -4429,7 +4429,7 @@ dependencies = [
 
 [[package]]
 name = "linuxdo-discourse"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4449,7 +4449,7 @@ dependencies = [
 
 [[package]]
 name = "linuxdo-doh-gateway"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -4478,7 +4478,7 @@ dependencies = [
 
 [[package]]
 name = "linuxdo-media"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "anyhow",
  "linuxdo-core",
@@ -4488,7 +4488,7 @@ dependencies = [
 
 [[package]]
 name = "linuxdo-richtext"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "base64 0.23.1",
  "cosmic-text",

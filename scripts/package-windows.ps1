@@ -15,7 +15,7 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     if ($tomlText -match '(?m)^version\s*=\s*"([^"]+)"') {
         $Version = $Matches[1]
     } else {
-        $Version = "0.9.2"
+        $Version = "0.9.3"
     }
 }
 $CleanVersion = $Version.TrimStart('v', 'V')

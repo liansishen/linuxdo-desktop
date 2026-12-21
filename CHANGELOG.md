@@ -4,6 +4,33 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)，版本号遵循 [语义化版本 (SemVer)](https://semver.org/lang/zh-CN/)。
 
+## [0.9.3] - 2026-12-22
+
+### 核心亮点
+
+`Linux.do Desktop v0.9.3` 新增多格式话题导出中心（Markdown / 自包含离线 HTML / 纯 Rust 原生 PDF）与导出历史、Markdown 导出 CDN 直链还原与 BBCode 规范化，并修复已打开帖子在遇到 Cloudflare 门禁挑战或页面切换后不更新已读楼层数的问题。
+
+### 新增功能（Added）
+
+- **多格式话题导出中心（Markdown / HTML / 纯 Rust 原生 PDF）与导出历史**
+  - 支持「仅主帖 / 仅楼主 / 已加载 / 全部楼层」4 种导出范围、可选 YAML Frontmatter、HTML 亮暗自适应与离线图片 Base64 内嵌、单楼一键复制为 Markdown，以及最多 50 条本地导出历史管理与格式筛选。
+  - Markdown 导出与单楼复制自动将 Discourse `upload://` 图片短链还原为无 Cloudflare 拦截的真实 CDN 直链，缺失原始 `raw` 时自动由 HTML 结构化无截断转换。
+  - 基于 `cosmic-text` + `krilla` 实现零 WebView2 依赖的纯 Rust 原生 PDF 导出，支持 A4 自动分页、系统 CJK / 等宽字体子集嵌入、代码块与跨页表格重绘表头、可选离线原图嵌入、可点击原文链接与页脚页码；同步修复导出浮层三列格式卡片宽度与裁剪布局问题。
+- **Markdown 导出 Discourse BBCode 规范化**
+  - 在严格保护围栏代码块（`` ``` `` / `~~~`）、行内代码与行尾硬换行的前提下，将 `[details="..."]`、`[quote="..."]`、`[spoiler]`、`[center]` / `[left]` / `[right]` / `[wrap=...]` 转换为标准 Markdown / HTML 语法并清理空标签残渣。
+
+### 稳定性与阅读体验修复（Fixed）
+
+- **修复已打开帖子不更新已读楼层数与阅读上报撞盾问题**
+  - 修复 `POST /topics/timings` 触发 Cloudflare 403 门禁挑战时被静默忽略且被 1 秒轮询误解冻导致后台持续撞盾的问题，改为按 `credential_epoch` 独立冻结并归一化 `/challenge` 入口接入统一自动/手动过盾流程，过盾成功后自动清零恢复并在 2 秒内补报未确认楼层。
+  - 修复从设置 / 个人中心 / 发布新帖 / LD 士多等非话题页切回已打开帖子时漏重启阅读追踪器的问题。
+
+### 安装与升级说明
+
+- **安装版（推荐）**：下载并运行 `linuxdo-desktop-v0.9.3-windows-x64-setup.exe`，支持非管理员用户当前目录安装、可选桌面快捷方式及深链协议注册。
+- **便携版**：下载 `linuxdo-desktop-v0.9.3-windows-x64-portable.zip`，解压至任意可写目录后直接运行 `linuxdo-desktop.exe`。
+- **校验完整性**：可通过同目录发布的 `SHA256SUMS.txt` 核验压缩包与安装包的 SHA-256 哈希值。
+
 ## [0.9.2] - 2026-12-19
 
 ### 核心亮点
@@ -117,6 +144,7 @@
 - **便携版**：下载 `linuxdo-desktop-v0.9.0-windows-x64-portable.zip`，解压至任意可写目录后直接运行 `linuxdo-desktop.exe`。
 - **校验完整性**：可通过同目录发布的 `SHA256SUMS.txt` 核验压缩包与安装包的 SHA-256 哈希值。
 
+[0.9.3]: https://github.com/liansishen/linuxdo-desktop/releases/tag/v0.9.3
 [0.9.2]: https://github.com/liansishen/linuxdo-desktop/releases/tag/v0.9.2
 [0.9.1]: https://github.com/liansishen/linuxdo-desktop/releases/tag/v0.9.1
 [0.9.0]: https://github.com/liansishen/linuxdo-desktop/releases/tag/v0.9.0
